@@ -314,6 +314,14 @@ async fn create_curator_session(
             active_workspace_attachment_id: None,
         })
         .await?;
+    if state.operator_policy.is_some() {
+        let topic = state
+            .topic_store
+            .get(topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
+        crate::permission_preset::bind_new_topic_session(state, &session, &topic).await?;
+    }
     ThreadStore::create(
         state.storage.as_ref(),
         NewThread {
@@ -344,7 +352,7 @@ async fn curator_session_config(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    crate::turn::load_session_config(state, &topic.location(), MEMORY_CURATOR_AGENT_ID)
+    crate::turn::load_session_config(state, topic.id, &topic.location(), MEMORY_CURATOR_AGENT_ID)
 }
 
 /// Run one curator turn over a brief in a curator session; the entries its

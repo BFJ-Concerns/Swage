@@ -37,6 +37,7 @@ import type { MemoryPageListResponse } from "./MemoryPageListResponse";
 import type { MemoryPageResponse } from "./MemoryPageResponse";
 import type { ModelDiscoveryResponse } from "./ModelDiscoveryResponse";
 import type { MoveSurfaceModuleRequest } from "./MoveSurfaceModuleRequest";
+import type { OperatorSocketTicket } from "./OperatorSocketTicket";
 import type { PageTokenResponse } from "./PageTokenResponse";
 import type { PairClientRequest } from "./PairClientRequest";
 import type { PairClientResponse } from "./PairClientResponse";
@@ -90,6 +91,7 @@ import type { WorkspaceAttachmentResponse } from "./WorkspaceAttachmentResponse"
 import type { WriteSurfaceModuleRequest } from "./WriteSurfaceModuleRequest";
 import type { WriteSurfaceModuleResponse } from "./WriteSurfaceModuleResponse";
 import { ApiError } from "../api/error";
+import { gatewayFetch } from "../api/operator-proof";
 
 /** The header the gateway's own page sets on a request that can change
  * something; another site's page cannot send it. */
@@ -128,7 +130,7 @@ async function request<T>(
   path: string,
   body?: unknown,
 ): Promise<T> {
-  const response = await fetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));
+  const response = await gatewayFetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));
   if (!response.ok) {
     throw await ApiError.fromResponse(response, method, path);
   }
@@ -550,9 +552,14 @@ export async function issuePairingCode(): Promise<PairingCodeResponse> {
   return request<PairingCodeResponse>("POST", `/api/pair/codes`);
 }
 
-/** Redeem a pairing code for the gateway's token, set as the browser's cookie; a few wrong codes spend every outstanding code. */
+/** Redeem a one-time pairing code for admission and, when configured, separate operator proof. */
 export async function pairClient(body: PairClientRequest): Promise<PairClientResponse> {
   return request<PairClientResponse>("POST", `/api/pair`, body);
+}
+
+/** Issue a one-use browser socket ticket for this origin and conversation. */
+export async function issueOperatorSocketTicket(id: string): Promise<OperatorSocketTicket> {
+  return request<OperatorSocketTicket>("POST", `/api/conversations/${encodeURIComponent(id)}/operator-socket-ticket`);
 }
 
 /** The page token the gateway's own page presents on each WebSocket it opens; made anew each time the gateway starts. */

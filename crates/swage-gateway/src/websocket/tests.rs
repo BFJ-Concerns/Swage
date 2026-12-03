@@ -4,6 +4,24 @@ use swage_provider::LlmProvider;
 use swage_storage::model::Session;
 
 use super::*;
+
+async fn dispatch_client_message(
+    text: &str,
+    state: &AppState,
+    session_id: Uuid,
+    tx: mpsc::UnboundedSender<ServerEvent>,
+    subscription: Arc<Mutex<crate::subscription::SubscriptionState>>,
+) {
+    super::dispatch_client_message(
+        text,
+        state,
+        session_id,
+        tx,
+        subscription,
+        Some(&crate::access_gate::operator::paired_operator()),
+    )
+    .await;
+}
 use crate::turn::tests::{MockProvider, MockStorage};
 
 // -----------------------------------------------------------------------

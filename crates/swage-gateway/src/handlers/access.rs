@@ -6,10 +6,11 @@ use std::net::SocketAddr;
 
 use axum::{
     extract::{ConnectInfo, Extension, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
 };
 
 use crate::{
+    access_gate::operator::{OperatorAuthority, OperatorPairing},
     error::{ApiError, Json},
     state::AppState,
 };
@@ -25,6 +26,7 @@ pub async fn access_status(
 
 /// Issue a one-time pairing code — from the gateway's own machine only.
 pub async fn issue_pairing_code(
+    operator: OperatorAuthority,
     State(state): State<AppState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Result<
@@ -37,7 +39,9 @@ pub async fn issue_pairing_code(
     let peer = connect_info.map(|Extension(ConnectInfo(addr))| addr);
     Ok((
         StatusCode::CREATED,
-        Json(crate::access_gate::issue_pairing_code(&state, peer)?),
+        Json(crate::access_gate::issue_pairing_code(
+            &operator, &state, peer,
+        )?),
     ))
 }
 
@@ -47,4 +51,30 @@ pub async fn pair_client(
     Json(request): Json<swage_protocol::client::access::PairClientRequest>,
 ) -> Result<axum::response::Response, ApiError> {
     crate::access_gate::pair_client(&state, request)
+}
+
+/// Issue an origin-bound ticket for the browser's next conversation socket.
+pub async fn issue_operator_socket_ticket(
+    operator: OperatorAuthority,
+    Extension(pairing): Extension<OperatorPairing>,
+    crate::error::Path(session): crate::error::Path<uuid::Uuid>,
+    headers: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    use swage_protocol::client::access::OperatorSocketTicket;
+
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .filter(|origin| {
+            reqwest::Url::parse(origin).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.origin().ascii_serialization() == *origin
+            })
+        })
+        .ok_or_else(|| ApiError::validation("a socket ticket requires a browser origin".into()))?;
+    let protocol = pairing.issue_ticket(&operator, origin, session)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(OperatorSocketTicket { protocol }),
+    ))
 }

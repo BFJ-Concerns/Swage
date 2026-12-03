@@ -30,6 +30,8 @@ use swage_protocol::plugin::{
     PLUGIN_SOCKET_ENV, PluginHostReply, PluginProcessMessage, PluginProcessRequest,
     PluginProcessStopReason,
 };
+#[cfg(target_os = "linux")]
+use swage_sandbox::launcher::managed::{PlacementWorker, ProcessLease, ProcessPlacement};
 use swage_sandbox::{ChildProcessManager, SocketManager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
@@ -58,6 +60,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct ProcessSpec {
     pub plugin: String,
+    pub revision: u32,
     pub command: PathBuf,
     pub args: Vec<String>,
     pub idle: Duration,
@@ -68,10 +71,11 @@ pub struct ProcessSpec {
 impl ProcessSpec {
     /// The spec for a process plugin installed at `install_root`; `None`
     /// for an isolate plugin.
-    pub fn new(manifest: &PluginManifest, install_root: &Path) -> Option<Self> {
+    pub fn new(manifest: &PluginManifest, install_root: &Path, revision: u32) -> Option<Self> {
         let process = manifest.process.as_ref()?;
         Some(Self {
             plugin: manifest.name.clone(),
+            revision,
             command: install_root.join(&process.command),
             args: process.args.clone(),
             idle: process.idle(),
@@ -96,6 +100,11 @@ pub trait ProcessLauncher: Send + Sync {
         spec: &ProcessSpec,
         socket: &Path,
     ) -> Result<tokio::process::Command, PluginError>;
+
+    #[cfg(target_os = "linux")]
+    fn placement(&self) -> Option<&dyn ProcessPlacement> {
+        None
+    }
 
     /// The boundary a process this launcher starts runs under, as a value
     /// two launchers share only when their boundaries are the same. A
@@ -542,7 +551,7 @@ pub struct ServingProcess {
     pid: u32,
     /// The boundary the process was started under ([`ProcessLauncher::boundary`]).
     boundary: String,
-    child: AsyncMutex<ChildProcessManager>,
+    child: AsyncMutex<ProcessOwner>,
     writer: AsyncMutex<OwnedWriteHalf>,
     /// Invocations awaiting their result, by id.
     pending: Mutex<Pending>,
@@ -557,7 +566,60 @@ pub struct ServingProcess {
     /// Why the process is no longer served, once the reader has ended.
     ending: Mutex<Option<String>>,
     /// Keeps the socket file until the process is dropped.
-    _socket: SocketManager,
+    _socket: Option<SocketManager>,
+}
+
+enum ProcessOwner {
+    Local(ChildProcessManager),
+    #[cfg(target_os = "linux")]
+    Leased(Option<ProcessLease>),
+}
+
+impl ProcessOwner {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Local(child) => child.pid(),
+            #[cfg(target_os = "linux")]
+            Self::Leased(lease) => lease.as_ref().map_or(0, ProcessLease::pid),
+        }
+    }
+
+    async fn wait_for_exit(&mut self) -> Result<String, PluginError> {
+        match self {
+            Self::Local(child) => child
+                .wait_for_exit()
+                .await
+                .map(|status| status.to_string())
+                .map_err(|error| PluginError::Process(error.to_string())),
+            #[cfg(target_os = "linux")]
+            Self::Leased(Some(lease)) => lease
+                .wait_for_exit()
+                .await
+                .map(|status| format!("{status:?}"))
+                .map_err(|error| PluginError::Process(error.to_string())),
+            #[cfg(target_os = "linux")]
+            Self::Leased(None) => Ok("placement released".into()),
+        }
+    }
+
+    async fn graceful_shutdown(&mut self, timeout: Duration) -> Result<(), PluginError> {
+        match self {
+            Self::Local(child) => child
+                .graceful_shutdown(timeout)
+                .await
+                .map_err(|error| PluginError::Process(error.to_string())),
+            #[cfg(target_os = "linux")]
+            Self::Leased(lease) => {
+                if let Some(lease) = lease.take() {
+                    tokio::time::timeout(timeout, lease.cancel())
+                        .await
+                        .map_err(|error| PluginError::Process(error.to_string()))?
+                        .map_err(|error| PluginError::Process(error.to_string()))?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// An invocation's registration in the driver, removed when the invocation
@@ -575,19 +637,26 @@ impl Drop for Registered<'_> {
 }
 
 impl ServingProcess {
-    /// Spawn the process through `launcher`, accept its connection and read
-    /// its `ready`; `on_exit` is told when the process ends on its own.
-    async fn start(
+    async fn launch(
         spec: &ProcessSpec,
         launcher: &dyn ProcessLauncher,
-        on_exit: impl Fn(&str) + Send + Sync + 'static,
-    ) -> Result<Arc<Self>, PluginError> {
+    ) -> Result<(ProcessOwner, tokio::net::UnixStream, Option<SocketManager>), PluginError> {
+        #[cfg(target_os = "linux")]
+        if let Some(placement) = launcher.placement() {
+            let worker = placement
+                .acquire(PlacementWorker::Plugin {
+                    name: spec.plugin.clone(),
+                    revision: spec.revision,
+                })
+                .await
+                .map_err(|error| PluginError::Process(error.to_string()))?;
+            return Ok((ProcessOwner::Leased(Some(worker.lease)), worker.calls, None));
+        }
         let (socket, listener) = SocketManager::create("swage-plugin")
             .map_err(|error| PluginError::Process(error.to_string()))?;
         let command = launcher.command(spec, socket.path())?;
         let mut child = ChildProcessManager::spawn(command)
             .map_err(|error| PluginError::Process(error.to_string()))?;
-        let pid = child.pid();
         let accepted = tokio::select! {
             accepted = tokio::time::timeout(START_TIMEOUT, listener.accept()) => accepted,
             exit = child.wait_for_exit() => {
@@ -613,6 +682,17 @@ impl ServingProcess {
                 )));
             }
         };
+        Ok((ProcessOwner::Local(child), stream, Some(socket)))
+    }
+
+    /// Launch or adopt a process and read its `ready` on the call channel.
+    async fn start(
+        spec: &ProcessSpec,
+        launcher: &dyn ProcessLauncher,
+        on_exit: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, PluginError> {
+        let (mut child, stream, socket) = Self::launch(spec, launcher).await?;
+        let pid = child.pid();
         let (read_half, write_half) = stream.into_split();
         let mut lines = BufReader::new(read_half);
         let ready = match tokio::time::timeout(START_TIMEOUT, read_message(&mut lines)).await {
@@ -682,16 +762,26 @@ impl ServingProcess {
                     // A process whose connection failed may still be
                     // running; it is ended and reaped here, since nothing
                     // reaches it once it is forgotten.
-                    if let Err(error) = process
-                        .child
-                        .lock()
-                        .await
-                        .graceful_shutdown(KILL_GRACE)
-                        .await
-                    {
-                        tracing::warn!(pid = process.pid, %error, "plugin process did not stop after its connection ended");
-                    }
-                    on_exit(&ending);
+                    let mut child = process.child.lock().await;
+                    let detail = match &mut *child {
+                        #[cfg(target_os = "linux")]
+                        ProcessOwner::Leased(_) => {
+                            match tokio::time::timeout(KILL_GRACE, child.wait_for_exit()).await {
+                                Ok(Ok(exit)) => format!("{ending} ({exit})"),
+                                _ => {
+                                    let _ = child.graceful_shutdown(KILL_GRACE).await;
+                                    ending
+                                }
+                            }
+                        }
+                        ProcessOwner::Local(_) => {
+                            if let Err(error) = child.graceful_shutdown(KILL_GRACE).await {
+                                tracing::warn!(pid = process.pid, %error, "plugin process did not stop after its connection ended");
+                            }
+                            ending
+                        }
+                    };
+                    on_exit(&detail);
                 }
             })
         };

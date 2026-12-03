@@ -1,6 +1,7 @@
-//! Completion payloads exchanged by the sandboxed agent and its host.
-//! The IPC frame supplies the `kind` tag. The host echoes the agent's
-//! `request_id` in its reply.
+//! Local process contracts for tool placement and sandboxed completions.
+
+pub mod placement;
+pub mod worker;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use serde_json::Value;
 
 use crate::provider::{FinishReason, ResolvedEffort, TokenUsage, ToolCall};
 
+/// The IPC frame supplies the kind tag. The host echoes the request ID in its reply.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LlmRequest {
     pub request_id: String,
@@ -40,9 +42,17 @@ pub struct LlmResponse {
     pub cost: Option<f64>,
 }
 
+pub mod git;
+
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 pub struct SandboxSurface {
+    placement_request: placement::PlacementRequest,
+    placement_reply: placement::PlacementReply,
+    process_exit: placement::ProcessExit,
+    worker_startup: worker::WorkerStartup,
     llm_request: LlmRequest,
     llm_response: LlmResponse,
+    git_request: git::GitRequest,
+    git_reply: git::GitReply,
 }

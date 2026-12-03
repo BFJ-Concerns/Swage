@@ -21,6 +21,9 @@ use swage_config::LogLevel;
 use swage_storage::{ChannelQueueStore, WorkflowStore};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
+pub mod placement_supervisor;
+
 const CODEX_COMPLETION_UNSUPPORTED_REASON: &str = "Codex turns run through the App Server harness";
 
 pub(crate) fn gateway_bind_address(
@@ -36,6 +39,132 @@ pub(crate) fn gateway_bind_address(
         }
     })
 }
+
+/// A launcher may locate its supervisor here. The credential on the Unix
+/// connection and the reserved descriptor establish the handoff.
+#[cfg(target_os = "linux")]
+pub(crate) const SUPERVISOR_SOCKET_ENV: &str = "SWAGE_SUPERVISOR_SOCKET";
+#[cfg(target_os = "linux")]
+pub(crate) const POLICY_DIRECTORY_ENV: &str = "SWAGE_POLICY_DIRECTORY";
+#[cfg(target_os = "linux")]
+pub(crate) const CODEX_INSTALLED_ENV: &str = "SWAGE_CODEX_INSTALLED";
+
+#[cfg(target_os = "linux")]
+struct SupervisedPlacement {
+    listener: tokio::net::TcpListener,
+    client: swage_sandbox::launcher::PlacementClient,
+    policy_directory: Option<std::fs::File>,
+    isolated_pairing: Option<(String, String, std::os::fd::OwnedFd)>,
+}
+
+#[cfg(target_os = "linux")]
+async fn supervised_placement(addr: SocketAddr) -> std::io::Result<Option<SupervisedPlacement>> {
+    use swage_sandbox::launcher::PairedOrigin;
+    use tokio::net::UnixStream;
+
+    let Some(socket) = std::env::var_os("SWAGE_PLACEMENT_SOCKET") else {
+        return Ok(None);
+    };
+    let origin_socket = std::env::var_os(SUPERVISOR_SOCKET_ENV).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a placement supervisor requires the installation's reserved origin",
+        )
+    })?;
+    let aliases = std::env::var("SWAGE_PLACEMENT_CONTROL_ALIASES")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(std::io::Error::other)?;
+    let placement = swage_sandbox::launcher::PlacementClient::new(
+        std::path::Path::new(&socket),
+        aliases.into(),
+    )?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), placement.verify())
+        .await
+        .map_err(std::io::Error::other)??;
+    let (listener, policy_directory, isolated_pairing) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut supervisor = UnixStream::connect(&origin_socket).await?;
+            let origin = PairedOrigin::receive_from_supervisor(&supervisor, addr).await?;
+            let policy_directory = if std::env::var_os(POLICY_DIRECTORY_ENV).is_some() {
+                Some(PairedOrigin::receive_policy_directory(&supervisor).await?)
+            } else {
+                None
+            };
+            let isolated = if let Ok(origin) = std::env::var("SWAGE_ISOLATED_ORIGIN") {
+                if swage_client::pairing::isolated_endpoint(&origin)
+                    .is_none_or(|(_, socket)| socket != addr)
+                    || policy_directory.is_none()
+                {
+                    return Err(std::io::Error::other("invalid isolated origin handoff"));
+                }
+                let (guard, credential) =
+                    PairedOrigin::receive_isolated_pairing(&mut supervisor).await?;
+                Some((origin, credential, guard))
+            } else {
+                None
+            };
+            Ok::<_, std::io::Error>((
+                tokio::net::TcpListener::from_std(origin.into_listener())?,
+                policy_directory,
+                isolated,
+            ))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(Some(SupervisedPlacement {
+        listener,
+        client: placement,
+        policy_directory,
+        isolated_pairing,
+    }))
+}
+
+async fn open_gateway_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os(SUPERVISOR_SOCKET_ENV) {
+        return open_supervised_listener(std::path::Path::new(&path), addr).await;
+    }
+
+    tokio::net::TcpListener::bind(addr).await
+}
+
+#[cfg(target_os = "linux")]
+async fn open_supervised_listener(
+    path: &std::path::Path,
+    addr: SocketAddr,
+) -> std::io::Result<tokio::net::TcpListener> {
+    use std::io::{Error, ErrorKind};
+    use std::time::Duration;
+    use swage_sandbox::launcher::PairedOrigin;
+    use tokio::net::UnixStream;
+
+    if !path.is_absolute() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "the launch supervisor socket must have an absolute path",
+        ));
+    }
+    let origin = tokio::time::timeout(Duration::from_secs(5), async {
+        let supervisor = UnixStream::connect(path).await?;
+        PairedOrigin::receive_from_supervisor(&supervisor, addr).await
+    })
+    .await
+    .map_err(|_| {
+        Error::new(
+            ErrorKind::TimedOut,
+            "the launch supervisor did not hand over its listener",
+        )
+    })??;
+
+    tokio::net::TcpListener::from_std(origin.into_listener())
+}
+#[cfg(target_os = "linux")]
+pub mod isolated_launch;
+#[cfg(target_os = "linux")]
+pub(crate) mod isolated_origin;
 
 /// Run the gateway to completion.
 ///
@@ -65,12 +194,6 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         }
     };
 
-    // Every command started for an agent takes the install's pass-through
-    // names (`swage_sandbox::constructed_environment`).
-    swage_sandbox::configure_environment_passthrough(
-        config.sandbox.environment_passthrough.clone(),
-    );
-
     // Apply CLI overrides after loading the base config.
     if let Some(p) = port {
         config.server.port = p;
@@ -84,6 +207,23 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             eprintln!("{error}");
             std::process::exit(1);
         });
+    #[cfg(target_os = "linux")]
+    let (reserved_listener, placement_client, policy_directory, isolated_pairing) =
+        match supervised_placement(addr).await {
+            Ok(Some(placement)) => (
+                Some(placement.listener),
+                Some(placement.client),
+                placement.policy_directory,
+                placement.isolated_pairing,
+            ),
+            Ok(None) => (None, None, None, None),
+            Err(error) => {
+                eprintln!("Could not start the supervised gateway: {error}");
+                std::process::exit(1);
+            }
+        };
+    #[cfg(not(target_os = "linux"))]
+    let reserved_listener: Option<tokio::net::TcpListener> = None;
 
     // Step 2: Initialise logging from (possibly overridden) configuration.
     init_logging(&config);
@@ -100,6 +240,29 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             }
         }
     };
+    #[cfg(target_os = "linux")]
+    let operator_policy = match policy_directory
+        .map(|directory| {
+            use crate::operator_policy::{OperatorPolicy, OperatorPolicyStore};
+            use swage_client::pairing::operator::{OperatorPairings, state_home};
+
+            let pairings = OperatorPairings::open(&state_home()?)?;
+            let store = OperatorPolicyStore::from_supervisor(&pairings, &root, directory)?;
+            store.apply_policy(&mut config, None, None)?;
+            OperatorPolicy::open(store).map(Arc::new)
+        })
+        .transpose()
+    {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("Could not open the supervisor's operator policy: {error}");
+            std::process::exit(1);
+        }
+    };
+    swage_sandbox::configure_environment_passthrough(
+        config.sandbox.environment_passthrough.clone(),
+    );
+
     // Name the root before anything opens under it: a gateway launched
     // without SWAGE_HOME silently resolves to the operator's own root, and
     // the log line is what makes that visible.
@@ -138,9 +301,11 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     let telegram = create_telegram_client(&config, &startup_secret_manager).await;
 
     // Step 6: Build the tool dispatch pipeline from the root selected above.
-    let tool_dispatcher = build_tool_dispatcher(
+    let tool_dispatcher = build_tool_dispatcher_with_browser(
         &config,
         Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>,
+        true,
+        cfg!(target_os = "linux") && reserved_listener.is_some(),
     );
 
     // Step 7: Assemble application state, including the message router
@@ -159,16 +324,68 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     );
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
+    #[cfg(target_os = "linux")]
+    {
+        if let (Some(client), Some(policy)) = (&placement_client, &operator_policy) {
+            state
+                .worktree_host
+                .configure_leases(client.clone(), policy.clone());
+        }
+        if let Some(policy) = &operator_policy {
+            state.browser_runtime = Arc::new(
+                crate::browser::lifecycle::BrowserRuntime::with_operator_policy(
+                    crate::browser::BrowserConfig::from_tool_config(
+                        &config.runtime.tools.browser,
+                        &state.config_root,
+                    ),
+                    Some(policy.clone()),
+                ),
+            );
+        }
+        if let Some(client) = &placement_client {
+            let state_dir = operator_policy.as_ref().and_then(|policy| {
+                std::env::var_os(CODEX_INSTALLED_ENV).map(|_| policy.store.codex_state_dir())
+            });
+            state.use_installed_codex(client.clone(), state_dir);
+        }
+        state.placement_client = placement_client;
+        state.operator_policy = operator_policy;
+    }
     // The token gate for this binding: a loopback binding is never gated; a
     // private-network binding asks every request from beyond loopback for the
     // token in the data root, generated now if absent.
-    state.access_gate = Arc::new(
+    let access_gate =
         crate::access_gate::AccessGate::for_binding(&state.config_root, &config.server.host)
             .unwrap_or_else(|error| {
                 eprintln!("Failed to read or create the gateway token: {error}");
                 std::process::exit(1);
-            }),
-    );
+            });
+    #[cfg(target_os = "linux")]
+    let (operator_bootstrap, access_gate) = if state.operator_policy.is_some() {
+        use crate::access_gate::bootstrap::OperatorBootstrap;
+        use swage_client::pairing::operator::{OperatorPairings, state_home};
+        let (bootstrap, gate) = state_home()
+            .and_then(|home| OperatorPairings::open(&home))
+            .and_then(|pairings| {
+                OperatorBootstrap::bind(&pairings, &state.config_root, access_gate)
+            })
+            .unwrap_or_else(|error| {
+                eprintln!("Failed to start private operator pairing: {error}");
+                std::process::exit(1);
+            });
+        (Some(bootstrap), gate)
+    } else {
+        (None, access_gate)
+    };
+    #[cfg(target_os = "linux")]
+    let (access_gate, _isolated_guard) = match isolated_pairing {
+        Some((origin, credential, guard)) => (
+            access_gate.with_isolated_origin(origin, credential),
+            Some(guard),
+        ),
+        None => (access_gate, None),
+    };
+    state.access_gate = Arc::new(access_gate);
     // Whether this machine can run the sandbox, found once, before any turn
     // reads it; the trail gains a record when the finding differs from the
     // last one recorded.
@@ -346,10 +563,11 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     // registering it as file-backed secrets brings the harness's own tokens
     // under governance — audited resolution and redaction — without moving
     // them. Registration precedes sign-in, so the store need not exist yet.
-    if let Err(error) = state
-        .secret_manager
-        .register_codex_auth_store(&state.codex_supervisor.state_dir())
-        .await
+    if let Some(state_dir) = state.codex_supervisor.state_dir()
+        && let Err(error) = state
+            .secret_manager
+            .register_codex_auth_store(&state_dir)
+            .await
     {
         eprintln!("Failed to register the Codex auth store as governed secrets: {error}");
         std::process::exit(1);
@@ -456,14 +674,16 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         )
     };
 
-    // Step 10: Bind the TCP listener.
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "Failed to bind to port {} — is something already using it? ({e})",
-                addr.port()
-            );
+    // Step 10: Open the HTTP listener, adopting the reserved socket when
+    // the system supervisor launched this process.
+    let listener_result = match reserved_listener {
+        Some(listener) => Ok(listener),
+        None => open_gateway_listener(addr).await,
+    };
+    let listener = match listener_result {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("Could not open the gateway listener on {addr} ({error})");
             std::process::exit(1);
         }
     };
@@ -481,13 +701,22 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             Ipv6Addr::LOCALHOST.into()
         });
     }
-    let metadata = RuntimeMetadata::new(std::process::id(), format!("http://{connect_addr}"));
+    let address = state
+        .access_gate
+        .reserved_origin
+        .clone()
+        .unwrap_or_else(|| format!("http://{connect_addr}"));
+    let metadata = RuntimeMetadata::new(std::process::id(), address);
     if let Err(e) = metadata.save() {
         warn!("Failed to write runtime metadata: {e} — CLI discovery will not work");
     }
 
     // Step 12: Serve until shutdown.
     info!("Swage gateway listening on {bound_addr}");
+    #[cfg(target_os = "linux")]
+    let bootstrap_task = operator_bootstrap.map(|bootstrap| {
+        tokio::spawn(bootstrap.serve(Arc::clone(&state.access_gate), background_shutdown.clone()))
+    });
     let state_for_shutdown = state.clone();
     axum::serve(
         listener,
@@ -510,6 +739,15 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     {
         state.stop_agent_message_expiry();
         background_shutdown.cancel();
+        #[cfg(target_os = "linux")]
+        if let Some(task) = bootstrap_task
+            && let Err(error) = task
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|result| result)
+        {
+            warn!(%error, "operator pairing socket did not shut down cleanly");
+        }
         for (name, handle) in [
             ("schedule", schedule_handle),
             ("workflow wake", workflow_wake_handle),
@@ -537,6 +775,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     }
     state.plugins.shutdown().await;
     state.browser_runtime.shutdown().await;
+    state.codex_supervisor.shutdown().await;
     state.worktree_host.shutdown().await;
 
     // Step 12c: Remove runtime metadata now that the gateway has stopped.
@@ -885,17 +1124,19 @@ pub fn workspace_tools(
 }
 
 /// Build the tool dispatch pipeline with the configured built-in tools.
+#[cfg(test)]
 pub(crate) fn build_tool_dispatcher(
     config: &swage_config::ResolvedConfig,
     storage: Arc<dyn swage_storage::store::Storage>,
 ) -> crate::tool::ToolDispatcher {
-    build_tool_dispatcher_with_browser(config, storage, true)
+    build_tool_dispatcher_with_browser(config, storage, true, false)
 }
 
 pub(crate) fn build_tool_dispatcher_with_browser(
     config: &swage_config::ResolvedConfig,
     storage: Arc<dyn swage_storage::store::Storage>,
     include_browser: bool,
+    supervised: bool,
 ) -> crate::tool::ToolDispatcher {
     use crate::tool::{
         Tool, agent_definition::AgentDefinitionTool, browser::browser_tools,
@@ -985,7 +1226,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     // Python switched off in the configuration is the operator's choice,
     // and nothing to warn about.
     if config.runtime.tools.python_execute.enabled {
-        all_tools.push(Arc::new(python_execute_tool(config, storage)));
+        all_tools.push(Arc::new(python_execute_tool(config, storage, supervised)));
     } else {
         info!("tools.python_execute.enabled is false; python_execute is not offered");
     }
@@ -1005,11 +1246,16 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 fn python_execute_tool(
     config: &swage_config::ResolvedConfig,
     storage: Arc<dyn swage_storage::store::Storage>,
+    supervised: bool,
 ) -> crate::tool::python_execute::PythonExecuteTool {
     use crate::tool::python_execute::PythonExecuteTool;
-    let runtime = match swage_python::PythonWorkerRuntime::new(
-        config.runtime.tools.python_execute.clone(),
-    ) {
+    let settings = config.runtime.tools.python_execute.clone();
+    let runtime = match supervised {
+        #[cfg(target_os = "linux")]
+        true => Ok(swage_python::PythonWorkerRuntime::supervised(settings)),
+        _ => swage_python::PythonWorkerRuntime::new(settings),
+    };
+    let runtime = match runtime {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
             let reason = format!(
@@ -1019,7 +1265,7 @@ fn python_execute_tool(
             return PythonExecuteTool::unavailable(reason, storage);
         }
     };
-    let warm_host_workers = !config.sandbox.enabled;
+    let warm_host_workers = !supervised && !config.sandbox.enabled;
     match swage_python::WorkerPool::new(Arc::clone(&runtime), warm_host_workers) {
         Ok(pool) => {
             info!("Python worker runtime available — python_execute tool registered");
@@ -3326,6 +3572,7 @@ mod tests {
         let dispatcher = build_tool_dispatcher_with_browser(
             &swage_config::ResolvedConfig::default(),
             storage as Arc<dyn swage_storage::store::Storage>,
+            false,
             false,
         );
 

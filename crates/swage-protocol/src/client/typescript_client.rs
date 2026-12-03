@@ -28,7 +28,7 @@ pub fn render() -> String {
     for name in &imports {
         let _ = writeln!(out, "import type {{ {name} }} from \"./{name}\";");
     }
-    out.push_str("import { ApiError } from \"../api/error\";\n\n");
+    out.push_str("import { ApiError } from \"../api/error\";\nimport { gatewayFetch } from \"../api/operator-proof\";\n\n");
     let _ = writeln!(
         out,
         "/** The header the gateway's own page sets on a request that can change\n \
@@ -67,7 +67,7 @@ pub fn render() -> String {
          \x20 path: string,\n\
          \x20 body?: unknown,\n\
          ): Promise<T> {\n\
-         \x20 const response = await fetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));\n\
+         \x20 const response = await gatewayFetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));\n\
          \x20 if (!response.ok) {\n\
          \x20   throw await ApiError.fromResponse(response, method, path);\n\
          \x20 }\n\

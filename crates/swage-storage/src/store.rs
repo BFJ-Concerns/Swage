@@ -1119,6 +1119,18 @@ pub trait ApprovalStore: Send + Sync {
         approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError>;
 
+    /// Publish an issued approval in the ordinary activity record.
+    async fn project_issued_approval(
+        &self,
+        _approval: ApprovalRequest,
+    ) -> Result<(), StorageError> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this store cannot project issued approvals",
+        )
+        .into())
+    }
+
     /// Fetch a single approval request by id. Returns `None` if not found.
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError>;
 

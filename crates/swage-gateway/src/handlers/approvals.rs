@@ -27,13 +27,9 @@ pub async fn list_approvals(
     State(state): State<AppState>,
     Query(query): Query<ApprovalListQuery>,
 ) -> Result<Json<ApprovalListResponse>, ApiError> {
-    let approvals = if let Some(ref agent_id) = query.agent_id {
-        state.storage.list_pending_by_agent(agent_id).await
-    } else {
-        state.storage.list_all_pending().await
-    }
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-
+    let approvals = crate::question::pending(&state, None, query.agent_id.as_deref())
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     let summaries = crate::question::deadline::pending_questions(&state, approvals)
         .await?
         .into_iter()
@@ -88,6 +84,7 @@ impl ApprovalOutcome {
 /// Routes through the same approval channel mechanism as WebSocket decisions.
 /// Returns 200 on success, 404 if the approval doesn't exist, 409 if already decided.
 pub async fn decide_approval(
+    operator: Option<crate::access_gate::operator::OperatorAuthority>,
     State(state): State<AppState>,
     Path(approval_id): Path<Uuid>,
     Json(req): Json<ApprovalDecisionRequest>,
@@ -100,9 +97,7 @@ pub async fn decide_approval(
         ApprovalDecisionValue::Rejected => ApprovalOutcome::Rejected,
     };
 
-    let approval = state
-        .storage
-        .get_approval(approval_id)
+    let approval = crate::question::approval_for_decision(&state, approval_id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("approval", approval_id))?;
@@ -111,7 +106,7 @@ pub async fn decide_approval(
         scope: req.scope,
         reason: req.reason.clone(),
     };
-    crate::approval_scope::decide_approval(&state, &approval, decision).await?;
+    crate::approval_scope::decide_approval(operator.as_ref(), &state, &approval, decision).await?;
     Ok((
         StatusCode::OK,
         Json(serde_json::json!({

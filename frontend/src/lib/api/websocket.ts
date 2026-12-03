@@ -13,7 +13,7 @@ import {
 } from "../types";
 
 import { getConversation } from "./conversations";
-import { gatewaySocketUrl } from "./gateway-socket";
+import { gatewayConversationSocket } from "./gateway-socket";
 import { ApiError } from "./error";
 
 export type ServerEventHandler = (event: ServerEvent) => void;
@@ -139,11 +139,11 @@ export function createWebSocketClient(
     const thisAttempt = ++attempt;
     const openingConversationId = conversationId;
     readingAddress = true;
-    gatewaySocketUrl(`/api/conversations/${openingConversationId}/ws`, options?.wsBaseUrl).then(
-      (url) => {
+    gatewayConversationSocket(openingConversationId, options?.wsBaseUrl).then(
+      ({ url, protocols }) => {
         if (thisAttempt !== attempt) return;
         readingAddress = false;
-        openSocket(url, openingConversationId);
+        openSocket(url, openingConversationId, protocols);
       },
       () => {
         // No address to dial — the gateway is down or this page is not
@@ -160,8 +160,8 @@ export function createWebSocketClient(
     );
   }
 
-  function openSocket(url: string, openingConversationId: string): void {
-    const socket = new WebSocket(url);
+  function openSocket(url: string, openingConversationId: string, protocols?: string[]): void {
+    const socket = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
     let opened = false;
     ws = socket;
 

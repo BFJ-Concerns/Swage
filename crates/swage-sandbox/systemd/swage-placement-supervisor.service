@@ -1,0 +1,10 @@
+[Unit]
+Description=Swage gateway placement supervisor
+Requires=swage-placement-supervisor.socket
+After=swage-placement-supervisor.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/swage --placement-supervisor /etc/swage/placement.toml
+Restart=on-failure
+KillMode=mixed

@@ -176,6 +176,7 @@ pub struct ConversationService {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) topic_store: Arc<dyn TopicStore>,
     config: Option<(swage_config::ResolvedConfig, PathBuf)>,
+    operator_policy: Option<Arc<crate::operator_policy::OperatorPolicy>>,
     broadcast: broadcast::Sender<swage_protocol::client::websocket::ServerEvent>,
 }
 
@@ -186,8 +187,31 @@ impl ConversationService {
             storage,
             topic_store,
             config: None,
+            operator_policy: None,
             broadcast,
         }
+    }
+
+    pub(crate) fn for_state(state: &crate::state::AppState) -> Self {
+        let mut service = Self::new(state.storage.clone(), state.topic_store.clone())
+            .with_broadcast(state.broadcast.clone())
+            .with_config(state.active_config(), state.config_root.clone());
+        service.operator_policy = state.operator_policy.clone();
+        service
+    }
+
+    async fn settle_preset(
+        &self,
+        session: &swage_storage::Session,
+        default: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
+        if let Some(policy) = &self.operator_policy {
+            return policy
+                .database
+                .initialise(session, default)
+                .map_err(|error| GatewayError::ConfigError(error.to_string()));
+        }
+        crate::permission_preset::settle(self.storage.as_ref(), session, default).await
     }
 
     pub fn with_broadcast(
@@ -216,12 +240,22 @@ impl ConversationService {
         let Some((active_config, config_root)) = &self.config else {
             return Ok(None);
         };
-        let config = crate::turn::load_session_config_from_root(
+        let mut config = crate::turn::load_session_config_from_root(
             config_root,
             active_config.clone(),
             scope,
             agent_id,
         )?;
+        if let Some(policy) = &self.operator_policy {
+            policy
+                .store
+                .apply_policy(
+                    &mut config,
+                    (!scope.is_general()).then_some(topic_id),
+                    Some(agent_id),
+                )
+                .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+        }
         let config = match crate::service::resolve_effective_agent_definition(
             self.storage.as_ref(),
             agent_id,
@@ -251,6 +285,15 @@ impl ConversationService {
         &self,
         session: &swage_storage::model::Session,
     ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
+        if let Some(policy) = &self.operator_policy {
+            return policy
+                .database
+                .preset(session)
+                .map_err(|error| GatewayError::ConfigError(error.to_string()))?
+                .ok_or_else(|| {
+                    GatewayError::ConfigError("session has no protected preset".into())
+                });
+        }
         if let Some(preset) = session.permission_preset {
             return Ok(preset);
         }
@@ -266,28 +309,20 @@ impl ConversationService {
             .await?
             .map(|config| config.permission_preset)
             .unwrap_or_default();
-        crate::permission_preset::settle(self.storage.as_ref(), session, default).await
+        self.settle_preset(session, default).await
     }
 
-    async fn resolved_effort(
-        &self,
-        topic_id: Uuid,
-        scope: &ScopeLocation,
-        agent_id: &str,
+    fn resolved_effort(
+        config: Option<&swage_config::ResolvedConfig>,
         selected_model_id: Option<&str>,
         requested: Option<swage_protocol::client::settings::Effort>,
-    ) -> Result<Option<swage_protocol::client::settings::Effort>, GatewayError> {
-        if requested.is_some() {
-            return Ok(requested);
-        }
-        let Some(config) = self.resolved_config(topic_id, scope, agent_id).await? else {
-            return Ok(None);
-        };
-        let selected_model_id = selected_model_id.unwrap_or(&config.models.default);
-        Ok(
+    ) -> Option<swage_protocol::client::settings::Effort> {
+        requested.or_else(|| {
+            let config = config?;
+            let selected_model_id = selected_model_id.unwrap_or(&config.models.default);
             crate::turn::resolve_model_catalogue_entry(&config.models, selected_model_id)
-                .and_then(|(_, model)| model.default_effort),
-        )
+                .and_then(|(_, model)| model.default_effort)
+        })
     }
 
     fn effort_metadata(
@@ -324,15 +359,14 @@ impl ConversationService {
         let topic = self.topic_store.general_scope().await?;
         let agent_id = self.validated_agent_id(topic.id, request.agent_id).await?;
         let selected_model_id = normalise_selected_model_id(request.selected_model_id);
-        let effort = self
-            .resolved_effort(
-                topic.id,
-                &topic.location(),
-                &agent_id,
-                selected_model_id.as_deref(),
-                request.effort,
-            )
+        let config = self
+            .resolved_config(topic.id, &topic.location(), &agent_id)
             .await?;
+        let effort = Self::resolved_effort(
+            config.as_ref(),
+            selected_model_id.as_deref(),
+            request.effort,
+        );
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic.id).await?;
         let mut session = self
             .storage
@@ -351,6 +385,11 @@ impl ConversationService {
                 .await?;
         }
 
+        let default = config
+            .map(|config| config.permission_preset)
+            .unwrap_or_default();
+        let permission_preset = self.settle_preset(&session, default).await?;
+
         // Create the conversation's root thread. Additional branch threads may
         // be added later under the same session.
         self.storage
@@ -362,7 +401,6 @@ impl ConversationService {
         self.open_default_surfaces(session.id).await?;
         super::announce_session_updated(&self.broadcast, session.id);
 
-        let permission_preset = self.session_permission_preset(&session).await?;
         Ok(ConversationResponse {
             id: session.id,
             topic_id: topic.client_topic_id(),
@@ -550,28 +588,17 @@ impl ConversationService {
         topic_id: Uuid,
         request: CreateConversationRequest,
     ) -> Result<ConversationResponse, GatewayError> {
-        let topic = self
-            .topic_store
+        self.topic_store
             .get(topic_id)
             .await?
             .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
         let agent_id = self.validated_agent_id(topic_id, request.agent_id).await?;
-        let selected_model_id = normalise_selected_model_id(request.selected_model_id);
-        let effort = self
-            .resolved_effort(
-                topic_id,
-                &topic.location(),
-                &agent_id,
-                selected_model_id.as_deref(),
-                request.effort,
-            )
-            .await?;
         self.create_session_in_topic_for_agent_with_effort(
             topic_id,
             &agent_id,
             SessionOrigin::Direct,
-            selected_model_id,
-            effort,
+            request.selected_model_id,
+            request.effort,
         )
         .await
     }
@@ -614,13 +641,20 @@ impl ConversationService {
             .get(topic_id)
             .await?
             .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
-        let selected_model_id = match normalise_selected_model_id(selected_model_id) {
-            Some(model) => Some(model),
-            None => self
-                .resolved_config(topic_id, &topic.location(), agent_id)
-                .await?
-                .and_then(|config| normalise_selected_model_id(Some(config.models.default))),
+        let config = self
+            .resolved_config(topic_id, &topic.location(), agent_id)
+            .await?;
+        let selected_model_id = normalise_selected_model_id(selected_model_id);
+        let effort = if person_opened {
+            Self::resolved_effort(config.as_ref(), selected_model_id.as_deref(), effort)
+        } else {
+            effort
         };
+        let selected_model_id = selected_model_id.or_else(|| {
+            config
+                .as_ref()
+                .and_then(|config| normalise_selected_model_id(Some(config.models.default.clone())))
+        });
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic_id).await?;
 
         let mut session = self
@@ -640,6 +674,11 @@ impl ConversationService {
                 .await?;
         }
 
+        let default = config
+            .map(|config| config.permission_preset)
+            .unwrap_or_default();
+        let permission_preset = self.settle_preset(&session, default).await?;
+
         // Create the default thread for the new session.
         self.storage
             .create(NewThread {
@@ -652,7 +691,6 @@ impl ConversationService {
         }
         super::announce_session_updated(&self.broadcast, session.id);
 
-        let permission_preset = self.session_permission_preset(&session).await?;
         Ok(ConversationResponse {
             id: session.id,
             topic_id: topic.client_topic_id(),
@@ -896,6 +934,12 @@ impl ConversationService {
         &self,
         topic_id: Uuid,
     ) -> Result<Option<Uuid>, GatewayError> {
+        if let Some(policy) = &self.operator_policy {
+            return policy
+                .database
+                .default_workspace(topic_id)
+                .map_err(|error| GatewayError::ConfigError(error.to_string()));
+        }
         Ok(self
             .storage
             .list_workspace_attachments_by_topic(topic_id)
@@ -998,6 +1042,78 @@ mod branch_tests {
         );
         let conversation = service.create_conversation().await.expect("conversation");
         (service, storage, conversation.id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_sessions_start_under_their_topic_or_install_preset() {
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_storage::model::NewTopic;
+
+        let storage = Arc::new(SqliteStorage::in_memory().expect("sqlite"));
+        let root = tempfile::tempdir().expect("configuration root");
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Work".into(),
+                slug: "work".parse().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        for location in [ScopeLocation::General, topic.location()] {
+            let agent = location.agent_dir(root.path(), DEFAULT_AGENT_ID);
+            std::fs::create_dir_all(&agent).unwrap();
+            std::fs::write(
+                agent.join("config.toml"),
+                "permission_preset = \"unrestricted\"",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            topic.location().data_dir(root.path()).join("config.toml"),
+            "permission_preset = \"read_only\"",
+        )
+        .unwrap();
+        let service = ConversationService::new(storage.clone(), storage.clone())
+            .with_config(swage_config::ResolvedConfig::default(), root.path().into());
+        let general = service.create_conversation().await.unwrap();
+        let scoped = service
+            .create_session_in_topic_from_request(topic.id, CreateConversationRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(general.permission_preset, PermissionPreset::Workspace);
+        assert_eq!(scoped.permission_preset, PermissionPreset::ReadOnly);
+        assert_eq!(
+            service
+                .get_conversation(scoped.id)
+                .await
+                .unwrap()
+                .permission_preset,
+            PermissionPreset::ReadOnly
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_configuration_refuses_creation_without_leaving_a_session() {
+        use swage_storage::SessionStore;
+
+        let storage = Arc::new(SqliteStorage::in_memory().expect("sqlite"));
+        let root = tempfile::tempdir().expect("configuration root");
+        let agent = ScopeLocation::General.agent_dir(root.path(), DEFAULT_AGENT_ID);
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(agent.join("config.toml"), "[unclosed").unwrap();
+        let service = ConversationService::new(storage.clone(), storage.clone())
+            .with_config(swage_config::ResolvedConfig::default(), root.path().into());
+        let result = service
+            .create_conversation_from_request(CreateConversationRequest {
+                selected_model_id: Some("a-model".into()),
+                agent_id: None,
+                effort: Some(swage_protocol::client::settings::Effort::Low),
+            })
+            .await;
+        assert!(matches!(result, Err(GatewayError::ConfigError(_))));
+        let general = storage.general_scope().await.unwrap();
+        assert!(storage.list_by_topic(general.id).await.unwrap().is_empty());
     }
 
     async fn say(

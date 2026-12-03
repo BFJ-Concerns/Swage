@@ -313,7 +313,7 @@ async fn dispatch_on_behalf_with(
                         _ => None,
                     };
                     if let Some(root) = root {
-                        dispatch(arguments, ctx.clone().with_allowed_path(root)).await
+                        dispatch(arguments, ctx.clone().with_location_grant(root, access)).await
                     } else {
                         Err(swage_core::ToolError::RequiresLocationApproval {
                             name,
@@ -357,7 +357,8 @@ impl NestedToolRuntime {
         agent_id: &str,
     ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
         let mut reached = ctx.clone();
-        let mut opened: Vec<std::path::PathBuf> = Vec::new();
+        use swage_protocol::client::question::LocationAccess;
+        let mut opened: Vec<(std::path::PathBuf, LocationAccess)> = Vec::new();
         let mut reviewed = false;
         loop {
             let gateway_ctx = self.gateway_context(&reached);
@@ -407,13 +408,14 @@ impl NestedToolRuntime {
                     // A location an answer here already opened and still refused
                     // is not asked about again; a private place inside a granted
                     // one is, like any other.
-                }) if !opened.iter().any(|root| {
+                }) if !opened.iter().any(|(root, granted)| {
                     use std::path::Path;
-                    swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
-                        root,
-                        Path::new(&path),
-                        within_private.as_deref().map(Path::new),
-                    )
+                    granted.includes(access)
+                        && swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
+                            root,
+                            Path::new(&path),
+                            within_private.as_deref().map(Path::new),
+                        )
                 }) =>
                 {
                     let refusal = swage_core::ToolError::RequiresLocationApproval {
@@ -440,8 +442,11 @@ impl NestedToolRuntime {
                         .await?;
                     match root {
                         Some(root) => {
-                            opened.push(root.clone());
-                            reached.allowed_paths.push(root);
+                            opened.push((root.clone(), access));
+                            match access {
+                                LocationAccess::Read => reached.read_granted_paths.push(root),
+                                LocationAccess::Write => reached.allowed_paths.push(root),
+                            }
                         }
                         None => return Err(refusal),
                     }
@@ -1409,6 +1414,7 @@ mod tests {
             session_id: "session-123".into(),
             working_directory: PathBuf::from("/workspace/project"),
             allowed_paths: vec![PathBuf::from("/workspace/project")],
+            read_granted_paths: vec![],
             user_info: Some(UserInfo {
                 id: "user-1".into(),
                 name: "Taylor".into(),

@@ -15,6 +15,7 @@ use swage_protocol::client::conversation::RecentSessionsResponse;
 use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
 use crate::{
+    access_gate::operator::OperatorAuthority,
     error::{ApiError, Json, Path},
     service::{
         ConversationBranchListResponse, ConversationDetail, ConversationResponse,
@@ -34,10 +35,7 @@ pub async fn create_conversation(
     State(state): State<AppState>,
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let config = state.active_config();
-    let svc = ConversationService::new(state.storage, state.topic_store)
-        .with_broadcast(state.broadcast)
-        .with_config(config, state.config_root);
+    let svc = ConversationService::for_state(&state);
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
     Ok((StatusCode::CREATED, Json(resp)))
@@ -49,9 +47,7 @@ pub async fn create_conversation(
 pub async fn list_conversations(
     State(state): State<AppState>,
 ) -> Result<Json<ConversationListResponse>, ApiError> {
-    let config = state.active_config();
-    let svc = ConversationService::new(state.storage, state.topic_store)
-        .with_config(config, state.config_root);
+    let svc = ConversationService::for_state(&state);
     let conversations = svc.list_conversations().await?;
     Ok(Json(ConversationListResponse { conversations }))
 }
@@ -83,9 +79,7 @@ pub async fn get_conversation(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ConversationDetail>, ApiError> {
-    let config = state.active_config();
-    let svc = ConversationService::new(state.storage, state.topic_store)
-        .with_config(config, state.config_root);
+    let svc = ConversationService::for_state(&state);
     let detail = svc.get_conversation(id).await?;
     Ok(Json(detail))
 }
@@ -102,12 +96,13 @@ pub async fn get_permission_preset(
 /// `PUT /api/conversations/:id/permission-preset` — switch the preset, or
 /// answer with the confirmation the switch waits on.
 pub async fn switch_permission_preset(
+    operator: OperatorAuthority,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(request): Json<SwitchPermissionPresetRequest>,
 ) -> Result<Json<PermissionPresetResponse>, ApiError> {
     Ok(Json(
-        crate::permission_preset::switch(&state, id, request).await?,
+        crate::permission_preset::switch(&operator, &state, id, request).await?,
     ))
 }
 
@@ -131,10 +126,7 @@ pub async fn create_topic_session(
     Path(topic_id): Path<Uuid>,
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let config = state.active_config();
-    let svc = ConversationService::new(state.storage, state.topic_store)
-        .with_broadcast(state.broadcast)
-        .with_config(config, state.config_root);
+    let svc = ConversationService::for_state(&state);
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp = svc
         .create_session_in_topic_from_request(topic_id, request)

@@ -8,6 +8,10 @@
 pub mod completions;
 pub mod device;
 pub mod install;
+#[cfg(target_os = "linux")]
+mod installed;
+#[cfg(target_os = "linux")]
+mod isolated;
 pub mod pair;
 pub mod recovery;
 pub mod restart;
@@ -49,6 +53,20 @@ pub struct Cli {
     /// binary for IPC-backed tool execution.
     #[arg(long, hide = true)]
     pub sandbox_mode: bool,
+
+    /// Internal entry point for a supervisor-leased tool worker.
+    #[arg(long, hide = true, conflicts_with = "sandbox_mode")]
+    pub leased_tool_worker: bool,
+
+    /// HTTP bridge in a leased process's private network namespace.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    pub leased_egress_helper: bool,
+
+    /// Internal entry point for the installation's root service.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    pub placement_supervisor: Option<std::path::PathBuf>,
 }
 
 // ---------------------------------------------------------------------------

@@ -173,6 +173,8 @@ pub struct AppState {
     /// The token gate on a binding beyond loopback; open until startup reads
     /// the binding and the token (crate::access_gate).
     pub access_gate: crate::access_gate::SharedAccessGate,
+    #[cfg(target_os = "linux")]
+    pub(crate) placement_client: Option<swage_sandbox::launcher::PlacementClient>,
     /// Whether this machine can run the per-turn sandbox, probed once per
     /// process on first read — at startup in a running gateway
     /// (crate::host_sandbox).
@@ -182,6 +184,7 @@ pub struct AppState {
     pub page_token: Arc<crate::page_token::PageToken>,
     /// Hot-swapped runtime config used by new turns and settings reads.
     pub runtime_config: Arc<RwLock<ResolvedConfig>>,
+    pub(crate) operator_policy: Option<Arc<crate::operator_policy::OperatorPolicy>>,
     /// Hot-swapped provider catalogue used by new turns.
     pub runtime_provider: Arc<RwLock<Arc<dyn LlmProvider>>>,
     /// Hot-swapped base tool dispatcher used to build new turn dispatchers.
@@ -331,17 +334,7 @@ impl AppState {
             topic_store.clone(),
             Arc::clone(&plugins),
         ));
-        let mut codex_runtime_events = codex_supervisor.subscribe_runtime();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let audit_storage = storage.clone();
-            runtime.spawn(async move {
-                while let Ok(event) = codex_runtime_events.recv().await {
-                    if let Err(error) = record_codex_runtime_event(&audit_storage, event).await {
-                        tracing::warn!(%error, "failed to record Codex runtime lifecycle");
-                    }
-                }
-            });
-        }
+        observe_codex_runtime(&codex_supervisor, &storage);
         let browser_runtime = Arc::new(crate::browser::lifecycle::BrowserRuntime::new(
             crate::browser::BrowserConfig::from_tool_config(
                 &config.runtime.tools.browser,
@@ -391,9 +384,12 @@ impl AppState {
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
+            #[cfg(target_os = "linux")]
+            placement_client: None,
             host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
+            operator_policy: None,
             runtime_provider: Arc::new(RwLock::new(provider)),
             runtime_tool_dispatcher: Arc::new(RwLock::new(tool_dispatcher)),
             browser_runtime,
@@ -409,6 +405,16 @@ impl AppState {
             #[cfg(test)]
             test_sandbox_enabled: false,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn use_installed_codex(
+        &mut self,
+        client: swage_sandbox::launcher::PlacementClient,
+        state_dir: Option<PathBuf>,
+    ) {
+        self.codex_supervisor = AppServerSupervisor::installed(client, state_dir);
+        observe_codex_runtime(&self.codex_supervisor, &self.storage);
     }
 
     #[cfg(test)]
@@ -513,6 +519,17 @@ impl AppState {
     pub fn host_sandbox(&self) -> &crate::host_sandbox::HostSandbox {
         self.host_sandbox_finding
             .get_or_init(crate::host_sandbox::HostSandbox::probe)
+    }
+
+    pub(crate) fn uses_worker_placements(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.placement_client.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     #[doc(hidden)]
@@ -661,6 +678,20 @@ impl AppState {
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
             .map(|runtime| runtime.communication.clone())
+    }
+}
+
+fn observe_codex_runtime(supervisor: &AppServerSupervisor, storage: &Arc<dyn Storage>) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let mut events = supervisor.subscribe_runtime();
+        let storage = storage.clone();
+        runtime.spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if let Err(error) = record_codex_runtime_event(&storage, event).await {
+                    tracing::warn!(%error, "failed to record Codex runtime lifecycle");
+                }
+            }
+        });
     }
 }
 

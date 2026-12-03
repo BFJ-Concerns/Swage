@@ -170,8 +170,7 @@ async fn wait_for_restarted_gateway_with(
     }
 }
 
-/// A service cgroup alone is insufficient: detached processes can inherit a
-/// terminal's cgroup. Only the unit's main PID establishes gateway ownership.
+/// Match the system manager's gateway or the child of its placement service.
 pub(super) async fn gateway_service(pid: u32) -> Result<Option<GatewayService>, ClientError> {
     #[cfg(target_os = "linux")]
     {
@@ -213,7 +212,20 @@ async fn service_for_cgroup(
         .trim()
         .parse::<u32>()
         .map_err(|error| refused(format!("invalid gateway service MainPID: {error}")))?;
-    Ok((main_pid == pid).then_some(service))
+    let placement_parent = main_pid != 0
+        && !service.user
+        && service.unit == "swage-placement-supervisor.service"
+        && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| process_parent(&stat))
+            == Some(main_pid);
+    Ok((main_pid == pid || placement_parent).then_some(service))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn process_parent(stat: &str) -> Option<u32> {
+    let (_, fields) = stat.rsplit_once(") ")?;
+    fields.split_ascii_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(any(target_os = "linux", test))]

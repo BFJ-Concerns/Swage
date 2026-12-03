@@ -31,6 +31,8 @@ use crate::websocket::ServerEvent;
 /// takes.
 #[derive(Clone)]
 pub(crate) enum PythonBoundary {
+    #[cfg(target_os = "linux")]
+    Leased(Arc<crate::turn::TurnSandbox>),
     /// On the host with no boundary: the turn's sandbox is switched off.
     Host,
     /// Inside bubblewrap under the turn's policy.
@@ -50,7 +52,7 @@ pub struct PythonExecution {
     /// record their parent call with the action.
     pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
     // Keep the private IPC service alive through nested calls and workers.
-    pub credentials: Arc<crate::git_credential::CredentialServer>,
+    pub credentials: Option<Arc<crate::git_credential::CredentialServer>>,
 }
 
 /// Who owns the effect and its child calls. The host supplies this at
@@ -69,6 +71,7 @@ pub struct GatewayToolContext {
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
     invocation: Option<ToolInvocation>,
     base: SerializableToolContext,
+    execution_started: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) python_execution: Option<PythonExecution>,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
     storage: Arc<dyn Storage>,
@@ -103,6 +106,15 @@ impl GatewayToolContext {
                 .and_then(|host| host.invocation.clone())
                 .or_else(|| ctx.turn_id().map(ToolInvocation::Turn)),
             base: serialise_tool_context(ctx),
+            execution_started: ctx
+                .as_any()
+                .downcast_ref::<swage_agent::context::AgentToolContext>()
+                .map(|ctx| Arc::clone(&ctx.execution_started))
+                .or_else(|| {
+                    ctx.as_any()
+                        .downcast_ref::<Self>()
+                        .and_then(|ctx| ctx.execution_started.clone())
+                }),
             python_execution: None,
             ws_tx,
             storage,
@@ -151,14 +163,22 @@ impl GatewayToolContext {
         self
     }
 
-    pub(crate) fn with_allowed_path(mut self, path: std::path::PathBuf) -> Self {
-        self.base.allowed_paths.push(path);
+    pub(crate) fn with_location_grant(
+        mut self,
+        path: std::path::PathBuf,
+        access: swage_protocol::client::question::LocationAccess,
+    ) -> Self {
+        use swage_protocol::client::question::LocationAccess;
+        match access {
+            LocationAccess::Read => self.base.read_granted_paths.push(path),
+            LocationAccess::Write => self.base.allowed_paths.push(path),
+        }
         self
     }
 
     /// Attach where the turn places processes started on the session's
     /// behalf.
-    pub fn with_process_placement(
+    pub(crate) fn with_process_placement(
         mut self,
         placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
     ) -> Self {
@@ -168,7 +188,9 @@ impl GatewayToolContext {
 
     /// Where the turn places processes started on the session's behalf,
     /// when this context was built inside a turn.
-    pub fn process_placement(&self) -> Option<&Arc<crate::plugin::process::ProcessPlacement>> {
+    pub(crate) fn process_placement(
+        &self,
+    ) -> Option<&Arc<crate::plugin::process::ProcessPlacement>> {
         self.process_placement.as_ref()
     }
 
@@ -206,6 +228,12 @@ impl GatewayToolContext {
 }
 
 impl ToolContext for GatewayToolContext {
+    fn mark_execution_started(&self) {
+        if let Some(started) = &self.execution_started {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn questions(&self) -> Option<Arc<dyn swage_tool::question::AskQuestion>> {
         self.questions.clone()
     }
@@ -228,6 +256,10 @@ impl ToolContext for GatewayToolContext {
 
     fn allowed_paths(&self) -> &[std::path::PathBuf] {
         self.base.allowed_paths()
+    }
+
+    fn read_granted_paths(&self) -> &[std::path::PathBuf] {
+        self.base.read_granted_paths()
     }
 
     fn tool_output_directory(&self) -> Option<&std::path::Path> {
@@ -307,6 +339,8 @@ impl ToolExecutionStrategy for SandboxedExecutor {
 pub struct GatewayExecutionStrategy {
     /// Optional inner strategy — e.g. `SandboxedExecutor` when sandbox is enabled.
     inner: Option<Arc<dyn ToolExecutionStrategy>>,
+    #[cfg(target_os = "linux")]
+    placement_turn: Option<Arc<crate::turn::TurnSandbox>>,
     python_execution: Option<PythonExecution>,
     /// WebSocket sender for sub-tool lifecycle events inside Python.
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -343,6 +377,8 @@ impl GatewayExecutionStrategy {
     ) -> Self {
         Self {
             inner,
+            #[cfg(target_os = "linux")]
+            placement_turn: None,
             python_execution: None,
             ws_tx,
             device,
@@ -362,7 +398,7 @@ impl GatewayExecutionStrategy {
     }
 
     /// Where this turn places processes started on the session's behalf.
-    pub fn with_process_placement(
+    pub(crate) fn with_process_placement(
         mut self,
         placement: Arc<crate::plugin::process::ProcessPlacement>,
     ) -> Self {
@@ -372,6 +408,20 @@ impl GatewayExecutionStrategy {
 
     pub fn with_python_execution(mut self, execution: PythonExecution) -> Self {
         self.python_execution = Some(execution);
+        self
+    }
+
+    pub(crate) fn with_placement_turn(mut self, turn: &Arc<crate::turn::TurnSandbox>) -> Self {
+        #[cfg(target_os = "linux")]
+        if self
+            .app_state
+            .as_ref()
+            .is_some_and(|state| state.placement_client.is_some())
+        {
+            self.placement_turn = Some(Arc::clone(turn));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (&mut self, turn);
         self
     }
 
@@ -444,8 +494,43 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             .await;
         }
 
+        #[cfg(target_os = "linux")]
+        if matches!(
+            tool_name,
+            "shell" | "file_read" | "file_list" | "file_search" | "file_write" | "file_edit"
+        ) && let Some(client) = self
+            .app_state
+            .as_ref()
+            .and_then(|state| state.placement_client.as_ref())
+        {
+            let turn = self.placement_turn.as_ref().ok_or_else(|| {
+                ToolError::ExecutionFailed {
+                    name: tool_name.into(),
+                    message: "a supervised tool requires a turn's placement".into(),
+                }
+                .before_execution()
+            })?;
+            crate::tool::workspace::preflight_placed_file(
+                tool_name,
+                &resolved_params,
+                &gateway_ctx,
+            )
+            .await
+            .map_err(ToolError::before_execution)?;
+            return turn
+                .execute_placed_tool(client, tool_name, resolved_params, &gateway_ctx)
+                .await;
+        }
+
         if tool.requires_device_execution() {
-            ctx.mark_execution_started();
+            if !(tool_name == "python_execute"
+                && self
+                    .app_state
+                    .as_ref()
+                    .is_some_and(AppState::uses_worker_placements))
+            {
+                ctx.mark_execution_started();
+            }
             tool.execute(resolved_params, &gateway_ctx)
                 .await
                 .map_err(ToolError::execution_uncertain)
@@ -732,6 +817,20 @@ mod tests {
     }
 
     // -- Tests ----------------------------------------------------------------
+
+    #[test]
+    fn gateway_context_preserves_the_calls_execution_marker() {
+        use std::sync::atomic::Ordering;
+
+        let agent = swage_agent::context::AgentToolContext::new("agent", "session", ".");
+        let (events, _) = mpsc::unbounded_channel();
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let gateway = GatewayToolContext::new(&agent, events, storage);
+
+        assert!(!agent.execution_started.load(Ordering::SeqCst));
+        gateway.mark_execution_started();
+        assert!(agent.execution_started.load(Ordering::SeqCst));
+    }
 
     #[tokio::test]
     async fn routes_call_through_sandbox_and_returns_output() {

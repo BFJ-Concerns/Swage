@@ -2,7 +2,7 @@ use swage_agent::approval::ApprovalDecisionValue;
 use swage_protocol::client::question::QuestionOwner;
 use swage_storage::model::ApprovalRequest;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{error::ApiError, operator_policy::IssuedQuestions, state::AppState};
 
 /// Validate and claim a waiting call in one map operation. A claimed slot
 /// remains present until the agent finishes its gate, so a competing decision
@@ -98,11 +98,17 @@ fn restore_approval_waiter(
 /// Storage settlement owns the decision. Delivery and retained scope follow
 /// only a successful pending-to-decided write, on both client routes.
 pub(crate) async fn decide_approval(
+    operator: Option<&crate::access_gate::operator::OperatorAuthority>,
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
 ) -> Result<(), ApiError> {
+    use crate::access_gate::operator::OperatorAuthority;
     use swage_storage::ApprovalState;
+
+    if decision.is_approved() {
+        OperatorAuthority::require(operator)?;
+    }
 
     if approval.state != ApprovalState::Pending {
         return Err(ApiError::conflict(format!(
@@ -120,7 +126,13 @@ pub(crate) async fn decide_approval(
         // A session's question has no live waiter: the answer itself makes
         // the change it asked about, or records its refusal.
         QuestionOwner::Session(_) => {
-            return crate::permission_preset::decide(state, approval, decision).await;
+            return crate::permission_preset::decide(
+                OperatorAuthority::require(operator)?,
+                state,
+                approval,
+                decision,
+            )
+            .await;
         }
     };
     // The waiter is claimed first, so that an answer to a question whose
@@ -133,6 +145,44 @@ pub(crate) async fn decide_approval(
     if !offers_scope {
         restore_approval_waiter(state, approval, sender);
         return Err(refused_scope());
+    }
+    if let Some(policy) = &state.operator_policy {
+        use swage_storage::model::SessionQuestionResult;
+        let session = approval
+            .session_id
+            .ok_or_else(|| ApiError::not_found("question owner", approval.id))?;
+        match policy
+            .database
+            .decide(operator, session, approval.id, &decision)
+        {
+            Ok(SessionQuestionResult::InTime(record)) => {
+                if decision.is_approved() && !decision.scope.is_once() {
+                    state.sandbox_grants.changed();
+                }
+                // The committed outcome is the only decision the gate receives.
+                let delivery = sender.send(decision);
+                crate::question::project_settlement(state, record).await;
+                return delivery.map_err(|_| {
+                    ApiError::conflict("approval request expired; retry the operation".to_string())
+                });
+            }
+            Ok(SessionQuestionResult::Closed | SessionQuestionResult::ExpiredNow) => {
+                if let Some(record) = policy
+                    .database
+                    .issued(session, approval.id)
+                    .map_err(|error| ApiError::internal(error.to_string()))?
+                {
+                    crate::question::project_settlement(state, record).await;
+                }
+                return Err(ApiError::conflict(
+                    "approval request is closed; retry the operation".into(),
+                ));
+            }
+            Err(error) => {
+                restore_approval_waiter(state, approval, sender);
+                return Err(ApiError::internal(error.to_string()));
+            }
+        }
     }
     let outcome = match decision.decision {
         ApprovalDecisionValue::Approved => ApprovalState::Approved,
@@ -152,9 +202,7 @@ pub(crate) async fn decide_approval(
         }
     };
     if !settled {
-        let current = state
-            .storage
-            .get_approval(approval.id)
+        let current = crate::question::approval_for_decision(state, approval.id)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?
             .ok_or_else(|| ApiError::not_found("approval", approval.id))?;
@@ -196,15 +244,16 @@ pub(crate) async fn expire_approval(
             "Tool call expired: nothing was waiting for its approval any more; retry the operation",
         )
     };
-    let expired = state
-        .storage
-        .update_approval_state(approval.id, ApprovalState::Expired, Some(reason))
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let expired = crate::question::update_issued_state(
+        state,
+        approval.id,
+        ApprovalState::Expired,
+        Some(reason),
+    )
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?;
     if !expired {
-        let current = state
-            .storage
-            .get_approval(approval.id)
+        let current = crate::question::approval_for_decision(state, approval.id)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?
             .ok_or_else(|| ApiError::not_found("approval", approval.id))?;

@@ -147,6 +147,16 @@ pub(super) async fn complete_workflow_call_entry(
                 })
                 .await
                 .map_err(|error| error.to_string())?;
+            if let Some(policy) = &state.operator_policy {
+                let inherited = policy
+                    .database
+                    .workflow_inherited(parent_run_id, topic_id)
+                    .map_err(|error| error.to_string())?;
+                policy
+                    .database
+                    .bind_workflow(record.id, topic_id, inherited.as_ref())
+                    .map_err(|error| error.to_string())?;
+            }
             launch_existing_run(
                 state.clone(),
                 record.clone(),

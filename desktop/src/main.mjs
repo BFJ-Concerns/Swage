@@ -151,7 +151,7 @@ async function createWindow() {
     }
   });
 
-  const pairing = await installPairing(win.webContents.session, targetUrl, app.getPath("userData"));
+  const pairing = await installPairing(win.webContents.session, targetUrl, app.getPath("userData"), win.webContents);
   await waitForGateway(targetUrl, 30_000, pairing);
   await win.loadURL(targetUrl);
   return win;

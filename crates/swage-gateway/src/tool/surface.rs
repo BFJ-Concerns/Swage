@@ -853,6 +853,7 @@ mod tests {
             session_id: session.id.to_string(),
             working_directory: std::env::temp_dir(),
             allowed_paths: vec![],
+            read_granted_paths: vec![],
             user_info: None,
             call_id: None,
             turn_id: None,

@@ -165,6 +165,21 @@ pub(super) async fn start_run(
             "workflow run limit reached (maximum 4 active runs)".into(),
         ));
     }
+    let inherited =
+        if let (Some(_), Some(session_id)) = (&state.operator_policy, dispatching_session_id) {
+            let session = state
+                .storage
+                .get_session(session_id)
+                .await
+                .map_err(internal)?
+                .filter(|session| session.topic_id == topic_id)
+                .ok_or_else(|| ApiError::not_found("dispatching session", session_id))?;
+            crate::turn::reauthorise_session_worker_placement(&state, &session)
+                .await
+                .map_err(internal)?
+        } else {
+            None
+        };
     let record = state
         .storage
         .create_workflow_run(NewWorkflowRun {
@@ -192,6 +207,12 @@ pub(super) async fn start_run(
         })
         .await
         .map_err(internal)?;
+    if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .bind_workflow(record.id, topic_id, inherited.as_ref())
+            .map_err(internal)?;
+    }
     launch_existing_run(state, record, source, delivery_grant).await
 }
 

@@ -607,6 +607,7 @@ mod approval_tests {
             hook_registry: None,
             leak_detector: None,
             approval_registrar: Some(registrar),
+            approval_journal: None,
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
@@ -1158,6 +1159,7 @@ mod approval_tests {
                 hook_registry: None,
                 leak_detector: None,
                 approval_registrar: None,
+                approval_journal: None,
                 request_judge: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
@@ -1463,6 +1465,7 @@ mod compaction_caller_tests {
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
+            approval_journal: None,
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
@@ -1569,12 +1572,6 @@ impl TurnApprovalScope {
         scope
     }
 
-    /// Whether `asked` is reached only because the session asks nothing,
-    /// with no answer covering it: such reach is recorded.
-    fn reached_unanswered(&self, asked: &QuestionSubject) -> bool {
-        self.bypasses_permissions && !self.allowed.iter().any(|allowed| allowed.covers(asked))
-    }
-
     fn mark_unattended(&mut self) {
         self.unattended = true;
     }
@@ -1593,9 +1590,8 @@ impl TurnApprovalScope {
         self.bypasses_permissions || self.allowed.iter().any(|allowed| allowed.covers(asked))
     }
 
-    /// The root through which an answer already given opens the location
-    /// `asked` names, with the access it asks for: the location itself
-    /// where the gateway bypasses permissions. An answer for a place outside
+    /// The root through which a remembered answer opens the location
+    /// `asked` names, with the access it asks for. An answer for a place outside
     /// `within_private`, the private place holding the location, does not
     /// open it (`FilesystemAuthority`). The call's tool still checks each
     /// attachment's write limit itself, so none is consulted here.
@@ -1607,9 +1603,6 @@ impl TurnApprovalScope {
         let QuestionSubject::Location { path, access } = asked else {
             return None;
         };
-        if self.bypasses_permissions {
-            return Some(std::path::PathBuf::from(path));
-        }
         let remembered: Vec<(std::path::PathBuf, LocationAccess)> = self
             .allowed
             .iter()
@@ -1640,10 +1633,10 @@ impl TurnApprovalScope {
 
     /// A review gate on a call the session is already granted (an approval
     /// requirement, a hook's request) is passed without a prompt where the
-    /// call is already allowed, and in an unattended turn: nobody is
-    /// watching one, and a granted call runs unreviewed there.
+    /// call is already allowed, when nobody is attending, or when the
+    /// preset permits observations without questions.
     fn passes_review(&self, asked: &QuestionSubject) -> bool {
-        self.unattended || self.allows(asked)
+        self.refuses_reach || self.unattended || self.allows(asked)
     }
 
     /// A request beyond the session's grants in an unattended turn has no
@@ -1665,6 +1658,7 @@ pub struct Agent {
     /// Callback to register a oneshot channel for HITL approval decisions.
     /// When set, the agent can pause tool execution and wait for human review.
     pub(crate) approval_registrar: Option<ApprovalChannelRegistrar>,
+    pub(crate) approval_journal: Option<Arc<dyn crate::approval::ApprovalJournal>>,
 
     /// Who answers for a request beyond the session's grants (crate::judge):
     /// alone when no person is watching, and first when one is, the person
@@ -3261,19 +3255,19 @@ impl Agent {
             access,
         };
         let mut approved_ctx = ctx.clone();
-        approved_ctx
-            .allowed_paths
-            .push(std::path::PathBuf::from(&path));
+        approved_ctx.grant_location(std::path::PathBuf::from(&path), access);
 
-        if let Some(root) = approval_scope.location_root(&subject, within_private.as_deref()) {
-            if approval_scope.reached_unanswered(&subject) {
+        let remembered_root = approval_scope.location_root(&subject, within_private.as_deref());
+        if remembered_root.is_some() || approval_scope.bypasses_permissions {
+            let reached_ctx = if let Some(root) = remembered_root {
+                let mut granted_ctx = ctx.clone();
+                granted_ctx.grant_location(root, access);
+                granted_ctx
+            } else {
                 self.record_unanswered_reach(execution, action, &subject)
                     .await?;
-            }
-            // The call runs through the root that grants it, which opens no
-            // private place the person has not answered for.
-            let mut granted_ctx = ctx.clone();
-            granted_ctx.allowed_paths.push(root);
+                approved_ctx
+            };
             return self
                 .dispatch_into_locations(
                     dispatcher,
@@ -3283,7 +3277,7 @@ impl Agent {
                     event_tx,
                     cancel_token,
                     approval_scope,
-                    &granted_ctx,
+                    &reached_ctx,
                     skip_tool_permission_gate,
                     dispatch_started_at,
                 )
@@ -3506,7 +3500,7 @@ impl Agent {
                 timeout_secs,
                 timeout_policy,
                 ..
-            }) if !reached_ctx.allowed_paths.iter().any(|reached| {
+            }) if !swage_tool::context::path_grants(reached_ctx, access).any(|reached| {
                 use std::path::Path;
                 swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
                     reached,
@@ -4099,6 +4093,28 @@ impl Agent {
 // ---------------------------------------------------------------------------
 
 impl Agent {
+    async fn get_question(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<swage_storage::ApprovalRequest>, swage_core::StorageError> {
+        match &self.approval_journal {
+            Some(journal) => journal.get(id).await,
+            None => self.storage.get_approval(id).await,
+        }
+    }
+
+    async fn update_question(
+        &self,
+        id: Uuid,
+        state: swage_storage::ApprovalState,
+        reason: Option<&str>,
+    ) -> Result<bool, swage_core::StorageError> {
+        match &self.approval_journal {
+            Some(journal) => journal.update(id, state, reason).await,
+            None => self.storage.update_approval_state(id, state, reason).await,
+        }
+    }
+
     async fn resume_after_approval_decision(
         &self,
         approval_id: Uuid,
@@ -4107,15 +4123,13 @@ impl Agent {
         reason: Option<&str>,
     ) -> Result<bool, AgentError> {
         if !self
-            .storage
-            .update_approval_state(approval_id, state.clone(), reason)
+            .update_question(approval_id, state.clone(), reason)
             .await?
         {
             // The gateway settles human decisions before delivering them.
             // A timeout or conflicting decision must never resume the gate.
             let matches_decision = self
-                .storage
-                .get_approval(approval_id)
+                .get_question(approval_id)
                 .await?
                 .is_some_and(|approval| approval.state == state);
             let awaiting = self
@@ -4141,13 +4155,12 @@ impl Agent {
         reason: &str,
         cancelled: bool,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
-        self.storage
-            .update_approval_state(
-                approval_id,
-                swage_storage::model::ApprovalState::Expired,
-                Some(reason),
-            )
-            .await?;
+        self.update_question(
+            approval_id,
+            swage_storage::model::ApprovalState::Expired,
+            Some(reason),
+        )
+        .await?;
         self.storage
             .update_turn_state(
                 turn_id,
@@ -4244,22 +4257,27 @@ impl Agent {
         let offered = subject.offered_scopes(&self.question_place(execution));
 
         // 1. Create the approval request record in storage.
-        let approval = self
-            .storage
-            .create_approval(NewApprovalRequest {
-                owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
-                agent_id: self.config.agent_id.clone(),
-                subject: subject.clone(),
-                offered: offered.clone(),
-                tool_name: tool_name.clone(),
-                tool_arguments: tool_arguments.clone(),
-                hook_name: hook_name.clone(),
-                prompt: prompt.clone(),
-                context: context.clone(),
-                timeout_at,
-                timeout_policy: timeout_policy.clone(),
-            })
-            .await?;
+        let request = NewApprovalRequest {
+            owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
+            agent_id: self.config.agent_id.clone(),
+            subject: subject.clone(),
+            offered: offered.clone(),
+            tool_name: tool_name.clone(),
+            tool_arguments: tool_arguments.clone(),
+            hook_name: hook_name.clone(),
+            prompt: prompt.clone(),
+            context: context.clone(),
+            timeout_at,
+            timeout_policy: timeout_policy.clone(),
+        };
+        let approval = match &self.approval_journal {
+            Some(journal) => {
+                journal
+                    .issue(self.question_place(execution), request)
+                    .await?
+            }
+            None => self.storage.create_approval(request).await?,
+        };
 
         // 2. Transition turn to AwaitingApproval.
         self.storage
@@ -4271,8 +4289,7 @@ impl Agent {
         let Some(ref registrar) = self.approval_registrar else {
             // No approval channel infrastructure — treat as rejection.
             let _ = self
-                .storage
-                .update_approval_state(
+                .update_question(
                     approval.id,
                     ApprovalState::Rejected,
                     Some("no approval channel configured"),
@@ -4338,8 +4355,7 @@ impl Agent {
         // polled again; that committed answer owns the gate.
         let gate_result = if matches!(gate_result, GateResult::Timeout)
             && !self
-                .storage
-                .update_approval_state(
+                .update_question(
                     approval.id,
                     ApprovalState::Expired,
                     Some("approval timed out"),
@@ -4740,6 +4756,7 @@ mod judge_seam_tests {
             if ctx
                 .allowed_paths()
                 .iter()
+                .chain(ctx.read_granted_paths())
                 .any(|granted| granted.to_str() == Some(path.as_str()))
             {
                 Ok(json!({ "read": path }))
@@ -4896,6 +4913,7 @@ mod judge_seam_tests {
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
+            approval_journal: None,
             request_judge: judge,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
@@ -5122,7 +5140,36 @@ mod judge_seam_tests {
         let (mut agent, execution, _storage) = unattended_fixture(Some(judge.clone())).await;
         let original = Arc::new(AtomicUsize::new(0));
         let mut registry = swage_tool::registry::ToolRegistry::new();
-        registry.register(Arc::new(OutsideReadTool)).unwrap();
+        struct ApprovedRead;
+
+        #[async_trait]
+        impl Tool for ApprovedRead {
+            fn name(&self) -> &str {
+                OutsideReadTool.name()
+            }
+
+            fn description(&self) -> &str {
+                OutsideReadTool.description()
+            }
+
+            fn parameters(&self) -> Value {
+                OutsideReadTool.parameters()
+            }
+
+            async fn execute(
+                &self,
+                args: Value,
+                ctx: &dyn ToolContext,
+            ) -> Result<Value, ToolError> {
+                let result = OutsideReadTool.execute(args, ctx).await?;
+                let expected = std::path::Path::new(OUTSIDE);
+                assert!(ctx.read_granted_paths().iter().any(|path| path == expected));
+                assert!(!ctx.allowed_paths().iter().any(|path| path == expected));
+                Ok(result)
+            }
+        }
+
+        registry.register(Arc::new(ApprovedRead)).unwrap();
         registry
             .register(Arc::new(ModelChoice(Arc::clone(&original))))
             .unwrap();
@@ -5569,6 +5616,7 @@ mod judge_seam_tests {
             if ctx
                 .allowed_paths()
                 .iter()
+                .chain(ctx.read_granted_paths())
                 .any(|path| path.to_str() == Some(OUTSIDE))
             {
                 let rows = self

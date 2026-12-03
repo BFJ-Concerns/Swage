@@ -803,6 +803,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
     let _ = request.await;
 
     crate::approval_scope::decide_approval(
+        Some(&crate::access_gate::operator::paired_operator()),
         &fixture.state,
         &approval,
         ApprovalDecision {
@@ -879,10 +880,9 @@ async fn reply_location_reach_follows_the_session_preset() {
     use swage_protocol::client::question::{LocationAccess, RememberedAnswer, RememberedFor};
     use swage_storage::SessionStore;
 
-    let config = swage_config::ResolvedConfig::default();
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
-        config,
+        swage_config::ResolvedConfig::default(),
         Package {
             name: "reply-paths",
             manifest: PATHS_MANIFEST,

@@ -68,7 +68,7 @@ mod projection;
 mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
-mod sandbox_policy;
+pub(crate) mod sandbox_policy;
 mod succession;
 mod turn_input;
 pub(crate) mod turn_release;
@@ -105,6 +105,8 @@ use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
     request_sandbox_degradation_approval,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use sandbox_policy::WorkerPlacement;
 pub(crate) use sandbox_policy::{SandboxGrants, TurnSandbox};
 pub use turn_input::TurnInput;
 pub(crate) use turn_input::*;
@@ -298,12 +300,10 @@ async fn coordinate_turn(
         client_id,
     } = input;
 
-    let cancel_token = match &authority {
-        Some(TurnAuthority::New(cancellation)) => cancellation.clone().unwrap_or_default(),
-        _ => held
-            .as_ref()
-            .map(|owner| owner.cancellation().clone())
-            .unwrap_or_default(),
+    let cancel_token = match (&authority, held.as_ref()) {
+        (_, Some(owner)) => owner.cancellation().clone(),
+        (Some(TurnAuthority::New(Some(token))), _) => token.clone(),
+        _ => CancellationToken::new(),
     };
     let admission = state
         .session_authority
@@ -535,6 +535,7 @@ async fn coordinate_turn(
     // hook sees, so it is resolved before the first hook runs.
     let workspace_policy = load_trusted_workspace_policy(
         &state.storage,
+        state.operator_policy.as_deref(),
         topic_id,
         session.active_workspace_attachment_id,
     )
@@ -1354,6 +1355,8 @@ async fn coordinate_turn(
             requested_effort,
             agent_call_scope,
             sandbox_guard: &sandbox_guard,
+            #[cfg(target_os = "linux")]
+            turn_sandbox: dispatcher_build.turn_sandbox,
             report_json: &mut report_json,
             ws_tx: &ws_tx,
             user_message: before_inbound.canonical_content.clone(),
@@ -1942,8 +1945,12 @@ mod output_scratch_regressions {
             swage_protocol::client::permission::PermissionPreset::Unrestricted;
         config.runtime.tools.max_output_bytes = 4;
         config.runtime.tools.permissions.require_approval.clear();
-        let dispatcher =
-            crate::startup::build_tool_dispatcher_with_browser(&config, storage.clone(), false);
+        let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
+            &config,
+            storage.clone(),
+            false,
+            false,
+        );
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage.clone(),

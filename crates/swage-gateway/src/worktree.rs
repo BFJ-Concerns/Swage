@@ -9,6 +9,11 @@ use std::{
 use tokio::{process::Command, sync::Mutex};
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+mod leased;
+#[cfg(target_os = "linux")]
+pub(crate) use leased::WorktreeBinding;
+
 #[derive(Debug, Clone)]
 pub struct WorktreeConfig {
     pub root: PathBuf,
@@ -46,6 +51,8 @@ pub struct WorktreeHost {
     config: WorktreeConfig,
     inner: Mutex<HashMap<(Uuid, u64), ProvisionedWorktree>>,
     retained: Mutex<HashMap<PathBuf, HashSet<Uuid>>>,
+    #[cfg(target_os = "linux")]
+    leased: std::sync::OnceLock<leased::LeasedGit>,
 }
 
 /// One caller's contribution to a run's retained-placement marker.
@@ -65,7 +72,48 @@ impl WorktreeHost {
             config,
             inner: Mutex::new(HashMap::new()),
             retained: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            leased: std::sync::OnceLock::new(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn configure_leases(
+        &self,
+        client: swage_sandbox::launcher::PlacementClient,
+        policy: std::sync::Arc<crate::operator_policy::OperatorPolicy>,
+    ) {
+        assert!(
+            self.leased
+                .set(leased::LeasedGit::new(client, policy))
+                .is_ok()
+        );
+    }
+
+    pub(crate) async fn provision_worker(
+        &self,
+        owner: Uuid,
+        seq: u64,
+        _topic: Uuid,
+        repo: &crate::turn::ResolvedWorkerDirectory,
+    ) -> Result<ProvisionedWorktree, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(leased) = self.leased.get() {
+            let directory = self
+                .config
+                .root
+                .join(owner.to_string())
+                .join(format!("worker-{seq}"));
+            let worktree = leased
+                .provision(directory, owner, seq, _topic, repo)
+                .await?;
+            self.inner
+                .lock()
+                .await
+                .insert((owner, seq), worktree.clone());
+            return Ok(worktree);
+        }
+        self.provision(owner, seq, &repo.path).await
     }
 
     /// Keep the placements a run's terminal account names.
@@ -169,6 +217,10 @@ impl WorktreeHost {
         seq: u64,
         repo: &Path,
     ) -> Result<ProvisionedWorktree, String> {
+        #[cfg(target_os = "linux")]
+        if self.leased.get().is_some() {
+            return Err("worktree provisioning requires a protected workspace binding".into());
+        }
         let path = self
             .config
             .root
@@ -185,6 +237,17 @@ impl WorktreeHost {
         path: &Path,
         base_commit: Option<String>,
     ) -> Result<ProvisionedWorktree, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(leased) = self.leased.get() {
+            let worktree = leased
+                .restore(owner_id, seq, repo, path, base_commit.as_deref())
+                .await?;
+            self.inner
+                .lock()
+                .await
+                .insert((owner_id, seq), worktree.clone());
+            return Ok(worktree);
+        }
         self.provision_at(owner_id, seq, repo, path.to_path_buf(), base_commit)
             .await
     }
@@ -268,12 +331,13 @@ impl WorktreeHost {
             .get(&(owner_id, seq))
             .cloned()
             .ok_or_else(|| format!("managed worktree {owner_id}/{seq} is not registered"))?;
-        let status = git_stdout(
-            &resource.path,
-            ["status", "--porcelain=v1", "--untracked-files=all"],
-        )
-        .await?;
-        let tip_commit = git_stdout(&resource.path, ["rev-parse", "HEAD"]).await?;
+        let status = self
+            .inspect(
+                &resource,
+                ["status", "--porcelain=v1", "--untracked-files=all"],
+            )
+            .await?;
+        let tip_commit = self.inspect(&resource, ["rev-parse", "HEAD"]).await?;
         let changed = !status.trim().is_empty() || tip_commit != resource.base_commit;
         if changed {
             self.inner.lock().await.remove(&(owner_id, seq));
@@ -284,7 +348,7 @@ impl WorktreeHost {
                 removed: false,
             });
         }
-        remove_worktree(&resource.repo, &resource.path).await?;
+        self.remove(&resource).await?;
         self.inner.lock().await.remove(&(owner_id, seq));
         let _ = tokio::fs::remove_dir(self.config.root.join(owner_id.to_string())).await;
         Ok(WorktreeCompletion {
@@ -295,11 +359,55 @@ impl WorktreeHost {
         })
     }
 
+    async fn inspect<const N: usize>(
+        &self,
+        resource: &ProvisionedWorktree,
+        args: [&str; N],
+    ) -> Result<String, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(leased) = self.leased.get() {
+            let binding = leased.binding(resource.owner_id, resource.seq)?;
+            return leased.git(&binding, &resource.path, &args).await;
+        }
+        git_stdout(&resource.path, args).await
+    }
+
+    async fn remove(&self, resource: &ProvisionedWorktree) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if let Some(leased) = self.leased.get() {
+            let binding = leased.binding(resource.owner_id, resource.seq)?;
+            return leased.remove(&binding).await;
+        }
+        remove_worktree(&resource.repo, &resource.path).await
+    }
+
     /// Reclaim worktrees left behind by a gateway that did not shut down.
     ///
     /// Replayable owners retain every checkout needed by the wake loop. Exact
     /// finalised paths retain changed worker results for later integration.
     pub async fn recover(&self, claims: &WorktreeRecoveryClaims) -> Result<usize, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(leased) = self.leased.get() {
+            let known = leased
+                .policy
+                .database
+                .worktrees()
+                .map_err(|error| error.to_string())?;
+            let mut recovered = 0;
+            for binding in known {
+                if claims.replayable_owner_ids.contains(&binding.owner)
+                    || claims.retained_paths.contains(&binding.path())
+                {
+                    continue;
+                }
+                match leased.remove(&binding).await {
+                    Ok(()) => recovered += 1,
+                    Err(error) => tracing::warn!(owner = %binding.owner, seq = binding.seq, %error,
+                        "could not reclaim the protected worktree"),
+                }
+            }
+            return Ok(recovered);
+        }
         self.recover_with_git(claims, Path::new("git")).await
     }
 
@@ -454,7 +562,9 @@ impl WorktreeHost {
                 .collect::<Vec<_>>()
         };
         for resource in resources {
-            let _ = remove_worktree(&resource.repo, &resource.path).await;
+            if let Err(error) = self.remove(&resource).await {
+                tracing::warn!(owner = %owner_id, %error, "could not reclaim the worktree");
+            }
         }
         let _ = tokio::fs::remove_dir(self.config.root.join(owner_id.to_string())).await;
     }

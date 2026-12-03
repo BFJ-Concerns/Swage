@@ -20,6 +20,9 @@ use swage_gateway::tool::{
 use swage_tool::context::ToolContext;
 use swage_tool::tool::Tool;
 
+#[cfg(target_os = "linux")]
+mod leased_process;
+
 struct EchoTool;
 
 #[async_trait]
@@ -78,23 +81,18 @@ impl Tool for EnvReadTool {
     }
 }
 
-fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> Vec<Box<dyn Tool>> {
-    let defaults = swage_config::ToolConfig::default();
-    let runtime = config.and_then(|config| config.tool_runtime.as_ref());
-    let shell_timeout_secs = runtime.map_or(defaults.shell_timeout_secs, |settings| {
-        settings.shell_timeout_secs
-    });
-    let max_output_bytes = runtime.map_or(defaults.max_output_bytes, |settings| {
-        settings.max_output_bytes
-    });
-
+fn build_sandbox_agent_tools(
+    settings: &swage_protocol::sandbox::worker::WorkerSettings,
+    bridge: Option<swage_sandbox::egress::EgressBridge>,
+) -> Vec<Box<dyn Tool>> {
+    let max_output_bytes = settings.max_output_bytes;
     vec![
         Box::new(EchoTool),
         Box::new(EnvReadTool),
         Box::new(ShellTool {
-            timeout: std::time::Duration::from_secs(shell_timeout_secs),
+            timeout: std::time::Duration::from_secs(settings.shell_timeout_secs),
             max_output_bytes,
-            environment: ShellEnvironment::Inherited,
+            environment: bridge.map_or(ShellEnvironment::Inherited, ShellEnvironment::WorkerProxy),
         }),
         Box::new(FileReadTool { max_output_bytes }),
         Box::new(FileEditTool),
@@ -107,6 +105,36 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().collect();
+    #[cfg(target_os = "linux")]
+    if let Some(entry) = args.get(1).and_then(|arg| arg.to_str()) {
+        let result = match entry {
+            "--source-keeper" => Some(
+                match args
+                    .get(2)
+                    .and_then(|port| port.to_str())
+                    .and_then(|port| port.parse().ok())
+                {
+                    Some(port) => swage_gateway::startup::isolated_launch::keeper(port).await,
+                    None => Err(std::io::Error::other("missing source keeper port")),
+                },
+            ),
+            "--source-supervisor" => {
+                let arguments = args[2..]
+                    .iter()
+                    .map(|argument| argument.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                Some(swage_gateway::startup::isolated_launch::supervisor(&arguments).await)
+            }
+            _ => None,
+        };
+        if let Some(result) = result {
+            if let Err(error) = result {
+                eprintln!("Isolated launch failed: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     if args
         .get(1)
         .is_some_and(|arg| arg == swage_sandbox::SANDBOX_EXEC_FLAG)
@@ -143,10 +171,50 @@ async fn main() {
     }
     let cli = Cli::parse();
 
-    if cli.sandbox_mode {
+    #[cfg(target_os = "linux")]
+    if let Some(config) = cli.placement_supervisor {
+        if let Err(error) = swage_gateway::startup::placement_supervisor::run(&config).await {
+            eprintln!("Gateway supervisor failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    if cli.leased_egress_helper {
+        if let Err(error) = swage_sandbox::run_leased_egress_helper().await {
+            eprintln!("Worker egress bridge failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if cli.sandbox_mode || cli.leased_tool_worker {
         let result = async {
+            if cli.leased_tool_worker {
+                let startup = swage_sandbox::read_worker_startup().map_err(|error| {
+                    swage_core::SandboxError::SpawnFailed {
+                        message: error.to_string(),
+                    }
+                })?;
+                #[cfg(target_os = "linux")]
+                if !matches!(
+                    startup.program,
+                    swage_protocol::sandbox::placement::PlacementWorker::Tool
+                ) {
+                    return Err(swage_core::SandboxError::SpawnFailed {
+                        message: leased_process::exec(startup).await.to_string(),
+                    });
+                }
+                return swage_sandbox::run_leased_tool_worker(startup, build_sandbox_agent_tools)
+                    .await;
+            }
             let config = swage_sandbox::child_sandbox_config_from_env()?;
-            swage_sandbox::run_agent_loop(build_sandbox_agent_tools(config.as_ref())).await
+            let tools = config
+                .and_then(|config| config.tool_runtime)
+                .unwrap_or_default();
+            let settings = swage_protocol::sandbox::worker::WorkerSettings::from_turn(&tools, None);
+            swage_sandbox::run_agent_loop(build_sandbox_agent_tools(&settings, None)).await
         }
         .await;
         if let Err(error) = result {
@@ -269,7 +337,9 @@ mod tests {
 
     #[test]
     fn sandbox_agent_registers_workspace_tools() {
-        let tools = super::build_sandbox_agent_tools(None);
+        let settings =
+            swage_protocol::sandbox::worker::WorkerSettings::from_turn(&Default::default(), None);
+        let tools = super::build_sandbox_agent_tools(&settings, None);
         let names: std::collections::HashSet<_> = tools.iter().map(|tool| tool.name()).collect();
 
         for name in [

@@ -145,6 +145,7 @@ pub(crate) async fn dispatch_client_message(
     session_id: Uuid,
     tx: mpsc::UnboundedSender<ServerEvent>,
     subscription: Arc<Mutex<SubscriptionState>>,
+    operator: Option<&crate::access_gate::operator::OperatorAuthority>,
 ) {
     use crate::skill::{SkillActivationResult, SkillError, SkillManager, SlashCommandResult};
     use swage_context::tokeniser::TiktokenTokeniser;
@@ -411,7 +412,8 @@ pub(crate) async fn dispatch_client_message(
             }
 
             // Step 3: Look up the approval record in storage.
-            let approval = match state.storage.get_approval(approval_uuid).await {
+            let approval = match crate::question::approval_for_decision(state, approval_uuid).await
+            {
                 Ok(Some(a)) => a,
                 Ok(None) => {
                     let _ = tx.send(ServerEvent::ApprovalDecisionError {
@@ -432,6 +434,16 @@ pub(crate) async fn dispatch_client_message(
                 }
             };
 
+            if state.operator_policy.is_some() && approval.session_id != Some(session_id) {
+                let _ = tx.send(ServerEvent::ApprovalDecisionError {
+                    approval_id: approval_uuid,
+                    error: "not_found".to_string(),
+                    message: "No approval request found with that ID.".to_string(),
+                    current_state: None,
+                });
+                return;
+            }
+
             let Ok(decision_value) = ApprovalDecisionValue::from_str(&decision) else {
                 tracing::error!(%session_id, %approval_uuid, decision = %decision, "invalid approval decision after validation");
                 let _ = tx.send(ServerEvent::Error {
@@ -441,6 +453,7 @@ pub(crate) async fn dispatch_client_message(
                 return;
             };
             if let Err(error) = crate::approval_scope::decide_approval(
+                operator,
                 state,
                 &approval,
                 swage_agent::ApprovalDecision {
@@ -451,6 +464,15 @@ pub(crate) async fn dispatch_client_message(
             )
             .await
             {
+                if error.code() == swage_protocol::client::error::ErrorCode::Unauthorised {
+                    let _ = tx.send(ServerEvent::ApprovalDecisionError {
+                        approval_id: approval_uuid,
+                        error: "unauthorised".to_string(),
+                        message: error.message().to_string(),
+                        current_state: None,
+                    });
+                    return;
+                }
                 if error.code() != swage_protocol::client::error::ErrorCode::Conflict {
                     tracing::error!(%approval_uuid, %error, "failed to record approval decision");
                     let _ = tx.send(ServerEvent::Error {
@@ -459,7 +481,12 @@ pub(crate) async fn dispatch_client_message(
                     });
                     return;
                 }
-                let current_state = match state.storage.get_approval(approval_uuid).await {
+                let current_state = match crate::question::approval_for_decision(
+                    state,
+                    approval_uuid,
+                )
+                .await
+                {
                     Ok(approval) => approval.map(|approval| approval.state.to_string()),
                     Err(storage_error) => {
                         tracing::error!(%approval_uuid, %storage_error, "failed to read approval outcome");

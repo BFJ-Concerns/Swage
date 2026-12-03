@@ -106,6 +106,7 @@ fn test_context() -> MockToolContext {
         session_id: "test-session".into(),
         working_directory: PathBuf::from("/tmp/test"),
         allowed_paths: vec![PathBuf::from("/tmp/test")],
+        read_granted_paths: vec![],
         user_info: None,
         call_id: None,
         turn_id: None,

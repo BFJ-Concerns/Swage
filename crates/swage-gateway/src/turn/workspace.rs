@@ -24,12 +24,28 @@ pub(crate) struct TrustedWorkspacePolicy {
     pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ResolvedWorkerDirectory {
     pub(crate) path: PathBuf,
     pub(crate) can_write: bool,
     pub(crate) authority_path: PathBuf,
     pub(crate) authority_context_id: Uuid,
+    pub(crate) workspace_grant: Option<Uuid>,
+    pub(crate) special_authority: Option<WorkerDirectoryAuthority>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum WorkerDirectoryAuthority {
+    ManagedScratch,
+    Remembered {
+        answer: Uuid,
+        place: swage_protocol::client::question::QuestionPlace,
+    },
+    #[cfg(target_os = "linux")]
+    Worktree {
+        owner: Uuid,
+        seq: u64,
+    },
 }
 
 /// Inspect the topic's workspace attachments and derive which permission
@@ -40,14 +56,17 @@ pub(crate) async fn summarise_trusted_workspace_permissions(
     storage: &Arc<dyn swage_storage::store::Storage>,
     topic_id: Uuid,
 ) -> WorkspacePermissionSummary {
-    load_trusted_workspace_policy(storage, topic_id, None)
+    load_trusted_workspace_policy(storage, None, topic_id, None)
         .await
         .permissions
 }
 
 /// A stored attachment and its declared path access, before the trust gate.
 pub(crate) struct WorkspaceAttachmentAccess {
-    pub(crate) attachment: swage_storage::WorkspaceAttachment,
+    pub(crate) id: Uuid,
+    pub(crate) label: String,
+    pub(crate) declared_path: PathBuf,
+    pub(crate) is_default: bool,
     pub(crate) grant: TrustedWorkspacePath,
 }
 
@@ -56,8 +75,12 @@ pub(crate) struct WorkspaceAttachmentAccess {
 /// their paths become runtime grants, not whether read-only access is binding.
 pub(crate) async fn load_workspace_attachment_access(
     storage: &Arc<dyn swage_storage::store::Storage>,
+    policy: Option<&crate::operator_policy::OperatorPolicy>,
     topic_id: Uuid,
 ) -> Result<Vec<WorkspaceAttachmentAccess>, swage_core::StorageError> {
+    if let Some(policy) = policy {
+        return Ok(policy.database.workspace_attachments(topic_id)?);
+    }
     Ok(storage
         .list_workspace_attachments_by_topic(topic_id)
         .await?
@@ -80,17 +103,24 @@ pub(crate) async fn load_workspace_attachment_access(
                     .iter()
                     .any(|permission| permission == "write"),
             };
-            WorkspaceAttachmentAccess { attachment, grant }
+            WorkspaceAttachmentAccess {
+                id: attachment.id,
+                label: attachment.label,
+                declared_path: attachment.path.into(),
+                is_default: attachment.is_default,
+                grant,
+            }
         })
         .collect())
 }
 
 pub(crate) async fn load_trusted_workspace_policy(
     storage: &Arc<dyn swage_storage::store::Storage>,
+    policy: Option<&crate::operator_policy::OperatorPolicy>,
     topic_id: Uuid,
     active_workspace_attachment_id: Option<Uuid>,
 ) -> TrustedWorkspacePolicy {
-    let attachments = match load_workspace_attachment_access(storage, topic_id).await {
+    let attachments = match load_workspace_attachment_access(storage, policy, topic_id).await {
         Ok(list) => list,
         Err(error) => {
             tracing::warn!(
@@ -114,11 +144,11 @@ impl TrustedWorkspacePolicy {
         let default_workspace_attachment_id = active_workspace_attachment_id.or_else(|| {
             attachments
                 .iter()
-                .find(|access| access.attachment.is_default)
-                .map(|access| access.attachment.id)
+                .find(|access| access.is_default)
+                .map(|access| access.id)
         });
 
-        for WorkspaceAttachmentAccess { attachment, grant } in attachments {
+        for WorkspaceAttachmentAccess { id, grant, .. } in attachments {
             policy.permissions.has_read |= grant.is_trusted && grant.can_read;
             policy.permissions.has_write |= grant.is_trusted && grant.can_write;
             if !grant.can_write {
@@ -129,7 +159,7 @@ impl TrustedWorkspacePolicy {
             if !grant.is_trusted || !(grant.can_read || grant.can_write) {
                 continue;
             }
-            if Some(attachment.id) == default_workspace_attachment_id {
+            if Some(id) == default_workspace_attachment_id {
                 policy.active_workspace = Some(grant);
             } else {
                 policy.attachments.push(grant);
@@ -174,9 +204,13 @@ pub(crate) async fn resolve_authorised_worker_directory(
         ));
     }
 
-    let policy =
-        load_trusted_workspace_policy(&state.storage, topic_id, active_workspace_attachment_id)
-            .await;
+    let policy = load_trusted_workspace_policy(
+        &state.storage,
+        state.operator_policy.as_deref(),
+        topic_id,
+        active_workspace_attachment_id,
+    )
+    .await;
     let scope = state
         .topic_store
         .get(topic_id)
@@ -211,12 +245,71 @@ pub(crate) async fn resolve_authorised_worker_directory(
                 can_write: placement.can_write,
                 authority_path: placement.authority_path.clone(),
                 authority_context_id: placement.authority_context_id,
+                workspace_grant: placement.workspace_grant,
+                special_authority: placement.special_authority.clone(),
             });
         }
         return Err(format!(
             "worker cwd {} is outside the dispatching context's placed workspace root",
             candidate.display()
         ));
+    }
+
+    if let Some(operator) = &state.operator_policy
+        && let Some((grant, root, can_write)) = operator
+            .database
+            .workspace_grant_for(topic_id, &candidate)
+            .map_err(|error| error.to_string())?
+    {
+        let can_write = can_write
+            && !policy
+                .read_only_limits
+                .iter()
+                .any(|limit| candidate.starts_with(limit));
+        return Ok(ResolvedWorkerDirectory {
+            path: candidate,
+            can_write,
+            authority_path: root,
+            authority_context_id: context_id,
+            workspace_grant: Some(grant),
+            special_authority: None,
+        });
+    }
+
+    if let Some(operator) = &state.operator_policy {
+        if policy.active_workspace.is_none()
+            && candidate.starts_with(&workspace_root)
+            && workspace_root.canonicalize().ok().as_ref() == Some(&workspace_root)
+        {
+            return Ok(ResolvedWorkerDirectory {
+                authority_path: workspace_root,
+                path: candidate,
+                can_write: true,
+                authority_context_id: context_id,
+                workspace_grant: None,
+                special_authority: Some(WorkerDirectoryAuthority::ManagedScratch),
+            });
+        }
+        if let Some(session) = session_id {
+            let place = crate::question::question_place(state, session)
+                .await
+                .map_err(|error| error.to_string())?;
+            if let Some((answer, root, can_write)) = operator
+                .database
+                .remembered_worker_grant(&place, &candidate)
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(ResolvedWorkerDirectory {
+                    authority_path: root,
+                    path: candidate,
+                    can_write,
+                    authority_context_id: context_id,
+                    workspace_grant: None,
+                    special_authority: Some(WorkerDirectoryAuthority::Remembered { answer, place }),
+                });
+            }
+        }
+        return Err("worker cwd is outside its protected workspace and location grants".into());
     }
 
     if let Some(grant) = policy
@@ -230,6 +323,8 @@ pub(crate) async fn resolve_authorised_worker_directory(
             path: candidate,
             can_write: grant.can_write,
             authority_context_id: context_id,
+            workspace_grant: None,
+            special_authority: None,
         });
     }
     if policy.active_workspace.is_none() && within(&workspace_root) {
@@ -238,6 +333,8 @@ pub(crate) async fn resolve_authorised_worker_directory(
             path: candidate,
             can_write: true,
             authority_context_id: context_id,
+            workspace_grant: None,
+            special_authority: None,
         });
     }
 
@@ -253,6 +350,8 @@ pub(crate) async fn resolve_authorised_worker_directory(
                 .iter()
                 .any(|(_, access)| *access == LocationAccess::Write),
             authority_context_id: context_id,
+            workspace_grant: None,
+            special_authority: None,
         });
     }
 
@@ -269,6 +368,16 @@ pub(crate) async fn reauthorise_session_worker_placement(
     state: &crate::state::AppState,
     session: &swage_storage::Session,
 ) -> Result<Option<ResolvedWorkerDirectory>, swage_core::GatewayError> {
+    if let Some(policy) = &state.operator_policy {
+        return policy
+            .database
+            .session_worker_directory(session)
+            .map_err(|error| {
+                swage_core::GatewayError::ConfigError(format!(
+                    "cannot verify session directory: {error}"
+                ))
+            });
+    }
     if !super::worker_placement_metadata_present(session.metadata.as_ref()) {
         return Ok(None);
     }
@@ -333,29 +442,51 @@ pub(crate) async fn reauthorise_session_worker_placement(
         can_write: authorised.can_write,
         authority_path: authorised.path,
         authority_context_id,
+        workspace_grant: None,
+        special_authority: None,
     }))
 }
 
-/// Re-authorise a durable worker placement for this execution. The placement
-/// directory remains immutable, while its authority root and context are
-/// checked against the current attachment/location grants and its write bit is
-/// replaced in the in-memory session metadata used to build this turn.
+/// Project the protected binding into this turn. An explicitly unplaced
+/// session discards every placement field supplied by ordinary storage.
 pub(crate) async fn reauthorise_worker_placement_for_turn(
     state: &crate::state::AppState,
     session: &mut swage_storage::Session,
 ) -> Result<(), swage_core::GatewayError> {
-    let Some(placement) = reauthorise_session_worker_placement(state, session).await? else {
+    let placement = reauthorise_session_worker_placement(state, session).await?;
+    if let Some(policy) = &state.operator_policy {
+        session.active_workspace_attachment_id = policy
+            .database
+            .active_workspace(session)
+            .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))?;
+    }
+    if placement.is_none() && state.operator_policy.is_none() {
         return Ok(());
-    };
-    let metadata = session.metadata.as_mut().ok_or_else(|| {
-        swage_core::GatewayError::ConfigError("worker placement metadata is incomplete".to_string())
+    }
+    let metadata = session
+        .metadata
+        .get_or_insert_with(|| serde_json::json!({}));
+    let fields = metadata.as_object_mut().ok_or_else(|| {
+        swage_core::GatewayError::ConfigError("expected session metadata to be an object".into())
     })?;
-    metadata[super::WORKER_PLACEMENT_CWD_METADATA_KEY] =
-        serde_json::Value::String(placement.path.to_string_lossy().into_owned());
-    metadata[super::WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY] =
-        serde_json::Value::String(placement.authority_path.to_string_lossy().into_owned());
-    metadata[super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY] =
-        serde_json::Value::Bool(placement.can_write);
+    use super::{
+        WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY as CONTEXT,
+        WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY as ROOT,
+        WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY as WRITE, WORKER_PLACEMENT_CWD_METADATA_KEY as CWD,
+    };
+    if let Some(placement) = placement {
+        fields.insert(CWD.into(), serde_json::json!(placement.path));
+        fields.insert(ROOT.into(), serde_json::json!(placement.authority_path));
+        fields.insert(
+            CONTEXT.into(),
+            serde_json::json!(placement.authority_context_id),
+        );
+        fields.insert(WRITE.into(), serde_json::json!(placement.can_write));
+    } else {
+        for key in [CWD, ROOT, CONTEXT, WRITE] {
+            fields.remove(key);
+        }
+    }
     Ok(())
 }
 

@@ -4,7 +4,7 @@ use super::{
     AgentConfig, AppState, GatewayError, Path, PathBuf, TrustedWorkspacePolicy, Uuid,
     load_trusted_workspace_policy,
 };
-use swage_config::{HierarchyLevel, RequireApprovalEntry, model::RequireApprovalOptions};
+use swage_config::HierarchyLevel;
 use swage_core::ScopeLocation;
 use swage_protocol::client::question::LocationAccess;
 
@@ -222,11 +222,13 @@ pub(crate) async fn apply_dispatch_bounds(
     subject: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
     for bound_agent_id in bound_agent_ids {
-        let bound = super::load_session_config(state, scope, bound_agent_id).map_err(|error| {
-            GatewayError::ConfigError(format!(
-                "failed to load dispatch bound {bound_agent_id:?} for {subject}: {error}"
-            ))
-        })?;
+        let bound = super::load_session_config(state, topic_id, scope, bound_agent_id).map_err(
+            |error| {
+                GatewayError::ConfigError(format!(
+                    "failed to load dispatch bound {bound_agent_id:?} for {subject}: {error}"
+                ))
+            },
+        )?;
         let bound = match crate::service::resolve_effective_agent_definition(
             state.storage.as_ref(),
             bound_agent_id,
@@ -348,9 +350,13 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     session_id: Uuid,
     active_workspace_attachment_id: Option<Uuid>,
 ) -> (AgentConfig, ResolvedToolRoot) {
-    let workspace_policy =
-        load_trusted_workspace_policy(&state.storage, topic.id, active_workspace_attachment_id)
-            .await;
+    let workspace_policy = load_trusted_workspace_policy(
+        &state.storage,
+        state.operator_policy.as_deref(),
+        topic.id,
+        active_workspace_attachment_id,
+    )
+    .await;
     let (tool_root, mut allowed_paths) = resolve_agent_tool_root_from_policy(
         &state.config_root,
         &workspace_policy,
@@ -510,10 +516,23 @@ pub(crate) fn worker_placement_metadata_present(
 
 pub(crate) fn load_session_config(
     state: &AppState,
+    topic_id: Uuid,
     scope: &ScopeLocation,
     agent_id: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)
+    let mut config =
+        load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)?;
+    if let Some(policy) = &state.operator_policy {
+        policy
+            .store
+            .apply_policy(
+                &mut config,
+                (!scope.is_general()).then_some(topic_id),
+                Some(agent_id),
+            )
+            .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+    }
+    Ok(config)
 }
 
 /// Resolve the configuration a turn runs under: the running configuration —
@@ -724,6 +743,7 @@ pub(crate) fn effective_tool_permissions_record(
     let allow = expanded_allow(permissions)
         .map(|tools| tools.into_iter().collect::<Vec<_>>())
         .unwrap_or_else(|| vec!["*".to_string()]);
+    use swage_protocol::client::settings::{RequireApprovalEntry, RequireApprovalOptions};
     let approvals: Vec<_> = approvals
         .iter()
         .map(|entry| match (entry.timeout_secs, &entry.timeout_policy) {

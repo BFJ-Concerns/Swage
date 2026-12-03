@@ -64,6 +64,18 @@ pub(super) async fn launch_existing_run(
 ) -> Result<WorkflowRun, ApiError> {
     let captured_sources_grant = captured_sources_grant_for_run(&state, &record).await?;
     let topic_id = record.topic_id;
+    let inherited_placement = if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .workflow_inherited(record.id, topic_id)
+            .map_err(|error| crate::error::ApiError::internal(error.to_string()))?
+            .map(super::worker_placement::runtime_placement_from_directory)
+    } else {
+        record
+            .inherited_worker_placement
+            .as_ref()
+            .map(runtime_worker_placement)
+    };
     let started = run_wire(record.clone())?;
     let _ = state.broadcast.send(ServerEvent::WorkflowRunStarted {
         event: swage_protocol::client::workflow::WorkflowRunStartedEvent {
@@ -148,10 +160,7 @@ pub(super) async fn launch_existing_run(
         topic_id,
         record.dispatch_bound_agent_ids.clone(),
         record.dispatch_bound_task_definition_ids.clone(),
-        record
-            .inherited_worker_placement
-            .as_ref()
-            .map(runtime_worker_placement),
+        inherited_placement,
         delivery_grant.clone(),
         run_budget.clone(),
         replay,

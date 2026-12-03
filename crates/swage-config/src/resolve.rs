@@ -51,7 +51,12 @@ pub fn load_config_layer(
             }]);
         }
     };
-    validation::parse_and_validate_at_level(&content, path, level).map(Some)
+    let mut partial = validation::parse_and_validate_at_level(&content, path, level)?;
+    // New-session defaults come from the install and topic layers.
+    if *level == HierarchyLevel::Agent {
+        partial.permission_preset = None;
+    }
+    Ok(Some(partial))
 }
 
 // ---------------------------------------------------------------------------

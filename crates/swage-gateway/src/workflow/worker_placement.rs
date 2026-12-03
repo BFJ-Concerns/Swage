@@ -42,7 +42,9 @@ pub(super) fn runtime_worker_placement(
     }
 }
 
-fn runtime_placement_from_directory(placement: ResolvedWorkerDirectory) -> ResolvedWorkerPlacement {
+pub(super) fn runtime_placement_from_directory(
+    placement: ResolvedWorkerDirectory,
+) -> ResolvedWorkerPlacement {
     ResolvedWorkerPlacement {
         path: placement.path.to_string_lossy().into_owned(),
         can_write: placement.can_write,
@@ -59,6 +61,8 @@ fn worker_placement_directory(placement: &ResolvedWorkerPlacement) -> ResolvedWo
         can_write: placement.can_write,
         authority_path: placement.authority_path.clone().into(),
         authority_context_id: placement.authority_context_id,
+        workspace_grant: None,
+        special_authority: None,
     }
 }
 
@@ -74,17 +78,56 @@ pub(super) async fn provision_worker_command(
 ) -> Result<Option<ResolvedWorkerPlacement>, String> {
     let inherited_worker_placement = match inherited_worker_placement {
         Some(placement) => {
-            Some(reauthorise_recorded_worker_placement(state, topic_id, placement.clone()).await?)
+            Some(reauthorise_worker_for_run(state, run_id, topic_id, placement.clone()).await?)
         }
         None => None,
     };
     let request = serde_json::json!({"cwd": cwd, "isolation": isolation});
     let hash = journal_args_hash(&request);
+    #[cfg(target_os = "linux")]
+    if let Some(policy) = &state.operator_policy
+        && let Some(directory) = policy
+            .database
+            .workflow_directory(run_id, topic_id, current_seq)
+            .map_err(|error| error.to_string())?
+    {
+        let existing = replay
+            .get(current_seq as usize)
+            .ok_or("missing worktree journal entry")?;
+        if existing.kind != "worker_placement" || existing.args_hash != hash {
+            return Err("NondeterministicReplayError".into());
+        }
+        let binding = policy
+            .database
+            .worktree(run_id, current_seq)
+            .map_err(|error| error.to_string())?
+            .ok_or("missing protected worktree record")?;
+        let base = binding.base_commit.clone();
+        let restored = state
+            .worktree_host
+            .restore(
+                run_id,
+                current_seq,
+                &binding.repo,
+                &binding.path(),
+                base.clone(),
+            )
+            .await?;
+        let mut placement = runtime_placement_from_directory(directory);
+        placement.path = restored.path.to_string_lossy().into_owned();
+        placement.worktree_seq = Some(current_seq);
+        placement.worktree_base_commit = base;
+        return Ok(Some(placement));
+    }
     let existing = replay.get(current_seq as usize);
     if let Some(entry) = existing {
         if entry.kind != "worker_placement" || entry.args_hash != hash {
             Err("NondeterministicReplayError".into())
         } else if entry.status == "completed" {
+            if state.operator_policy.is_some() {
+                return Err("missing protected worktree placement".into());
+            }
+
             let (path, can_write, authority_path, authority_context_id, worktree_base_commit) =
                 entry
                     .result
@@ -190,7 +233,7 @@ pub(super) async fn resolve_worker_directory_command(
 ) -> Result<Option<ResolvedWorkerPlacement>, String> {
     let inherited_worker_placement = match inherited_worker_placement {
         Some(placement) => {
-            Some(reauthorise_recorded_worker_placement(state, topic_id, placement.clone()).await?)
+            Some(reauthorise_worker_for_run(state, run_id, topic_id, placement.clone()).await?)
         }
         None => None,
     };
@@ -201,6 +244,15 @@ pub(super) async fn resolve_worker_directory_command(
         if entry.kind != "worker_placement" || entry.args_hash != hash {
             Err("NondeterministicReplayError".into())
         } else if entry.status == "completed" {
+            if let Some(policy) = &state.operator_policy {
+                let protected = policy
+                    .database
+                    .workflow_directory(run_id, topic_id, current_seq)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("missing protected worker directory")?;
+                return Ok(Some(runtime_placement_from_directory(protected)));
+            }
+
             let placement = entry
                 .result
                 .as_ref()
@@ -231,6 +283,7 @@ pub(super) async fn resolve_worker_directory_command(
                 state,
                 topic_id,
                 run_id,
+                current_seq,
                 entry.id,
                 inherited_worker_placement.as_ref(),
                 &cwd,
@@ -256,6 +309,7 @@ pub(super) async fn resolve_worker_directory_command(
                     state,
                     topic_id,
                     run_id,
+                    current_seq,
                     intent.id,
                     inherited_worker_placement.as_ref(),
                     &cwd,
@@ -314,6 +368,16 @@ pub(super) async fn resolve_agent_placement_command(
             }
             None if request.session.is_some() => {
                 let session_ref = request.session.as_ref().expect("checked above");
+                if let Some(policy) = &state.operator_policy
+                    && !policy
+                        .database
+                        .owns_workflow_worker(run_id, session_ref.session_id, session_ref.thread_id)
+                        .map_err(|error| error.to_string())?
+                {
+                    return Err(
+                        "continued session is outside the run's protected worker bindings".into(),
+                    );
+                }
                 let session = state
                     .storage
                     .get_session(session_ref.session_id)
@@ -333,7 +397,7 @@ pub(super) async fn resolve_agent_placement_command(
             }
             None => match inherited_worker_placement {
                 Some(placement) => {
-                    reauthorise_recorded_worker_placement(state, topic_id, placement.clone())
+                    reauthorise_worker_for_run(state, run_id, topic_id, placement.clone())
                         .await
                         .map(Some)
                 }
@@ -349,6 +413,40 @@ pub(super) fn classify_agent_placement_error(error: String) -> String {
         error
     } else {
         format!("WorkerPlacementError: {error}")
+    }
+}
+
+async fn reauthorise_worker_for_run(
+    state: &AppState,
+    run: Uuid,
+    topic: Uuid,
+    placement: ResolvedWorkerPlacement,
+) -> Result<ResolvedWorkerPlacement, String> {
+    if let Some(policy) = &state.operator_policy {
+        let mut placement = placement;
+        let directory = policy
+            .database
+            .workflow_directory_for(run, topic, &placement.path, placement.authority_context_id)
+            .map_err(|error| error.to_string())?;
+        placement.can_write = directory.can_write;
+        placement.authority_path = directory.authority_path.to_string_lossy().into_owned();
+        return Ok(placement);
+    }
+    reauthorise_recorded_worker_placement(state, topic, placement).await
+}
+
+fn inherited_directory(
+    state: &AppState,
+    run: Uuid,
+    topic: Uuid,
+    inherited: Option<&ResolvedWorkerPlacement>,
+) -> Result<Option<ResolvedWorkerDirectory>, String> {
+    match (&state.operator_policy, inherited) {
+        (Some(policy), _) => policy
+            .database
+            .workflow_inherited(run, topic)
+            .map_err(|error| error.to_string()),
+        (None, inherited) => Ok(inherited.map(worker_placement_directory)),
     }
 }
 
@@ -386,7 +484,8 @@ async fn complete_worker_placement(
         "WorkerPlacementError: isolation=worktree requires cwd to name the git repository"
             .to_string()
     })?;
-    let inherited_worker_placement = inherited_worker_placement.map(worker_placement_directory);
+    let inherited_worker_placement =
+        inherited_directory(state, run_id, topic_id, inherited_worker_placement)?;
     let repo = match resolve_authorised_worker_directory(
         state,
         topic_id,
@@ -405,8 +504,23 @@ async fn complete_worker_placement(
             return Err(error);
         }
     };
-    match state.worktree_host.provision(run_id, seq, &repo.path).await {
+    match state
+        .worktree_host
+        .provision_worker(run_id, seq, topic_id, &repo)
+        .await
+    {
         Ok(worktree) => {
+            #[cfg(target_os = "linux")]
+            if let Some(policy) = &state.operator_policy {
+                let mut bound = repo.clone();
+                bound.path = worktree.path.clone();
+                bound.special_authority =
+                    Some(crate::turn::WorkerDirectoryAuthority::Worktree { owner: run_id, seq });
+                policy
+                    .database
+                    .bind_workflow_directory(run_id, topic_id, seq, &bound)
+                    .map_err(|error| error.to_string())?;
+            }
             let path = worktree.path.to_string_lossy().into_owned();
             state
                 .complete_workflow_journal_entry(
@@ -441,11 +555,13 @@ async fn complete_worker_directory_resolution(
     state: &AppState,
     topic_id: Uuid,
     context_id: Uuid,
+    seq: u64,
     entry_id: Uuid,
     inherited_worker_placement: Option<&ResolvedWorkerPlacement>,
     cwd: &str,
 ) -> Result<Option<ResolvedWorkerPlacement>, String> {
-    let inherited_worker_placement = inherited_worker_placement.map(worker_placement_directory);
+    let inherited_worker_placement =
+        inherited_directory(state, context_id, topic_id, inherited_worker_placement)?;
     match resolve_authorised_worker_directory(
         state,
         topic_id,
@@ -458,6 +574,12 @@ async fn complete_worker_directory_resolution(
     .await
     {
         Ok(directory) => {
+            if let Some(policy) = &state.operator_policy {
+                policy
+                    .database
+                    .bind_workflow_directory(context_id, topic_id, seq, &directory)
+                    .map_err(|error| error.to_string())?;
+            }
             let placement = runtime_placement_from_directory(directory);
             state
                 .complete_workflow_journal_entry(

@@ -130,7 +130,7 @@ pub(super) async fn resolve_held_worker_open(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config = crate::turn::load_session_config(state, &topic.location(), agent_id)
+    let mut config = crate::turn::load_session_config(state, topic.id, &topic.location(), agent_id)
         .map_err(|error| error.to_string())?;
     if let Some(definition) = crate::service::resolve_effective_agent_definition(
         state.storage.as_ref(),

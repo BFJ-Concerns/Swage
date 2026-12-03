@@ -11,15 +11,15 @@ pub(crate) mod deadline;
 
 use std::path::{Path, PathBuf};
 
-use swage_core::GatewayError;
+use swage_core::{GatewayError, StorageError};
 use swage_protocol::client::question::{
     AnswerScope, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
     RememberedAnswerEntry, RememberedAnswerListResponse, RememberedFor,
 };
-use swage_storage::model::ApprovalRequest;
+use swage_storage::model::{ApprovalRequest, ApprovalState, NewApprovalRequest};
 use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{error::ApiError, operator_policy::IssuedQuestions, state::AppState};
 
 /// Where a session's questions are asked: the session, and its topic where
 /// it runs under one. A session started without a topic belongs to the
@@ -33,6 +33,17 @@ pub(crate) async fn question_place(
         .get_session(session_id)
         .await?
         .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    if let Some(policy) = &state.operator_policy
+        && policy
+            .database
+            .preset(&session)
+            .map_err(StorageError::from)?
+            .is_none()
+    {
+        return Err(GatewayError::ConfigError(
+            "the session has no protected question scope".into(),
+        ));
+    }
     let topic =
         state
             .topic_store
@@ -99,14 +110,17 @@ pub(crate) async fn remembered_location_root(
     access: LocationAccess,
     within_private: Option<&Path>,
 ) -> Option<PathBuf> {
-    match state.storage.get_session(session_id).await {
-        Ok(Some(session))
-            if !crate::turn::worker_placement_metadata_present(session.metadata.as_ref()) => {}
-        Ok(_) => return None,
+    let session = match state.storage.get_session(session_id).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return None,
         Err(error) => {
             tracing::warn!(%session_id, %error, "cannot read the session to resolve a remembered location");
             return None;
         }
+    };
+    match crate::turn::reauthorise_session_worker_placement(state, &session).await {
+        Ok(None) => (),
+        _ => return None,
     }
     let remembered = SessionAnswers::load(state, Some(session_id), None)
         .await
@@ -158,9 +172,7 @@ async fn remembered_answer_list(
     state: &AppState,
     listed: impl Fn(&RememberedFor) -> bool,
 ) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
-    let answers = state
-        .storage
-        .every_remembered_answer()
+    let answers = stored_answers(state)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .into_iter()
@@ -180,12 +192,19 @@ pub(crate) async fn forget_remembered_answer(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let answer = state
-        .storage
-        .forget_answer(id)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
+    let answer = if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .forget(id)
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    } else {
+        state
+            .storage
+            .forget_answer(id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    }
+    .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
 
     match answer.subject {
         QuestionSubject::Location { .. } => state.sandbox_grants.changed(),
@@ -204,6 +223,144 @@ pub(crate) async fn forget_remembered_answer(
         | QuestionSubject::Unrestricted => {}
     }
     Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+async fn stored_answers(
+    state: &AppState,
+) -> Result<Vec<swage_storage::model::StoredRememberedAnswer>, swage_core::StorageError> {
+    if let Some(policy) = &state.operator_policy {
+        return Ok(policy.database.answers()?);
+    }
+    state.storage.every_remembered_answer().await
+}
+
+pub(crate) fn journal(
+    state: &AppState,
+) -> Option<std::sync::Arc<dyn swage_agent::approval::ApprovalJournal>> {
+    state.operator_policy.as_ref()?;
+    Some(std::sync::Arc::new(GatewayApprovalJournal(state.clone())))
+}
+
+struct GatewayApprovalJournal(AppState);
+
+#[async_trait::async_trait]
+impl swage_agent::approval::ApprovalJournal for GatewayApprovalJournal {
+    async fn issue(
+        &self,
+        place: QuestionPlace,
+        request: NewApprovalRequest,
+    ) -> Result<ApprovalRequest, StorageError> {
+        issue(&self.0, place, request).await
+    }
+
+    async fn get(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError> {
+        approval_for_decision(&self.0, id).await
+    }
+
+    async fn update(
+        &self,
+        id: Uuid,
+        state: ApprovalState,
+        reason: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        update_issued_state(&self.0, id, state, reason).await
+    }
+}
+
+pub(crate) async fn issue(
+    state: &AppState,
+    place: QuestionPlace,
+    request: NewApprovalRequest,
+) -> Result<ApprovalRequest, StorageError> {
+    let Some(policy) = &state.operator_policy else {
+        return state.storage.create_approval(request).await;
+    };
+    let session = state
+        .storage
+        .get_session(place.session_id)
+        .await?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "session".into(),
+            id: place.session_id.to_string(),
+        })?;
+    let question = policy.database.issue(&session, place, request)?;
+    if let Err(error) = state
+        .storage
+        .project_issued_approval(question.clone())
+        .await
+    {
+        policy.database.close_issued(
+            question.id,
+            ApprovalState::Expired,
+            Some("could not publish the question"),
+        )?;
+        return Err(error);
+    }
+    Ok(question)
+}
+
+pub(crate) async fn update_issued_state(
+    state: &AppState,
+    id: Uuid,
+    next: ApprovalState,
+    reason: Option<&str>,
+) -> Result<bool, StorageError> {
+    let Some(policy) = &state.operator_policy else {
+        return state.storage.update_approval_state(id, next, reason).await;
+    };
+    let changed = policy.database.close_issued(id, next, reason)?;
+    if changed && let Some(record) = policy.database.issued_by_id(id)? {
+        project_settlement(state, record).await;
+    }
+    Ok(changed)
+}
+
+pub(crate) async fn project_settlement(state: &AppState, record: ApprovalRequest) {
+    let id = record.id;
+    if let Err(error) = state.storage.project_issued_approval(record).await {
+        tracing::warn!(approval_id = %id, %error, "could not project the recorded question outcome");
+    }
+}
+
+pub(crate) async fn approval_for_decision(
+    state: &AppState,
+    id: Uuid,
+) -> Result<Option<ApprovalRequest>, StorageError> {
+    if let Some(policy) = &state.operator_policy {
+        return Ok(policy
+            .database
+            .confirmation(id)?
+            .or(policy.database.issued_by_id(id)?));
+    }
+    state.storage.get_approval(id).await
+}
+
+pub(crate) async fn pending(
+    state: &AppState,
+    session: Option<Uuid>,
+    agent: Option<&str>,
+) -> Result<Vec<ApprovalRequest>, StorageError> {
+    let Some(policy) = &state.operator_policy else {
+        return match (session, agent) {
+            (Some(session), _) => state.storage.list_pending_by_session(session).await,
+            (None, Some(agent)) => state.storage.list_pending_by_agent(agent).await,
+            (None, None) => state.storage.list_all_pending().await,
+        };
+    };
+    let open = policy.database.pending_issued(session)?;
+    let channels = state
+        .approval_channels
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let live = open
+        .into_iter()
+        .filter(|question| channels.contains_key(&question.id));
+    let confirmations = policy.database.pending_questions(session)?;
+    Ok(confirmations
+        .into_iter()
+        .chain(live)
+        .filter(|question| agent.is_none_or(|agent| question.agent_id == agent))
+        .collect())
 }
 
 /// The remembered answers that apply to one session's questions, as read
@@ -241,7 +398,12 @@ impl SessionAnswers {
                 topic_id,
             },
         };
-        match state.storage.remembered_answers(place).await {
+        let answers = if state.operator_policy.is_some() {
+            stored_answers(state).await
+        } else {
+            state.storage.remembered_answers(place).await
+        };
+        match answers {
             Ok(stored) => Self::applying(stored.into_iter().map(|stored| stored.answer), &place),
             Err(error) => {
                 tracing::warn!(session_id = %place.session_id, %error, "cannot read the session's remembered answers");

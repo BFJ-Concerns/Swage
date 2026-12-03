@@ -32,6 +32,10 @@ read_only_paths: Array<string>,
  */
 masked_paths: Array<string>,
 /**
+ * Paths the mount layer must hide even within a granted location.
+ */
+protected_paths: Array<string>,
+/**
  * Files shown read-only in place of what the host has at their path.
  * Enforced by the mount layer, so the fallback backend cannot honour
  * them.

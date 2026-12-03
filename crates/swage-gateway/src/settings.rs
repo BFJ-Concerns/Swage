@@ -184,12 +184,22 @@ async fn validate_context_assembly(state: &AppState, name: &str) -> Result<(), A
 /// credential, then apply the result. A credential that cannot be stored
 /// leaves the configuration saved and is named in the error.
 pub async fn save_settings(
+    operator: Option<&crate::access_gate::operator::OperatorAuthority>,
     state: &AppState,
     request: SaveSettingsRequest,
 ) -> Result<SettingsResponse, ApiError> {
     // Serialise with every other writer of the configuration: settings
     // saves, security saves and permanent approvals.
     let _config_update = state.config_updates.lock().await;
+    let previous_config = state.active_config();
+    let previous_permissions = &previous_config.runtime.tools.permissions;
+    if let Some(tools) = &request.runtime.tools
+        && (tools.permissions.allow != previous_permissions.allow
+            || tools.permissions.deny != previous_permissions.deny
+            || tools.permissions.bundles != previous_permissions.bundles)
+    {
+        crate::access_gate::operator::OperatorAuthority::require(operator)?;
+    }
     validate_settings_request(&request)?;
     if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
@@ -204,7 +214,6 @@ pub async fn save_settings(
         runtime,
     } = request;
 
-    let previous_config = state.active_config();
     let mut providers = HashMap::new();
     for (provider_id, provider) in &requested_providers {
         providers.insert(
@@ -340,8 +349,53 @@ pub async fn save_settings(
     runtime_config.generation.presets = generation_presets;
     runtime.apply(&mut runtime_config.runtime);
 
+    let protected_edit = if let Some(policy) = &state.operator_policy {
+        use swage_protocol::client::security_settings::SettingsScope;
+        let scope = SettingsScope::Install;
+        let before = &previous_config.runtime.tools;
+        let after = &runtime_config.runtime.tools;
+        let permissions_changed = before.permissions != after.permissions;
+        let browser_authority_changed = before.browser.binary_path != after.browser.binary_path
+            || before.browser.allow_hosts != after.browser.allow_hosts;
+        if permissions_changed || browser_authority_changed {
+            let operator = crate::access_gate::operator::OperatorAuthority::require(operator)?;
+            let mut layer = policy
+                .store
+                .read_layer(&scope)
+                .map_err(|error| ApiError::internal(error.to_string()))?
+                .unwrap_or_default();
+            if permissions_changed {
+                layer.permissions = Some(after.permissions.clone().into());
+            }
+            if browser_authority_changed {
+                let browser = layer.browser.get_or_insert_with(Default::default);
+                let resolved: swage_protocol::client::runtime_settings::PartialBrowserToolConfig =
+                    after.browser.clone().into();
+                browser.binary_path = resolved.binary_path;
+                browser.allow_hosts = resolved.allow_hosts;
+            }
+            Some((policy, operator, scope, layer))
+        } else {
+            policy
+                .store
+                .apply_policy(&mut runtime_config, None, None)
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            None
+        }
+    } else {
+        None
+    };
+
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     write_config_atomically(&path, &body).await?;
+    // The ordinary file cannot change policy. Publish a validated policy
+    // edit only after the ordinary settings file has been written.
+    if let Some((policy, operator, scope, layer)) = protected_edit {
+        policy
+            .store
+            .save(operator, &scope, &layer)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+    }
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
     let mut failed_credentials = Vec::new();
@@ -354,8 +408,12 @@ pub async fn save_settings(
         }
     }
     let provider = crate::startup::create_state_provider(state, &runtime_config).await;
-    let tool_dispatcher =
-        crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
+    let tool_dispatcher = crate::startup::build_tool_dispatcher_with_browser(
+        &runtime_config,
+        state.storage.clone(),
+        true,
+        state.uses_worker_placements(),
+    );
     // Keep observed speech failures until the voice configuration changes or a
     // speech retry succeeds; an unrelated settings save is not a voice check.
     let voice_provider = if runtime_config.runtime.voice == previous_config.runtime.voice
@@ -1861,6 +1919,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    async fn save_settings(
+        state: &AppState,
+        request: SaveSettingsRequest,
+    ) -> Result<SettingsResponse, ApiError> {
+        super::save_settings(
+            Some(&crate::access_gate::operator::paired_operator()),
+            state,
+            request,
+        )
+        .await
+    }
 
     /// A general save of `[tools]` as a client sends it: every general field,
     /// without the approval list.

@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
+use crate::support::fixture_operator;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -462,7 +463,10 @@ async fn cli_pairs_once_and_remembers_headers_for_http_and_websocket() {
     );
     std::fs::create_dir_all(&state.config_root).unwrap();
     state.access_gate = Arc::new(AccessGate::for_binding(&state.config_root, "0.0.0.0").unwrap());
-    let code = state.access_gate.issue_pairing_code().pairing_code;
+    let code = state
+        .access_gate
+        .issue_pairing_code(&fixture_operator().await)
+        .pairing_code;
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
     let capture = observed.clone();
     // The transport is loopback for isolation; exercise the LAN admission path
@@ -570,7 +574,8 @@ async fn run_unpaired_without_terminal(
     );
     std::fs::create_dir_all(&state.config_root).unwrap();
     state.access_gate = Arc::new(AccessGate::for_binding(&state.config_root, "0.0.0.0").unwrap());
-    let code = with_code.then(|| state.access_gate.issue_pairing_code().pairing_code);
+    let operator = fixture_operator().await;
+    let code = with_code.then(|| state.access_gate.issue_pairing_code(&operator).pairing_code);
     let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
     let capture = paths.clone();
     let router = build_router(state).layer(middleware::from_fn(

@@ -48,6 +48,7 @@ pub struct GatewayClient {
     client: reqwest::Client,
     base_url: String,
     token: Option<reqwest::header::HeaderValue>,
+    operator_token: Option<reqwest::header::HeaderValue>,
 }
 
 impl GatewayClient {
@@ -61,6 +62,7 @@ impl GatewayClient {
             client: reqwest::Client::new(),
             base_url: address.trim_end_matches('/').to_string(),
             token: None,
+            operator_token: None,
         }
     }
 
@@ -71,24 +73,93 @@ impl GatewayClient {
         Self::with_token(address, token.as_deref())
     }
 
-    fn with_token(address: &str, token: Option<&str>) -> Result<Self, ClientError> {
+    /// Connect to an installation's reserved TCP listener without an ambient proxy.
+    pub fn new_direct(address: &str) -> Result<Self, ClientError> {
+        Self::build_with_credentials(address, None, None, true)
+    }
+
+    pub(crate) fn with_token(address: &str, token: Option<&str>) -> Result<Self, ClientError> {
+        Self::with_credentials(address, token, None)
+    }
+
+    pub(crate) fn with_operator_token(address: &str, token: &str) -> Result<Self, ClientError> {
+        Self::with_credentials(address, None, Some(token))
+    }
+
+    pub(crate) fn for_operator_bootstrap(
+        socket: &std::path::Path,
+        credential: &str,
+    ) -> Result<Self, ClientError> {
+        let mut operator = reqwest::header::HeaderValue::from_str(credential)
+            .map_err(|error| ClientError::OperatorPairing(std::io::Error::other(error)))?;
+        operator.set_sensitive(true);
         let mut headers = reqwest::header::HeaderMap::new();
-        let token = token
-            .map(reqwest::header::HeaderValue::from_str)
-            .transpose()
-            .map_err(|error| ClientError::MetadataIo {
-                source: std::io::Error::other(error),
-            })?
-            .map(|mut value| {
-                value.set_sensitive(true);
-                value
-            });
+        headers.insert(crate::pairing::operator::HEADER, operator);
+        let client = reqwest::Client::builder()
+            .unix_socket(socket.to_owned())
+            .redirect(reqwest::redirect::Policy::none())
+            .default_headers(headers)
+            .build()
+            .map_err(|source| ClientError::ConnectionFailed {
+                address: socket.display().to_string(),
+                source,
+            })?;
+        Ok(Self {
+            client,
+            base_url: "http://swage-operator".to_owned(),
+            token: None,
+            operator_token: None,
+        })
+    }
+
+    fn with_credentials(
+        address: &str,
+        token: Option<&str>,
+        operator_token: Option<&str>,
+    ) -> Result<Self, ClientError> {
+        Self::build_with_credentials(address, token, operator_token, operator_token.is_some())
+    }
+
+    fn build_with_credentials(
+        address: &str,
+        token: Option<&str>,
+        operator_token: Option<&str>,
+        direct: bool,
+    ) -> Result<Self, ClientError> {
+        let sensitive = |token: Option<&str>| {
+            token
+                .map(reqwest::header::HeaderValue::from_str)
+                .transpose()
+                .map_err(|error| ClientError::MetadataIo {
+                    source: std::io::Error::other(error),
+                })
+                .map(|token| {
+                    token.map(|mut value| {
+                        value.set_sensitive(true);
+                        value
+                    })
+                })
+        };
+        let token = sensitive(token)?;
+        let operator_token = sensitive(operator_token)?;
+        let mut headers = reqwest::header::HeaderMap::new();
         if let Some(value) = &token {
             headers.insert("X-Swage-Token", value.clone());
         }
-        let client = reqwest::Client::builder()
+        if let Some(value) = &operator_token {
+            headers.insert(crate::pairing::operator::HEADER, value.clone());
+        }
+        let builder = reqwest::Client::builder()
             .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = if let Some((hostname, socket)) = crate::pairing::isolated_endpoint(address) {
+            builder.no_proxy().resolve(&hostname, socket)
+        } else if direct {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let client = builder
             .build()
             .map_err(|source| ClientError::ConnectionFailed {
                 address: address.to_owned(),
@@ -98,7 +169,15 @@ impl GatewayClient {
             client,
             base_url: address.trim_end_matches('/').to_owned(),
             token,
+            operator_token,
         })
+    }
+
+    /// The operator credential bound to the configured origin.
+    pub fn operator_token(&self) -> Option<&str> {
+        self.operator_token
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
     }
 
     /// The remembered token for a native WebSocket upgrade header.
@@ -133,6 +212,23 @@ impl GatewayClient {
         code: &str,
         path: &std::path::Path,
     ) -> Result<(), ClientError> {
+        self.redeem_and_remember(code, Some(path), None).await
+    }
+
+    pub async fn pair_at_installation(
+        &mut self,
+        code: &str,
+        store: &crate::pairing::operator::OperatorPairings,
+    ) -> Result<(), ClientError> {
+        self.redeem_and_remember(code, None, Some(store)).await
+    }
+
+    async fn redeem_and_remember(
+        &mut self,
+        code: &str,
+        path: Option<&std::path::Path>,
+        store: Option<&crate::pairing::operator::OperatorPairings>,
+    ) -> Result<(), ClientError> {
         use swage_protocol::client::access::{PairClientRequest, PairClientResponse};
         let url = format!("{}/api/pair", self.base_url);
         let response = self
@@ -153,9 +249,35 @@ impl GatewayClient {
                 address: url,
                 source,
             })?;
-        let client = Self::with_token(&self.base_url, Some(&paired.token))?;
-        crate::pairing::save(path, &self.base_url, &paired.token)
-            .map_err(|source| ClientError::MetadataIo { source })?;
+        let origin =
+            crate::pairing::origin(&self.base_url).map_err(ClientError::OperatorPairing)?;
+        if store.is_some() && paired.operator_token.is_none() {
+            return Err(ClientError::OperatorPairing(std::io::Error::other(
+                "the installed gateway did not issue operator proof",
+            )));
+        }
+        let client = Self::with_credentials(
+            &origin,
+            Some(&paired.token),
+            paired.operator_token.as_deref(),
+        )?;
+        if let Some(operator_token) = paired.operator_token.as_deref() {
+            use crate::pairing::operator::{OperatorPairings, state_home};
+
+            let credential = match store {
+                Some(store) => store.client_credential(&origin),
+                None => state_home()
+                    .and_then(|state| OperatorPairings::provision(&state))
+                    .and_then(|store| store.client_credential(&origin)),
+            };
+            credential
+                .and_then(|credential| credential.replace(operator_token))
+                .map_err(ClientError::OperatorPairing)?;
+        }
+        if let Some(path) = path {
+            crate::pairing::save(path, &origin, &paired.token)
+                .map_err(|source| ClientError::MetadataIo { source })?;
+        }
         *self = client;
         Ok(())
     }

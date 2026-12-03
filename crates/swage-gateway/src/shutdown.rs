@@ -129,7 +129,7 @@ pub async fn recover_orphaned_turns(
     topic_store: &dyn TopicStore,
     router: &MessageRouter,
 ) -> Result<usize, StorageError> {
-    recover_orphaned_turns_with_lifetime(storage, topic_store, router, |_, _| {
+    recover_orphaned_turns_with_lifetime(storage, topic_store, router, |_, _, _| {
         swage_config::CommunicationConfig::default().message_ttl_secs
     })
     .await
@@ -143,7 +143,9 @@ pub(crate) async fn recover_orphaned_turns_at_startup(
         state.storage.as_ref(),
         state.topic_store.as_ref(),
         &state.message_router(),
-        |scope, agent| match crate::turn::load_session_config(state, scope, agent) {
+        |topic_id, scope, agent| match crate::turn::load_session_config(
+            state, topic_id, scope, agent,
+        ) {
             Ok(config) => config.runtime.communication.message_ttl_secs,
             Err(error) => {
                 tracing::warn!(
@@ -161,7 +163,7 @@ async fn recover_orphaned_turns_with_lifetime(
     storage: &dyn Storage,
     topic_store: &dyn TopicStore,
     router: &MessageRouter,
-    lifetime: impl Fn(&swage_core::ScopeLocation, &str) -> u64,
+    lifetime: impl Fn(uuid::Uuid, &swage_core::ScopeLocation, &str) -> u64,
 ) -> Result<usize, StorageError> {
     let mut recovered_turns = 0;
     let mut seen_turn_ids = HashSet::new();
@@ -273,7 +275,7 @@ async fn resume_delegating_parent(
     router: &MessageRouter,
     session: &Session,
     parent: &Turn,
-    lifetime: &impl Fn(&swage_core::ScopeLocation, &str) -> u64,
+    lifetime: &impl Fn(uuid::Uuid, &swage_core::ScopeLocation, &str) -> u64,
 ) -> Result<(), StorageError> {
     for child in storage.list_child_turns(parent.id).await? {
         let Some(delegate) = storage
@@ -352,7 +354,11 @@ async fn resume_delegating_parent(
         router
             .send_message(NewAgentMessage {
                 topic_id: delegate.topic_id,
-                lifetime_secs: lifetime(&scope, &child.agent_id),
+                lifetime_secs: lifetime(
+                    delegate.topic_id.unwrap_or(session.topic_id),
+                    &scope,
+                    &child.agent_id,
+                ),
                 sender_agent_id: child.agent_id,
                 recipient_agent_id: parent.agent_id.clone(),
                 kind: MessageKind::Result,

@@ -1,6 +1,5 @@
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
-use serde_json::{Value, json};
 use swage_sandbox::ChildProcessManager;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, broadcast};
@@ -53,14 +52,38 @@ pub struct AppServerHandle {
     pub client: AppServerClient,
     pub user_agent: Option<String>,
     pub cli_version: Option<String>,
+    pub placement_id: Option<uuid::Uuid>,
 }
 
 struct RunningServer {
     process: Option<ChildProcessManager>,
+    #[cfg(target_os = "linux")]
+    lease: Option<tokio::task::JoinHandle<()>>,
+    placement_id: Option<uuid::Uuid>,
     client: AppServerClient,
     user_agent: Option<String>,
     cli_version: Option<String>,
     started_at: tokio::time::Instant,
+}
+
+impl RunningServer {
+    fn is_running(&mut self) -> bool {
+        !self.client.is_closed()
+            && self
+                .process
+                .as_mut()
+                .is_none_or(ChildProcessManager::is_running)
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.client.disconnect();
+        #[cfg(target_os = "linux")]
+        if let Some(lease) = &self.lease {
+            lease.abort();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -73,8 +96,16 @@ struct SupervisorState {
 /// Lazily owns one app-server process for the gateway.
 pub struct AppServerSupervisor {
     config: AppServerConfig,
+    #[cfg(target_os = "linux")]
+    installed: Option<InstalledServer>,
     state: Mutex<SupervisorState>,
     events: broadcast::Sender<RuntimeEvent>,
+}
+
+#[cfg(target_os = "linux")]
+struct InstalledServer {
+    client: swage_sandbox::launcher::PlacementClient,
+    state_dir: Option<PathBuf>,
 }
 
 impl AppServerSupervisor {
@@ -82,27 +113,46 @@ impl AppServerSupervisor {
         let (events, _) = broadcast::channel(32);
         Arc::new(Self {
             config,
+            #[cfg(target_os = "linux")]
+            installed: None,
             state: Mutex::new(SupervisorState::default()),
             events,
         })
     }
 
-    /// Construct a supervisor around an already-connected transport.
-    ///
-    /// This keeps protocol scenario tests on the same `ensure_running()` path
-    /// without launching a platform process merely to join two duplex streams.
-    #[doc(hidden)]
-    /// The directory the Codex process is given as `CODEX_HOME` — where the
-    /// CLI keeps its own auth store and session state.
-    pub fn state_dir(&self) -> PathBuf {
-        self.config.state_dir.clone()
+    #[cfg(target_os = "linux")]
+    pub fn installed(
+        client: swage_sandbox::launcher::PlacementClient,
+        state_dir: Option<PathBuf>,
+    ) -> Arc<Self> {
+        let (events, _) = broadcast::channel(32);
+        Arc::new(Self {
+            config: AppServerConfig::codex(PathBuf::new()),
+            installed: Some(InstalledServer { client, state_dir }),
+            state: Mutex::new(SupervisorState::default()),
+            events,
+        })
     }
 
+    /// The host path to the service's persistent auth store and thread state.
+    pub fn state_dir(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if let Some(installed) = &self.installed {
+            return installed.state_dir.clone();
+        }
+        Some(self.config.state_dir.clone())
+    }
+
+    /// Connect protocol fixtures without starting a platform process.
+    #[doc(hidden)]
     pub fn with_client(config: AppServerConfig, client: AppServerClient) -> Arc<Self> {
         let supervisor = Self::new(config);
         if let Ok(mut state) = supervisor.state.try_lock() {
             state.running = Some(RunningServer {
                 process: None,
+                #[cfg(target_os = "linux")]
+                lease: None,
+                placement_id: None,
                 client,
                 user_agent: Some("swage-fake-app-server/stream".to_string()),
                 cli_version: Some("fake-stream".to_string()),
@@ -119,20 +169,17 @@ impl AppServerSupervisor {
     pub async fn ensure_running(&self) -> Result<AppServerHandle, SupervisorError> {
         let mut state = self.state.lock().await;
         if let Some((handle, stable)) = state.running.as_mut().and_then(|server| {
-            server
-                .process
-                .as_mut()
-                .is_none_or(ChildProcessManager::is_running)
-                .then(|| {
-                    (
-                        AppServerHandle {
-                            client: server.client.clone(),
-                            user_agent: server.user_agent.clone(),
-                            cli_version: server.cli_version.clone(),
-                        },
-                        server.started_at.elapsed() >= Duration::from_secs(30),
-                    )
-                })
+            server.is_running().then(|| {
+                (
+                    AppServerHandle {
+                        client: server.client.clone(),
+                        user_agent: server.user_agent.clone(),
+                        cli_version: server.cli_version.clone(),
+                        placement_id: server.placement_id,
+                    },
+                    server.started_at.elapsed() >= Duration::from_secs(30),
+                )
+            })
         }) {
             // A process which survives ordinary use clears crash-loop history.
             if stable {
@@ -142,16 +189,8 @@ impl AppServerSupervisor {
             return Ok(handle);
         }
 
-        if state.running.as_mut().is_some_and(|server| {
-            server
-                .process
-                .as_mut()
-                .is_some_and(|process| !process.is_running())
-        }) {
-            state.running.take();
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            let delay = restart_delay(state.consecutive_failures);
-            state.next_spawn_at = Some(tokio::time::Instant::now() + delay);
+        if state.running.take().is_some() {
+            register_start_failure(&mut state);
             let _ = self.events.send(RuntimeEvent::Stopped {
                 reason: "process exited unexpectedly".to_string(),
             });
@@ -166,6 +205,24 @@ impl AppServerSupervisor {
             )
             .unwrap_or(u64::MAX);
             return Err(SupervisorError::Backoff { retry_after_ms });
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(installed) = &self.installed {
+            return match self.start_installed(installed).await {
+                Ok((handle, server)) => {
+                    state.next_spawn_at = None;
+                    state.running = Some(server);
+                    Ok(handle)
+                }
+                Err(error) => {
+                    register_start_failure(&mut state);
+                    let _ = self.events.send(RuntimeEvent::Stopped {
+                        reason: "installed service could not initialise".into(),
+                    });
+                    Err(error)
+                }
+            };
         }
 
         std::fs::create_dir_all(&self.config.state_dir)
@@ -216,17 +273,8 @@ impl AppServerSupervisor {
             });
         }
         let client = AppServerClient::new(stdin, stdout, self.config.request_timeout);
-        let result = match client
-            .request(
-                "initialize",
-                json!({
-                    "clientInfo": {"name":"swage", "version":env!("CARGO_PKG_VERSION")},
-                    "capabilities": {"experimentalApi":true}
-                }),
-            )
-            .await
-        {
-            Ok(result) => result,
+        let user_agent = match client.initialise().await {
+            Ok(user_agent) => user_agent,
             Err(error) => {
                 let _ = process.graceful_shutdown(Duration::from_secs(1)).await;
                 register_start_failure(&mut state);
@@ -236,24 +284,15 @@ impl AppServerSupervisor {
                 return Err(error.into());
             }
         };
-        if let Err(error) = client.notify("initialized", json!({})).await {
-            let _ = process.graceful_shutdown(Duration::from_secs(1)).await;
-            register_start_failure(&mut state);
-            let _ = self.events.send(RuntimeEvent::Stopped {
-                reason: format!("initialised notification failed: {error}"),
-            });
-            return Err(error.into());
-        }
-        let user_agent = result
-            .get("userAgent")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
         let _ = self.events.send(RuntimeEvent::Initialised {
             user_agent: user_agent.clone(),
         });
         state.next_spawn_at = None;
         state.running = Some(RunningServer {
             process: Some(process),
+            #[cfg(target_os = "linux")]
+            lease: None,
+            placement_id: None,
             client: client.clone(),
             user_agent: user_agent.clone(),
             cli_version: cli_version.clone(),
@@ -263,16 +302,79 @@ impl AppServerSupervisor {
             client,
             user_agent,
             cli_version,
+            placement_id: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn start_installed(
+        &self,
+        installed: &InstalledServer,
+    ) -> Result<(AppServerHandle, RunningServer), SupervisorError> {
+        use swage_protocol::{
+            client::settings::SandboxNetwork,
+            sandbox::placement::{PlacementRequest, PlacementWorker},
+            sandbox::worker::WorkerSettings,
+        };
+        if installed.state_dir.is_none() {
+            return Err(SupervisorError::Spawn(
+                "this installation has no protected Codex runtime".into(),
+            ));
+        }
+        let request = PlacementRequest {
+            worker: PlacementWorker::CodexAppServer,
+            working_directory: "/work".into(),
+            grants: Vec::new(),
+            network: SandboxNetwork::Open,
+            settings: WorkerSettings {
+                shell_timeout_secs: 0,
+                max_output_bytes: 0,
+                tool_output_directory: None,
+            },
+            git: None,
+        };
+        let swage_sandbox::launcher::managed::ManagedProcess { calls, mut lease } = installed
+            .client
+            .acquire_process(&request, None, None)
+            .await
+            .map_err(|error| SupervisorError::Spawn(error.to_string()))?;
+        let _ = self.events.send(RuntimeEvent::Spawned {
+            command: "installed Codex App Server".into(),
+            pid: lease.pid(),
+            cli_version: None,
+        });
+        let mut handle = tokio::select! {
+            biased;
+            _ = lease.wait_for_exit() => return Err(ClientError::Closed.into()),
+            result = crate::protected::connect(calls, self.config.request_timeout) => result?,
+        };
+        handle.placement_id = Some(lease.placement_id());
+        let client = handle.client.clone();
+        let monitor = tokio::spawn(async move {
+            tokio::select! {
+                _ = lease.wait_for_exit() => client.disconnect(),
+                () = client.closed() => {}
+            }
+        });
+        let _ = self.events.send(RuntimeEvent::Initialised {
+            user_agent: handle.user_agent.clone(),
+        });
+        let server = RunningServer {
+            process: None,
+            lease: Some(monitor),
+            placement_id: handle.placement_id,
+            client: handle.client.clone(),
+            user_agent: handle.user_agent.clone(),
+            cli_version: None,
+            started_at: tokio::time::Instant::now(),
+        };
+        Ok((handle, server))
     }
 
     pub async fn client(&self) -> Result<AppServerClient, SupervisorError> {
         let mut state = self.state.lock().await;
         if let Some(server) = state.running.as_mut()
-            && server
-                .process
-                .as_mut()
-                .is_none_or(ChildProcessManager::is_running)
+            && server.is_running()
         {
             return Ok(server.client.clone());
         }

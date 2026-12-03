@@ -14,6 +14,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::operator_policy::{OperatorPolicy, host_program::HostProgram};
 use async_trait::async_trait;
 use chromiumoxide::cdp::browser_protocol::accessibility::{
     AxNode, EnableParams, GetFullAxTreeParams, QueryAxTreeParams,
@@ -22,9 +23,10 @@ use chromiumoxide::cdp::browser_protocol::dom::{
     BackendNodeId, DescribeNodeParams, GetDocumentParams, QuerySelectorParams, ResolveNodeParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, NavigateParams,
+    CaptureScreenshotFormat, CaptureScreenshotParams, GetFrameTreeParams, NavigateParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams};
+use chromiumoxide::error::CdpError;
 use chromiumoxide::{Browser, Page};
 use futures::StreamExt;
 use reqwest::Url;
@@ -47,6 +49,7 @@ use session_pages::SessionPages;
 
 const DEFAULT_PROFILE: &str = "default";
 const LOAD_SETTLE: Duration = Duration::from_secs(1);
+const APPROVED_NAVIGATION_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// The one Chromium is the install's, shared by every session's pages.
 const INSTALL_SCOPE: &str = "install";
 
@@ -66,7 +69,7 @@ pub struct BrowserObservation {
     pub refs: RefTable,
 }
 
-/// A top-level navigation held before its request is sent, while the
+/// A document request held before it is sent, while the
 /// running call decides its site. Answering lets that very request go on —
 /// a form's POST with its body included — or fails it.
 #[derive(Debug)]
@@ -144,6 +147,7 @@ impl Drop for SiteHold {
 struct SiteGate {
     configured: Vec<String>,
     stopped: Option<StoppedNavigation>,
+    acting: bool,
     held: usize,
     released: u64,
 }
@@ -158,9 +162,9 @@ struct StoppedNavigation {
 }
 
 impl StoppedNavigation {
-    fn into_error(self) -> ToolError {
+    fn into_error(self, tool: &str) -> ToolError {
         ToolError::ExecutionFailed {
-            name: "browser_navigate".to_string(),
+            name: tool.to_string(),
             message: self.refusal.unwrap_or_else(|| {
                 format!(
                     "the page went on to {}, which this session has not allowed",
@@ -171,7 +175,17 @@ impl StoppedNavigation {
     }
 }
 
-/// The task holding a page's top-level requests, ended with its page.
+/// Keeps child-frame document requests under the action's site policy
+/// until the action finishes or is cancelled, including forms targeting an iframe.
+struct ActingOnPage(Arc<std::sync::Mutex<SiteGate>>);
+
+impl Drop for ActingOnPage {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).acting = false;
+    }
+}
+
+/// The task holding a page's document requests, ended with its page.
 struct SiteWatch(JoinHandle<()>);
 
 impl Drop for SiteWatch {
@@ -191,6 +205,7 @@ pub struct BrowserActionAudit {
 
 pub struct BrowserHost {
     config: BrowserConfig,
+    policy: Option<Arc<OperatorPolicy>>,
     lifecycle: Mutex<BrowserState>,
     /// Each session's site authority, read by its page's navigation watch.
     sites: Arc<SiteAuthorities>,
@@ -262,9 +277,17 @@ struct PageSession {
 
 impl BrowserHost {
     pub fn new(config: BrowserConfig) -> Arc<Self> {
+        Self::with_operator_policy(config, None)
+    }
+
+    pub(crate) fn with_operator_policy(
+        config: BrowserConfig,
+        policy: Option<Arc<OperatorPolicy>>,
+    ) -> Arc<Self> {
         let process_idle = config.process_idle;
         Arc::new(Self {
             config,
+            policy,
             lifecycle: Mutex::new(BrowserState {
                 sessions: SessionPages::default(),
                 processes: ProcessKeeper::new(process_idle),
@@ -320,15 +343,17 @@ impl BrowserState {
     async fn ensure_process(
         &mut self,
         config: &BrowserConfig,
+        policy: Option<&OperatorPolicy>,
     ) -> Result<Arc<BrowserProcess>, ToolError> {
         let process = self
             .processes
             .get_or_start(INSTALL_SCOPE, || async {
-                match spawn_browser(config, false).await {
+                match spawn_browser(config, policy, false).await {
                     Ok(process) => Ok(process),
+                    Err(error) if policy.is_some() => Err(error),
                     Err(sandboxed_error) => {
                         warn!(error = %sandboxed_error, "sandboxed Chromium launch failed; retrying with --no-sandbox");
-                        spawn_browser(config, true).await.map_err(|error| match error {
+                        spawn_browser(config, policy, true).await.map_err(|error| match error {
                             ToolError::ExecutionFailed { name, message } => ToolError::ExecutionFailed {
                                 name,
                                 message: format!("{message}; retry after the previous browser exits, or restart the gateway"),
@@ -458,6 +483,8 @@ impl BrowserTurn {
     async fn with_existing_page<R>(
         &self,
         sites: SiteDecisions,
+        tool: &str,
+        kind: BrowserActionKind,
         action: impl AsyncFnOnce(&mut PageSession) -> Result<R, ToolError>,
     ) -> Result<Option<R>, ToolError> {
         let reservation = self
@@ -475,6 +502,22 @@ impl BrowserTurn {
                 Some(page) => {
                     self.refresh_site_settings(page);
                     let _hold = self.install_site_decisions(sites);
+                    let url = current_url(&page.page).await?;
+                    let hop = Hop {
+                        gate: Arc::clone(&page.sites),
+                        session_id: self.session_id.clone(),
+                        authorities: Arc::clone(&self.host.sites),
+                    };
+                    if let Some(stopped) = hop.decide(&url).await {
+                        page.refs.clear();
+                        return Err(stopped.into_error(tool));
+                    }
+                    let _acting = matches!(kind, BrowserActionKind::Action).then(|| {
+                        let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                        gate.stopped = None;
+                        gate.acting = true;
+                        ActingOnPage(Arc::clone(&page.sites))
+                    });
                     action(page).await.map(Some)
                 }
                 None => Ok(None),
@@ -500,7 +543,9 @@ impl BrowserTurn {
 
         let (process, reservation) = {
             let mut state = self.host.lifecycle.lock().await;
-            let process = state.ensure_process(&self.host.config).await?;
+            let process = state
+                .ensure_process(&self.host.config, self.host.policy.as_deref())
+                .await?;
             let reservation = state.sessions.reserve(&self.session_id, &process.closed);
             (process, reservation)
         };
@@ -514,6 +559,12 @@ impl BrowserTurn {
                 };
                 self.refresh_site_settings(page);
                 let _hold = self.install_site_decisions(sites);
+                let previous_loader = page
+                    .page
+                    .execute(GetFrameTreeParams::default())
+                    .await
+                    .ok()
+                    .map(|tree| tree.result.frame_tree.frame.loader_id);
                 let released = {
                     let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
                     gate.stopped = None;
@@ -525,6 +576,19 @@ impl BrowserTurn {
                     .await
                     .map(drop);
                 page.settle().await;
+                let approved = {
+                    let gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                    gate.stopped.is_none() && gate.released > released
+                };
+                // CDP can time out while the document request is held. A
+                // late approval recovers that timeout only if a new page loads.
+                let recovered = matches!(went, Err(CdpError::Timeout))
+                    && approved
+                    && if let Some(previous_loader) = previous_loader {
+                        page.wait_for_approved_document(&previous_loader).await
+                    } else {
+                        false
+                    };
                 let stopped = page
                     .sites
                     .lock()
@@ -533,11 +597,9 @@ impl BrowserTurn {
                     .take();
                 if let Some(stopped) = stopped {
                     page.refs.clear();
-                    return Err(stopped.into_error());
+                    return Err(stopped.into_error("browser_navigate"));
                 }
-                // A navigation that waited on a person can outlast the command's
-                // own wait; once let go on, it loads regardless.
-                if page.released_since(released) == 0 {
+                if !recovered {
                     went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
                 }
                 page.refs.clear();
@@ -549,9 +611,19 @@ impl BrowserTurn {
     }
 
     pub async fn snapshot(&self) -> Result<BrowserObservation, ToolError> {
-        self.with_existing_page(SiteDecisions::Keep, async |page| {
-            self.observe_locked(page, BrowserActionKind::Read).await
-        })
+        self.snapshot_with_sites(SiteDecisions::Keep).await
+    }
+
+    pub(crate) async fn snapshot_with_sites(
+        &self,
+        sites: SiteDecisions,
+    ) -> Result<BrowserObservation, ToolError> {
+        self.with_existing_page(
+            sites,
+            "browser_snapshot",
+            BrowserActionKind::Read,
+            async |page| self.observe_locked(page, BrowserActionKind::Read).await,
+        )
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
             name: "browser_snapshot".to_string(),
@@ -571,7 +643,7 @@ impl BrowserTurn {
         reference: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page( sites, async |page| {
+        self.with_existing_page(sites, "browser_click", BrowserActionKind::Action, async |page| {
             self.act_on_ref(page, reference, "browser_click", false, |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
@@ -611,7 +683,7 @@ impl BrowserTurn {
         submit: bool,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page( sites, async |page| {
+        self.with_existing_page(sites, "browser_type", BrowserActionKind::Action, async |page| {
             let quoted_text = serde_json::to_string(text).expect("text serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
@@ -681,7 +753,7 @@ impl BrowserTurn {
         value: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page( sites, async |page| {
+        self.with_existing_page(sites, "browser_select", BrowserActionKind::Action, async |page| {
             let quoted_value = serde_json::to_string(value).expect("value serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
@@ -744,7 +816,7 @@ impl BrowserTurn {
         reference: Option<&str>,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page( sites, async |page| {
+        self.with_existing_page(sites, "browser_scroll", BrowserActionKind::Action, async |page| {
             let url_before = current_url(&page.page).await.ok();
             let target = if let Some(reference) = reference {
                 let entry =
@@ -790,7 +862,7 @@ impl BrowserTurn {
                 None
             };
             page.settle().await;
-            let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+            let observation = self.observe_action(page, "browser_scroll").await?;
             let audit = BrowserActionAudit {
                 url_before: url_before.clone(),
                 url_after: observation.url.clone(),
@@ -816,20 +888,25 @@ impl BrowserTurn {
         if tool_name == "browser_type" {
             return Ok(None);
         }
-        self.with_existing_page(SiteDecisions::Keep, async |page| {
-            page.page
-                .screenshot(
-                    CaptureScreenshotParams::builder()
-                        .format(CaptureScreenshotFormat::Jpeg)
-                        .quality(60)
-                        .build(),
-                )
-                .await
-                .map_err(browser_error(
-                    "browser",
-                    "failed to capture browser screenshot",
-                ))
-        })
+        self.with_existing_page(
+            SiteDecisions::Keep,
+            tool_name,
+            BrowserActionKind::Read,
+            async |page| {
+                page.page
+                    .screenshot(
+                        CaptureScreenshotParams::builder()
+                            .format(CaptureScreenshotFormat::Jpeg)
+                            .quality(60)
+                            .build(),
+                    )
+                    .await
+                    .map_err(browser_error(
+                        "browser",
+                        "failed to capture browser screenshot",
+                    ))
+            },
+        )
         .await
     }
 
@@ -865,7 +942,7 @@ impl BrowserTurn {
                 page.mask_ref_target(&target).await;
             }
             page.settle().await;
-            let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+            let observation = self.observe_action(page, tool_name).await?;
             let audit = BrowserActionAudit {
                 url_before: url_before.clone(),
                 url_after: observation.url.clone(),
@@ -876,18 +953,24 @@ impl BrowserTurn {
             return Ok((observation, audit));
         }
         let object_id = resolve_object(&page.page, target.backend_node_id, tool_name).await?;
-        page.page
+        let result = page.page
             .execute(build_call(object_id))
             .await
             .map_err(browser_error(
                 tool_name,
                 "that element is no longer on the page — call browser_snapshot for the current state",
             ))?;
+        if let Some(exception) = result.result.exception_details {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message: format!("the page could not complete the action: {}", exception.text),
+            });
+        }
         if mask_target_after_action {
             page.mask_ref_target(&target).await;
         }
         page.settle().await;
-        let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+        let observation = self.observe_action(page, tool_name).await?;
         let audit = BrowserActionAudit {
             url_before: url_before.clone(),
             url_after: observation.url.clone(),
@@ -928,7 +1011,7 @@ impl BrowserTurn {
             page.mask_ref_target(&target).await;
         }
         page.settle().await;
-        let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+        let observation = self.observe_action(page, tool_name).await?;
         let audit = BrowserActionAudit {
             url_before: url_before.clone(),
             url_after: observation.url.clone(),
@@ -937,6 +1020,24 @@ impl BrowserTurn {
             navigated: url_before.as_deref() != Some(observation.url.as_str()),
         };
         Ok(Some((observation, audit)))
+    }
+
+    async fn observe_action(
+        &self,
+        page: &mut PageSession,
+        tool: &str,
+    ) -> Result<BrowserObservation, ToolError> {
+        let stopped = page
+            .sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped
+            .take();
+        if let Some(stopped) = stopped {
+            page.refs.clear();
+            return Err(stopped.into_error(tool));
+        }
+        self.observe_locked(page, BrowserActionKind::Action).await
     }
 
     async fn observe_locked(
@@ -1128,7 +1229,8 @@ async fn watch_sites(
             // Each request is decided on its own, so one waiting on a person
             // holds back no other.
             tokio::spawn(async move {
-                let stopped = if top_level {
+                let acting = hop.gate.lock().unwrap_or_else(|e| e.into_inner()).acting;
+                let stopped = if top_level || acting {
                     hop.decide(&event.request.url).await
                 } else {
                     None
@@ -1162,7 +1264,7 @@ async fn watch_sites(
     })))
 }
 
-/// What a page's navigation watch decides each top-level request by.
+/// The policy for a page's document requests and its current document.
 struct Hop {
     gate: Arc<std::sync::Mutex<SiteGate>>,
     session_id: String,
@@ -1179,7 +1281,7 @@ enum HopAuthority {
 }
 
 impl Hop {
-    /// Whether a top-level request to `url` may go on: `None` where it may,
+    /// Whether access to `url` may go on: `None` where it may,
     /// the stopped navigation where it may not.
     async fn decide(&self, url: &str) -> Option<StoppedNavigation> {
         let parsed = Url::parse(url).ok()?;
@@ -1303,16 +1405,6 @@ impl PageSession {
         })
     }
 
-    /// How many held navigations have gone on since the gate stood at
-    /// `since`.
-    fn released_since(&self, since: u64) -> u64 {
-        self.sites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .released
-            - since
-    }
-
     /// Wait for the page after an action: the usual settle, and longer
     /// while a navigation it started waits on its site's decision or has
     /// just been let go on.
@@ -1329,6 +1421,46 @@ impl PageSession {
             self.released_seen = released;
             tokio::time::sleep(LOAD_SETTLE).await;
         }
+    }
+
+    async fn wait_for_approved_document(
+        &self,
+        previous_loader: &chromiumoxide::cdp::browser_protocol::network::LoaderId,
+    ) -> bool {
+        tokio::time::timeout(APPROVED_NAVIGATION_LOAD_TIMEOUT, async {
+            loop {
+                {
+                    let gate = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+                    if gate.stopped.is_some() {
+                        return Ok::<_, CdpError>(false);
+                    }
+                }
+                let frame = self
+                    .page
+                    .execute(GetFrameTreeParams::default())
+                    .await?
+                    .result
+                    .frame_tree
+                    .frame;
+                if frame.loader_id != *previous_loader {
+                    if frame.unreachable_url.is_some() || frame.url.starts_with("chrome-error:") {
+                        return Ok(false);
+                    }
+                    if self
+                        .page
+                        .evaluate("document.readyState")
+                        .await?
+                        .into_value::<String>()?
+                        == "complete"
+                    {
+                        return Ok(true);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .is_ok_and(|result| result.unwrap_or(false))
     }
 
     async fn mask_ref_target(&mut self, target: &RefEntry) {
@@ -1358,10 +1490,31 @@ impl PageSession {
 
 async fn spawn_browser(
     config: &BrowserConfig,
+    policy: Option<&OperatorPolicy>,
     no_sandbox: bool,
 ) -> Result<Arc<BrowserProcess>, ToolError> {
-    let binary = resolve_browser_binary(config.binary_path.as_deref())?;
-    let profile = config.profile_root.join(DEFAULT_PROFILE);
+    let (command, profile) = if let Some(policy) = policy {
+        let store = &policy.store;
+        let mut command = store.host_command(HostProgram::Chromium).map_err(|error| {
+            ToolError::ExecutionFailed {
+                name: "browser".into(),
+                message: format!("cannot resolve installed Chromium: {error}"),
+            }
+        })?;
+        for &name in swage_sandbox::PROXY_VARIABLES {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let home = store.driven_browser_home();
+        command.current_dir(&home).env("HOME", &home);
+        (command, home.join(DEFAULT_PROFILE))
+    } else {
+        let binary = resolve_browser_binary(config.binary_path.as_deref())?;
+        let mut command = tokio::process::Command::new(binary);
+        swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
+        (command, config.profile_root.join(DEFAULT_PROFILE))
+    };
     tokio::fs::create_dir_all(&profile)
         .await
         .map_err(|error| ToolError::ExecutionFailed {
@@ -1375,7 +1528,7 @@ async fn spawn_browser(
     let active_port_file = profile.join("DevToolsActivePort");
     let _ = tokio::fs::remove_file(&active_port_file).await;
 
-    let mut command = chromium_command(&binary, &profile, 0, no_sandbox);
+    let mut command = configure_chromium(command, &profile, 0, no_sandbox);
     command.stderr(Stdio::piped());
     let mut child =
         ChildProcessManager::spawn(command).map_err(|error| ToolError::ExecutionFailed {
@@ -1430,6 +1583,7 @@ async fn spawn_browser(
     }))
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn chromium_command(
     binary: &std::path::Path,
     profile: &std::path::Path,
@@ -1437,9 +1591,16 @@ pub fn chromium_command(
     no_sandbox: bool,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(binary);
-    // The browser an agent drives is given the constructed environment,
-    // never the gateway's own.
     swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
+    configure_chromium(command, profile, remote_debugging_port, no_sandbox)
+}
+
+fn configure_chromium(
+    mut command: tokio::process::Command,
+    profile: &std::path::Path,
+    remote_debugging_port: u16,
+    no_sandbox: bool,
+) -> tokio::process::Command {
     command
         .arg("--headless=new")
         .arg(format!("--user-data-dir={}", profile.display()))

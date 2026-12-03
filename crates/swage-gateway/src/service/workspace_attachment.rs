@@ -9,6 +9,7 @@ use swage_storage::{
 };
 
 use crate::config_change::{ConfigChange, record_config_change};
+use crate::operator_policy::{ChangeWorkspaceGrant, NewWorkspaceGrant};
 use crate::state::AppState;
 
 pub use swage_protocol::client::topic::{
@@ -84,24 +85,42 @@ impl WorkspaceAttachmentService {
             req.permissions
         };
 
+        if let Some(session_id) = req.active_session_id {
+            self.ensure_session_belongs_to_topic(topic_id, session_id)
+                .await?;
+        }
         let workspace = self
             .storage
             .create_workspace_attachment(NewWorkspaceAttachment {
                 topic_id,
-                label,
-                path: canonical_path,
-                permissions,
+                label: label.clone(),
+                path: canonical_path.clone(),
+                permissions: permissions.clone(),
                 is_trusted: req.is_trusted,
             })
             .await?;
+        if let Some(policy) = &self.audit_state.operator_policy {
+            policy
+                .database
+                .attach(NewWorkspaceGrant {
+                    id: workspace.id,
+                    topic: topic_id,
+                    root: &canonical_path,
+                    label: &label,
+                    trusted: req.is_trusted,
+                    permissions: &permissions,
+                    default: req.set_as_default,
+                    active_session: req.active_session_id,
+                })
+                .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+            self.audit_state.sandbox_grants.changed();
+        }
         if req.set_as_default {
             self.storage
                 .set_topic_default_workspace(topic_id, Some(workspace.id))
                 .await?;
         }
         if let Some(session_id) = req.active_session_id {
-            self.ensure_session_belongs_to_topic(topic_id, session_id)
-                .await?;
             self.storage
                 .set_session_active_workspace(session_id, Some(workspace.id))
                 .await?;
@@ -131,6 +150,17 @@ impl WorkspaceAttachmentService {
         let prior = self.workspace_snapshot(workspace_id).await?;
         self.ensure_workspace_belongs_to_topic(topic_id, workspace_id)
             .await?;
+        if let Some(policy) = &self.audit_state.operator_policy {
+            policy
+                .database
+                .change_workspace(
+                    topic_id,
+                    workspace_id,
+                    ChangeWorkspaceGrant::Trust(req.is_trusted),
+                )
+                .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+            self.audit_state.sandbox_grants.changed();
+        }
         let workspace = self
             .storage
             .set_workspace_trust(workspace_id, req.is_trusted)
@@ -161,6 +191,17 @@ impl WorkspaceAttachmentService {
         let prior = self.workspace_snapshot(workspace_id).await?;
         self.ensure_workspace_belongs_to_topic(topic_id, workspace_id)
             .await?;
+        if let Some(policy) = &self.audit_state.operator_policy {
+            policy
+                .database
+                .change_workspace(
+                    topic_id,
+                    workspace_id,
+                    ChangeWorkspaceGrant::Relink(&canonical_path),
+                )
+                .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+            self.audit_state.sandbox_grants.changed();
+        }
         let workspace = self
             .storage
             .relink_workspace_attachment(workspace_id, canonical_path)
@@ -184,6 +225,13 @@ impl WorkspaceAttachmentService {
         let prior = self.workspace_snapshot(workspace_id).await?;
         self.ensure_workspace_belongs_to_topic(topic_id, workspace_id)
             .await?;
+        if let Some(policy) = &self.audit_state.operator_policy {
+            policy
+                .database
+                .change_workspace(topic_id, workspace_id, ChangeWorkspaceGrant::Detach)
+                .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+            self.audit_state.sandbox_grants.changed();
+        }
         self.storage
             .delete_workspace_attachment(workspace_id)
             .await?;

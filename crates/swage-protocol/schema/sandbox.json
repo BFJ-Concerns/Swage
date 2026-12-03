@@ -1,5 +1,12 @@
 {
   "$defs": {
+    "CredentialProtocol": {
+      "enum": [
+        "http",
+        "https"
+      ],
+      "type": "string"
+    },
     "Effort": {
       "description": "Reasoning effort as the user means it: one provider-neutral intent,\nordered lowest to highest, resolved per model against that model's\ndeclared [`EffortCapability`] before anything reaches a provider.",
       "oneOf": [
@@ -123,7 +130,185 @@
         }
       ]
     },
+    "GitCredentialResponse": {
+      "description": "An absent credential makes git continue without this helper's answer.",
+      "properties": {
+        "password": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GitReply": {
+      "description": "Credential material and signed content stay off the call record.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "credential": {
+              "$ref": "#/$defs/GitCredentialResponse"
+            }
+          },
+          "required": [
+            "credential"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "sign": {
+              "$ref": "#/$defs/GitSignResponse"
+            }
+          },
+          "required": [
+            "sign"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "GitRequest": {
+      "description": "The listener identifies the lease. The gateway selects the operator\nconfiguration from its live binding to the workspace grant.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Git credential protocol fields. A worker directory cannot select a\nconfiguration on the host.",
+          "properties": {
+            "credential": {
+              "additionalProperties": false,
+              "properties": {
+                "host": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "protocol": {
+                  "$ref": "#/$defs/CredentialProtocol"
+                },
+                "username": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "protocol",
+                "host"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "credential"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "sign": {
+              "$ref": "#/$defs/GitSignRequest"
+            }
+          },
+          "required": [
+            "sign"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "GitSignRequest": {
+      "description": "One request to sign a git payload on the host, from the sandboxed git's\nsigning program over the turn's private IPC socket, in the operator's\nsigning format. The payload is base64-encoded.",
+      "oneOf": [
+        {
+          "description": "`ssh-keygen -Y sign`: the signing namespace git names (`git`) and the\npublic key git was configured with.",
+          "properties": {
+            "format": {
+              "const": "ssh",
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "payload": {
+              "type": "string"
+            },
+            "public_key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "format",
+            "namespace",
+            "public_key",
+            "payload"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`gpg -bsau <key>`: the key git names.",
+          "properties": {
+            "format": {
+              "const": "openpgp",
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "payload": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "format",
+            "key",
+            "payload"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "GitSignResponse": {
+      "description": "The armoured signature for the payload, or the refusal that explains why\nthe host did not sign. An OpenPGP signature comes with the signer's\nstatus lines, which git reads to confirm the signature was made.",
+      "properties": {
+        "refusal": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signature": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "LlmRequest": {
+      "description": "The IPC frame supplies the kind tag. The host echoes the request ID in its reply.",
       "properties": {
         "effort": {
           "anyOf": [
@@ -246,6 +431,277 @@
       ],
       "type": "object"
     },
+    "LocationAccess": {
+      "description": "What a location is asked for.",
+      "enum": [
+        "read",
+        "write"
+      ],
+      "type": "string"
+    },
+    "PlacementGrant": {
+      "additionalProperties": false,
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/LocationAccess"
+        },
+        "path": {
+          "description": "Absolute path in the gateway's filesystem view. The supervisor\nresolves with the operator's access and holds the resulting object\nthrough classification and projection. Operator exclusions apply to\nevery alias and take precedence over every grant.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "access"
+      ],
+      "type": "object"
+    },
+    "PlacementReply": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The supervisor generated the ID and provisioned root, net and the\nprivate call endpoint under `/run/swage-launch/<placement_id>`.",
+          "properties": {
+            "placement_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "status": {
+              "const": "placed",
+              "type": "string"
+            },
+            "tool_uid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "worker_pid": {
+              "description": "PID of the launched call peer in the gateway's PID namespace.\nThe supervisor tracks this process through descriptor handoff.",
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "status",
+            "placement_id",
+            "tool_uid",
+            "worker_pid"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PlacementRequest": {
+      "additionalProperties": false,
+      "description": "A turn's effective reach. The supervisor owns the identity, exclusions,\nworker entry points, mount destinations and network configuration.",
+      "properties": {
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerGitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grants": {
+          "items": {
+            "$ref": "#/$defs/PlacementGrant"
+          },
+          "type": "array"
+        },
+        "network": {
+          "$ref": "#/$defs/SandboxNetwork",
+          "description": "Open provides outbound connectivity inside the private namespace."
+        },
+        "settings": {
+          "$ref": "#/$defs/WorkerSettings"
+        },
+        "worker": {
+          "$ref": "#/$defs/PlacementWorker"
+        },
+        "working_directory": {
+          "description": "Absolute host location to present at /work. This selects a directory\ncovered by a grant and confers no additional access to it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worker",
+        "working_directory",
+        "grants",
+        "network",
+        "settings"
+      ],
+      "type": "object"
+    },
+    "PlacementWorker": {
+      "description": "The program to start inside the completed worker view.",
+      "oneOf": [
+        {
+          "const": "tool",
+          "description": "Tool IPC, including shell and native file operations.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Run the shipped worker.py bootstrap. Resolve the configured runtime\ninside the read-only installation runtime visible to the tool account.\nOmission selects the installation's default interpreter.",
+          "properties": {
+            "python": {
+              "additionalProperties": false,
+              "properties": {
+                "runtime": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "python"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Use the command and arguments of this installed manifest revision.\nThe supervisor pins the package read-only in the worker view. The\nname is a catalogue key and confers no right to project a host path.",
+          "properties": {
+            "plugin": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "revision": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "revision"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "plugin"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "codex_app_server",
+          "description": "The shared service gets its trusted runtime, private state and egress\nfrom the installation. It accepts no workspace or tool grants.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A turn's private executor. The placement identifies the live service\nwhose namespace receives the gateway's relay listener.",
+          "properties": {
+            "codex_executor": {
+              "additionalProperties": false,
+              "properties": {
+                "app_server": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "app_server"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "codex_executor"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PrivateBridge": {
+      "description": "A service exposed at a fixed socket in this placement only.",
+      "enum": [
+        "egress_proxy",
+        "git"
+      ],
+      "type": "string"
+    },
+    "ProcessExit": {
+      "description": "The supervisor's observation of the worker program's termination.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "exited": {
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "code"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "exited"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "signalled": {
+              "additionalProperties": false,
+              "properties": {
+                "signal": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "signal"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "signalled"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ResolvedEffort": {
       "description": "The outcome of resolving an intent against a capability — what was\nasked, what is sent, and whether the two differ.",
       "properties": {
@@ -281,6 +737,26 @@
         "control"
       ],
       "type": "object"
+    },
+    "SandboxNetwork": {
+      "description": "What a sandboxed command can reach on the network.",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "Direct outbound network access.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No network at all.",
+          "type": "string"
+        },
+        {
+          "const": "proxy",
+          "description": "Only through the gateway's recording proxy: every destination is\nrecorded, a listed host is reached, and any other host is put to the\nrequest judge.",
+          "type": "string"
+        }
+      ]
     },
     "TokenUsage": {
       "description": "Token usage statistics.",
@@ -322,20 +798,176 @@
         "arguments"
       ],
       "type": "object"
+    },
+    "WorkerGitConfig": {
+      "additionalProperties": false,
+      "description": "Public Git settings installed read-only alongside the worker adapters.",
+      "properties": {
+        "author_email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "author_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerSigningConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "WorkerSettings": {
+      "additionalProperties": false,
+      "description": "Settings copied from the resolved turn before acquiring its worker.",
+      "properties": {
+        "max_output_bytes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shell_timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool_output_directory": {
+          "description": "A location already projected writable for this turn's output artefacts.\nNaming it here confers no filesystem access.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "shell_timeout_secs",
+        "max_output_bytes"
+      ],
+      "type": "object"
+    },
+    "WorkerSigningConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string"
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sign_commits": {
+          "type": "boolean"
+        },
+        "sign_tags": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "format",
+        "sign_commits",
+        "sign_tags"
+      ],
+      "type": "object"
+    },
+    "WorkerStartup": {
+      "additionalProperties": false,
+      "description": "The worker reads this record before constructing its tools or sending Ready.",
+      "properties": {
+        "bridges": {
+          "description": "Descriptor order after the call listener on the placement connection.",
+          "items": {
+            "$ref": "#/$defs/PrivateBridge"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerGitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grants": {
+          "description": "The locations projected at their absolute paths in the worker view.",
+          "items": {
+            "$ref": "#/$defs/PlacementGrant"
+          },
+          "type": "array"
+        },
+        "program": {
+          "$ref": "#/$defs/PlacementWorker"
+        },
+        "settings": {
+          "$ref": "#/$defs/WorkerSettings"
+        },
+        "working_directory": {
+          "description": "The absolute workspace path used to resolve native file requests.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "program",
+        "settings",
+        "working_directory",
+        "grants",
+        "bridges"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "git_reply": {
+      "$ref": "#/$defs/GitReply"
+    },
+    "git_request": {
+      "$ref": "#/$defs/GitRequest"
+    },
     "llm_request": {
       "$ref": "#/$defs/LlmRequest"
     },
     "llm_response": {
       "$ref": "#/$defs/LlmResponse"
+    },
+    "placement_reply": {
+      "$ref": "#/$defs/PlacementReply"
+    },
+    "placement_request": {
+      "$ref": "#/$defs/PlacementRequest"
+    },
+    "process_exit": {
+      "$ref": "#/$defs/ProcessExit"
+    },
+    "worker_startup": {
+      "$ref": "#/$defs/WorkerStartup"
     }
   },
   "required": [
+    "placement_request",
+    "placement_reply",
+    "process_exit",
+    "worker_startup",
     "llm_request",
-    "llm_response"
+    "llm_response",
+    "git_request",
+    "git_reply"
   ],
   "title": "SandboxSurface",
   "type": "object"

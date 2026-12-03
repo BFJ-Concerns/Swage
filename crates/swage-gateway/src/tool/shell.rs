@@ -40,6 +40,8 @@ pub enum ShellEnvironment {
     /// process, which runs on the person's own machine and holds none of the
     /// gateway's secrets.
     Inherited,
+    /// The worker unit's environment with its private HTTP proxy.
+    WorkerProxy(swage_sandbox::egress::EgressBridge),
     /// The constructed environment (`swage_sandbox::constructed_environment`),
     /// wherever the tool runs in the gateway, whose own environment holds
     /// what no command is given.
@@ -120,11 +122,15 @@ impl Tool for ShellTool {
 
         // Spawn the command under sh -c so standard shell features are available.
         let mut process = Command::new("sh");
-        if let ShellEnvironment::Constructed = self.environment {
-            swage_sandbox::construct_environment(
+        match &self.environment {
+            ShellEnvironment::Inherited => {}
+            ShellEnvironment::WorkerProxy(bridge) => {
+                process.envs(bridge.environment());
+            }
+            ShellEnvironment::Constructed => swage_sandbox::construct_environment(
                 &mut process,
                 swage_sandbox::CommandPlacement::Host,
-            );
+            ),
         }
         process
             .arg("-c")
@@ -471,14 +477,14 @@ where
 /// the gateway holds. Settling the group writes a line and the watcher exits;
 /// a gateway that dies without settling it closes the pipe, and the watcher
 /// kills the group, so the command's whole tree ends with the gateway.
-struct ShellProcessGroup {
+pub(crate) struct ShellProcessGroup {
     id: libc::pid_t,
     armed: bool,
     watcher: Option<std::io::PipeWriter>,
 }
 
 impl ShellProcessGroup {
-    fn new(child: &Child) -> io::Result<Self> {
+    pub(crate) fn new(child: &Child) -> io::Result<Self> {
         let id = child.id().expect("a spawned shell has a process id") as libc::pid_t;
         let (reader, writer) = std::io::pipe()?;
         let mut watcher = Command::new("sh");
@@ -511,7 +517,7 @@ impl ShellProcessGroup {
         self.settle_watcher();
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
         self.settle_watcher();
     }

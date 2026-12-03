@@ -65,56 +65,28 @@ with [rustup](https://rustup.rs/) (the version is pinned by
 `rust-toolchain.toml`) and **Node 24 with npm**. The frontend dependencies
 support Node 22 from **22.13.0**, or **24 and later**; Node 24 is recommended.
 
-Building needs a C toolchain, `pkg-config`, and OpenSSL development headers.
-The per-turn sandbox needs
-[bubblewrap](https://github.com/containers/bubblewrap). On Debian/Ubuntu,
-install these packages, plus Git for cloning the repository and curl for fetching V8:
+Use Linux with systemd 257 or later, FUSE, and a default IPv4 route. On
+Debian 13 or newer, install the build tools and gateway dependencies.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libssl-dev bubblewrap git curl ca-certificates
+sudo apt-get install -y build-essential pkg-config libssl-dev bubblewrap git curl ca-certificates just python3 iproute2 nftables e2fsprogs
 ```
-
-Clone the repository, build the binary, and add its directory to this
-terminal's `PATH`:
 
 ```bash
 git clone https://github.com/BFJ-Concerns/Swage.git && cd Swage
-cargo run --locked -p fetch-v8
-cargo build --bin swage
-export PATH="$PWD/target/debug:$PATH"
+just install
+"$HOME/.local/bin/swage" gateway start
 ```
 
-The fetch command downloads the V8 static library and verifies its checksum
-against `v8-archive.toml`. The repository's `just` build and verification
-recipes run this step automatically. The manifest pins an archive only for
-`x86_64-unknown-linux-gnu`. To try compiling V8 for another target, see
-[Building V8 from source](docs/interfaces-and-tooling.md#building-v8-from-source).
+The default install prepares the tool account, runtime, private data volume
+and outbound network. Use a fresh `SWAGE_HOME` if `~/.swage` already holds an
+instance. The [Linux installation guide](crates/swage-sandbox/systemd/first-run.md)
+covers custom data locations, project exports and LAN binds.
 
-The `PATH` change applies to this terminal only. In each new terminal,
-repeat the `export PATH` command from the repository root. Examples using
-`./target/debug/swage` also assume the repository root.
+The installer builds the embedded interface as your user and uses sudo to publish the system service and reserve its listener. Open the address printed by `gateway start` (normally `http://127.0.0.1:3000`), then open **Settings → Providers**. If the browser asks to pair, run `"$HOME/.local/bin/swage" gateway pair` on the gateway's machine and enter the one-time code. This gives the browser the operator proof needed to change security controls, attach workspaces and answer approval questions.
 
-To test the source build from the repository root, run:
-
-```bash
-just test
-```
-
-See [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands)
-for just, Rust runner, desktop and browser prerequisites.
-
-Start the gateway; it can run before a provider is configured:
-
-```bash
-./target/debug/swage gateway start          # listens on 127.0.0.1:3000
-
-# In another terminal, from the repository root:
-# install and build the frontend, then serve the web UI on http://localhost:5173
-(cd frontend && npm ci && npm run build && npm run dev)
-```
-
-Open `http://localhost:5173`, then **Settings → Providers**:
+To run from source without the system installation, follow the [isolated source start](crates/swage-sandbox/systemd/first-run-resources.md#worked-isolated-source-start). For source build and test commands, see [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands). The V8 fetch verifies its archive against `v8-archive.toml`. [Building V8 from source](docs/interfaces-and-tooling.md#building-v8-from-source) covers other targets.
 
 1. Choose **Add provider** and the kind for your endpoint. For GPT-family
    models over the Responses API, choose **OpenAI Responses**
@@ -144,9 +116,6 @@ directory. Handle any sandbox or tool approval when it appears, after
 provider setup. [First session](docs/first-session.md) covers topics,
 workspaces and trust; none is required for a first conversation.
 
-To try Swage without touching a real installation, point `SWAGE_HOME` at a
-throwaway directory: `SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway start`.
-
 ## Documentation
 
 - [First session](docs/first-session.md) — topics, attaching a repository as
@@ -164,23 +133,15 @@ throwaway directory: `SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway sta
 
 ### Lifecycle
 
-The gateway detaches by default and writes its log to `gateway.log` in its
-data root (`~/.swage/`, or `$SWAGE_HOME` when set). Use `--log-file PATH` for
-another destination, or `--foreground` to keep it attached:
+The system socket owns the installed gateway's address. The default start waits for the gateway to become ready. Foreground start follows that invocation's system journal and requests graceful shutdown on Ctrl-C.
 
 ```bash
-./target/debug/swage gateway start --foreground
-./target/debug/swage gateway stop
+swage gateway start --foreground
+swage gateway stop
+swage gateway restart
 ```
 
-The CLI finds the running gateway through a metadata file: under
-`$SWAGE_HOME/run/` when `SWAGE_HOME` is set, otherwise under
-`$XDG_RUNTIME_DIR/swage/`, falling back to `~/.swage/run/`. Run `stop` with
-the same environment you started with. When
-the gateway is the main process of a systemd service, `gateway restart`
-restarts that service and waits for the new process to answer its health
-endpoint. `swage generate-completion bash` (or `zsh`/`fish`) prints a shell
-completion script.
+Stop and restart keep the original address reserved. The installed CLI selects its gateway from the system manifest. An explicit `SWAGE_HOME`, host or port must match the provisioned installation. Manage logs through the system journal. `swage generate-completion bash` (or `zsh` or `fish`) prints a shell completion script.
 
 ### Credentials
 
@@ -271,39 +232,20 @@ extends or shadows the more general one.
 
 ### Network binding
 
-The gateway listens on `127.0.0.1:3000` by default. Set `[server] host` and
-`port` in `config.toml`, or pass `--host`/`--port` to `gateway start`:
+The installed gateway listens on `127.0.0.1:3000` by default. To select a private-network address for a new installation, set the system socket at installation time:
 
 ```bash
-./target/debug/swage gateway start --host 192.0.2.10 --port 3000
+just install-lan host=192.0.2.10 port=3000
 ```
 
 Bound to any address but loopback, the gateway serves another machine only
 once that client has paired: run `swage gateway pair` on the gateway's
 machine for a one-time code and enter it on the client, which remembers the
 gateway's token from then on. A few wrong codes spend every outstanding code.
-Requests from the gateway's own machine need no pairing when they arrive over
-loopback or from the one address the gateway is bound to; bound to every
-address (`0.0.0.0`), a browser on the same machine that uses its network
-address still pairs. The gate is a token,
-not authentication for the public internet, so bind only to a trusted private
-network such as a LAN or a tailnet. The host firewall must also allow the port
+The token gate admits loopback requests. Operator actions still need the browser's one-time pairing or the local CLI's private pairing. Bind only to a trusted private network such as a LAN or a tailnet. The host firewall must also allow the port
 before other machines can connect. [Pairing beyond
 loopback](docs/interfaces-and-tooling.md#pairing-beyond-loopback) covers each
 client and how the gate can be relaxed.
-
-### A second, isolated instance
-
-Give a development gateway its own data root and port, so it never opens
-your real store or collides with the running instance; `SWAGE_HOME` also
-gives it its own metadata file:
-
-```bash
-SWAGE_HOME=/tmp/swage-dev ./target/debug/swage gateway start --port 3100
-
-# Point the dev web UI at it
-(cd frontend && SWAGE_GATEWAY_URL=http://127.0.0.1:3100 npm run dev)
-```
 
 ## Licence
 

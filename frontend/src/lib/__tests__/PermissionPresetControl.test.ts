@@ -55,7 +55,9 @@ it("answers a switch to unrestricted through the session's own question", async 
   const fake = fakeChannel();
   const waiting: PermissionPresetResponse = {
     status: "confirmation_required",
+    current_preset: "read_only",
     preset: "unrestricted",
+    prompt: "Confirm this permission switch.",
     approval_id: "q1",
     subject: { kind: "unrestricted" },
     offered: ["once", "everywhere"],
@@ -68,6 +70,8 @@ it("answers a switch to unrestricted through the session's own question", async 
   await settle();
   expect(document.querySelector("[aria-label='Approval required']")).not.toBeNull();
   expect((document.querySelector("select") as HTMLSelectElement).disabled).toBe(true);
+  expect(shown()).toBe("read_only");
+  expect(document.body.textContent).toContain(waiting.prompt);
 
   const allow = [...document.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Switch");
   allow!.click();
@@ -101,6 +105,7 @@ it.each(["response", "error"] as const)("ignores an older selection's %s", async
   await settle();
 
   selectPreset("read_only");
+  expect(shown()).toBe("workspace");
   selectPreset("workspace");
   await settle();
   expect(generated.switchPermissionPreset).toHaveBeenNthCalledWith(1, "s1", { preset: "read_only" });
@@ -139,7 +144,9 @@ it("refreshes after a switch without surfacing an older read or its question", a
 
   older.resolve({
     status: "confirmation_required",
+    current_preset: "read_only",
     preset: "unrestricted",
+    prompt: "Confirm this permission switch.",
     approval_id: "superseded",
     subject: { kind: "unrestricted" },
     offered: ["once"],

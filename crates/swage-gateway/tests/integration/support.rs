@@ -152,6 +152,56 @@ impl LlmProvider for CapturingProvider {
     }
 }
 
+pub const TEST_OPERATOR: &str = "fixture operator credential";
+
+pub fn operator_router(router: Router) -> Router {
+    router.layer(axum::Extension(
+        swage_gateway::access_gate::operator::OperatorPairing::for_credential(TEST_OPERATOR),
+    ))
+}
+
+pub async fn fixture_operator() -> swage_gateway::access_gate::operator::OperatorAuthority {
+    use axum::{extract::FromRequestParts, http::Request};
+    use swage_gateway::access_gate::operator::{OperatorAuthority, OperatorPairing};
+
+    let (mut parts, ()) = Request::builder()
+        .header(swage_client::pairing::operator::HEADER, TEST_OPERATOR)
+        .extension(OperatorPairing::for_credential(TEST_OPERATOR))
+        .body(())
+        .expect("build the fixture operator request")
+        .into_parts();
+    OperatorAuthority::from_request_parts(&mut parts, &())
+        .await
+        .expect("extract the fixture operator authority")
+}
+
+pub fn operator_socket_request(url: &str) -> tungstenite::handshake::client::Request {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = url
+        .into_client_request()
+        .expect("build the fixture WebSocket request");
+    request.headers_mut().insert(
+        swage_client::pairing::operator::HEADER,
+        TEST_OPERATOR
+            .parse()
+            .expect("encode the fixture operator header"),
+    );
+    request
+}
+
+pub async fn operator_http_json(
+    address: std::net::SocketAddr,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let client = reqwest::Client::new();
+    let request = client
+        .request(method, format!("http://{address}{path}"))
+        .header(swage_client::pairing::operator::HEADER, TEST_OPERATOR);
+    live_test_json(request, body).await
+}
+
 /// Serve a gateway router on an ephemeral loopback address.
 pub async fn start_live_server(
     router: Router,
@@ -213,7 +263,14 @@ pub async fn live_http_json(
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let client = reqwest::Client::new();
-    let mut request = client.request(method, format!("http://{address}{path}"));
+    let request = client.request(method, format!("http://{address}{path}"));
+    live_test_json(request, body).await
+}
+
+async fn live_test_json(
+    mut request: reqwest::RequestBuilder,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     if let Some(body) = body {
         request = request.json(&body);
     }

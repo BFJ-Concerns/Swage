@@ -106,6 +106,11 @@ impl Sandbox for FallbackSandbox {
     // Timeout only cancels `listener.accept()` while startup owns the socket and
     // child process; the timeout arm immediately tears down that child.
     async fn spawn_agent(&mut self) -> Result<(), SandboxError> {
+        if !self.config.protected_paths.is_empty() {
+            return Err(SandboxError::Unavailable {
+                message: "fallback execution cannot protect the required storage".into(),
+            });
+        }
         // Create the IPC socket before spawning so the child can connect.
         let (socket_manager, listener) = SocketManager::create("swage-sandbox")?;
         let socket_path = socket_manager.path().to_path_buf();

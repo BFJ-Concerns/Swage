@@ -45,10 +45,20 @@ pub struct PairClientRequest {
 /// The paired client's token. The gateway also sets it as the `swage_token`
 /// cookie, so a browser's later requests and WebSocket connections carry it
 /// without the page keeping it anywhere.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct PairClientResponse {
     pub token: String,
+    /// Operator proof, delivered only when the launcher provides protected custody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub operator_token: Option<String>,
+}
+
+/// One browser upgrade's offered subprotocol carrying operator proof.
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
+pub struct OperatorSocketTicket {
+    pub protocol: String,
 }
 
 /// Whether the connection the request arrived on is admitted, and why: the

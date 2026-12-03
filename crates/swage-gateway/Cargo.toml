@@ -14,10 +14,10 @@ path = "src/main.rs"
 
 [features]
 # Retained temporary roots for development-only state constructors.
-test-fixtures = ["dep:tempfile"]
+test-fixtures = []
 
 [dependencies]
-tempfile = { workspace = true, optional = true }
+tempfile = { workspace = true }
 swage-core = { path = "../swage-core" }
 swage-tool = { path = "../swage-tool" }
 swage-config = { path = "../swage-config" }
@@ -52,7 +52,8 @@ async-trait = { workspace = true }
 libc = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
-tokio-util = { workspace = true }
+tokio-tungstenite = "0.30"
+tokio-util = { workspace = true, features = ["codec"] }
 reqwest = { version = "0.13", features = ["json", "query"] }
 url = { workspace = true }
 html2text = "0.17"
@@ -65,6 +66,7 @@ clap_complete = "4"
 cron = "0.17"
 chromiumoxide = "0.9.1"
 jsonschema = { workspace = true }
+rusqlite = { workspace = true }
 
 [dev-dependencies]
 swage-gateway = { path = ".", features = ["test-fixtures"] }
@@ -74,7 +76,5 @@ swage-workflow = { path = "../swage-workflow", features = ["test-fixtures"] }
 swage-safety = { path = "../swage-safety" }
 swage-hook = { path = "../swage-hook" }
 tower = { version = "0.5", features = ["util"] }
-tokio-tungstenite = "0.30"
-tempfile = { workspace = true }
 base64 = { workspace = true }
 rusqlite = { workspace = true, features = ["trace"] }

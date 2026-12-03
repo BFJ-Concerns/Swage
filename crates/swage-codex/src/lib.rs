@@ -5,6 +5,8 @@
 
 mod client;
 pub mod fake;
+#[cfg(target_os = "linux")]
+pub mod protected;
 mod protocol;
 mod supervisor;
 

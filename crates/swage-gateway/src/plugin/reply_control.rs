@@ -97,12 +97,18 @@ async fn load_session(
     state: &AppState,
     id: Uuid,
 ) -> Result<swage_storage::Session, ReplyControlError> {
-    state
+    let mut session = state
         .storage
         .get_session(id)
         .await
         .map_err(|error| ReplyControlError::Internal(error.to_string()))?
-        .ok_or_else(|| ReplyControlError::NotFound("conversation", id.to_string()))
+        .ok_or_else(|| ReplyControlError::NotFound("conversation", id.to_string()))?;
+    if state.operator_policy.is_some() {
+        crate::turn::reauthorise_worker_placement_for_turn(state, &mut session)
+            .await
+            .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+    }
+    Ok(session)
 }
 
 fn function_id(function: &Function) -> String {
@@ -226,7 +232,7 @@ async fn invoke_control(
 ) -> Result<ReplyControlResult, ReplyControlError> {
     let internal = |error: swage_core::StorageError| ReplyControlError::Internal(error.to_string());
     let authority_stop = tokio_util::sync::CancellationToken::new();
-    let authority = state
+    let authority_admission = state
         .session_authority
         .admit(session_id, authority_stop.clone())
         .await;
@@ -347,7 +353,7 @@ async fn invoke_control(
     // its own: a person who leaves the page while the action waits on their
     // answer, or a dropped request, leaves the action and its record whole.
     tokio::spawn(async move {
-        let _admission = authority;
+        let _admission = authority_admission;
         // The invocation is on the record before the plugin can act, so an
         // action cut short — a gateway stopped mid-way — still left a trace.
         state
@@ -593,6 +599,7 @@ impl ReplyControlHost {
         let build = crate::turn::build_gateway_dispatcher(
             state,
             crate::turn::GatewayDispatcherRequest {
+                worker_placement: None,
                 tool_surface: None,
                 browser: Some(Arc::clone(browser)),
                 config,
@@ -634,6 +641,7 @@ impl ReplyControlHost {
             session_id: self.session.id.to_string(),
             working_directory: agent_config.working_directory.clone(),
             allowed_paths: agent_config.allowed_paths.clone(),
+            read_granted_paths: Vec::new(),
             tool_output_directory: agent_config
                 .tool_output_directory
                 .clone()
@@ -1022,6 +1030,7 @@ mod tests {
             .unwrap()
             .unwrap();
         crate::approval_scope::decide_approval(
+            Some(&crate::access_gate::operator::paired_operator()),
             &fixture.state,
             &approval,
             swage_protocol::client::approval::ApprovalDecision {

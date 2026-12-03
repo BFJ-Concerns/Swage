@@ -391,8 +391,8 @@ impl ReplyAction {
                     timeout_secs,
                     timeout_policy,
                     ..
-                }) if !locations_asked.contains(&path) => {
-                    locations_asked.push(path.clone());
+                }) if !locations_asked.contains(&(path.clone(), access)) => {
+                    locations_asked.push((path.clone(), access));
                     // What the person has already allowed is weighed by the
                     // shared filesystem authority, which never opens a
                     // protected place through an answer for the place
@@ -406,7 +406,7 @@ impl ReplyAction {
                     )
                     .await
                     {
-                        context = context.with_allowed_path(root);
+                        context = context.with_location_grant(root, access);
                         continue;
                     }
                     let policy = dispatcher.call_policy().ok_or_else(|| {
@@ -430,7 +430,7 @@ impl ReplyAction {
                             ));
                         }
                         Reach::Granted(root) => {
-                            context = context.with_allowed_path(root);
+                            context = context.with_location_grant(root, access);
                             continue;
                         }
                         Reach::AllowAndRecord(root, subject) => {
@@ -455,7 +455,7 @@ impl ReplyAction {
                                     ),
                                 ));
                             }
-                            context = context.with_allowed_path(root);
+                            context = context.with_location_grant(root, access);
                             continue;
                         }
                     };
@@ -472,7 +472,9 @@ impl ReplyAction {
             };
             let timer = self.question_timer(subject.kind(), timeout_secs, timeout_policy);
             let location = match &subject {
-                QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
+                QuestionSubject::Location { path, access } => {
+                    Some((std::path::PathBuf::from(path), *access))
+                }
                 _ => None,
             };
             let agent_id = context.agent_id().to_owned();
@@ -505,7 +507,7 @@ impl ReplyAction {
                 })?;
             match answer {
                 ActionAnswer::Allowed(_) => match location {
-                    Some(path) => context = context.with_allowed_path(path),
+                    Some((path, access)) => context = context.with_location_grant(path, access),
                     None => tool_allowed = true,
                 },
                 ActionAnswer::Refused(reason) | ActionAnswer::Expired(reason) => {
@@ -700,9 +702,16 @@ impl InvocationEffect for QuestionWait {
             .as_ref()
             .map(|timer| timer.policy.clone())
             .unwrap_or_default();
-        let approval = state
-            .storage
-            .create_approval(NewApprovalRequest {
+        let place = crate::question::question_place(&state, session_id)
+            .await
+            .map_err(|error| HostCallFailure {
+                name: "HostUnavailableError".into(),
+                message: error.to_string(),
+            })?;
+        let approval = crate::question::issue(
+            &state,
+            place,
+            NewApprovalRequest {
                 owner: QuestionOwner::ReplyAction(self.owner),
                 agent_id: self.agent_id.clone(),
                 subject: self.subject.clone(),
@@ -714,9 +723,10 @@ impl InvocationEffect for QuestionWait {
                 context: Some(self.context.clone()),
                 timeout_at,
                 timeout_policy: timeout_policy.clone(),
-            })
-            .await
-            .map_err(unrecorded)?;
+            },
+        )
+        .await
+        .map_err(unrecorded)?;
         self.open = Some((approval.id, timeout_policy.to_string()));
         let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
         let _registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
@@ -776,15 +786,14 @@ impl InvocationEffect for QuestionWait {
                 Waited::Answered(decision)
             }
             None => {
-                state
-                    .storage
-                    .update_approval_state(
-                        approval.id,
-                        swage_storage::ApprovalState::Expired,
-                        Some("approval timed out"),
-                    )
-                    .await
-                    .map_err(unrecorded)?;
+                crate::question::update_issued_state(
+                    &state,
+                    approval.id,
+                    swage_storage::ApprovalState::Expired,
+                    Some("approval timed out"),
+                )
+                .await
+                .map_err(unrecorded)?;
                 self.open = None;
                 state
                     .send_to_session(
@@ -814,14 +823,13 @@ impl InvocationEffect for QuestionWait {
             return Ok(());
         };
         let state = &self.state;
-        if let Err(error) = state
-            .storage
-            .update_approval_state(
-                approval_id,
-                swage_storage::ApprovalState::Expired,
-                Some("what asked the question ended before it was answered"),
-            )
-            .await
+        if let Err(error) = crate::question::update_issued_state(
+            state,
+            approval_id,
+            swage_storage::ApprovalState::Expired,
+            Some("what asked the question ended before it was answered"),
+        )
+        .await
         {
             tracing::warn!(%approval_id, %error, "cannot expire an ended reply action's question");
         }

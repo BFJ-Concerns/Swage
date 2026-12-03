@@ -183,25 +183,49 @@ impl Tool for PythonExecuteTool {
                     })
             }
         };
-        let (policy, governed) = match &execution.boundary {
-            PythonBoundary::Host => (None, false),
-            PythonBoundary::Sandboxed(sandbox) => (turn_policy(sandbox).await?, false),
-            PythonBoundary::Governed(sandbox) => (turn_policy(sandbox).await?, true),
+        let boundary = match &execution.boundary {
+            PythonBoundary::Host => WorkerBoundary::Host,
+            PythonBoundary::Sandboxed(sandbox) => match turn_policy(sandbox).await? {
+                Some(policy) => WorkerBoundary::Sandboxed(policy.sandbox().clone()),
+                None => WorkerBoundary::Host,
+            },
+            PythonBoundary::Governed(sandbox) => match turn_policy(sandbox).await? {
+                Some(policy) => WorkerBoundary::Governed(policy.sandbox().clone()),
+                None => WorkerBoundary::Host,
+            },
+            #[cfg(target_os = "linux")]
+            PythonBoundary::Leased(turn) => {
+                let placement = turn.worker_placement(ctx).await.map_err(|error| {
+                    ToolError::ExecutionFailed {
+                        name: self.name().to_owned(),
+                        message: error.to_string(),
+                    }
+                    .before_execution()
+                })?;
+                WorkerBoundary::Leased(Arc::new(placement))
+            }
         };
-        let boundary = match (&policy, governed) {
-            (None, _) => WorkerBoundary::Host,
-            (Some(policy), false) => WorkerBoundary::Sandboxed(policy.sandbox().clone()),
-            (Some(policy), true) => WorkerBoundary::Governed(policy.sandbox().clone()),
-        };
+        #[cfg(target_os = "linux")]
+        let supervised = matches!(&boundary, WorkerBoundary::Leased(_));
+        #[cfg(not(target_os = "linux"))]
+        let supervised = false;
         let mut lease = engine
             .pool
             .acquire_for_turn(boundary, execution.egress.clone())
             .await
-            .map_err(|error| ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: error.to_string(),
+            .map_err(|error| {
+                let failure = ToolError::ExecutionFailed {
+                    name: self.name().to_owned(),
+                    message: error.to_string(),
+                };
+                if supervised {
+                    failure.before_execution()
+                } else {
+                    failure
+                }
             })?;
 
+        ctx.mark_execution_started();
         let result = engine
             .runtime
             .execute_python(

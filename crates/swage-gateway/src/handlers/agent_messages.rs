@@ -108,8 +108,9 @@ pub async fn send_agent_message(
     } else {
         general
     };
-    let config = crate::turn::load_session_config(&state, &topic.location(), &sender_agent_id)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let config =
+        crate::turn::load_session_config(&state, topic.id, &topic.location(), &sender_agent_id)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
     let msg = router
         .send_message(NewAgentMessage {
             topic_id,
@@ -181,6 +182,7 @@ async fn execute_external_delegate_message(
         let _settings = state.config_updates.lock().await;
         let target_resolved = crate::turn::load_session_config(
             &state,
+            topic_id,
             &topic.location(),
             &delegate_msg.recipient_agent_id,
         )
@@ -261,6 +263,7 @@ async fn execute_external_delegate_message(
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
+            worker_placement: None,
             tool_surface: None,
             browser: Some(Arc::new(browser)),
             config: &effective_target_resolved,
@@ -289,7 +292,14 @@ async fn execute_external_delegate_message(
     let router = Arc::new(state.message_router());
 
     let executor = DelegationExecutor {
-        admission: Some(crate::turn::admit_delegation(state.clone())),
+        approval_journal: crate::question::journal(&state),
+        admission: Some(crate::turn::admit_delegation(
+            state.clone(),
+            topic_id,
+            delegate_msg.recipient_agent_id.clone(),
+            None,
+            false,
+        )),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
         provider: state.active_provider(),

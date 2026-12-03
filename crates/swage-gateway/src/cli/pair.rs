@@ -1,57 +1,34 @@
-//! `swage gateway pair` — issue a one-time code that pairs a device on the
-//! network with the running gateway.
-//!
-//! A gateway bound beyond loopback admits paired devices only. Pairing codes
-//! are issued to loopback requests alone, so this command runs on the
-//! gateway's own machine: it finds the running gateway, asks it over loopback
-//! for a code, and prints the code for the person to type into the device's
-//! pairing prompt before it expires.
+//! Issue a one-time code over the installation's private operator socket.
 
-use swage_client::{error::ClientError, http::GatewayClient, runtime::RuntimeMetadata};
+use swage_client::{
+    error::ClientError,
+    pairing::operator::{OperatorPairings, state_home},
+};
 
-/// Run the `swage gateway pair` command.
-///
-/// Exit semantics:
-/// - `Ok(())` (exit 0): a code was issued and printed
-/// - `Err(_)` (exit non-zero): no running gateway, or the gateway refused
+/// Print a pairing code from the running gateway for this installation.
 pub async fn run() -> Result<(), ClientError> {
-    let installed = super::install::load_install_config()?;
-    let meta = match RuntimeMetadata::load() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match super::recovery::recover_configured_gateway_metadata(
-                installed.as_ref().and_then(|config| config.host.as_deref()),
-                installed.as_ref().and_then(|config| config.port),
-            )
-            .await
-            {
-                Some(metadata) => metadata,
-                None => {
-                    return Err(ClientError::GatewayNotRunning {
-                        reason: "no running gateway was found to pair with".to_string(),
-                    });
-                }
-            }
-        }
-        Err(e) => return Err(ClientError::MetadataIo { source: e }),
-    };
-    if meta.is_stale() {
-        let _ = RuntimeMetadata::remove();
-        return Err(ClientError::GatewayNotRunning {
-            reason: format!("PID {} is no longer running", meta.pid),
-        });
+    #[cfg(target_os = "linux")]
+    if let Some(installation) = super::installed::select(None, None).await? {
+        let store = super::installed::pairings(&installation)?;
+        let issued = store.issue_local_code(&installation.data_directory).await?;
+        print_code(&issued);
+        return Ok(());
     }
+    let data_root = swage_config::resolve_root().map_err(|problem| {
+        ClientError::OperatorPairing(std::io::Error::other(problem.to_string()))
+    })?;
+    let store = state_home()
+        .and_then(|state| OperatorPairings::open(&state))
+        .map_err(ClientError::OperatorPairing)?;
+    let issued = store.issue_local_code(&data_root).await?;
+    print_code(&issued);
+    Ok(())
+}
 
-    // The gateway issues codes to its own machine only — a request over
-    // loopback, or one arriving from the address it is bound to — and the
-    // recorded address is reachable from here either way: a wildcard binding
-    // over loopback, a specific address from itself.
-    let client = GatewayClient::new(&meta.address);
-    let issued = client.issue_pairing_code().await?;
+fn print_code(issued: &swage_protocol::client::access::PairingCodeResponse) {
     println!("Pairing code: {}", issued.pairing_code);
     println!(
-        "Enter it in the pairing prompt on the device you are connecting from, before {}.",
+        "Enter it in the pairing prompt before {}.",
         issued.expires_at.format("%H:%M:%S UTC")
     );
-    Ok(())
 }

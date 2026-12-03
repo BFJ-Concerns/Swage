@@ -22,6 +22,14 @@ use swage_client::{
 /// - `Err(_)` (exit non-zero): stale metadata, an unresponsive process, or a
 ///   metadata/configuration read failure
 pub async fn run() -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    if let Some(installation) = super::installed::select(None, None).await? {
+        return super::installed::status(&installation).await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(gateway) = super::isolated::select().await? {
+        return gateway.status();
+    }
     let installed = super::install::load_install_config()?;
     let meta = match RuntimeMetadata::load() {
         Ok(m) => m,

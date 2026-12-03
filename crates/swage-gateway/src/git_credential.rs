@@ -356,8 +356,12 @@ async fn operator_helper(
         Ok(output) if output.status.success() => output,
         _ => return empty_response(),
     };
+    parse_credential_output(&output.stdout)
+}
+
+pub(crate) fn parse_credential_output(output: &[u8]) -> GitCredentialResponse {
     let mut response = empty_response();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in String::from_utf8_lossy(output).lines() {
         match line.split_once('=') {
             Some(("username", value)) => response.username = Some(value.to_owned()),
             Some(("password", value)) => response.password = Some(value.to_owned()),
@@ -418,12 +422,39 @@ pub async fn run_helper(operation: &str) -> std::io::Result<()> {
             }
         }
     }
-    let socket = std::env::var_os(SOCKET_ENV)
-        .ok_or_else(|| std::io::Error::other("git credential socket is unavailable"))?;
-    let response = lookup(std::path::Path::new(&socket), &request).await?;
+    #[cfg(target_os = "linux")]
+    let response = if crate::operator_policy::git::worker_socket().exists() {
+        use swage_protocol::sandbox::git::{CredentialProtocol, GitReply, GitRequest};
+        let protocol = match request.protocol.as_str() {
+            "http" => CredentialProtocol::Http,
+            "https" => CredentialProtocol::Https,
+            _ => return Ok(()),
+        };
+        match crate::operator_policy::git::worker_exchange(&GitRequest::Credential {
+            protocol,
+            host: request.host.clone(),
+            path: request.path.clone(),
+            username: request.username.clone(),
+        })
+        .await?
+        {
+            GitReply::Credential(response) => response,
+            GitReply::Sign(_) => return Err(std::io::Error::other("unexpected Git broker reply")),
+        }
+    } else {
+        lookup_legacy(&request).await?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let response = lookup_legacy(&request).await?;
     if let (Some(username), Some(password)) = (response.username, response.password) {
         let mut out = std::io::stdout().lock();
         writeln!(out, "username={username}\npassword={password}\n")?;
     }
     Ok(())
+}
+
+async fn lookup_legacy(request: &GitCredentialRequest) -> std::io::Result<GitCredentialResponse> {
+    let socket = std::env::var_os(SOCKET_ENV)
+        .ok_or_else(|| std::io::Error::other("git credential socket is unavailable"))?;
+    lookup(std::path::Path::new(&socket), request).await
 }

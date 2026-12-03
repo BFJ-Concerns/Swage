@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket};
+use axum::{Extension, http::HeaderMap};
 use axum::{
     extract::{Path, State, WebSocketUpgrade},
     response::{IntoResponse, Response},
@@ -70,10 +71,23 @@ pub(crate) async fn check_upgrade_preconditions(
 /// ownership with an error event after the upgrade, then closes the socket
 /// without registering another client.
 pub async fn ws_handler(
+    operator: Option<crate::access_gate::operator::OperatorAuthority>,
+    pairing: Option<Extension<crate::access_gate::operator::OperatorPairing>>,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let ticket =
+        pairing.and_then(|Extension(pairing)| pairing.consume_ticket(&headers, session_id));
+    let ws = if ticket.is_some() {
+        ws.protocols([crate::access_gate::operator::SOCKET_PROTOCOL])
+    } else {
+        ws
+    };
+    let operator = operator
+        .map(crate::access_gate::operator::OperatorAuthority::for_websocket)
+        .or(ticket);
     if let Some(rejection) = check_upgrade_preconditions(&state, session_id).await {
         if rejection.code() == ErrorCode::AlreadyConnected {
             // Browsers hide HTTP upgrade refusals. Use the existing error
@@ -99,7 +113,7 @@ pub async fn ws_handler(
     state.active_connections.lock().await.insert(session_id);
     crate::presence::record_client_connected(&state, session_id).await;
 
-    ws.on_upgrade(move |socket| handle_connection(socket, state, session_id))
+    ws.on_upgrade(move |socket| handle_connection(socket, state, session_id, operator))
 }
 
 /// Handle an established WebSocket connection for a conversation.
@@ -110,7 +124,12 @@ pub async fn ws_handler(
 ///
 /// If the client disconnects while a turn is active, the turn continues in the
 /// background and writes its result to storage.
-async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid) {
+async fn handle_connection(
+    socket: WebSocket,
+    state: AppState,
+    session_id: Uuid,
+    operator: Option<crate::access_gate::operator::OperatorAuthority>,
+) {
     let (ws_sink, mut ws_stream) = socket.split();
 
     // Per-connection observability subscription state. Initialised with
@@ -154,9 +173,7 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
     // implementation used list_pending_by_agent which leaked approvals from
     // other sessions sharing the same agent_id.
     let pending = async {
-        let pending = state
-            .storage
-            .list_pending_by_session(session_id)
+        let pending = crate::question::pending(&state, Some(session_id), None)
             .await
             .map_err(|error| crate::error::ApiError::internal(error.to_string()))?;
         crate::question::deadline::pending_questions(&state, pending).await
@@ -217,6 +234,7 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
                             session_id,
                             tx.clone(),
                             Arc::clone(&subscription),
+                            operator.as_ref(),
                         )
                         .await;
                     }

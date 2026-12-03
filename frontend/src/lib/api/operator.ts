@@ -6,6 +6,7 @@ import type { ScheduleListResponse } from "../protocol/ScheduleListResponse";
 import type { ScheduleRunListResponse } from "../protocol/ScheduleRunListResponse";
 import type { TriggerScheduleResponse } from "../protocol/TriggerScheduleResponse";
 import { gatewayRequestInit } from "../protocol/client";
+import { gatewayFetch } from "./operator-proof";
 import { ApiError } from "./error";
 
 let baseUrl = "";
@@ -19,7 +20,7 @@ async function request(
   method: string,
   body?: unknown,
 ): Promise<Response> {
-  const response = await fetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));
+  const response = await gatewayFetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));
 
   if (!response.ok) {
     throw await ApiError.fromResponse(response, method, path);

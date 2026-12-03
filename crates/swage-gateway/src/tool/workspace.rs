@@ -128,6 +128,44 @@ impl Drop for PendingToolOutput {
 }
 
 #[cfg(unix)]
+pub(crate) fn create_relative_directories(
+    base: &std::fs::File,
+    path: &Path,
+) -> io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut dir = base.try_clone()?;
+    for component in path.components() {
+        let Component::Normal(component) = component else {
+            return Err(io::Error::other("expected a relative directory component"));
+        };
+        let component = CString::new(component.as_bytes()).map_err(io::Error::other)?;
+        // SAFETY: the descriptor and NUL-terminated name remain valid for both calls.
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), component.as_ptr(), 0o700) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                component.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the successful openat returned a new descriptor.
+        dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
 fn create_output_file(
     base: &Path,
     relative: &Path,
@@ -161,30 +199,12 @@ fn create_output_file(
         // SAFETY: fd is a successful openat result, owned exclusively here.
         Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
-    fn directory_at(dir: &std::fs::File, path: &Path) -> io::Result<std::fs::File> {
-        let mut dir = dir.try_clone()?;
-        for component in path.components() {
-            let Component::Normal(component) = component else {
-                return Err(io::Error::other("Invalid tool-output path component"));
-            };
-            let component = name(component)?;
-            // SAFETY: the descriptor and name are valid for this call.
-            if unsafe { libc::mkdirat(dir.as_raw_fd(), component.as_ptr(), 0o700) } < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error);
-                }
-            }
-            dir = open_at(&dir, &component, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        }
-        Ok(dir)
-    }
 
     let base = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(base)?;
-    let root = directory_at(&base, Path::new(TOOL_OUTPUT_ROOT))?;
+    let root = create_relative_directories(&base, Path::new(TOOL_OUTPUT_ROOT))?;
     let temporary =
         CString::new(format!(".gitignore-{}", uuid::Uuid::new_v4())).expect("UUID has no NUL");
     let mut ignore = open_at(
@@ -216,7 +236,7 @@ fn create_output_file(
         }
     }
     installed?;
-    let parent = directory_at(
+    let parent = create_relative_directories(
         &root,
         relative
             .parent()
@@ -258,6 +278,26 @@ fn create_output_file(
 pub(crate) struct PrivatePlace {
     path: PathBuf,
     is_data_root: bool,
+    reopenable: bool,
+}
+
+impl PrivatePlace {
+    fn closed_to(&self, root: &Path) -> bool {
+        !self.reopenable || !root.starts_with(&self.path)
+    }
+}
+
+fn protected_from_tools(path: &Path, private: &[PrivatePlace]) -> bool {
+    private
+        .iter()
+        .any(|place| !place.reopenable && path.starts_with(&place.path))
+}
+
+fn private_operator_path(tool_name: &str) -> ToolError {
+    ToolError::ExecutionFailed {
+        name: tool_name.to_owned(),
+        message: "Operator credentials are outside tool access.".into(),
+    }
 }
 
 /// The private places of the gateway a tool runs in. A context with no
@@ -281,13 +321,22 @@ pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
     let masked = crate::turn::PolicyRoots::from_environment(&state.config_root)
         .map(|roots| crate::turn::masked_paths(&roots))
         .unwrap_or_else(|_| vec![data_root.clone()]);
-    masked
+    let mut places: Vec<_> = masked
         .into_iter()
         .map(|path| PrivatePlace {
             is_data_root: path == data_root,
             path,
+            reopenable: true,
         })
-        .collect()
+        .collect();
+    if let Some(path) = state.access_gate.operator_directory() {
+        places.push(PrivatePlace {
+            path: path.to_owned(),
+            is_data_root: false,
+            reopenable: false,
+        });
+    }
+    places
 }
 
 /// Whether `path`, reached through `root`, is in a private place that root
@@ -295,7 +344,7 @@ pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
 pub(crate) fn hidden_from(root: &Path, path: &Path, private: &[PrivatePlace]) -> bool {
     private
         .iter()
-        .any(|place| path.starts_with(&place.path) && !root.starts_with(&place.path))
+        .any(|place| path.starts_with(&place.path) && place.closed_to(root))
 }
 
 /// The private places `root` does not open, which a walk of the tree under
@@ -303,7 +352,7 @@ pub(crate) fn hidden_from(root: &Path, path: &Path, private: &[PrivatePlace]) ->
 pub(crate) fn closed_places(ctx: &dyn ToolContext, root: &Path) -> Vec<PathBuf> {
     private_places(ctx)
         .into_iter()
-        .filter(|place| !root.starts_with(&place.path))
+        .filter(|place| place.closed_to(root))
         .map(|place| place.path)
         .collect()
 }
@@ -383,12 +432,19 @@ pub fn location_approval_error(
     directory_target: bool,
 ) -> ToolError {
     let private = private_places(ctx);
+    let target = resolve_request(ctx, requested);
+    if target
+        .as_deref()
+        .is_some_and(|target| protected_from_tools(target, &private))
+    {
+        return private_operator_path(tool_name);
+    }
     let path = approval_root_for_request(ctx, requested, directory_target)
         .unwrap_or_else(|| PathBuf::from(requested));
     // A private place the directory asked about would not open — a masked
     // file such as `~/.netrc` beside it — is asked about itself, so that
     // allowing the question opens what was asked for.
-    let path = resolve_request(ctx, requested)
+    let path = target
         .and_then(|target| closed_place_holding(&target, &path, &private))
         .unwrap_or(path);
     let holds = private_place_note(&path, &private);
@@ -430,8 +486,16 @@ pub fn resolve_context_path(
     ctx: &dyn ToolContext,
     requested: &str,
 ) -> Result<ResolvedToolPath, String> {
+    resolve_context_path_for_access(ctx, requested, LocationAccess::Read)
+}
+
+pub(super) fn resolve_context_path_for_access(
+    ctx: &dyn ToolContext,
+    requested: &str,
+    access: LocationAccess,
+) -> Result<ResolvedToolPath, String> {
     let working_directory = canonical_existing_root(ctx.working_directory())?;
-    let allowed_roots = context_roots(ctx)?;
+    let allowed_roots = context_roots(ctx, access)?;
 
     let candidate = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
@@ -461,7 +525,7 @@ pub fn resolve_new_context_path(
     requested: &str,
 ) -> Result<ResolvedToolPath, String> {
     let working_directory = canonical_existing_root(ctx.working_directory())?;
-    let allowed_roots = context_roots(ctx)?;
+    let allowed_roots = context_roots(ctx, LocationAccess::Write)?;
 
     let candidate = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
@@ -495,6 +559,9 @@ pub async fn require_workspace_write_access(
     path: &Path,
     tool_name: &str,
 ) -> Result<(), ToolError> {
+    if protected_from_tools(path, &private_places(ctx)) {
+        return Err(private_operator_path(tool_name));
+    }
     require_runtime_read_only(ctx, path, tool_name)?;
     // Both DeviceConnection and NestedToolRuntime preflight gateway attachments
     // before dispatching native tools with this wire context. The type alone
@@ -534,8 +601,17 @@ async fn workspace_attachment_access(
         .await
         .map_err(|error| failure(format!("Cannot check workspace write access: {error}")))?
         .ok_or_else(|| failure("Cannot check workspace write access: session is missing".into()))?;
+    let policy = gateway
+        .app_state()
+        .and_then(|state| state.operator_policy.as_deref());
+    if let Some(policy) = policy {
+        policy
+            .database
+            .active_workspace(&session)
+            .map_err(|error| failure(format!("Cannot check workspace write access: {error}")))?;
+    }
     let attachments =
-        crate::turn::load_workspace_attachment_access(gateway.storage(), session.topic_id)
+        crate::turn::load_workspace_attachment_access(gateway.storage(), policy, session.topic_id)
             .await
             .map_err(|error| failure(format!("Cannot check workspace write access: {error}")))?;
     Ok(attachments)
@@ -569,7 +645,7 @@ fn require_attachment_write_access(
     {
         return Err(failure(format!(
             "Permission denied: workspace '{}' has read-only access: {}",
-            access.attachment.label,
+            access.label,
             path.display()
         )));
     }
@@ -584,16 +660,7 @@ pub(crate) async fn require_native_file_write_access(
     ctx: &dyn ToolContext,
     device_owned: bool,
 ) -> Result<(), ToolError> {
-    let paths: Vec<&str> = match tool_name {
-        "file_write" => params["path"].as_str().into_iter().collect(),
-        "file_edit" => params["changes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|change| super::file_edit::parse_change_path(change, tool_name))
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => return Ok(()),
-    };
+    let paths = native_write_paths(tool_name, params)?;
     if paths.is_empty() {
         return Ok(());
     }
@@ -608,8 +675,7 @@ pub(crate) async fn require_native_file_write_access(
         let path = normalise_path(&path);
         if device_owned
             && !attachments.iter().any(|access| {
-                path.starts_with(&access.grant.path)
-                    || path.starts_with(Path::new(&access.attachment.path))
+                path.starts_with(&access.grant.path) || path.starts_with(&access.declared_path)
             })
         {
             // This path belongs to the paired machine. Only its receiver
@@ -622,8 +688,61 @@ pub(crate) async fn require_native_file_write_access(
                 message,
             }
         })?;
+        if protected_from_tools(&path, &private_places(ctx)) {
+            return Err(private_operator_path(tool_name));
+        }
         require_runtime_read_only(ctx, &path, tool_name)?;
         require_attachment_write_access(&attachments, &path, tool_name)?;
+    }
+    Ok(())
+}
+
+fn native_write_paths<'a>(tool_name: &str, params: &'a Value) -> Result<Vec<&'a str>, ToolError> {
+    match tool_name {
+        "file_write" => Ok(params["path"].as_str().into_iter().collect()),
+        "file_edit" => params["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|change| super::file_edit::parse_change_path(change, tool_name))
+            .collect(),
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn preflight_placed_file(
+    tool_name: &str,
+    params: &Value,
+    ctx: &dyn ToolContext,
+) -> Result<(), ToolError> {
+    match tool_name {
+        "file_read" | "file_list" | "file_search" => {
+            let path = params["path"].as_str().unwrap_or(".");
+            resolve_context_path(ctx, path).map_err(|_| {
+                location_approval_error(
+                    tool_name,
+                    ctx,
+                    path,
+                    LocationAccess::Read,
+                    tool_name != "file_read",
+                )
+            })?;
+        }
+        "file_write" | "file_edit" => {
+            for path in native_write_paths(tool_name, params)? {
+                let resolved = if tool_name == "file_write" {
+                    resolve_new_context_path(ctx, path)
+                } else {
+                    resolve_context_path_for_access(ctx, path, LocationAccess::Write)
+                }
+                .map_err(|_| {
+                    location_approval_error(tool_name, ctx, path, LocationAccess::Write, false)
+                })?;
+                require_workspace_write_access(ctx, &resolved.path, tool_name).await?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -920,9 +1039,9 @@ fn normalise_path(path: &Path) -> PathBuf {
     stack.iter().collect()
 }
 
-fn context_roots(ctx: &dyn ToolContext) -> Result<Vec<PathBuf>, String> {
+fn context_roots(ctx: &dyn ToolContext, access: LocationAccess) -> Result<Vec<PathBuf>, String> {
     let mut roots = vec![canonical_existing_root(ctx.working_directory())?];
-    for path in ctx.allowed_paths() {
+    for path in swage_tool::context::path_grants(ctx, access) {
         let root = if !path.exists() {
             resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy())?
         } else if path.is_file() {
@@ -1048,7 +1167,7 @@ fn resolve_request(ctx: &dyn ToolContext, requested: &str) -> Option<PathBuf> {
 fn closed_place_holding(target: &Path, root: &Path, private: &[PrivatePlace]) -> Option<PathBuf> {
     private
         .iter()
-        .find(|place| target.starts_with(&place.path) && !root.starts_with(&place.path))
+        .find(|place| target.starts_with(&place.path) && place.closed_to(root))
         .map(|place| place.path.clone())
 }
 
@@ -1215,6 +1334,7 @@ mod tests {
             session_id: "test-session".into(),
             working_directory: dir.path().to_path_buf(),
             allowed_paths: vec![],
+            read_granted_paths: vec![],
             user_info: None,
             call_id: Some("test-call".into()),
             turn_id: None,
@@ -1283,6 +1403,7 @@ mod tests {
             session_id: "session".into(),
             working_directory: links.join("project"),
             allowed_paths: vec![],
+            read_granted_paths: vec![],
             user_info: None,
             call_id: None,
             turn_id: None,
@@ -1571,6 +1692,7 @@ mod tests {
             session_id: "test-session".into(),
             working_directory: project,
             allowed_paths: vec![],
+            read_granted_paths: vec![],
             user_info: None,
             call_id: None,
             turn_id: None,
@@ -1607,6 +1729,7 @@ mod tests {
             session_id: "test-session".into(),
             working_directory: project,
             allowed_paths: vec![],
+            read_granted_paths: vec![],
             user_info: None,
             call_id: None,
             turn_id: None,
@@ -1640,6 +1763,37 @@ mod tests {
     }
 
     #[test]
+    fn call_scoped_read_grant_opens_reads_and_preserves_independent_writes() {
+        use swage_tool::context::{MockToolContext, serialise_tool_context};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        let writable = outside.join("writable");
+        std::fs::create_dir(&writable).unwrap();
+        let reference = outside.join("notes.txt");
+        std::fs::write(&reference, "notes").unwrap();
+
+        let mut ctx = MockToolContext::new("gateway", "session");
+        ctx.working_directory = workspace.path().to_path_buf();
+        ctx.read_granted_paths = vec![outside];
+        ctx.allowed_paths = vec![writable.clone()];
+        let ctx = serialise_tool_context(&ctx);
+
+        let path = reference.to_str().unwrap();
+        assert_eq!(resolve_context_path(&ctx, path).unwrap().path, reference);
+        assert!(resolve_context_path_for_access(&ctx, path, LocationAccess::Write).is_err());
+        assert!(resolve_new_context_path(&ctx, path).is_err());
+        let output = writable.join("output.txt");
+        assert_eq!(
+            resolve_new_context_path(&ctx, output.to_str().unwrap())
+                .unwrap()
+                .path,
+            output,
+        );
+    }
+
+    #[test]
     fn context_roots_require_directories_but_allow_missing_grants() {
         let dir = tmp_workspace();
         let tool_root = dir.path().join("not-a-directory");
@@ -1649,6 +1803,7 @@ mod tests {
             session_id: "test-session".into(),
             working_directory: tool_root.clone(),
             allowed_paths: vec![],
+            read_granted_paths: vec![],
             user_info: None,
             call_id: None,
             turn_id: None,
@@ -1665,6 +1820,7 @@ mod tests {
             session_id: "test-session".into(),
             working_directory: dir.path().to_path_buf(),
             allowed_paths: vec![attachment_root.clone()],
+            read_granted_paths: vec![],
             user_info: None,
             call_id: None,
             turn_id: None,
@@ -1732,6 +1888,7 @@ mod private_place_tests {
         let private = [PrivatePlace {
             path: netrc.clone(),
             is_data_root: false,
+            reopenable: true,
         }];
         assert_eq!(
             closed_place_holding(&netrc, &dir, &private),
@@ -1752,10 +1909,25 @@ mod private_place_tests {
     }
 
     #[test]
+    fn a_grant_cannot_reopen_the_operator_directory() {
+        let custody = Path::new("/operator/state");
+        let credential = custody.join("private");
+        let private = [PrivatePlace {
+            path: custody.into(),
+            is_data_root: false,
+            reopenable: false,
+        }];
+        assert!(hidden_from(custody, &credential, &private));
+        assert!(hidden_from(&credential, &credential, &private));
+        assert!(protected_from_tools(&credential, &private));
+    }
+
+    #[test]
     fn a_location_that_contains_several_private_places_names_each() {
         let place = |path: &str, is_data_root| PrivatePlace {
             path: PathBuf::from(path),
             is_data_root,
+            reopenable: true,
         };
         let private = [
             place("/home/u/.ssh", false),

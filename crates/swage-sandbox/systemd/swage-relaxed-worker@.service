@@ -1,0 +1,35 @@
+[Unit]
+Description=Swage tool worker %i
+AssertPathIsMountPoint=/run/swage-launch/%i/root
+AssertPathIsMountPoint=/run/swage-launch/%i/net
+
+[Service]
+Type=exec
+RemainAfterExit=yes
+User=swage-tool
+Group=swage-tool
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivatePIDs=yes
+PrivateIPC=yes
+PrivateDevices=yes
+BindLogSockets=no
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NetworkNamespacePath=/run/swage-launch/%i/net
+RootDirectory=/run/swage-launch/%i/root
+WorkingDirectory=/work
+BindReadOnlyPaths=/run/swage-launch/%i/worker.sock:/run/swage/worker.sock
+BindReadOnlyPaths=/run/swage-launch/%i/startup.json:/run/swage/startup.json
+BindReadOnlyPaths=-/run/swage-launch/%i/egress.sock:/run/swage/egress.sock
+BindReadOnlyPaths=-/run/swage-launch/%i/git.sock:/run/swage/git.sock
+BindReadOnlyPaths=-/run/swage-launch/%i/gitconfig:/home/tool/.gitconfig
+BindReadOnlyPaths=-/run/swage-launch/%i/package:/run/swage/plugin
+ExecStart=/usr/bin/env -i HOME=/home/tool PATH=/usr/bin:/bin /usr/bin/swage --leased-tool-worker
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+KillMode=control-group

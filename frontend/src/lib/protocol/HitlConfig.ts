@@ -31,7 +31,7 @@ tool_call?: QuestionTimerConfig | null,
  */
 location?: QuestionTimerConfig | null,
 /**
- * The timer for a question about an unfamiliar site.
+ * The timer for a question about opening a site.
  */
 site?: QuestionTimerConfig | null,
 /**
@@ -39,6 +39,6 @@ site?: QuestionTimerConfig | null,
  */
 unsandboxed?: QuestionTimerConfig | null,
 /**
- * The timer for switching to unrestricted.
+ * The timer for confirmation of a switch to the unrestricted preset.
  */
 unrestricted?: QuestionTimerConfig | null, };

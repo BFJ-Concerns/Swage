@@ -2799,7 +2799,7 @@
                 "type": "null"
               }
             ],
-            "description": "The timer for a question about an unfamiliar site."
+            "description": "The timer for a question about opening a site."
           },
           "timeout": {
             "default": null,
@@ -2850,7 +2850,7 @@
                 "type": "null"
               }
             ],
-            "description": "The timer for switching to unrestricted."
+            "description": "The timer for confirmation of a switch to the unrestricted preset."
           },
           "unsandboxed": {
             "anyOf": [
@@ -4046,6 +4046,18 @@
         ],
         "type": "object"
       },
+      "OperatorSocketTicket": {
+        "description": "One browser upgrade's offered subprotocol carrying operator proof.",
+        "properties": {
+          "protocol": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "protocol"
+        ],
+        "type": "object"
+      },
       "OrientationCardResult": {
         "properties": {
           "authored_by": {
@@ -4160,6 +4172,13 @@
       "PairClientResponse": {
         "description": "The paired client's token. The gateway also sets it as the `swage_token`\ncookie, so a browser's later requests and WebSocket connections carry it\nwithout the page keeping it anywhere.",
         "properties": {
+          "operator_token": {
+            "description": "Operator proof, delivered only when the launcher provides protected custody.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "token": {
             "type": "string"
           }
@@ -4233,6 +4252,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "current_preset": {
+                "$ref": "#/components/schemas/PermissionPreset",
+                "description": "The preset the session runs under while it waits."
+              },
               "offered": {
                 "items": {
                   "$ref": "#/components/schemas/AnswerScope"
@@ -4240,7 +4263,11 @@
                 "type": "array"
               },
               "preset": {
-                "$ref": "#/components/schemas/PermissionPreset"
+                "$ref": "#/components/schemas/PermissionPreset",
+                "description": "The preset taking effect if the person confirms the switch."
+              },
+              "prompt": {
+                "type": "string"
               },
               "status": {
                 "const": "confirmation_required",
@@ -4252,10 +4279,12 @@
             },
             "required": [
               "status",
+              "current_preset",
               "preset",
               "approval_id",
               "subject",
-              "offered"
+              "offered",
+              "prompt"
             ],
             "type": "object"
           }
@@ -6197,7 +6226,7 @@
         "oneOf": [
           {
             "const": "open",
-            "description": "The host's network, directly, as an unsandboxed command reaches it.",
+            "description": "Direct outbound network access.",
             "type": "string"
           },
           {
@@ -14117,6 +14146,38 @@
         "summary": "Run a plugin's control on an assistant reply of the conversation."
       }
     },
+    "/api/conversations/{id}/operator-socket-ticket": {
+      "post": {
+        "operationId": "issue_operator_socket_ticket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorSocketTicket"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Issue a one-use browser socket ticket for this origin and conversation."
+      }
+    },
     "/api/conversations/{id}/permission-preset": {
       "get": {
         "operationId": "get_permission_preset",
@@ -14582,7 +14643,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Redeem a pairing code for the gateway's token, set as the browser's cookie; a few wrong codes spend every outstanding code."
+        "summary": "Redeem a one-time pairing code for admission and, when configured, separate operator proof."
       }
     },
     "/api/pair/codes": {

@@ -26,6 +26,8 @@ pub struct GatewayLifecycleEnvironment {
     swage_home_was_explicit: bool,
     home: Option<PathBuf>,
     xdg_runtime_dir: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    supervisor_socket: Option<PathBuf>,
 }
 
 impl GatewayLifecycleEnvironment {
@@ -64,6 +66,11 @@ impl GatewayLifecycleEnvironment {
                 command.env_remove("XDG_RUNTIME_DIR");
             }
         }
+        #[cfg(target_os = "linux")]
+        match &self.supervisor_socket {
+            Some(path) => command.env(crate::startup::SUPERVISOR_SOCKET_ENV, path),
+            None => command.env_remove(crate::startup::SUPERVISOR_SOCKET_ENV),
+        };
     }
 }
 
@@ -100,12 +107,22 @@ pub async fn recover_configured_gateway_metadata_at(
     port: Option<u16>,
     metadata_path: &Path,
 ) -> Option<RuntimeMetadata> {
+    // A supervised listener belongs to the launcher across generations.
+    // Its socket inode cannot establish which gateway currently serves it.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(crate::startup::SUPERVISOR_SOCKET_ENV).is_some() {
+        return None;
+    }
     let host = host.unwrap_or(DEFAULT_HOST);
     let port = port.unwrap_or(DEFAULT_PORT);
     let health_host = health_host(host);
     let address = format!("http://{health_host}:{port}");
 
-    if GatewayClient::new(&address).health().await.is_err() {
+    let health = GatewayClient::new(&address);
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), health.health()).await,
+        Ok(Ok(()))
+    ) {
         return None;
     }
 
@@ -306,6 +323,7 @@ fn lifecycle_environment_from_bytes(environ: &[u8]) -> Option<GatewayLifecycleEn
     let mut swage_home = None;
     let mut swage_home_was_explicit = false;
     let mut xdg_runtime_dir = None;
+    let mut supervisor_socket = None;
 
     for entry in environ.split(|byte| *byte == 0) {
         let Some(separator) = entry.iter().position(|byte| *byte == b'=') else {
@@ -322,6 +340,8 @@ fn lifecycle_environment_from_bytes(environ: &[u8]) -> Option<GatewayLifecycleEn
             }
         } else if key == "XDG_RUNTIME_DIR" && !value.is_empty() {
             xdg_runtime_dir = Some(PathBuf::from(value));
+        } else if key == crate::startup::SUPERVISOR_SOCKET_ENV {
+            supervisor_socket = Some(PathBuf::from(value));
         }
     }
 
@@ -338,6 +358,7 @@ fn lifecycle_environment_from_bytes(environ: &[u8]) -> Option<GatewayLifecycleEn
         swage_home_was_explicit,
         home,
         xdg_runtime_dir,
+        supervisor_socket,
     })
 }
 
@@ -386,6 +407,23 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn recovery_times_out_when_a_listener_has_no_gateway_to_answer() {
+        let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = directory.path().join("metadata.json");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            recover_configured_gateway_metadata_at(Some("127.0.0.1"), Some(port), &metadata),
+        )
+        .await
+        .expect("the health probe must have its own deadline");
+        assert!(result.is_none());
+        assert!(!metadata.exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn parses_ipv4_proc_net_address() {
@@ -408,7 +446,7 @@ mod tests {
     #[test]
     fn lifecycle_environment_preserves_explicit_root_and_runtime_directory() {
         let environment = lifecycle_environment_from_bytes(
-            b"HOME=/operator\0SWAGE_HOME=/data/swage\0XDG_RUNTIME_DIR=/run/user/1000\0",
+            b"HOME=/operator\0SWAGE_HOME=/data/swage\0XDG_RUNTIME_DIR=/run/user/1000\0SWAGE_SUPERVISOR_SOCKET=/run/swage-launch/supervisor.sock\0",
         )
         .unwrap();
 
@@ -428,6 +466,10 @@ mod tests {
         let variables = command.get_envs().collect::<Vec<_>>();
         assert!(variables.contains(&(OsStr::new("SWAGE_HOME"), Some(OsStr::new("/data/swage")))));
         assert!(variables.contains(&(OsStr::new("HOME"), Some(OsStr::new("/operator")))));
+        assert!(variables.contains(&(
+            OsStr::new(crate::startup::SUPERVISOR_SOCKET_ENV),
+            Some(OsStr::new("/run/swage-launch/supervisor.sock"))
+        )));
         assert!(variables.contains(&(
             OsStr::new("XDG_RUNTIME_DIR"),
             Some(OsStr::new("/run/user/1000"))

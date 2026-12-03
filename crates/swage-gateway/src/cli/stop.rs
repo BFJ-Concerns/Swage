@@ -24,6 +24,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// `Err(GatewayNotRunning)` when there is no gateway to stop.
 /// Other `ClientError` variants surface HTTP or I/O failures.
 pub async fn run(args: &StopArgs) -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    if let Some(installation) = super::installed::select(None, None).await? {
+        return super::installed::stop(&installation, args.force).await;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(gateway) = super::isolated::select().await? {
+        return gateway.stop(args.force).await;
+    }
     let installed = super::install::load_install_config()?;
 
     // Load metadata — a missing or unreadable file means the gateway isn't running.

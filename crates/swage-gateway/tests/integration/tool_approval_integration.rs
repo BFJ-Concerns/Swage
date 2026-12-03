@@ -47,7 +47,8 @@ use swage_storage::{
 };
 
 use crate::support::{
-    ProcessEnvGuard, WsStream, live_http_json, start_live_server, ws_recv_lenient,
+    ProcessEnvGuard, WsStream, operator_http_json as live_http_json, start_live_server,
+    ws_recv_lenient,
 };
 
 const WEBSOCKET_EVENT_DEADLINE: Duration = Duration::from_secs(120);
@@ -136,6 +137,7 @@ impl swage_tool::tool::Tool for OutsideReadTool {
         if ctx
             .allowed_paths()
             .iter()
+            .chain(ctx.read_granted_paths())
             .any(|granted| granted.to_str() == Some(path.as_str()))
         {
             Ok(json!({ "read": path }))
@@ -262,7 +264,7 @@ async fn start_test_server_with_tools(
         swage_gateway::tool::ToolDispatcher::allow_all(tools),
         None,
     );
-    let router = build_router(state);
+    let router = crate::support::operator_router(build_router(state));
 
     let (addr, _server) = start_live_server(router.clone()).await;
 
@@ -287,7 +289,7 @@ async fn start_test_server_with_tools_at(
         None,
         data_root.to_path_buf(),
     );
-    let router = build_router(state);
+    let router = crate::support::operator_router(build_router(state));
 
     let (addr, _server) = start_live_server(router.clone()).await;
 
@@ -319,7 +321,7 @@ type WsSink = futures::stream::SplitSink<
 
 async fn connect_ws(addr: SocketAddr, conversation_id: &str) -> (WsSink, WsStream) {
     let url = format!("ws://{addr}/api/conversations/{conversation_id}/ws");
-    let (ws, _) = tokio_tungstenite::connect_async(&url)
+    let (ws, _) = tokio_tungstenite::connect_async(crate::support::operator_socket_request(&url))
         .await
         .expect("WebSocket connection should succeed");
     ws.split()
@@ -1792,7 +1794,7 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
             swage_gateway::tool::ToolDispatcher::allow_all(native_file_tools()),
             None,
         );
-        let router = build_router(state);
+        let router = crate::support::operator_router(build_router(state));
         let (addr, _server) = start_live_server(router.clone()).await;
         (router, addr)
     } else {

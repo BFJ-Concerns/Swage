@@ -22,6 +22,7 @@ pub struct AgentBuilder {
     hook_registry: Option<Arc<HookRegistry>>,
     leak_detector: Option<Arc<LeakDetector>>,
     approval_registrar: Option<ApprovalChannelRegistrar>,
+    approval_journal: Option<Arc<dyn crate::approval::ApprovalJournal>>,
     request_judge: Option<crate::judge::SharedRequestJudge>,
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
@@ -37,6 +38,7 @@ impl AgentBuilder {
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
+            approval_journal: None,
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: None,
@@ -75,6 +77,11 @@ impl AgentBuilder {
 
     pub fn approval_registrar(mut self, registrar: ApprovalChannelRegistrar) -> Self {
         self.approval_registrar = Some(registrar);
+        self
+    }
+
+    pub fn approval_journal(mut self, journal: Arc<dyn crate::approval::ApprovalJournal>) -> Self {
+        self.approval_journal = Some(journal);
         self
     }
 
@@ -126,6 +133,7 @@ impl AgentBuilder {
             hook_registry: self.hook_registry,
             leak_detector: self.leak_detector,
             approval_registrar: self.approval_registrar,
+            approval_journal: self.approval_journal,
             request_judge: self.request_judge,
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),

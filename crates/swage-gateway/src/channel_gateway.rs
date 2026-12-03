@@ -381,6 +381,14 @@ async fn create_channel_session(
             active_workspace_attachment_id: None,
         })
         .await?;
+    if state.operator_policy.is_some() {
+        let topic = state
+            .topic_store
+            .get(topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
+        crate::permission_preset::bind_new_topic_session(state, &session, &topic).await?;
+    }
     state
         .storage
         .create(swage_storage::model::NewThread {

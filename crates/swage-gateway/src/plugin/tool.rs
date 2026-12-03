@@ -210,7 +210,10 @@ impl Tool for PluginTool {
                             .to_owned(),
                     )
                 })?;
-                let launcher = super::process::GatewayProcessLauncher::new(Arc::clone(placement));
+                let launcher =
+                    super::process::GatewayProcessLauncher::for_call(Arc::clone(placement), ctx)
+                        .await
+                        .map_err(|error| failed(error.to_string()).before_execution())?;
                 plugin
                     .invoke_tool(&self.declaration.name, &params, &context, host, &launcher)
                     .await

@@ -13,6 +13,7 @@ import type { MessageAttachment } from "../protocol/MessageAttachment";
 import type { QuestionSubject } from "../protocol/QuestionSubject";
 import { stopConversationTurn } from "../api/conversations";
 import type { ConversationDetail, MessageView, ServerEvent, ToolCallView } from "../types";
+import { markPairingRequired } from "./access";
 import type { ConversationStore } from "./conversations";
 
 // Approval state surfaced for the ApprovalCard / MessageInput swap.
@@ -771,6 +772,10 @@ export function createStreamingStore(
         case "approval_confirmed":
         case "approval_expired":
         case "approval_decision_error":
+          if (event.type === "approval_decision_error" && event.error === "unauthorised") {
+            markPairingRequired();
+            break;
+          }
           // The question this event names is settled: its card goes, and
           // the next question waiting, if any, shows. An event for a
           // question already gone leaves the others as they are.

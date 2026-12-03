@@ -5,19 +5,22 @@
 //! every request from beyond loopback for its token — a bearer header, the
 //! `X-Swage-Token` header, the `swage_token` cookie a paired browser carries,
 //! or a `token` query parameter for a WebSocket a browser cannot add headers
-//! to. A request from the gateway's own machine — over loopback, or from the
-//! one address the gateway is bound to — is always admitted: that machine is
-//! where pairing codes are issued and where the CLI runs.
+//! to. The access gate admits the gateway's own machine over loopback or
+//! from its bound address. Person-only controls also require
+//! [operator authority](operator::OperatorAuthority).
 //!
 //! The token lives in one file under the data root, generated once when the
 //! gateway first starts without one. A client gets it by redeeming a
-//! one-time pairing code that only a request from the gateway's own machine
-//! can issue, and the gateway sets it as a cookie on pairing so a browser
+//! one-time pairing code issued by an authorised client on the gateway's
+//! own machine, and the gateway sets it as a cookie on pairing so a browser
 //! remembers it without the page keeping it. A few wrong codes spend every
 //! outstanding code, so a code cannot be found by trying them all; the
 //! person pairing issues a new one. Relaxing the gate — `warn` admits and logs, `off`
 //! admits — is install-wide configuration (`[server] access`), recorded like
 //! any other security relaxation and shown as relaxed.
+
+pub mod bootstrap;
+pub mod operator;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -26,7 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
@@ -67,7 +70,6 @@ const UNGATED_PATHS: &[&str] = &[
 ];
 
 /// The gate as this gateway runs it.
-#[derive(Debug)]
 pub struct AccessGate {
     /// Whether the bound address reaches beyond loopback; `false` means the
     /// gate never applies, whatever the mode.
@@ -77,6 +79,9 @@ pub struct AccessGate {
     /// a binding to a LAN address alone does not reach over loopback.
     bound_address: Option<IpAddr>,
     token: Option<String>,
+    operator_credential: Option<String>,
+    operator_directory: Option<PathBuf>,
+    pub(crate) reserved_origin: Option<String>,
     pairing: Mutex<PairingCodes>,
 }
 
@@ -95,6 +100,9 @@ impl AccessGate {
             beyond_loopback: false,
             bound_address: None,
             token: None,
+            operator_credential: None,
+            operator_directory: None,
+            reserved_origin: None,
             pairing: Mutex::default(),
         }
     }
@@ -108,8 +116,40 @@ impl AccessGate {
             beyond_loopback,
             bound_address: specific_address(host),
             token: Some(token),
+            operator_credential: None,
+            operator_directory: None,
+            reserved_origin: None,
             pairing: Mutex::default(),
         })
+    }
+
+    /// Attach credentials from a launch context that has already isolated
+    /// the operator's storage, processes and client profiles from tools.
+    /// The bootstrap secret stays off the network.
+    pub(crate) fn with_operator_custody(
+        mut self,
+        store: &swage_client::pairing::operator::OperatorPairings,
+        bootstrap: &str,
+    ) -> Self {
+        self.operator_credential = Some(operator::paired_credential(bootstrap));
+        self.operator_directory = Some(store.directory().to_owned());
+        self
+    }
+
+    pub(crate) fn with_isolated_origin(mut self, origin: String, credential: String) -> Self {
+        self.operator_credential = Some(credential);
+        self.reserved_origin = Some(origin);
+        self
+    }
+
+    pub(crate) fn operator_directory(&self) -> Option<&Path> {
+        self.operator_directory.as_deref()
+    }
+
+    pub(crate) fn operator_verifier(&self) -> Option<operator::OperatorPairing> {
+        self.operator_credential
+            .as_deref()
+            .map(operator::OperatorPairing::for_credential)
     }
 
     #[cfg(test)]
@@ -118,6 +158,9 @@ impl AccessGate {
             beyond_loopback: !host_is_loopback(host),
             bound_address: specific_address(host),
             token: Some(token.to_owned()),
+            operator_credential: None,
+            operator_directory: None,
+            reserved_origin: None,
             pairing: Mutex::default(),
         }
     }
@@ -153,8 +196,11 @@ impl AccessGate {
         }
     }
 
-    /// Issue a one-time pairing code.
-    pub fn issue_pairing_code(&self) -> PairingCodeResponse {
+    /// Issue a one-time code to the operator for another client.
+    pub fn issue_pairing_code(
+        &self,
+        _operator: &operator::OperatorAuthority,
+    ) -> PairingCodeResponse {
         let code = pairing_code();
         let expires_at = Utc::now() + PAIRING_CODE_LIFETIME;
         let mut pairing = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,7 +257,10 @@ pub async fn access_gate_middleware(
     if UNGATED_PATHS.contains(&path) {
         return next.run(request).await;
     }
-    if peer_is_local(gate, &request) || gate.admits(presented_token(&request).as_deref()) {
+    if peer_is_local(gate, &request)
+        || gate.admits(presented_token(&request).as_deref())
+        || operator::OperatorPairing::admits(&request)
+    {
         return next.run(request).await;
     }
     match mode {
@@ -240,13 +289,15 @@ pub fn access_status(state: &AppState, request: &Request<Body>) -> AccessStatusR
         mode,
         admitted: !gate.gated(mode)
             || peer_is_local(gate, request)
-            || gate.admits(presented_token(request).as_deref()),
+            || gate.admits(presented_token(request).as_deref())
+            || operator::OperatorPairing::admits(request),
     }
 }
 
 /// Issue a pairing code — from the gateway's own machine only: loopback, or
 /// the one address the gateway is bound to.
 pub fn issue_pairing_code(
+    operator: &operator::OperatorAuthority,
     state: &AppState,
     peer: Option<SocketAddr>,
 ) -> Result<PairingCodeResponse, ApiError> {
@@ -256,7 +307,7 @@ pub fn issue_pairing_code(
             "pairing codes are issued from the gateway's own machine only",
         ));
     }
-    Ok(state.access_gate.issue_pairing_code())
+    Ok(state.access_gate.issue_pairing_code(operator))
 }
 
 /// Redeem a pairing code: the token in the body and as the browser's cookie.
@@ -267,8 +318,15 @@ pub fn pair_client(state: &AppState, request: PairClientRequest) -> Result<Respo
     let cookie = format!(
         "{TOKEN_COOKIE}={token}; Path=/; Max-Age={TOKEN_COOKIE_MAX_AGE_SECS}; HttpOnly; SameSite=Strict"
     );
-    let mut response = axum::Json(PairClientResponse { token }).into_response();
+    let mut response = axum::Json(PairClientResponse {
+        token,
+        operator_token: state.access_gate.operator_credential.clone(),
+    })
+    .into_response();
     *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&cookie)
@@ -308,27 +366,34 @@ fn is_websocket_upgrade(request: &Request<Body>) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
 }
 
-/// The token a request presents, by any of the routes a client has.
-fn presented_token(request: &Request<Body>) -> Option<String> {
-    let headers = request.headers();
+/// A paired client's credential from its native header or browser cookie.
+fn header_token(headers: &HeaderMap) -> Option<&str> {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         && let Some(bearer) = value.strip_prefix("Bearer ")
     {
-        return Some(bearer.trim().to_owned());
+        return Some(bearer.trim());
     }
     if let Some(value) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) {
-        return Some(value.trim().to_owned());
+        return Some(value.trim());
     }
     if let Some(cookies) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         for cookie in cookies.split(';') {
             if let Some((name, value)) = cookie.trim().split_once('=')
                 && name == TOKEN_COOKIE
             {
-                return Some(value.trim().to_owned());
+                return Some(value.trim());
             }
         }
+    }
+    None
+}
+
+/// Ordinary admission also accepts a token in a WebSocket upgrade URL.
+fn presented_token(request: &Request<Body>) -> Option<String> {
+    if let Some(token) = header_token(request.headers()) {
+        return Some(token.to_owned());
     }
     if !is_websocket_upgrade(request) {
         return None;
@@ -516,7 +581,7 @@ mod tests {
     #[test]
     fn a_pairing_code_is_redeemed_once_for_the_token() {
         let gate = AccessGate::with_token("0.0.0.0", "secret-token");
-        let issued = gate.issue_pairing_code();
+        let issued = gate.issue_pairing_code(&operator::paired_operator());
         assert_eq!(issued.pairing_code.len(), 9, "{}", issued.pairing_code);
         assert_eq!(
             gate.redeem_pairing_code(&issued.pairing_code).unwrap(),
@@ -531,7 +596,7 @@ mod tests {
     #[test]
     fn a_few_wrong_codes_spend_every_outstanding_code() {
         let gate = AccessGate::with_token("0.0.0.0", "secret-token");
-        let issued = gate.issue_pairing_code();
+        let issued = gate.issue_pairing_code(&operator::paired_operator());
         let wrong = if issued.pairing_code == "0000-0000" {
             "0000-0001"
         } else {
@@ -549,7 +614,7 @@ mod tests {
         assert!(gate.redeem_pairing_code(&issued.pairing_code).is_err());
 
         // A code issued afterwards starts the count again and redeems.
-        let fresh = gate.issue_pairing_code();
+        let fresh = gate.issue_pairing_code(&operator::paired_operator());
         for _ in 1..WRONG_PAIRING_CODES_ALLOWED {
             assert!(gate.redeem_pairing_code(wrong).is_err());
         }

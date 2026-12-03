@@ -22,6 +22,7 @@ use swage_storage::model::{Session, SessionQuestionDecision, SessionQuestionResu
 use swage_storage::{ApprovalRequest, ApprovalState, NewApprovalRequest, Storage};
 use uuid::Uuid;
 
+use crate::access_gate::operator::OperatorAuthority;
 use crate::config_change::{ConfigChange, record_config_change};
 use crate::error::ApiError;
 use crate::question::{SessionAnswers, deadline, question_place};
@@ -43,14 +44,58 @@ pub(crate) async fn settle(
     Ok(stored.permission_preset.unwrap_or(default))
 }
 
+pub(crate) async fn bind_new_topic_session(
+    state: &AppState,
+    session: &Session,
+    topic: &swage_storage::Topic,
+) -> Result<(), GatewayError> {
+    if let Some(policy) = &state.operator_policy {
+        if session.topic_id != topic.id {
+            return Err(GatewayError::ConfigError(
+                "the new session has a different topic".into(),
+            ));
+        }
+        let config = crate::turn::load_session_config(
+            state,
+            topic.id,
+            &topic.location(),
+            &session.agent_id,
+        )?;
+        policy
+            .database
+            .initialise(session, config.permission_preset)
+            .map_err(authority_read_error)?;
+    }
+    Ok(())
+}
+
+fn authority_read_error(error: std::io::Error) -> GatewayError {
+    GatewayError::ConfigError(error.to_string())
+}
+
+pub(crate) async fn settle_in_scope(
+    state: &AppState,
+    session: &Session,
+    default: PermissionPreset,
+) -> Result<PermissionPreset, GatewayError> {
+    if let Some(policy) = &state.operator_policy {
+        return policy
+            .database
+            .preset(session)
+            .map_err(authority_read_error)?
+            .ok_or_else(|| GatewayError::ConfigError("session has no protected preset".into()));
+    }
+    settle(state.storage.as_ref(), session, default).await
+}
+
 /// The preset `session` runs under, resolving its scope's default where it
 /// has none yet.
 pub(crate) async fn session_preset(
     state: &AppState,
     session: &Session,
 ) -> Result<PermissionPreset, GatewayError> {
-    if let Some(preset) = session.permission_preset {
-        return Ok(preset);
+    if state.operator_policy.is_some() || session.permission_preset.is_some() {
+        return settle_in_scope(state, session, PermissionPreset::default()).await;
     }
     let topic =
         state
@@ -60,8 +105,9 @@ pub(crate) async fn session_preset(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
-    settle(state.storage.as_ref(), session, config.permission_preset).await
+    let config =
+        crate::turn::load_session_config(state, topic.id, &topic.location(), &session.agent_id)?;
+    settle_in_scope(state, session, config.permission_preset).await
 }
 
 async fn read_session(state: &AppState, session_id: Uuid) -> Result<Session, ApiError> {
@@ -80,10 +126,10 @@ pub(crate) async fn read(
     session_id: Uuid,
 ) -> Result<PermissionPresetResponse, ApiError> {
     let session = read_session(state, session_id).await?;
-    if let Some(question) = pending_confirmation(state, session_id).await? {
-        return Ok(confirmation_required(&question));
-    }
     let preset = session_preset(state, &session).await?;
+    if let Some(question) = pending_confirmation(state, session_id).await? {
+        return Ok(confirmation_required(&question, preset));
+    }
     Ok(PermissionPresetResponse::Current { preset })
 }
 
@@ -93,6 +139,7 @@ pub(crate) async fn read(
 /// like any other (`decide`). The question outlives the request and a
 /// restart, and every client reading the preset sees it.
 pub(crate) async fn switch(
+    operator: &OperatorAuthority,
     state: &AppState,
     session_id: Uuid,
     request: SwitchPermissionPresetRequest,
@@ -109,27 +156,37 @@ pub(crate) async fn switch(
             .cover(&QuestionSubject::Unrestricted)
     {
         if let Some(question) = pending {
-            return Ok(confirmation_required(&question));
+            return Ok(confirmation_required(&question, prior));
         }
         let question = ask_confirmation(state, &session, prior).await?;
         crate::service::announce_session_updated(&state.broadcast, session_id);
-        return Ok(confirmation_required(&question));
+        return Ok(confirmation_required(&question, prior));
     }
 
-    // Any other switch settles the matter the open question asked about.
-    if let Some(question) = pending {
-        withdraw(state, &question).await?;
+    if prior != next
+        && (next == PermissionPreset::ReadOnly || prior == PermissionPreset::Unrestricted)
+    {
+        transition.stop_and_drain().await;
+    }
+    if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .switch(&session, next)
+            .map_err(authority_error)?;
+    } else {
+        if let Some(question) = pending {
+            withdraw(state, &question).await?;
+        }
+        if prior != next {
+            state
+                .storage
+                .set_session_permission_preset(session_id, next)
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+        }
     }
     if prior != next {
-        if next == PermissionPreset::ReadOnly || prior == PermissionPreset::Unrestricted {
-            transition.stop_and_drain().await;
-        }
-        state
-            .storage
-            .set_session_permission_preset(session_id, next)
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))?;
-        publish_switch(state, session_id, prior, next, None).await?;
+        publish_switch(operator, state, session_id, prior, next, None).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(PermissionPresetResponse::Current { preset: next })
@@ -138,6 +195,7 @@ pub(crate) async fn switch(
 /// Settle the person's answer to a session's unrestricted confirmation. The
 /// answer, remembered scope and preset settle in one transaction.
 pub(crate) async fn decide(
+    operator: &OperatorAuthority,
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
@@ -166,6 +224,40 @@ pub(crate) async fn decide(
         return Err(ApiError::validation(
             "this question does not offer an answer with that scope".to_string(),
         ));
+    }
+    if let Some(policy) = &state.operator_policy {
+        let session = read_session(state, session_id).await?;
+        let prior = session_preset(state, &session).await?;
+        match policy
+            .database
+            .decide_confirmation(
+                &session,
+                question.id,
+                approved.then_some(decision.scope),
+                decision.reason,
+            )
+            .map_err(authority_error)?
+        {
+            SessionQuestionResult::ExpiredNow => {
+                deadline::announce_expiry(state, session_id, question).await;
+                return Err(closed_confirmation());
+            }
+            SessionQuestionResult::Closed => return Err(closed_confirmation()),
+            SessionQuestionResult::InTime(()) => {}
+        }
+        if approved && prior != PermissionPreset::Unrestricted {
+            publish_switch(
+                operator,
+                state,
+                session_id,
+                prior,
+                PermissionPreset::Unrestricted,
+                Some((question.id, decision.scope)),
+            )
+            .await?;
+        }
+        crate::service::announce_session_updated(&state.broadcast, session_id);
+        return Ok(());
     }
     let (prior, stored_decision) = if approved {
         let session = read_session(state, session_id).await?;
@@ -214,6 +306,7 @@ pub(crate) async fn decide(
     }
     if let Some(prior) = prior.filter(|prior| *prior != PermissionPreset::Unrestricted) {
         publish_switch(
+            operator,
             state,
             session_id,
             prior,
@@ -224,6 +317,10 @@ pub(crate) async fn decide(
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(())
+}
+
+fn authority_error(error: std::io::Error) -> ApiError {
+    ApiError::internal(error.to_string())
 }
 
 fn closed_confirmation() -> ApiError {
@@ -239,11 +336,18 @@ async fn pending_confirmation(
     state: &AppState,
     session_id: Uuid,
 ) -> Result<Option<ApprovalRequest>, ApiError> {
-    let pending = state
-        .storage
-        .list_pending_by_session(session_id)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let pending = if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .pending_questions(Some(session_id))
+            .map_err(authority_error)?
+    } else {
+        state
+            .storage
+            .list_pending_by_session(session_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    };
     Ok(deadline::pending_questions(state, pending)
         .await?
         .into_iter()
@@ -267,7 +371,8 @@ async fn ask_confirmation(
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .ok_or_else(|| ApiError::not_found("topic", session.topic_id))?;
-    let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
+    let config =
+        crate::turn::load_session_config(state, topic.id, &topic.location(), &session.agent_id)?;
     let timer = config
         .runtime
         .hitl
@@ -280,26 +385,34 @@ async fn ask_confirmation(
     let (timeout_at, timeout_policy) = timer
         .map(|(at, policy)| (Some(at), policy))
         .unwrap_or_default();
-    let question = state
-        .storage
-        .create_approval(NewApprovalRequest {
-            owner: QuestionOwner::Session(session.id),
-            agent_id: session.agent_id.clone(),
-            subject,
-            offered,
-            tool_name: None,
-            tool_arguments: None,
-            hook_name: None,
-            prompt: CONFIRMATION_PROMPT.to_string(),
-            context: Some(serde_json::json!({
-                "preset": PermissionPreset::Unrestricted,
-                "from": prior,
-            })),
-            timeout_at,
-            timeout_policy,
-        })
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let request = NewApprovalRequest {
+        owner: QuestionOwner::Session(session.id),
+        agent_id: session.agent_id.clone(),
+        subject,
+        offered,
+        tool_name: None,
+        tool_arguments: None,
+        hook_name: None,
+        prompt: CONFIRMATION_PROMPT.to_string(),
+        context: Some(serde_json::json!({
+            "preset": PermissionPreset::Unrestricted,
+            "from": prior,
+        })),
+        timeout_at,
+        timeout_policy,
+    };
+    let question = if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .create_confirmation(session, place, request)
+            .map_err(authority_error)?
+    } else {
+        state
+            .storage
+            .create_approval(request)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    };
     deadline::arm(state, &question);
     Ok(question)
 }
@@ -318,17 +431,23 @@ async fn withdraw(state: &AppState, question: &ApprovalRequest) -> Result<(), Ap
     Ok(())
 }
 
-fn confirmation_required(question: &ApprovalRequest) -> PermissionPresetResponse {
+fn confirmation_required(
+    question: &ApprovalRequest,
+    current_preset: PermissionPreset,
+) -> PermissionPresetResponse {
     PermissionPresetResponse::ConfirmationRequired {
+        current_preset,
         preset: PermissionPreset::Unrestricted,
         approval_id: question.id,
         subject: question.subject.clone(),
         offered: question.offered.clone(),
+        prompt: question.prompt.clone(),
     }
 }
 
 /// Publish the committed switch and record the answer that confirmed it.
 async fn publish_switch(
+    operator: &OperatorAuthority,
     state: &AppState,
     session_id: Uuid,
     prior: PermissionPreset,
@@ -346,7 +465,7 @@ async fn publish_switch(
             entity_kind: "session_permission_preset",
             entity_id: &session_id.to_string(),
             action: "switch_permission_preset",
-            source: "operator_http",
+            source: operator.audit_source(),
             session_id: Some(session_id),
             summary: &format!(
                 "session switched from the {} preset to the {} preset",
@@ -410,9 +529,14 @@ mod tests {
         session_id: Uuid,
         preset: PermissionPreset,
     ) -> PermissionPresetResponse {
-        switch(state, session_id, SwitchPermissionPresetRequest { preset })
-            .await
-            .unwrap()
+        switch(
+            &crate::access_gate::operator::paired_operator(),
+            state,
+            session_id,
+            SwitchPermissionPresetRequest { preset },
+        )
+        .await
+        .unwrap()
     }
 
     /// Answer a question the way any client does, through the approvals
@@ -430,6 +554,7 @@ mod tests {
             .unwrap()
             .unwrap();
         crate::approval_scope::decide_approval(
+            Some(&crate::access_gate::operator::paired_operator()),
             state,
             &question,
             ApprovalDecision {
@@ -466,6 +591,39 @@ mod tests {
             .filter(|event| event.metadata["action"] == "switch_permission_preset")
             .map(|event| event.metadata)
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_socket_confirmation_records_the_operator_transport() {
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
+        let response = ask(&state, session_id, PermissionPreset::Unrestricted).await;
+        let question = state
+            .storage
+            .get_approval(approval_id(&response))
+            .await
+            .unwrap()
+            .unwrap();
+        let operator = crate::access_gate::operator::paired_operator().for_websocket();
+        crate::approval_scope::decide_approval(
+            Some(&operator),
+            &state,
+            &question,
+            ApprovalDecision {
+                decision: ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Once,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let events = switches(&storage, session_id).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["source"], "operator_websocket");
+        assert_eq!(
+            events[0]["new_state"]["approval_id"],
+            question.id.to_string()
+        );
     }
 
     /// A switch reaches a page the session left open: a site the old preset

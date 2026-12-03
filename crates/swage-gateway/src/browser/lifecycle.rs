@@ -38,8 +38,15 @@ pub(crate) struct BrowserRuntime {
 
 impl BrowserRuntime {
     pub fn new(launch: BrowserConfig) -> Self {
+        Self::with_operator_policy(launch, None)
+    }
+
+    pub fn with_operator_policy(
+        launch: BrowserConfig,
+        policy: Option<Arc<crate::operator_policy::OperatorPolicy>>,
+    ) -> Self {
         Self {
-            current: Mutex::new(Some(BrowserHost::new(launch))),
+            current: Mutex::new(Some(BrowserHost::with_operator_policy(launch, policy))),
         }
     }
 
@@ -61,7 +68,10 @@ impl BrowserRuntime {
                 .stop_all(PluginProcessStopReason::Superseded)
                 .await;
             drop(state);
-            *current = Some(BrowserHost::new(launch));
+            *current = Some(BrowserHost::with_operator_policy(
+                launch,
+                host.policy.clone(),
+            ));
         }
     }
 

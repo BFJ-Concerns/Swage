@@ -76,17 +76,81 @@ async fn read_message(args: &RunArgs, client: &GatewayClient) -> Result<String, 
 
 /// Run one prompt through the gateway and stream the reply to stdout.
 pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    if (args.url.is_none()
+        || crate::startup::placement_supervisor::launch::InstalledGateway::provisioned()
+            .map_err(|source| ClientError::MetadataIo { source })?)
+        && let Some(installation) = super::installed::select(None, None).await?
+    {
+        let origin = super::installed::origin(&installation);
+        if args.url.as_ref().is_none_or(|url| {
+            swage_client::pairing::origin(url).is_ok_and(|requested| requested == origin)
+        }) {
+            let store = super::installed::pairings(&installation)?;
+            let mut client = match store.client_if_paired(&origin)? {
+                Some(client) => client,
+                None => GatewayClient::new_direct(&origin)?,
+            };
+            let code = match &args.pairing_code {
+                Some(code) => Some(code.trim().to_owned()),
+                None if client.operator_token().is_none() => Some(
+                    store
+                        .issue_local_code(&installation.data_directory)
+                        .await?
+                        .pairing_code,
+                ),
+                None => None,
+            };
+            if let Some(code) = code {
+                client.pair_at_installation(&code, &store).await?;
+            }
+            return run_paired(args, client).await;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(gateway) = super::isolated::select().await?
+        && args.url.as_ref().is_none_or(|url| {
+            swage_client::pairing::origin(url).is_ok_and(|requested| requested == gateway.origin)
+        })
+    {
+        let store = &gateway.slot.pairings;
+        let mut client = match store.client_if_paired(&gateway.origin)? {
+            Some(client) => client,
+            None => gateway.client()?,
+        };
+        if let Some(code) = &args.pairing_code {
+            client.pair_at_installation(code.trim(), store).await?;
+        } else if client.operator_token().is_none() {
+            let code = store.issue_local_code(&gateway.slot.root).await?;
+            client
+                .pair_at_installation(&code.pairing_code, store)
+                .await?;
+        }
+        return run_paired(args, client).await;
+    }
     let url = resolve_gateway_url(args);
+    if swage_client::pairing::isolated_endpoint(&url).is_some() {
+        return Err(ClientError::GatewayNotRunning {
+            reason: "this isolated origin has no live keeper for the selected data root".into(),
+        });
+    }
     let path = swage_client::pairing::token_path();
-    let mut client = GatewayClient::with_saved_pairing(&url, &path)?;
+    use swage_client::pairing::operator::{OperatorPairings, state_home};
+
+    let paired = match state_home().and_then(|state| OperatorPairings::open(&state)) {
+        Ok(store) => store.client_if_paired(&url)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(ClientError::OperatorPairing(error)),
+    };
+    let mut client = match paired {
+        Some(client) => client,
+        None => GatewayClient::with_saved_pairing(&url, &path)?,
+    };
     let access = client.access_status().await?;
-    // A code given on the command line pairs whenever the gate applies, so
-    // the client stays paired when warn is tightened back to token; only
-    // the token mode asks for one.
-    let pairs = access.gated
-        && !access.admitted
-        && (args.pairing_code.is_some()
-            || access.mode == swage_protocol::client::access::AccessGateMode::Token);
+    let pairs = args.pairing_code.is_some()
+        || (access.gated
+            && !access.admitted
+            && access.mode == swage_protocol::client::access::AccessGateMode::Token);
     if pairs {
         let code = if let Some(code) = &args.pairing_code {
             code.clone()
@@ -117,12 +181,15 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
         };
         client.pair_and_remember(code.trim(), &path).await?;
     }
+    run_paired(args, client).await
+}
+
+async fn run_paired(args: &RunArgs, client: GatewayClient) -> Result<(), ClientError> {
     let message = read_message(args, &client).await?;
     let conversation = client
         .create_conversation_with_model(args.model.as_deref())
         .await?;
-    let mut ws =
-        GatewayWebSocket::connect_with_token(&url, conversation.id, client.token()).await?;
+    let mut ws = GatewayWebSocket::connect_to(&client, conversation.id).await?;
 
     ws.send(ClientEvent::SendMessage {
         client_id: None,
@@ -177,7 +244,7 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
             Some(_) => {}
             None => {
                 return Err(ClientError::WebSocketFailed {
-                    address: url,
+                    address: client.base_url().to_owned(),
                     message: "gateway closed the stream before the run completed".to_string(),
                 });
             }

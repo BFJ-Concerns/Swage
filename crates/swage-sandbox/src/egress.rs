@@ -16,6 +16,8 @@
 //! The proxy owns neither decision nor record: the gateway supplies both —
 //! today an allow-list and the request judge, recorded as audit events.
 
+use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +29,9 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 
 use crate::socket::SocketManager;
+
+mod address;
+pub use address::local_interface_addresses;
 
 /// The environment variable carrying the proxy's unix socket path into the
 /// sandboxed child.
@@ -104,23 +109,17 @@ pub struct EgressSetup {
 /// the task serving it. Dropping the proxy stops the task and removes the
 /// socket.
 pub struct EgressProxy {
+    _service: EgressService,
     socket: SocketManager,
-    accept_task: JoinHandle<()>,
-    /// Flipped when the proxy is dropped; every connection task watches it
-    /// and stops, so no accepted connection outlives the sandbox.
-    closing: tokio::sync::watch::Sender<bool>,
 }
 
 impl EgressProxy {
     /// Bind the proxy's socket and start serving it.
     pub fn start(setup: EgressSetup) -> Result<Self, SandboxError> {
         let (socket, listener) = SocketManager::create("swage-egress")?;
-        let (closing, closed) = tokio::sync::watch::channel(false);
-        let accept_task = tokio::spawn(accept_loop(listener, setup, closed));
         Ok(Self {
+            _service: EgressService::serve(listener, setup, None),
             socket,
-            accept_task,
-            closing,
         })
     }
 
@@ -130,7 +129,45 @@ impl EgressProxy {
     }
 }
 
-impl Drop for EgressProxy {
+/// Serves one turn's egress policy and recorder on an already bound listener.
+/// The lease owner drops this guard to stop accepting and end active tunnels.
+pub struct EgressService {
+    accept_task: JoinHandle<()>,
+    closing: tokio::sync::watch::Sender<bool>,
+}
+
+impl EgressService {
+    /// Adopt the egress descriptor following the call listener in a proxy
+    /// placement. The gateway holds this service alongside the worker lease.
+    pub fn for_placement(
+        descriptor: std::os::fd::OwnedFd,
+        placement_directory: &Path,
+        setup: EgressSetup,
+        control_aliases: Arc<[IpAddr]>,
+    ) -> io::Result<Self> {
+        let listener = crate::private_bridge::take_listener(
+            descriptor,
+            placement_directory,
+            swage_protocol::sandbox::worker::PrivateBridge::EgressProxy,
+        )?;
+        Ok(Self::serve(listener, setup, Some(control_aliases)))
+    }
+
+    fn serve(
+        listener: UnixListener,
+        setup: EgressSetup,
+        control_aliases: Option<Arc<[IpAddr]>>,
+    ) -> Self {
+        let (closing, closed) = tokio::sync::watch::channel(false);
+        let accept_task = tokio::spawn(accept_loop(listener, setup, control_aliases, closed));
+        Self {
+            accept_task,
+            closing,
+        }
+    }
+}
+
+impl Drop for EgressService {
     fn drop(&mut self) {
         self.accept_task.abort();
         let _ = self.closing.send(true);
@@ -140,16 +177,18 @@ impl Drop for EgressProxy {
 async fn accept_loop(
     listener: UnixListener,
     setup: EgressSetup,
+    control_aliases: Option<Arc<[IpAddr]>>,
     closed: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
                 let setup = setup.clone();
+                let control_aliases = control_aliases.clone();
                 let mut closed = closed.clone();
                 tokio::spawn(async move {
                     tokio::select! {
-                        result = serve(stream, setup) => {
+                        result = serve(stream, setup, control_aliases.as_deref()) => {
                             if let Err(error) = result {
                                 tracing::debug!(%error, "egress connection ended with an error");
                             }
@@ -337,7 +376,11 @@ async fn respond(stream: &mut UnixStream, status: &str, body: &str) -> std::io::
     stream.shutdown().await
 }
 
-async fn serve(mut stream: UnixStream, setup: EgressSetup) -> std::io::Result<()> {
+async fn serve(
+    mut stream: UnixStream,
+    setup: EgressSetup,
+    control_aliases: Option<&[IpAddr]>,
+) -> io::Result<()> {
     let (head, body) = match read_head(&mut stream).await {
         Ok(parts) => parts,
         Err(RequestError::BadRequest(reason)) => {
@@ -351,13 +394,22 @@ async fn serve(mut stream: UnixStream, setup: EgressSetup) -> std::io::Result<()
         }
     };
 
-    let verdict = setup
+    let mut verdict = setup
         .policy
         .decide(&EgressRequest {
             host: request.host.clone(),
             port: request.port,
         })
         .await;
+    let mut resolved = None;
+    if let Some(aliases) = control_aliases
+        && verdict.is_allowed()
+    {
+        match address::resolve_placement_destination(&request.host, request.port, aliases).await {
+            Ok(addresses) => resolved = Some(addresses),
+            Err(reason) => verdict = EgressVerdict::Refused { reason },
+        }
+    }
     if let Err(error) = setup
         .recorder
         .record(EgressConnection {
@@ -390,12 +442,14 @@ async fn serve(mut stream: UnixStream, setup: EgressSetup) -> std::io::Result<()
         .await;
     }
 
-    let upstream = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((request.host.as_str(), request.port)),
-    )
-    .await
-    {
+    let connect = async {
+        if let Some(addresses) = resolved.as_deref() {
+            TcpStream::connect(addresses).await
+        } else {
+            TcpStream::connect((request.host.as_str(), request.port)).await
+        }
+    };
+    let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
         Ok(Ok(upstream)) => upstream,
         Ok(Err(error)) => {
             return respond(
@@ -480,35 +534,24 @@ impl EgressBridge {
 /// as they would in a sandbox with no network.
 pub fn start_egress_bridge() -> Option<EgressBridge> {
     let socket = PathBuf::from(std::env::var_os(EGRESS_SOCKET_ENV)?);
+    match listen_for_egress(socket) {
+        Ok(bridge) => Some(bridge),
+        Err(error) => {
+            tracing::warn!(%error, "egress bridge could not start; the sandbox has no network route");
+            None
+        }
+    }
+}
+
+/// Start the worker's HTTP bridge in its private network namespace.
+pub(crate) fn listen_for_egress(socket: PathBuf) -> io::Result<EgressBridge> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", EGRESS_BRIDGE_PORT))
-        .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
-        .and_then(|listener| {
-            listener.set_nonblocking(true)?;
-            Ok(listener)
-        });
-    let listener = match listener {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::warn!(%error, "egress bridge could not listen on loopback; the sandbox has no network route");
-            return None;
-        }
-    };
-    let address = match listener.local_addr() {
-        Ok(address) => address,
-        Err(error) => {
-            tracing::warn!(%error, "egress bridge address unavailable");
-            return None;
-        }
-    };
-    let listener = match tokio::net::TcpListener::from_std(listener) {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::warn!(%error, "egress bridge listener could not join the runtime");
-            return None;
-        }
-    };
+        .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     tokio::spawn(bridge_loop(listener, socket));
-    Some(EgressBridge { address })
+    Ok(EgressBridge { address })
 }
 
 async fn bridge_loop(listener: tokio::net::TcpListener, socket: PathBuf) {
@@ -622,11 +665,37 @@ mod tests {
     }
 
     async fn send(proxy: &EgressProxy, request: &str) -> String {
-        let mut stream = UnixStream::connect(proxy.socket_path()).await.unwrap();
+        send_to(proxy.socket_path(), request).await
+    }
+
+    async fn send_to(socket: &Path, request: &str) -> String {
+        let mut stream = UnixStream::connect(socket).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
         response
+    }
+
+    #[tokio::test]
+    async fn a_placement_records_a_refusal_for_an_allowed_name_that_resolves_to_the_host() {
+        use swage_protocol::sandbox::worker::PrivateBridge;
+
+        let view = tempfile::tempdir().unwrap();
+        let path = view.path().join(PrivateBridge::EgressProxy.socket_name());
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (setup, recorder) = setup(vec!["localhost"]);
+        let _proxy =
+            EgressService::for_placement(listener.into(), view.path(), setup, Arc::from([]))
+                .unwrap();
+        let response = send_to(&path, "CONNECT localhost:80 HTTP/1.1\r\n\r\n").await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(
+            response.contains("host listener or control endpoint"),
+            "{response}"
+        );
+        let records = recorder.0.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(matches!(records[0].verdict, EgressVerdict::Refused { .. }));
     }
 
     #[test]

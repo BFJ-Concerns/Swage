@@ -454,18 +454,25 @@ async fn run_ephemeral_agent_call_with_admission(
                         .into(),
                 );
             }
-            let created_here = state
-                .storage
-                .list_workflow_journal(run_id)
-                .await
-                .map_err(|error| error.to_string())?
-                .iter()
-                .filter(|entry| entry.kind == "agent_call" && entry.status == "completed")
-                .filter_map(|entry| entry.result.as_ref())
-                .any(|result| {
-                    result.get("session_id").and_then(Value::as_str)
-                        == Some(session_ref.session_id.to_string().as_str())
-                });
+            let created_here = if let Some(policy) = &state.operator_policy {
+                policy
+                    .database
+                    .owns_workflow_worker(run_id, session_ref.session_id, session_ref.thread_id)
+                    .map_err(|error| error.to_string())?
+            } else {
+                state
+                    .storage
+                    .list_workflow_journal(run_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .iter()
+                    .filter(|entry| entry.kind == "agent_call" && entry.status == "completed")
+                    .filter_map(|entry| entry.result.as_ref())
+                    .any(|result| {
+                        result.get("session_id").and_then(Value::as_str)
+                            == Some(session_ref.session_id.to_string().as_str())
+                    })
+            };
             if !created_here {
                 return Err(format!(
                     "AgentCallError: session {} was not created by this run; \
@@ -639,6 +646,33 @@ async fn run_ephemeral_agent_call_with_admission(
                 })
                 .await
                 .map_err(|error| error.to_string())?;
+            if let Some(policy) = &state.operator_policy {
+                let topic = state
+                    .topic_store
+                    .get(topic_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("AgentCallError: topic {topic_id} no longer exists"))?;
+                let config =
+                    crate::turn::load_session_config(state, topic.id, &topic.location(), &agent_id)
+                        .map_err(|error| error.to_string())?;
+                let placement = resolved_working_directory
+                    .as_ref()
+                    .map(|placement| {
+                        policy.database.workflow_directory_for(
+                            run_id,
+                            topic_id,
+                            &placement.path,
+                            placement.authority_context_id,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+                policy
+                    .database
+                    .initialise_placed(&session, config.permission_preset, placement.as_ref())
+                    .map_err(|error| error.to_string())?;
+            }
             if let Some(model) = request.model.as_deref() {
                 state
                     .storage
@@ -655,6 +689,12 @@ async fn run_ephemeral_agent_call_with_admission(
             )
             .await
             .map_err(|error| error.to_string())?;
+            if let Some(policy) = &state.operator_policy {
+                policy
+                    .database
+                    .bind_workflow_worker(run_id, session.id, thread.id)
+                    .map_err(|error| error.to_string())?;
+            }
             (session.id, thread.id, None)
         }
     };
@@ -1030,8 +1070,9 @@ async fn resolve_agent_call_config(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config = crate::turn::load_session_config(state, &topic.location(), &agent_id)
-        .map_err(|error| error.to_string())?;
+    let mut config =
+        crate::turn::load_session_config(state, topic.id, &topic.location(), &agent_id)
+            .map_err(|error| error.to_string())?;
     match crate::service::resolve_effective_agent_definition(
         state.storage.as_ref(),
         &agent_id,

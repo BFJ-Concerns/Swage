@@ -13,8 +13,9 @@
 // or this client is not paired — the promise rejects, and the client treats
 // that as it treats a socket that failed to open.
 
-import { getPageToken } from "../protocol/client";
+import { getPageToken, issueOperatorSocketTicket } from "../protocol/client";
 import type { PageTokenQuery } from "../protocol/PageTokenQuery";
+import { operatorProof } from "./operator-proof";
 
 // The page's own origin as a WebSocket address: ws for http, wss for https.
 function pageSocketBase(): string {
@@ -31,4 +32,17 @@ export async function gatewaySocketUrl(path: string, wsBaseUrl?: string): Promis
   const { page_token } = await getPageToken();
   const query: PageTokenQuery = { page_token };
   return `${wsBaseUrl ?? pageSocketBase()}${path}?${new URLSearchParams(query)}`;
+}
+
+
+export async function gatewayConversationSocket(
+  id: string,
+  wsBaseUrl?: string,
+): Promise<{ url: string; protocols?: string[] }> {
+  const url = await gatewaySocketUrl(`/api/conversations/${id}/ws`, wsBaseUrl);
+  const target = new URL(url);
+  target.protocol = target.protocol === "wss:" ? "https:" : "http:";
+  if (target.origin !== window.location.origin || !await operatorProof()) return { url };
+  const ticket = await issueOperatorSocketTicket(id);
+  return { url, protocols: ["swage", ticket.protocol] };
 }

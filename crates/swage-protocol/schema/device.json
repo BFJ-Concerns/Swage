@@ -317,6 +317,13 @@
             "null"
           ]
         },
+        "read_granted_paths": {
+          "description": "Locations opened for reading by a call-scoped answer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "session_id": {
           "type": "string"
         },
@@ -356,7 +363,8 @@
         "agent_id",
         "session_id",
         "working_directory",
-        "allowed_paths"
+        "allowed_paths",
+        "read_granted_paths"
       ],
       "type": "object"
     },

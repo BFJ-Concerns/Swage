@@ -325,7 +325,7 @@ export const settingsControls = [
       },
       "site": {
         "additionalProperties": false,
-        "description": "The timer for a question about an unfamiliar site.",
+        "description": "The timer for a question about opening a site.",
         "properties": {
           "timeout": {
             "default": null,
@@ -450,7 +450,7 @@ export const settingsControls = [
       },
       "unrestricted": {
         "additionalProperties": false,
-        "description": "The timer for switching to unrestricted.",
+        "description": "The timer for confirmation of a switch to the unrestricted preset.",
         "properties": {
           "timeout": {
             "default": null,

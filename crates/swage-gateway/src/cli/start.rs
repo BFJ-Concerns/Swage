@@ -28,6 +28,15 @@ pub(super) async fn run_with_environment(
     args: &StartArgs,
     environment: Option<&super::recovery::GatewayLifecycleEnvironment>,
 ) -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    if let Some(installation) = super::installed::select(args.host.as_deref(), args.port).await? {
+        if args.log_file.is_some() {
+            return Err(ClientError::GatewayStartFailed {
+                reason: "the installed gateway writes to its system journal".into(),
+            });
+        }
+        return super::installed::start(&installation, args.foreground).await;
+    }
     let installed = match environment {
         Some(environment) => {
             super::install::load_install_config_for_root(environment.swage_home())?
@@ -41,6 +50,19 @@ pub(super) async fn run_with_environment(
         .host
         .clone()
         .or_else(|| installed.as_ref().and_then(|cfg| cfg.host.clone()));
+
+    #[cfg(target_os = "linux")]
+    if environment.is_none()
+        && !(cfg!(debug_assertions) && std::env::var("SWAGE_TEST_STANDALONE").as_deref() == Ok("1"))
+    {
+        return super::isolated::start(
+            effective_port,
+            effective_host.as_deref(),
+            args.foreground,
+            args.log_file.as_deref(),
+        )
+        .await;
+    }
 
     // Step 1: Check runtime metadata to detect an existing gateway.
     let metadata_path = environment

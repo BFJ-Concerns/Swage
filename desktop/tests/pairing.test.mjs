@@ -82,6 +82,33 @@ test("desktop does not lend paired authority to a foreign or missing initiating 
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
+test("the desktop stores and presents operator proof only for its gateway window", async () => {
+  const directory = await fs.mkdtemp(path.join(process.env.TMPDIR ?? os.tmpdir(), "swage-desktop-operator-"));
+  try {
+    const origin = "https://gateway.example";
+    const frame = { url: origin };
+    let remember;
+    const window = { mainFrame: frame, ipc: { handle: (_channel, handler) => { remember = handler; } } };
+    const original = session();
+    await installPairing(original, origin, directory, window);
+    const proof = "a".repeat(64);
+    await assert.rejects(remember({ senderFrame: { url: origin } }, proof));
+    await remember({ senderFrame: frame }, proof);
+    const restored = session();
+    await installPairing(restored, origin, directory);
+    const headers = async (url, initiatingFrame) => (await invoke(restored.handlers.before, {
+      url, frame: initiatingFrame, requestHeaders: { "x-swage-operator": "supplied" },
+    })).requestHeaders;
+    assert.equal((await headers(`${origin}/api/approvals`, frame))["X-Swage-Operator"], proof);
+    assert.equal((await headers("wss://gateway.example/api/conversations/id/ws", frame))["X-Swage-Operator"], proof);
+    assert.deepEqual(await headers("https://gateway.example:8443/api/", frame), {});
+    assert.deepEqual(await headers(`${origin}/api/`, { url: "https://other.example" }), {});
+    assert.equal((await fs.stat(path.join(directory, "operator-pairings.json"))).mode & 0o777, 0o600);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 async function windowBoundary() {
   // Exercise createWindow with Electron's window boundary replaced by a test double.
   const source = await fs.readFile(new URL("../src/main.mjs", import.meta.url), "utf8");

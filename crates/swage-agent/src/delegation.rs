@@ -120,6 +120,7 @@ pub struct DelegationExecutor {
     pub hook_registry: Option<Arc<HookRegistry>>,
     pub leak_detector: Option<Arc<LeakDetector>>,
     pub approval_registrar: Option<ApprovalChannelRegistrar>,
+    pub approval_journal: Option<Arc<dyn crate::approval::ApprovalJournal>>,
     /// Who answers for a child's request beyond its grants — alone when no
     /// person is watching, first when one is; a child without one fails such
     /// requests closed in an unattended turn.
@@ -461,6 +462,9 @@ impl DelegationExecutor {
         }
         if let Some(ref detector) = self.leak_detector {
             builder = builder.leak_detector(detector.clone());
+        }
+        if let Some(journal) = &self.approval_journal {
+            builder = builder.approval_journal(journal.clone());
         }
         if let Some(ref registrar) = self.approval_registrar {
             builder = builder.approval_registrar(registrar.clone());
@@ -949,6 +953,7 @@ mod tests {
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
+            approval_journal: None,
             request_judge: None,
             delegation_handler: None,
             router,
@@ -1043,6 +1048,7 @@ mod tests {
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
+            approval_journal: None,
             request_judge: None,
             delegation_handler: None,
             router,

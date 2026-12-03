@@ -5,6 +5,9 @@
 //! messages: tool call requests are executed locally, LLM requests are
 //! proxied through the host.
 
+mod leased;
+pub use leased::{read_worker_startup, run_leased_egress_helper, run_leased_tool_worker};
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -114,7 +117,7 @@ impl ToolContext for SandboxToolContext {
 /// This function is `pub(crate)` so tests can inject a pre-connected
 /// `AgentConnection` without touching the filesystem or environment.
 pub(crate) async fn run_loop(
-    mut conn: AgentConnection,
+    conn: AgentConnection,
     tools: Vec<Box<dyn Tool>>,
 ) -> Result<(), SandboxError> {
     let config = child_sandbox_config_from_env()?;
@@ -129,6 +132,14 @@ pub(crate) async fn run_loop(
         tool_output_directory,
     };
 
+    serve_tools(conn, tools, ctx).await
+}
+
+async fn serve_tools(
+    mut conn: AgentConnection,
+    tools: Vec<Box<dyn Tool>>,
+    ctx: impl ToolContext,
+) -> Result<(), SandboxError> {
     // Index tools by name for O(1) lookup per request.
     let tool_map: HashMap<String, Box<dyn Tool>> = tools
         .into_iter()
@@ -306,10 +317,6 @@ pub async fn run_agent_loop(tools: Vec<Box<dyn Tool>>) -> Result<(), SandboxErro
 
     run_loop(conn, tools).await
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 /// Run a child command under the same Landlock and network bridge as tools.
 /// With no bridge to keep running, the governor becomes the program (its

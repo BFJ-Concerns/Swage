@@ -21,8 +21,10 @@ use uuid::Uuid;
 
 /// Where a session's turn places the processes started on its behalf: the
 /// boundary its own commands run under.
-#[derive(Debug, Clone)]
-pub enum ProcessPlacement {
+#[derive(Clone)]
+pub(crate) enum ProcessPlacement {
+    #[cfg(target_os = "linux")]
+    Leased(Arc<crate::turn::TurnSandbox>),
     /// No boundary: the turn itself has none (a declared boundary, or the
     /// sandbox disabled), and the process runs as the gateway does.
     Plain,
@@ -49,13 +51,36 @@ impl ProcessPlacement {
 }
 
 /// Places a plugin's process where the turn's placement says.
-pub struct GatewayProcessLauncher {
+pub(crate) struct GatewayProcessLauncher {
     placement: Arc<ProcessPlacement>,
+    #[cfg(target_os = "linux")]
+    worker: Option<crate::turn::WorkerPlacement>,
 }
 
 impl GatewayProcessLauncher {
-    pub fn new(placement: Arc<ProcessPlacement>) -> Self {
-        Self { placement }
+    fn new(placement: Arc<ProcessPlacement>) -> Self {
+        Self {
+            placement,
+            #[cfg(target_os = "linux")]
+            worker: None,
+        }
+    }
+
+    pub(crate) async fn for_call(
+        placement: Arc<ProcessPlacement>,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<Self, swage_core::SandboxError> {
+        let launcher = Self::new(placement);
+        #[cfg(target_os = "linux")]
+        if let ProcessPlacement::Leased(turn) = launcher.placement.as_ref() {
+            return Ok(Self {
+                worker: Some(turn.worker_placement(ctx).await?),
+                ..launcher
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ctx;
+        Ok(launcher)
     }
 }
 
@@ -77,6 +102,10 @@ impl ProcessLauncher for GatewayProcessLauncher {
             config
         };
         match &*self.placement {
+            #[cfg(target_os = "linux")]
+            ProcessPlacement::Leased(_) => Err(PluginError::Process(
+                "a leased plugin runs through its supervisor".into(),
+            )),
             ProcessPlacement::Sandboxed(config) => {
                 let config = with_install(config);
                 let mut command = swage_sandbox::build_bwrap_command_for(
@@ -114,10 +143,22 @@ impl ProcessLauncher for GatewayProcessLauncher {
             )
         };
         match &*self.placement {
+            #[cfg(target_os = "linux")]
+            ProcessPlacement::Leased(_) => self.worker.as_ref().map_or_else(
+                || "leased".to_owned(),
+                |worker| format!("leased {}", worker.boundary),
+            ),
             ProcessPlacement::Sandboxed(config) => policy("sandboxed", config),
             ProcessPlacement::Fallback(config) => policy("fallback", config),
             ProcessPlacement::Plain => "plain".to_owned(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn placement(&self) -> Option<&dyn swage_sandbox::launcher::managed::ProcessPlacement> {
+        self.worker
+            .as_ref()
+            .map(|worker| worker as &dyn swage_sandbox::launcher::managed::ProcessPlacement)
     }
 }
 
@@ -224,6 +265,7 @@ mod tests {
     fn spec() -> ProcessSpec {
         ProcessSpec {
             plugin: "driver".into(),
+            revision: 1,
             command: PathBuf::from("/data/plugins/driver/1/driver"),
             args: vec!["--serve".into()],
             idle: Duration::from_secs(60),

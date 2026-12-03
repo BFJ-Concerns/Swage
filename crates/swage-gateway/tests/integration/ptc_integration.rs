@@ -176,7 +176,7 @@ async fn start_ptc_test_server_with_permissions(
         dispatcher,
         None,
     );
-    let router = build_router(state);
+    let router = crate::support::operator_router(build_router(state));
 
     let (addr, _server) = start_live_server(router.clone()).await;
 
@@ -279,7 +279,7 @@ async fn http(router: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
 
 async fn connect_ws(addr: SocketAddr, conversation_id: &str) -> (WsSink, WsStream) {
     let url = format!("ws://{addr}/api/conversations/{conversation_id}/ws");
-    let (ws, _) = tokio_tungstenite::connect_async(&url)
+    let (ws, _) = tokio_tungstenite::connect_async(crate::support::operator_socket_request(&url))
         .await
         .expect("WebSocket connection should succeed");
     ws.split()

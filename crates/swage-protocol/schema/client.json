@@ -2786,7 +2786,7 @@
               "type": "null"
             }
           ],
-          "description": "The timer for a question about an unfamiliar site."
+          "description": "The timer for a question about opening a site."
         },
         "timeout": {
           "default": null,
@@ -2837,7 +2837,7 @@
               "type": "null"
             }
           ],
-          "description": "The timer for switching to unrestricted."
+          "description": "The timer for confirmation of a switch to the unrestricted preset."
         },
         "unsandboxed": {
           "anyOf": [
@@ -4033,6 +4033,18 @@
       ],
       "type": "object"
     },
+    "OperatorSocketTicket": {
+      "description": "One browser upgrade's offered subprotocol carrying operator proof.",
+      "properties": {
+        "protocol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "protocol"
+      ],
+      "type": "object"
+    },
     "OrientationCardResult": {
       "properties": {
         "authored_by": {
@@ -4147,6 +4159,13 @@
     "PairClientResponse": {
       "description": "The paired client's token. The gateway also sets it as the `swage_token`\ncookie, so a browser's later requests and WebSocket connections carry it\nwithout the page keeping it anywhere.",
       "properties": {
+        "operator_token": {
+          "description": "Operator proof, delivered only when the launcher provides protected custody.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "token": {
           "type": "string"
         }
@@ -4220,6 +4239,10 @@
               "format": "uuid",
               "type": "string"
             },
+            "current_preset": {
+              "$ref": "#/$defs/PermissionPreset",
+              "description": "The preset the session runs under while it waits."
+            },
             "offered": {
               "items": {
                 "$ref": "#/$defs/AnswerScope"
@@ -4227,7 +4250,11 @@
               "type": "array"
             },
             "preset": {
-              "$ref": "#/$defs/PermissionPreset"
+              "$ref": "#/$defs/PermissionPreset",
+              "description": "The preset taking effect if the person confirms the switch."
+            },
+            "prompt": {
+              "type": "string"
             },
             "status": {
               "const": "confirmation_required",
@@ -4239,10 +4266,12 @@
           },
           "required": [
             "status",
+            "current_preset",
             "preset",
             "approval_id",
             "subject",
-            "offered"
+            "offered",
+            "prompt"
           ],
           "type": "object"
         }
@@ -6184,7 +6213,7 @@
       "oneOf": [
         {
           "const": "open",
-          "description": "The host's network, directly, as an unsandboxed command reaches it.",
+          "description": "Direct outbound network access.",
           "type": "string"
         },
         {
@@ -13885,6 +13914,9 @@
     "move_surface_module_request": {
       "$ref": "#/$defs/MoveSurfaceModuleRequest"
     },
+    "operator_socket_ticket": {
+      "$ref": "#/$defs/OperatorSocketTicket"
+    },
     "orientation_find": {
       "$ref": "#/$defs/OrientationFindResponse"
     },
@@ -14241,6 +14273,7 @@
     "pairing_code",
     "pair_client_request",
     "pair_client_response",
+    "operator_socket_ticket",
     "page_token",
     "page_token_query",
     "save_security_settings",
