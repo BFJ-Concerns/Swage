@@ -269,93 +269,50 @@ pub(crate) async fn reauthorise_session_worker_placement(
     state: &crate::state::AppState,
     session: &swage_storage::Session,
 ) -> Result<Option<ResolvedWorkerDirectory>, swage_core::GatewayError> {
-    if !super::worker_placement_metadata_present(session.metadata.as_ref()) {
-        return Ok(None);
-    }
-    let metadata = session.metadata.as_ref().ok_or_else(|| {
-        swage_core::GatewayError::ConfigError("worker placement metadata is incomplete".to_string())
+    let policy = state.operator_policy.as_ref().ok_or_else(|| {
+        swage_core::GatewayError::ConfigError("session directory authority is unavailable".into())
     })?;
-    let placement_path = metadata
-        .get(super::WORKER_PLACEMENT_CWD_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            swage_core::GatewayError::ConfigError(
-                "worker placement is missing its immutable cwd".to_string(),
-            )
-        })?;
-    let placement_path = tokio::fs::canonicalize(placement_path)
-        .await
+    policy
+        .database
+        .session_worker_directory(session)
         .map_err(|error| {
             swage_core::GatewayError::ConfigError(format!(
-                "cannot resolve worker placement cwd: {error}"
+                "cannot verify session directory: {error}"
             ))
-        })?;
-    if !placement_path.is_dir() {
-        return Err(swage_core::GatewayError::ConfigError(format!(
-            "worker placement cwd is not a directory: {}",
-            placement_path.display()
-        )));
-    }
-    let authority_path = metadata
-        .get(super::WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            swage_core::GatewayError::ConfigError(
-                "worker placement is missing its authority path".to_string(),
-            )
-        })?;
-    let authority_context_id = metadata
-        .get(super::WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY)
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or_else(|| {
-            swage_core::GatewayError::ConfigError(
-                "worker placement is missing its authority context".to_string(),
-            )
-        })?;
-    let authorised = resolve_authorised_worker_directory(
-        state,
-        session.topic_id,
-        authority_context_id,
-        Some(session.id),
-        session.active_workspace_attachment_id,
-        None,
-        authority_path,
-    )
-    .await
-    .map_err(|error| {
-        swage_core::GatewayError::ConfigError(format!(
-            "worker placement is no longer authorised: {error}"
-        ))
-    })?;
-    Ok(Some(ResolvedWorkerDirectory {
-        path: placement_path,
-        can_write: authorised.can_write,
-        authority_path: authorised.path,
-        authority_context_id,
-    }))
+        })
 }
 
-/// Re-authorise a durable worker placement for this execution. The placement
-/// directory remains immutable, while its authority root and context are
-/// checked against the current attachment/location grants and its write bit is
-/// replaced in the in-memory session metadata used to build this turn.
+/// Project the protected binding into this turn. An explicitly unplaced
+/// session discards every placement field supplied by ordinary storage.
 pub(crate) async fn reauthorise_worker_placement_for_turn(
     state: &crate::state::AppState,
     session: &mut swage_storage::Session,
 ) -> Result<(), swage_core::GatewayError> {
-    let Some(placement) = reauthorise_session_worker_placement(state, session).await? else {
-        return Ok(());
-    };
-    let metadata = session.metadata.as_mut().ok_or_else(|| {
-        swage_core::GatewayError::ConfigError("worker placement metadata is incomplete".to_string())
+    let placement = reauthorise_session_worker_placement(state, session).await?;
+    let metadata = session
+        .metadata
+        .get_or_insert_with(|| serde_json::json!({}));
+    let fields = metadata.as_object_mut().ok_or_else(|| {
+        swage_core::GatewayError::ConfigError("expected session metadata to be an object".into())
     })?;
-    metadata[super::WORKER_PLACEMENT_CWD_METADATA_KEY] =
-        serde_json::Value::String(placement.path.to_string_lossy().into_owned());
-    metadata[super::WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY] =
-        serde_json::Value::String(placement.authority_path.to_string_lossy().into_owned());
-    metadata[super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY] =
-        serde_json::Value::Bool(placement.can_write);
+    use super::{
+        WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY as CONTEXT,
+        WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY as ROOT,
+        WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY as WRITE, WORKER_PLACEMENT_CWD_METADATA_KEY as CWD,
+    };
+    if let Some(placement) = placement {
+        fields.insert(CWD.into(), serde_json::json!(placement.path));
+        fields.insert(ROOT.into(), serde_json::json!(placement.authority_path));
+        fields.insert(
+            CONTEXT.into(),
+            serde_json::json!(placement.authority_context_id),
+        );
+        fields.insert(WRITE.into(), serde_json::json!(placement.can_write));
+    } else {
+        for key in [CWD, ROOT, CONTEXT, WRITE] {
+            fields.remove(key);
+        }
+    }
     Ok(())
 }
 

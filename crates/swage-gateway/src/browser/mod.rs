@@ -8,11 +8,11 @@ mod render;
 mod session_pages;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::operator_policy::{OperatorPolicy, host_program::HostProgram};
 use async_trait::async_trait;
 use chromiumoxide::cdp::browser_protocol::accessibility::{
     AxNode, EnableParams, GetFullAxTreeParams, QueryAxTreeParams,
@@ -49,10 +49,9 @@ const LOAD_SETTLE: Duration = Duration::from_secs(1);
 /// The one Chromium is the install's, shared by every session's pages.
 const INSTALL_SCOPE: &str = "install";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BrowserConfig {
-    pub binary_path: Option<String>,
-    pub profile_root: PathBuf,
+    policy: Arc<OperatorPolicy>,
     pub page_idle: Duration,
     pub process_idle: Duration,
     pub max_snapshot_bytes: usize,
@@ -61,10 +60,12 @@ pub struct BrowserConfig {
 }
 
 impl BrowserConfig {
-    pub fn from_tool_config(config: &BrowserToolConfig, config_root: &std::path::Path) -> Self {
+    pub(crate) fn from_tool_config(
+        config: &BrowserToolConfig,
+        policy: Arc<OperatorPolicy>,
+    ) -> Self {
         Self {
-            binary_path: config.binary_path.clone(),
-            profile_root: config_root.join("browser").join("profiles"),
+            policy,
             page_idle: Duration::from_secs(config.page_idle_secs),
             process_idle: Duration::from_secs(config.process_idle_secs),
             max_snapshot_bytes: config.max_snapshot_bytes,
@@ -1454,8 +1455,16 @@ async fn spawn_browser(
     config: &BrowserConfig,
     no_sandbox: bool,
 ) -> Result<Arc<BrowserProcess>, ToolError> {
-    let binary = resolve_browser_binary(config.binary_path.as_deref())?;
-    let profile = config.profile_root.join(DEFAULT_PROFILE);
+    let store = &config.policy.store;
+    let command =
+        store
+            .host_command(HostProgram::Chromium)
+            .map_err(|error| ToolError::ExecutionFailed {
+                name: "browser".into(),
+                message: format!("cannot resolve installed Chromium: {error}"),
+            })?;
+    let home = store.driven_browser_home();
+    let profile = home.join(DEFAULT_PROFILE);
     tokio::fs::create_dir_all(&profile)
         .await
         .map_err(|error| ToolError::ExecutionFailed {
@@ -1469,8 +1478,16 @@ async fn spawn_browser(
     let active_port_file = profile.join("DevToolsActivePort");
     let _ = tokio::fs::remove_file(&active_port_file).await;
 
-    let mut command = chromium_command(&binary, &profile, 0, no_sandbox);
-    command.stderr(Stdio::piped());
+    let mut command = configure_chromium(command, &profile, 0, no_sandbox);
+    for &name in swage_sandbox::PROXY_VARIABLES {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .current_dir(&home)
+        .env("HOME", &home)
+        .stderr(Stdio::piped());
     let mut child =
         ChildProcessManager::spawn(command).map_err(|error| ToolError::ExecutionFailed {
             name: "browser".to_string(),
@@ -1524,6 +1541,7 @@ async fn spawn_browser(
     }))
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn chromium_command(
     binary: &std::path::Path,
     profile: &std::path::Path,
@@ -1531,9 +1549,16 @@ pub fn chromium_command(
     no_sandbox: bool,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(binary);
-    // The browser an agent drives is given the constructed environment,
-    // never the gateway's own.
     swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
+    configure_chromium(command, profile, remote_debugging_port, no_sandbox)
+}
+
+fn configure_chromium(
+    mut command: tokio::process::Command,
+    profile: &std::path::Path,
+    remote_debugging_port: u16,
+    no_sandbox: bool,
+) -> tokio::process::Command {
     command
         .arg("--headless=new")
         .arg(format!("--user-data-dir={}", profile.display()))
@@ -1552,33 +1577,6 @@ pub fn chromium_command(
         command.arg("--no-sandbox");
     }
     command
-}
-
-fn resolve_browser_binary(configured: Option<&str>) -> Result<PathBuf, ToolError> {
-    if let Some(path) = configured {
-        return Ok(PathBuf::from(path));
-    }
-    if let Ok(path) = std::env::var("SWAGE_BROWSER_BIN") {
-        return Ok(PathBuf::from(path));
-    }
-    for candidate in ["chromium", "google-chrome-stable", "chromium-browser"] {
-        if let Some(path) = find_on_path(candidate) {
-            return Ok(path);
-        }
-    }
-    Err(ToolError::ExecutionFailed {
-        name: "browser".to_string(),
-        message: "no Chromium binary found; set [tools.browser].binary_path or SWAGE_BROWSER_BIN"
-            .to_string(),
-    })
-}
-
-fn find_on_path(binary: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|path| path.join(binary))
-            .find(|path| path.is_file())
-    })
 }
 
 /// The last of what Chromium writes to its error output. The pipe is read
