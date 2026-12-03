@@ -145,6 +145,8 @@ async fn open_supervised_listener(
 
     tokio::net::TcpListener::from_std(origin.into_listener())
 }
+#[cfg(target_os = "linux")]
+pub(crate) mod isolated_origin;
 
 /// Run the gateway to completion.
 ///
