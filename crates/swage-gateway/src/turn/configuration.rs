@@ -1442,7 +1442,7 @@ mod tests {
     #[test]
     fn effective_permission_record_expands_bundle_labels_to_concrete_tools() {
         let mut confined = swage_config::ResolvedConfig::default();
-        confined.runtime.tools.permissions.allow = vec!["reading".into()];
+        confined.runtime.tools.permissions.allow = vec!["reading".into(), "changes".into()];
         confined.runtime.tools.permissions.deny = vec!["shell".into()];
         confined.runtime.tools.permissions.bundles = std::collections::BTreeMap::from([
             (
