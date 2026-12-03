@@ -4881,25 +4881,27 @@ mod judge_seam_tests {
             vec![std::path::PathBuf::from("/work")]
         );
 
-        let asked = judge.asked.lock().expect("asked");
-        assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0].tool_name, "outside_read");
-        assert_eq!(
-            asked[0].task.as_deref(),
-            Some("read the plan"),
-            "the judge is shown the task the turn was given"
-        );
-        assert_eq!(
-            asked[0].justification.as_deref(),
-            Some("the plan the task is about")
-        );
-        assert_eq!(
-            asked[0].reach,
-            RequestedReach::Location {
-                path: OUTSIDE.into(),
-                access: "read".into()
-            }
-        );
+        {
+            let asked = judge.asked.lock().expect("asked");
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].tool_name, "outside_read");
+            assert_eq!(
+                asked[0].task.as_deref(),
+                Some("read the plan"),
+                "the judge is shown the task the turn was given"
+            );
+            assert_eq!(
+                asked[0].justification.as_deref(),
+                Some("the plan the task is about")
+            );
+            assert_eq!(
+                asked[0].reach,
+                RequestedReach::Location {
+                    path: OUTSIDE.into(),
+                    access: "read".into()
+                }
+            );
+        }
 
         let recorded = recorded_judgement(&storage, &execution).await;
         assert_eq!(recorded["verdict"], "allowed");

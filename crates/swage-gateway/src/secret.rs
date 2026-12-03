@@ -919,19 +919,18 @@ fn make_base32_secret(minimum_length: usize) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
 
-    use std::sync::{Mutex, MutexGuard};
-
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use swage_storage::{AuditStore, MANAGED_SECRET_KEY_ENV, SqliteStorage, store::SecretStore};
+    use tokio::sync::{Mutex, MutexGuard};
 
     use super::*;
 
     // Secret resolution reads process-wide env vars. Hold this guard across
     // awaits so concurrent secret tests cannot race the managed key value.
-    static SECRET_ENV_LOCK: Mutex<()> = Mutex::new(());
+    static SECRET_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
-    pub(crate) fn with_secret_env() -> MutexGuard<'static, ()> {
-        let guard = SECRET_ENV_LOCK.lock().unwrap();
+    pub(crate) async fn with_secret_env() -> MutexGuard<'static, ()> {
+        let guard = SECRET_ENV_LOCK.lock().await;
         unsafe {
             env::set_var(MANAGED_SECRET_KEY_ENV, BASE64.encode([9_u8; 32]));
         }
@@ -940,7 +939,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn managed_and_env_backends_resolve_through_same_model() {
-        let _guard = with_secret_env();
+        let _guard = with_secret_env().await;
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let manager = SecretManager::new(storage.clone());
         let managed = manager
@@ -1018,7 +1017,7 @@ pub(crate) mod tests {
     /// at the next access rather than a copy taken at registration.
     #[tokio::test(flavor = "multi_thread")]
     async fn file_backed_secret_is_re_read_on_every_resolution() {
-        let _guard = with_secret_env();
+        let _guard = with_secret_env().await;
         let dir = tempfile::tempdir().unwrap();
         let auth_store = dir.path().join("auth.json");
         std::fs::write(
@@ -1073,7 +1072,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn file_backed_secret_without_a_pointer_is_the_whole_file() {
-        let _guard = with_secret_env();
+        let _guard = with_secret_env().await;
         let dir = tempfile::tempdir().unwrap();
         let token_file = dir.path().join("token");
         std::fs::write(&token_file, "bare-token\n").unwrap();
@@ -1090,7 +1089,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn file_backed_secret_names_a_missing_file_or_field() {
-        let _guard = with_secret_env();
+        let _guard = with_secret_env().await;
         let dir = tempfile::tempdir().unwrap();
         let auth_store = dir.path().join("auth.json");
         let manager = SecretManager::new(Arc::new(SqliteStorage::in_memory().unwrap()));
@@ -1125,7 +1124,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn codex_auth_store_registration_is_idempotent_and_repoints() {
-        let _guard = with_secret_env();
+        let _guard = with_secret_env().await;
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let manager = SecretManager::new(storage.clone());
         let first_dir = tempfile::tempdir().unwrap();
@@ -1193,7 +1192,7 @@ pub(crate) mod tests {
     /// once it is revoked, without waiting for a turn to read the values.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_store_masks_a_value_from_its_registration_to_its_revocation() {
-        let _guard = with_secret_env();
+        let _guard = with_secret_env().await;
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let manager = SecretManager::new(storage.clone());
         let masked = |storage: &SqliteStorage| {
@@ -1228,7 +1227,7 @@ pub(crate) mod tests {
     /// rather than failing the capture.
     #[tokio::test(flavor = "multi_thread")]
     async fn known_values_cover_every_readable_backend() {
-        let _guard = with_secret_env();
+        let _guard = with_secret_env().await;
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let manager = SecretManager::new(storage.clone());
@@ -1270,7 +1269,7 @@ pub(crate) mod tests {
         use swage_storage::store::{SessionStore, TopicStore};
         // The managed backend needs its encryption key; each test supplies
         // it, since the suite may run one test per process.
-        let _guard = with_secret_env();
+        let _guard = with_secret_env().await;
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let topic = storage.general_scope().await.unwrap();
         let session = storage

@@ -353,7 +353,7 @@ async fn shipped_research_sweep_runs_valid_arguments_through_each_staged_role() 
         detail["run"]["final_output"]["failed_sources"][0]["url"],
         "https://example.test/failed"
     );
-    let prompts = provider.stage_prompts.lock().unwrap();
+    let prompts = provider.stage_prompts.lock().unwrap().clone();
     assert!(
         prompts
             .iter()
@@ -405,7 +405,6 @@ async fn shipped_research_sweep_runs_valid_arguments_through_each_staged_role() 
             }
         }
     }
-    drop(prompts);
 
     let journal = storage.list_workflow_journal(run_id).await.unwrap();
     let stage_contracts = [
