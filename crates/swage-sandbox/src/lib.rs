@@ -18,6 +18,8 @@ mod config;
 pub mod egress;
 mod environment;
 mod fallback;
+#[cfg(target_os = "linux")]
+pub mod first_run;
 pub mod ipc;
 mod landlock;
 pub mod llm_handler;
