@@ -410,6 +410,60 @@ async fn an_adapter_stopped_at_its_time_limit_while_listing_models_is_recorded()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn provider_model_discovery_can_read_its_declared_secret() {
+    let base_url = spawn_catalogue_endpoint(Arc::new(Mutex::new(Seen::default()))).await;
+    let manifest = format!(
+        "{MANIFEST}\n[[secrets]]\nname = \"catalogue\"\ndescription = \"Discovery credential\"\n"
+    );
+    let script = SCRIPT.replacen(
+        "models(catalogue) {",
+        "async models(catalogue) { await swage.readSecret('catalogue');",
+        1,
+    );
+    let (state, storage, _) = gateway_with_package(&base_url, &manifest, &script).await;
+    let discover =
+        || crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None);
+    assert!(discover().await.is_err());
+
+    let secret = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Globally held discovery credential".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "env".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(KEY_VARIABLE.into()),
+        })
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_secret_binding(
+            "catalogue-provider",
+            swage_protocol::client::plugin::SetPluginSecretBinding::Grant {
+                revision: 1,
+                name: "catalogue".into(),
+                secret_id: secret.id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(discover().await.unwrap().models.len(), 2);
+    let events = storage.list_audit_events().await.unwrap();
+    let delivery = events
+        .iter()
+        .find(|event| event.event_kind == "secret_delivered")
+        .unwrap();
+    assert_eq!(delivery.session_id, None);
+    assert_eq!(delivery.metadata["secret_id"], json!(secret.id));
+    assert!(!delivery.metadata.to_string().contains(KEY));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn settings_list_the_models_the_plugin_reads_from_the_endpoint() {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let base_url = spawn_catalogue_endpoint(Arc::clone(&seen)).await;
@@ -603,7 +657,7 @@ async fn host_call_against(
 
     let lifetime = state
         .plugin_invocations
-        .begin("note-taker", Some(session_id))
+        .begin("note-taker", 1, Some(session_id))
         .unwrap();
     let reply = crate::plugin::completion::complete(
         &state,

@@ -89,6 +89,10 @@ pub struct PluginIsolateSurface {
     handler_context: PluginHandlerContext,
     reply_control_input: ReplyControlInput,
     reply_control_result: ReplyControlResult,
+    /// Argument to swage.readSecret(name), the name declared in plugin.toml.
+    read_secret_request: String,
+    /// Successful result of swage.readSecret, delivered as text to this isolate.
+    read_secret_reply: String,
     completion_request: PluginCompletionRequest,
     completion_reply: PluginCompletionReply,
     succession_summary: SuccessionSummary,

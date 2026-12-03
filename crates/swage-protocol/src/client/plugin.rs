@@ -185,11 +185,32 @@ pub struct ProvidedHook {
     pub mode: String,
 }
 
-/// A secret a plugin declares it holds.
+/// A declared secret as shown for the listed revision. Settings selects a
+/// held secret by its ID from the governed secret inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
 pub struct PluginSecret {
     pub name: String,
     pub description: String,
+    /// The held secret granted to this declaration, if bound.
+    pub secret_id: Option<Uuid>,
+}
+
+/// Change one declaration on the revision shown in Settings. A grant can
+/// select an active global secret or one scoped to this plugin. Each change
+/// and its audit record commit together. A new revision starts unbound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SetPluginSecretBinding {
+    Grant {
+        revision: u32,
+        name: String,
+        secret_id: Uuid,
+    },
+    Revoke {
+        revision: u32,
+        name: String,
+    },
 }
 
 /// Where a plugin revision came from: compiled into the gateway and

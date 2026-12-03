@@ -1260,6 +1260,33 @@ swage.provide.tool("echo", async (params, context) => {
 });
 ```
 
+#### Declared secrets
+
+Declare each secret the isolate needs by its local name in `plugin.toml`.
+
+```toml
+[[secrets]]
+name = "catalogue_key"
+description = "Credential for the catalogue service."
+```
+
+Under Settings → Plugins → Secrets, select an active held secret and grant
+it to the declaration. The picker offers global secrets and secrets scoped
+to that plugin. Register the material through the [secret manager](#secret-manager-and-backends)
+before granting it. Ordinary plugin settings are for configuration values.
+
+A handler reads the credential as text with `await swage.readSecret("catalogue_key")`.
+The grant applies to the serving revision only, so an upgrade needs a new
+grant. Use **Revoke** to remove access for the declaration. The audit trail
+names the grant and each delivery by secret ID. The credential stays in the
+invocation that received it. Logs, results and errors mask the value.
+Run any host tool, completion or context calls before reading the secret.
+After a successful read, the invocation can still read other declared
+secrets and log messages. A tool-call hook that reads a secret leaves the
+original call in place if it attempts a rewrite. A provider reply that
+reads a secret can return text and reasoning. A tool call in that reply
+fails the translation.
+
 #### Reply controls and settings sections
 
 A reply control names an isolate handler and gives the button its label.

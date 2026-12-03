@@ -232,6 +232,7 @@ impl FunctionBinding {
                 .find(|tool| tool.name == function.name)?;
             Some(PluginTool::new(
                 manifest.name.clone(),
+                self.revision,
                 tool.clone(),
                 manifest.grants(HostGrant::Tools),
                 execution.clone(),

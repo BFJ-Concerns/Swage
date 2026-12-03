@@ -22,6 +22,7 @@ pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
 pub mod reply_control;
+mod secrets;
 pub mod slot;
 pub mod tool;
 
@@ -42,8 +43,10 @@ use swage_protocol::client::plugin::{
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_storage::model::{NewAuditEvent, NewPluginRevision, PluginRevisionRecord};
 use swage_storage::store::Storage;
+use swage_tool::registry::PLUGIN_SETTINGS;
 use uuid::Uuid;
 
+use crate::config_change::ConfigChangeCaller;
 use crate::state::AppState;
 #[cfg(test)]
 use crate::tool::Tool;
@@ -236,6 +239,7 @@ impl InstalledPlugin {
                 .map(|secret| PluginSecret {
                     name: secret.name.clone(),
                     description: secret.description.clone(),
+                    secret_id: None,
                 })
                 .collect(),
             variant_of: self.manifest.variant_of.clone(),
@@ -781,27 +785,51 @@ impl PluginService {
             serde_json::json!({ "topic_id": topic_id, "enabled": enabled }),
         )
         .await?;
-        Ok(summary)
+        self.with_secret_grants(summary).await
     }
 
     /// The values of `name`'s settings section `section` as its serving
     /// revision reads them.
-    pub fn settings_section_values(
+    pub async fn settings_section_values(
         &self,
         name: &str,
         section: &str,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
-        let installed = self.read();
-        let plugin = installed
-            .get(name)
-            .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-        let declared = plugin
-            .settings_section(section)
-            .ok_or_else(|| undeclared_section(name, section))?;
-        Ok(PluginSettingsSectionValues {
-            revision: plugin.active.revision,
-            values: declared.resolved_values(plugin.saved_settings.get(section)),
-        })
+        let values = {
+            let installed = self.read();
+            let plugin = installed
+                .get(name)
+                .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+            let declared = plugin
+                .settings_section(section)
+                .ok_or_else(|| undeclared_section(name, section))?;
+            PluginSettingsSectionValues {
+                revision: plugin.active.revision,
+                values: declared.resolved_values(plugin.saved_settings.get(section)),
+            }
+        };
+        self.settings_without_secrets(&values.values).await?;
+        Ok(values)
+    }
+
+    /// Refuse registered secret material before returning or storing ordinary
+    /// settings. Never echo the rejected material or substitute a value the
+    /// plugin would then read as its setting.
+    async fn settings_without_secrets(
+        &self,
+        values: &BTreeMap<String, PluginSettingValue>,
+    ) -> Result<serde_json::Value, PluginServiceError> {
+        let manager = crate::secret::SecretManager::new(Arc::clone(&self.storage));
+        let secrets = crate::turn::registered_secret_values(&manager).await?;
+        let document = serde_json::json!(values);
+        if !secrets.is_empty()
+            && swage_core::secret_masking::mask_record_text(&mut document.to_string(), &secrets)
+        {
+            return Err(PluginServiceError::Refused(
+                "Plugin settings contain registered secret material. Keep credentials in the secret store.".into(),
+            ));
+        }
+        Ok(document)
     }
 
     /// Save the complete values of `name`'s settings section `section`, as
@@ -814,23 +842,25 @@ impl PluginService {
         name: &str,
         section: &str,
         values: PluginSettingsSectionValues,
+        caller: ConfigChangeCaller<'_>,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
         // One save at a time, so the revision checked is the one recorded.
         let _saving = self.install_lock.lock().await;
+        let stored = self.settings_without_secrets(&values.values).await?;
         let prior = {
             let installed = self.read();
             let plugin = installed
                 .get(name)
                 .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-            let declared = plugin
-                .settings_section(section)
-                .ok_or_else(|| undeclared_section(name, section))?;
             if values.revision != plugin.active.revision {
                 return Err(PluginServiceError::Stale(format!(
                     "plugin '{name}' is now at revision {}; these settings were edited for revision {}. Reload them and save again",
                     plugin.active.revision, values.revision
                 )));
             }
+            let declared = plugin
+                .settings_section(section)
+                .ok_or_else(|| undeclared_section(name, section))?;
             declared
                 .validate_values(&values.values)
                 .map_err(PluginServiceError::Refused)?;
@@ -842,8 +872,6 @@ impl PluginService {
             )
         };
         let (declared, had_saved, prior_values) = prior;
-        let stored = serde_json::to_value(&values.values)
-            .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         self.storage
             .save_plugin_settings(name, section, values.revision, stored)
             .await?;
@@ -853,15 +881,16 @@ impl PluginService {
                 .insert(section.to_owned(), values.values.clone());
             plugin.publish_settings();
         }
+        let (source, session_id) = caller.audit_fields();
         let summary = format!("Saved {} settings of plugin {name}", declared.label);
         crate::config_change::record_config_change_in(
             self.storage.as_ref(),
             crate::config_change::ConfigChange {
-                entity_kind: "plugin_settings",
+                entity_kind: PLUGIN_SETTINGS,
                 entity_id: &format!("{name}/{section}"),
                 action: "save_plugin_settings",
-                source: "operator_http",
-                session_id: None,
+                source,
+                session_id,
                 summary: &summary,
                 prior_state: Some(settings_state(
                     values.revision,
@@ -948,13 +977,23 @@ impl PluginService {
         })
     }
 
-    /// Every installed plugin, by name.
-    pub fn list(&self) -> PluginListResponse {
-        PluginListResponse {
-            plugins: self.read().values().map(InstalledPlugin::summary).collect(),
-        }
+    /// Every installed plugin, by name, with the serving revision's grants.
+    pub async fn list(&self) -> Result<PluginListResponse, PluginServiceError> {
+        let _installing = self.install_lock.lock().await;
+        let grants = self.storage.list_plugin_secret_grants().await?;
+        let plugins = self
+            .read()
+            .values()
+            .map(|plugin| {
+                let mut summary = plugin.summary();
+                secrets::populate_grants(&mut summary, &grants);
+                summary
+            })
+            .collect();
+        Ok(PluginListResponse { plugins })
     }
 
+    #[cfg(test)]
     pub fn summary(&self, name: &str) -> Option<PluginSummary> {
         self.read().get(name).map(InstalledPlugin::summary)
     }
@@ -980,6 +1019,7 @@ impl PluginService {
                     .map(move |declaration| {
                         Arc::new(tool::PluginTool::new(
                             plugin.manifest.name.clone(),
+                            plugin.active.revision,
                             declaration.clone(),
                             plugin.manifest.grants(HostGrant::Tools),
                             execution.clone(),
@@ -1006,11 +1046,13 @@ impl PluginService {
     /// scope), when it is installed, serving, and enabled for that scope.
     /// Enablement is the person's one switch for a plugin: off, it serves
     /// nothing there — no tool, no slot, no hook.
-    pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<Execution> {
-        self.read()
-            .get(plugin)?
-            .eligible_execution(topic_id)
-            .cloned()
+    pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<(u32, Execution)> {
+        let installed = self.read();
+        let plugin = installed.get(plugin)?;
+        Some((
+            plugin.active.revision,
+            plugin.eligible_execution(topic_id)?.clone(),
+        ))
     }
 
     /// Whether `tool_name` is provided by an installed plugin.
@@ -1203,7 +1245,10 @@ mod tests {
         std::fs::write(source.join("plugin.js"), "").unwrap();
         service.install(&source, &[], None).await.expect("installs");
 
-        let read = service.settings_section_values("tuned", "main").unwrap();
+        let read = service
+            .settings_section_values("tuned", "main")
+            .await
+            .unwrap();
         assert_eq!(read.revision, 1);
         assert_eq!(read.values["path"], Value::Text("a.md".into()));
         assert_eq!(read.values["loud"], Value::Boolean(false));
@@ -1219,6 +1264,7 @@ mod tests {
                     revision: 1,
                     values: values(Value::Integer(3), Value::Boolean(true)),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .expect_err("a value of the wrong type is refused");
@@ -1231,6 +1277,7 @@ mod tests {
                     revision: 1,
                     values: BTreeMap::from([("loud".to_owned(), Value::Boolean(true))]),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .expect_err("a section is saved whole");
@@ -1244,15 +1291,18 @@ mod tests {
                         revision: 2,
                         values: values(Value::Text("b.md".into()), Value::Boolean(true))
                     },
+                    ConfigChangeCaller::OPERATOR_HTTP,
                 )
                 .await,
             Err(PluginServiceError::Stale(_))
         ));
         assert!(matches!(
-            service.settings_section_values("tuned", "other"),
+            service.settings_section_values("tuned", "other").await,
             Err(PluginServiceError::Refused(_))
         ));
 
+        let session = session_in_a_topic(&storage).await;
+        let context = swage_tool::context::MockToolContext::new("gateway", session.to_string());
         service
             .save_settings_section(
                 "tuned",
@@ -1261,9 +1311,18 @@ mod tests {
                     revision: 1,
                     values: values(Value::Text("b.md".into()), Value::Boolean(true)),
                 },
+                ConfigChangeCaller::from_tool(PLUGIN_SETTINGS, &context).unwrap(),
             )
             .await
             .expect("saves");
+        let events = storage.list_audit_events_by_session(session).await.unwrap();
+        let [change] = events.as_slice() else {
+            panic!("expected one settings change in the calling session");
+        };
+        assert_eq!(change.event_kind, "configuration_change");
+        assert_eq!(change.entity_kind, PLUGIN_SETTINGS);
+        assert_eq!(change.entity_id, "tuned/main");
+        assert_eq!(change.metadata["source"], PLUGIN_SETTINGS);
 
         // Revision 2 turns `loud` into a number and adds a field: the saved
         // path stands, the rest read their new defaults — after a reload too.
@@ -1288,7 +1347,10 @@ mod tests {
             dir.path().join(PLUGINS_DIR),
         );
         reloaded.load().await.unwrap();
-        let read = reloaded.settings_section_values("tuned", "main").unwrap();
+        let read = reloaded
+            .settings_section_values("tuned", "main")
+            .await
+            .unwrap();
         assert_eq!(read.revision, 2);
         assert_eq!(read.values["path"], Value::Text("b.md".into()));
         assert_eq!(read.values["loud"], Value::Integer(2));
@@ -1561,7 +1623,7 @@ mod tests {
         assert!(error.to_string().contains("broken at load"), "{error}");
         assert!(!dir.path().join("plugins/echo/1").exists());
         assert!(storage.list_plugin_revisions().await.unwrap().is_empty());
-        assert!(service.list().plugins.is_empty());
+        assert!(service.list().await.unwrap().plugins.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1669,7 +1731,7 @@ mod tests {
             dir.path().join(PLUGINS_DIR),
         );
         second.load().await.expect("loads");
-        let listed = second.list().plugins;
+        let listed = second.list().await.unwrap().plugins;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].service, PluginServiceState::Serving);
         assert!(listed[0].enabled_for_install);
@@ -1681,7 +1743,7 @@ mod tests {
             dir.path().join(PLUGINS_DIR),
         );
         third.load().await.expect("loads");
-        let listed = third.list().plugins;
+        let listed = third.list().await.unwrap().plugins;
         assert!(
             matches!(&listed[0].service, PluginServiceState::Failed { reason } if reason.contains("not a directory")),
             "{:?}",

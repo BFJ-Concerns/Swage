@@ -59,6 +59,7 @@ import type { SaveSettingsRequest } from "./SaveSettingsRequest";
 import type { SaveSurfaceToLibraryRequest } from "./SaveSurfaceToLibraryRequest";
 import type { SecretListResponse } from "./SecretListResponse";
 import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
+import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
 import type { StartProviderSignInResponse } from "./StartProviderSignInResponse";
@@ -327,6 +328,11 @@ export async function diffTurnGraph(from: string, to: string): Promise<TurnGraph
 /** Enable or disable a plugin for the install, or for one topic. */
 export async function setPluginEnablement(name: string, body: PluginEnablementRequest): Promise<PluginSummary> {
   return request<PluginSummary>("PUT", `/api/plugins/${encodeURIComponent(name)}/enablement`, body);
+}
+
+/** Grant or revoke one declared secret for the specified plugin revision. */
+export async function setPluginSecretBinding(name: string, body: SetPluginSecretBinding): Promise<PluginSummary> {
+  return request<PluginSummary>("PUT", `/api/plugins/${encodeURIComponent(name)}/secret-bindings`, body);
 }
 
 /** A plugin settings section's values, with the plugin revision serving. */

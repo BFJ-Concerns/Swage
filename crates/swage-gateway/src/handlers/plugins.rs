@@ -9,19 +9,27 @@ use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
     InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
     PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
-    ReplyControlOffers, ReplyControlResult,
+    ReplyControlOffers, ReplyControlResult, SetPluginSecretBinding,
 };
 use uuid::Uuid;
 
 use crate::{
+    config_change::ConfigChangeCaller,
     error::{ApiError, Json, Path},
     state::AppState,
 };
 
 /// `GET /api/plugins` — the installed plugins with what each provides,
 /// its grants, secrets, revisions and where it is enabled.
-pub async fn list_plugins(State(state): State<AppState>) -> Json<PluginListResponse> {
-    Json(state.plugins.list())
+pub async fn list_plugins(
+    State(state): State<AppState>,
+) -> Result<Json<PluginListResponse>, ApiError> {
+    state
+        .plugins
+        .list()
+        .await
+        .map(Json)
+        .map_err(plugin_service_error)
 }
 
 /// `POST /api/plugins` — install a package from a directory on this host as
@@ -65,6 +73,20 @@ pub async fn set_plugin_enablement(
     Ok(Json(summary))
 }
 
+/// Grant or revoke one declared secret on the revision shown in Settings.
+pub async fn set_plugin_secret_binding(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(request): Json<SetPluginSecretBinding>,
+) -> Result<Json<PluginSummary>, ApiError> {
+    state
+        .plugins
+        .set_secret_binding(&name, request)
+        .await
+        .map(Json)
+        .map_err(plugin_service_error)
+}
+
 /// `GET /api/plugins/{name}/settings/{section}` — a settings section's
 /// values as the serving revision reads them, with that revision.
 pub async fn get_plugin_settings_section(
@@ -74,6 +96,7 @@ pub async fn get_plugin_settings_section(
     state
         .plugins
         .settings_section_values(&name, &section)
+        .await
         .map(Json)
         .map_err(plugin_service_error)
 }
@@ -87,7 +110,7 @@ pub async fn save_plugin_settings_section(
 ) -> Result<Json<PluginSettingsSectionValues>, ApiError> {
     state
         .plugins
-        .save_settings_section(&name, &section, values)
+        .save_settings_section(&name, &section, values, ConfigChangeCaller::OPERATOR_HTTP)
         .await
         .map(Json)
         .map_err(plugin_service_error)

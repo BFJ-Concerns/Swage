@@ -57,8 +57,19 @@ impl HostGrant {
     }
 }
 
-/// A secret the plugin holds. The kernel records the declaration; delivering
-/// the value is the host's business and is never done here.
+/// A local name for a secret the plugin needs.
+///
+/// ```toml
+/// [[secrets]]
+/// name = "catalogue_key"
+/// description = "Key for the catalogue service"
+/// ```
+///
+/// If Settings grants revision 3 access to a held key, it sends:
+/// ```json
+/// {"action":"grant","revision":3,"name":"catalogue_key","secret_id":"00000000-0000-4000-8000-000000000001"}
+/// ```
+/// The isolate reads the text with `await swage.readSecret("catalogue_key")`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretDeclaration {

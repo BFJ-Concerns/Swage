@@ -302,7 +302,7 @@ async fn invoke_control(
     let action = Arc::new(ReplyAction::new(
         state
             .plugin_invocations
-            .begin(&plugin, Some(session.id))
+            .begin(&plugin, target.revision, Some(session.id))
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
         &target.declaration.label,
@@ -689,6 +689,10 @@ impl PluginHost for ReplyControlHost {
         .await
     }
 
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        super::secrets::read_secret(&self.state.storage, &self.action.lifetime, name).await
+    }
+
     fn log(&self, message: &str) {
         tracing::info!(plugin = %self.action.lifetime.plugin, "{message}");
     }
@@ -699,10 +703,15 @@ impl PluginHost for ReplyControlHost {
 }
 
 #[cfg(test)]
+mod secret_tests;
+#[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::config_change::ConfigChangeCaller;
     use crate::tool::ToolDispatcher;
     use swage_protocol::client::conversation::MessageOrigin;
     use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSectionValues};
@@ -1144,6 +1153,7 @@ mod tests {
                         PluginSettingValue::Text(destination.to_owned()),
                     )]),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .unwrap();
@@ -1208,6 +1218,7 @@ mod tests {
                         PluginSettingValue::Text("kept.md".to_owned()),
                     )]),
                 },
+                ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .expect("saves");

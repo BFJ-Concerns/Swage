@@ -3925,13 +3925,21 @@
         "type": "object"
       },
       "PluginSecret": {
-        "description": "A secret a plugin declares it holds.",
+        "description": "A declared secret as shown for the listed revision. Settings selects a\nheld secret by its ID from the governed secret inventory.",
         "properties": {
           "description": {
             "type": "string"
           },
           "name": {
             "type": "string"
+          },
+          "secret_id": {
+            "description": "The held secret granted to this declaration, if bound.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -7797,6 +7805,62 @@
           "max_delegation_depth"
         ],
         "type": "object"
+      },
+      "SetPluginSecretBinding": {
+        "description": "Change one declaration on the revision shown in Settings. A grant can\nselect an active global secret or one scoped to this plugin. Each change\nand its audit record commit together. A new revision starts unbound.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "grant",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "secret_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "revision",
+              "name",
+              "secret_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "revoke",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "action",
+              "revision",
+              "name"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "SettingsResponse": {
         "properties": {
@@ -13646,6 +13710,47 @@
           }
         },
         "summary": "Enable or disable a plugin for the install, or for one topic."
+      }
+    },
+    "/api/plugins/{name}/secret-bindings": {
+      "put": {
+        "operationId": "set_plugin_secret_binding",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetPluginSecretBinding"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginSummary"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Grant or revoke one declared secret for the specified plugin revision."
       }
     },
     "/api/plugins/{name}/settings/{section}": {
