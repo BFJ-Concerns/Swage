@@ -58,6 +58,10 @@ pub enum ClientError {
         source: serde_json::Error,
     },
 
+    /// Opening an operator pairing for this gateway failed.
+    #[error("Could not open operator pairing: {0}")]
+    OperatorPairing(#[source] std::io::Error),
+
     /// Reading or writing the runtime metadata file failed.
     #[error("Failed to read gateway metadata: {source}")]
     MetadataIo {
