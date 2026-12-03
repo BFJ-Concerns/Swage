@@ -860,35 +860,28 @@ pub(crate) fn resolve_model_catalogue_entry<'a>(
     models: &'a swage_config::ModelCatalogConfig,
     selected_model_id: &str,
 ) -> Option<(&'a str, &'a swage_config::ModelEndpointConfig)> {
-    models
-        .entries
-        .get_key_value(selected_model_id)
-        .map(|(model_id, model)| (model_id.as_str(), model))
-        .or_else(|| {
-            models
-                .entries
-                .iter()
-                .find(|(_, model)| model.aliases.iter().any(|alias| alias == selected_model_id))
-                .map(|(model_id, model)| (model_id.as_str(), model))
-        })
+    models.lookup(selected_model_id).ok().flatten()
 }
 
 pub(crate) fn resolve_requested_turn_model(
     config: &swage_config::ResolvedConfig,
     requested_model: &str,
 ) -> Result<String, GatewayError> {
-    resolve_model_catalogue_entry(&config.models, requested_model)
-        .map(|(model_id, _)| model_id.to_string())
-        .ok_or_else(|| {
-            let available = config
-                .models
-                .entries
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
+    config
+        .models
+        .lookup(requested_model)
+        .map_err(|_| {
             GatewayError::ValidationError(format!(
-                "unknown model '{requested_model}'; available models: {available}"
+                "ambiguous model alias '{requested_model}'; choose a catalogue key"
+            ))
+        })?
+        .map(|(key, _)| key.to_owned())
+        .ok_or_else(|| {
+            let mut available: Vec<_> = config.models.entries.keys().map(String::as_str).collect();
+            available.sort_unstable();
+            GatewayError::ValidationError(format!(
+                "unknown model '{requested_model}'; available models: {}",
+                available.join(", ")
             ))
         })
 }

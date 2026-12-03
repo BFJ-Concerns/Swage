@@ -7,11 +7,11 @@
 // on a positive find AND a cross-family confirm.
 
 export const meta = {
-  modelRoles: [
-    "workflow.grounding.finder.gpt",
-    "workflow.grounding.finder.claude",
-    "workflow.grounding.verifier.claude"
-  ],
+  modelRoles: {
+    "workflow.grounding.finder.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.grounding.finder.claude": {"defaultModel": "anthropic:claude-sonnet-5-5"},
+    "workflow.grounding.verifier.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+  },
 };
 
 // Worker policy — declared once per family; every agent() call spreads its

@@ -85,6 +85,45 @@ impl AppState {
     }
 }
 
+/// Pre-dispatch refusals occupy a script position without admitting a worker.
+pub(super) fn is_agent_call_admission_refusal(entry: &WorkflowJournalRecord) -> bool {
+    entry.kind == "agent_call"
+        && entry.status == "failed"
+        && entry.request["admission_refused"] == Value::Bool(true)
+}
+
+fn refused_request(mut request: Value) -> Value {
+    request["admission_refused"] = Value::Bool(true);
+    request
+}
+
+pub(super) async fn record_agent_call_refusal(
+    state: &AppState,
+    run_id: Uuid,
+    seq: u64,
+    request: Value,
+    args_hash: String,
+    error: &str,
+) -> Result<(), String> {
+    state
+        .create_failed_workflow_journal_entry(
+            NewWorkflowJournalIntent {
+                run_id,
+                seq,
+                kind: "agent_call".into(),
+                args_hash,
+                request: refused_request(request),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            },
+            error,
+        )
+        .await
+        .map_err(|problem| problem.to_string())?;
+    Ok(())
+}
+
 /// Open one attempt of an agent call on its journal entry before its turn
 /// starts: the cause the run dispatches it for, and when. The turn resolves
 /// it before any provider work (`resolve_agent_call_attempt`); an attempt

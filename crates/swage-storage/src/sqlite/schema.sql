@@ -1125,6 +1125,7 @@ CREATE TABLE "workflow_runs" (
     dispatch_bound_agent_ids_json TEXT NOT NULL,
     dispatch_bound_task_definition_ids_json TEXT NOT NULL,
     workflow_call_tools_json TEXT,
+    models_json TEXT NOT NULL,
     wake_at              TEXT,
     timer_wake_at        TEXT,
     inherited_worker_placement_json TEXT,

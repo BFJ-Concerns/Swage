@@ -6,10 +6,10 @@
 // not a decision.
 
 export const meta = {
-  modelRoles: [
-    "workflow.build-verify.builder.gpt",
-    "workflow.build-verify.verifier.claude"
-  ],
+  modelRoles: {
+    "workflow.build-verify.builder.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.build-verify.verifier.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+  },
 };
 
 export const defaults = {

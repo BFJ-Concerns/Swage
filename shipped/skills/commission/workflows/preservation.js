@@ -10,10 +10,10 @@
 // pass missed.
 
 export const meta = {
-  modelRoles: [
-    "workflow.preservation.worker.gpt",
-    "workflow.preservation.worker.claude"
-  ],
+  modelRoles: {
+    "workflow.preservation.worker.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.preservation.worker.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+  },
 };
 
 // Worker policy — declared once per family; every agent() call spreads its

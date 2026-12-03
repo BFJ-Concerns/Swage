@@ -61,6 +61,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     args: Value,
     wait: std::time::Duration,
     session_id: Option<Uuid>,
+    inherited_model: Option<String>,
 ) -> Result<Value, String> {
     let general = state
         .topic_store
@@ -95,6 +96,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
         Vec::new(),
         None,
         None,
+        inherited_model,
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -155,6 +157,7 @@ pub(super) async fn start_run(
     dispatch_bound_task_definition_ids: Vec<String>,
     workflow_call_tools: Option<Vec<String>>,
     inherited_worker_placement: Option<WorkflowRunWorkerPlacement>,
+    inherited_model: Option<String>,
 ) -> Result<WorkflowRun, ApiError> {
     validate_budget(&budget)?;
     validate_workflow_arguments(argument_schema.as_ref(), &args)?;
@@ -165,10 +168,12 @@ pub(super) async fn start_run(
             "workflow run limit reached (maximum 4 active runs)".into(),
         ));
     }
-    let args = super::staffing::run_arguments(&state, topic_id, &source, args).await?;
+    let models =
+        super::staffing::capture_models(&state, topic_id, &source, &args, inherited_model).await?;
     let record = state
         .storage
         .create_workflow_run(NewWorkflowRun {
+            models,
             topic_id,
             parent_run_id: None,
             parent_seq: None,
@@ -232,6 +237,7 @@ pub async fn start_inline_run(
             vec![],
             None,
             None,
+            None,
         )
         .await?,
     ))
@@ -262,6 +268,7 @@ pub async fn start_saved_run(
             script.carrying_skill,
             vec![],
             vec![],
+            None,
             None,
             None,
         )

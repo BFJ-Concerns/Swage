@@ -8,11 +8,11 @@
 // findings).
 
 export const meta = {
-  modelRoles: [
-    "workflow.blind-rederivation.comparison.gpt",
-    "workflow.blind-rederivation.comparison.claude",
-    "workflow.blind-rederivation.designer.claude"
-  ],
+  modelRoles: {
+    "workflow.blind-rederivation.comparison.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.blind-rederivation.comparison.claude": {"defaultModel": "anthropic:claude-opus-5-5"},
+    "workflow.blind-rederivation.designer.claude": {"defaultModel": "anthropic:claude-fable-5-1"}
+  },
 };
 
 // Worker policy — declared once per family; every agent() call spreads its

@@ -74,6 +74,7 @@ pub(super) struct SuccessionSite<'a> {
     pub diagnosis_providers: DiagnosisProviders<'a>,
     pub threshold: &'a CompactionThreshold,
     pub model: Option<&'a str>,
+    pub model_key: Option<&'a str>,
     /// The agent's shaping instructions for the summary, from the turn
     /// request.
     pub focus: Option<&'a str>,
@@ -157,6 +158,7 @@ impl Summariser {
     async fn succeed(
         &self,
         request: SuccessionRequest<'_>,
+        model_key: Option<&str>,
         instructions: &str,
         provider: &dyn LlmProvider,
         tokeniser: &TiktokenTokeniser,
@@ -190,7 +192,7 @@ impl Summariser {
                                 .iter()
                                 .map(|message| serde_json::json!({ "role": format!("{:?}", message.role()).to_lowercase(), "content": message.text_content() }))
                                 .collect::<Vec<_>>(),
-                            "model": completion.model,
+                            "model": model_key,
                         });
                         // A saved run is a large future; boxed so the turn's
                         // own stays small whatever fills the slot.
@@ -200,6 +202,7 @@ impl Summariser {
                             input,
                             std::time::Duration::from_secs(120),
                             *session_id,
+                            model_key.map(str::to_owned),
                         ))
                         .await
                         .map_err(succession::SuccessionError::Summariser)?;
@@ -514,6 +517,7 @@ pub(super) async fn succeed_over_threshold(
             .summariser
             .succeed(
                 request(),
+                site.model_key,
                 instructions,
                 site.provider,
                 site.tokeniser,
@@ -529,6 +533,7 @@ pub(super) async fn succeed_over_threshold(
                     .summariser
                     .succeed(
                         request(),
+                        site.model_key,
                         instructions,
                         site.provider,
                         site.tokeniser,
@@ -1641,6 +1646,7 @@ mod tests {
                 diagnosis_providers: DiagnosisProviders::both(provider),
                 threshold: &threshold,
                 model: None,
+                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
@@ -1869,6 +1875,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
@@ -2029,6 +2036,7 @@ mod tests {
                 diagnosis_providers: DiagnosisProviders::both(&provider),
                 threshold: &threshold,
                 model: None,
+                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
@@ -2116,6 +2124,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
@@ -2190,6 +2199,7 @@ mod tests {
                     diagnosis_providers: DiagnosisProviders::both(&provider),
                     threshold: &threshold,
                     model: None,
+                    model_key: None,
                     focus: None,
                     variables: &variables,
                     tokeniser: &tokeniser,
@@ -2281,6 +2291,7 @@ mod tests {
                     diagnosis_providers: DiagnosisProviders::both(&provider),
                     threshold: &threshold,
                     model: None,
+                    model_key: None,
                     focus: None,
                     variables: &variables,
                     tokeniser: &tokeniser,
@@ -2547,6 +2558,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,

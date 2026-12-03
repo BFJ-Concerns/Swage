@@ -5,10 +5,10 @@
 // writes the ledger header or the obligation records.
 
 export const meta = {
-  modelRoles: [
-    "workflow.triage-wave.proposer.gpt",
-    "workflow.triage-wave.reducer.gpt"
-  ],
+  modelRoles: {
+    "workflow.triage-wave.proposer.gpt": {"defaultModel": "openai:gpt-6-luna"},
+    "workflow.triage-wave.reducer.gpt": {"defaultModel": "openai:gpt-6.1-sol"}
+  },
 };
 
 export const defaults = {

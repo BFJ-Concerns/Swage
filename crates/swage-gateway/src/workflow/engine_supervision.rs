@@ -25,7 +25,7 @@ use super::handover::{degraded_failed_run_handover, durable_failed_agent_call_ha
 use super::held_worker::close_open_held_workers;
 use super::host::{ChannelWorkflowHost, HostCommandAdmission};
 use super::internal;
-use super::journal::is_positional_journal_entry;
+use super::journal::{is_agent_call_admission_refusal, is_positional_journal_entry};
 use super::run_projection::{budget_wire, run_wire};
 use super::worker_placement::runtime_worker_placement;
 
@@ -129,6 +129,7 @@ pub(super) async fn launch_existing_run(
         .iter()
         .filter(|entry| {
             entry.kind == "agent_call"
+                && !is_agent_call_admission_refusal(entry)
                 && !entry.error_message.as_deref().is_some_and(|error| {
                     error.starts_with("BudgetExceededError:")
                         || error.starts_with("BudgetUsageUnavailableError:")
@@ -171,6 +172,7 @@ pub(super) async fn launch_existing_run(
         max_total_tokens: run_budget.max_total_tokens,
     });
     let args_json = serde_json::to_string(&record.args).map_err(internal)?;
+    let models = record.models.roles.clone();
     // Composition is a top-level capability only: a child run (one carrying
     // parentage) gets no `workflow()`, which bounds nesting to one level.
     let capabilities = ScriptCapabilities {
@@ -185,14 +187,16 @@ pub(super) async fn launch_existing_run(
                 .enable_all()
                 .build()
                 .expect("workflow runtime");
-            let result =
-                runtime.block_on(WorkflowEngine::new(EngineLimits::default()).execute_hosted(
+            let result = runtime.block_on(
+                WorkflowEngine::new(EngineLimits::default()).execute_with_models(
                     &source,
                     &args_json,
                     halt,
                     Some(host),
                     capabilities,
-                ));
+                    &models,
+                ),
+            );
             let _ = result_tx.send(result);
         })
         .map_err(internal)?;

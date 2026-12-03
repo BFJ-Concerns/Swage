@@ -6,10 +6,10 @@
 // triage hold. Acceptance is inverted: the tests are the deliverable.
 
 export const meta = {
-  modelRoles: [
-    "workflow.estate-unit.builder.gpt",
-    "workflow.estate-unit.verifier.claude"
-  ],
+  modelRoles: {
+    "workflow.estate-unit.builder.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.estate-unit.verifier.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+  },
 };
 
 export const defaults = {

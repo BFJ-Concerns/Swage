@@ -6,10 +6,10 @@
 // challenged decisions, traceability gaps, and a held-findings count.
 
 export const meta = {
-  modelRoles: [
-    "workflow.draft-review.worker.gpt",
-    "workflow.draft-review.worker.claude"
-  ],
+  modelRoles: {
+    "workflow.draft-review.worker.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.draft-review.worker.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+  },
 };
 
 // Worker policy — declared once per family; every agent() call spreads its

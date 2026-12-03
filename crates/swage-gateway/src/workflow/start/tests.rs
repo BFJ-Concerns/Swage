@@ -114,8 +114,11 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
     let make_state = |installed_id: &str| {
         let mut config = ResolvedConfig::default();
         for (key, aliases) in [
-            ("gpt-6.1-sol", vec![]),
-            ("claude-opus-5-5", vec![]),
+            ("local:gpt-6.1-sol", vec!["shared".into()]),
+            (
+                "claude-opus-5-5",
+                vec!["shared".into(), "local:gpt-6.1-sol".into()],
+            ),
             (installed_id, vec!["workflow.judge.claude".to_owned()]),
             ("one-run", vec!["requested-alias".to_owned()]),
         ] {
@@ -145,13 +148,19 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
             description: String::new(),
             source: r#"
                 export const meta = {
-                    modelRoles: ["workflow.judge.claude", "workflow.judge.gpt"],
-                    argumentSchema: {"type":"object","additionalProperties":false,"properties":{"model":{"type":"string"}}}
+                    modelRoles: {
+                        "installed": {"defaultModel":"workflow.judge.claude"},
+                        "shipped": {"defaultModel":"local:gpt-6.1-sol"},
+                        "requested": {"defaultModel":"absent", "overrideFrom":"/model"},
+                        "optional": {"defaultModel":"absent", "when":{"required":["optional"]}}
+                    },
+                    argumentSchema: {"type":"object","additionalProperties":false,"properties":{"model":{"type":"string"},"workerModels":{"type":"string"}}}
                 };
                 return {
-                    installed: workerModel("workflow.judge.claude"),
-                    shipped: workerModel("workflow.judge.gpt"),
-                    requested: workerModel(args.model)
+                    installed: workerModel("installed"),
+                    shipped: workerModel("shipped"),
+                    requested: workerModel("requested"),
+                    caller: args.workerModels
                 };
             "#
             .into(),
@@ -167,7 +176,7 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
             State(state),
             Path(script.id),
             Json(StartWorkflowRunRequest {
-                args: json!({"model":"requested-alias"}),
+                args: json!({"model":"requested-alias", "workerModels":"caller value"}),
                 budget: None,
             }),
         )
@@ -181,13 +190,32 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
     let Json(first) = start(make_state("installed-first")).await.expect("start");
     let first = completed(first.id).await.expect("complete");
     assert_eq!(
-        first.args["workerModels"]["workflow.judge.claude"],
-        "installed-first"
+        first.args,
+        json!({"model":"requested-alias", "workerModels":"caller value"})
     );
+    assert_eq!(first.models.roles["installed"], "installed-first");
+    assert!(!first.models.roles.contains_key("optional"));
     assert_eq!(
         first.final_output,
-        Some(json!({"installed":"installed-first","shipped":"gpt-6.1-sol","requested":"one-run"}))
+        Some(
+            json!({"installed":"installed-first","shipped":"local:gpt-6.1-sol","requested":"one-run","caller":"caller value"})
+        )
     );
+
+    for (args, expected) in [
+        (json!({}), "unknown model 'absent'"),
+        (json!({"model":"shared"}), "ambiguous model alias 'shared'"),
+    ] {
+        let error = start_saved_run(
+            State(make_state("installed-first")),
+            Path(script.id),
+            Json(StartWorkflowRunRequest { args, budget: None }),
+        )
+        .await
+        .expect_err("reject unresolved staffing at launch");
+        assert!(error.message().contains(expected), "{error}");
+    }
+    assert_eq!(storage.list_workflow_runs(topic.id).await.unwrap().len(), 1);
 
     let changed = make_state("installed-second");
     let Json(new) = start(changed.clone())
@@ -207,4 +235,123 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
     let resumed = completed(first.id).await.expect("complete after resume");
     assert_eq!(resumed.final_output, first.final_output);
     assert_eq!(resumed.args, first.args);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_launch_refuses_unavailable_role_before_the_first_call() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let error = start_inline_run(
+        State(state),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                export const meta = { modelRoles: {"reviewer":{"defaultModel":"missing-review-model"}} };
+                await agent('write a draft');
+                return await agent('review it', {model: workerModel('reviewer')});
+            "#
+            .into(),
+            args: serde_json::Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect_err("refuse before starting any worker");
+    assert!(error.message().contains("reviewer"), "{error}");
+    assert!(
+        storage
+            .list_workflow_runs(topic.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
+    use serde_json::json;
+    use swage_config::{ModelEndpointConfig, ResolvedConfig};
+    use swage_core::StreamChunk;
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let mut config = ResolvedConfig::default();
+    config.models.entries.insert(
+        "reserve:reserve-wire".into(),
+        ModelEndpointConfig {
+            model_id: "reserve-wire".into(),
+            provider_id: config.providers.default.clone(),
+            ..Default::default()
+        },
+    );
+    let (provider, _) = crate::turn::tests::CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::Delta {
+                content: "summary".into()
+            },
+            StreamChunk::Done {
+                finish_reason: None
+            },
+        ];
+        3
+    ]);
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(provider),
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let _script = storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "turn-summary".into(),
+            description: String::new(),
+            source: r#"
+                export const meta = {
+                    argumentSchema: {"type":"object", "additionalProperties":false, "required":["model"], "properties":{"model":{"type":"string"}}},
+                    modelRoles: {"summary":{"defaultModel":"missing", "overrideFrom":"/model"}}
+                };
+                await agent('use the caller choice', {model: args.model});
+                await agent('use the role', {model: workerModel('summary')});
+                return {summary: await agent('use the inherited model')};
+            "#
+            .into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+        })
+        .await
+        .expect("workflow");
+    let key = "reserve:reserve-wire";
+    let args = json!({"model":key});
+    let output = super::run_saved_workflow_for_slot(
+        state,
+        "turn-summary",
+        args.clone(),
+        std::time::Duration::from_secs(5),
+        None,
+        Some(key.into()),
+    )
+    .await
+    .expect("saved slot workflow");
+    assert_eq!(output, json!({"summary":"summary"}));
+    let run = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(run.args, args);
+    assert_eq!(run.models.roles["summary"], key);
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    let calls: Vec<_> = journal
+        .into_iter()
+        .filter(|entry| entry.kind == "agent_call")
+        .collect();
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        assert_eq!(call.request["catalogue_model"], key);
+        assert_eq!(call.result.unwrap()["served_model"], key);
+    }
 }

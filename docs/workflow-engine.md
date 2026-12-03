@@ -94,26 +94,16 @@ the default.
 
 ### Choosing worker models
 
-Declare the roles a workflow uses in its metadata, for example
-`modelRoles: ["workflow.judge.gpt", "workflow.judge.claude"]`.
-Each role's shipped default is a model catalogue name in
-`shipped/config/workflow-models.toml`. To select another model for an
-installation, add the role to that model entry's `aliases` in
-`config.toml`. An exact catalogue key takes precedence over an alias.
+Declare the roles a workflow uses in `meta.modelRoles`. Each role has a
+`defaultModel` from the Settings catalogue. An optional `when` JSON Schema
+selects the runs that need the role, and `overrideFrom` is an optional JSON
+Pointer into the caller's arguments. An explicit override must resolve.
+Catalogue keys take precedence over unique aliases.
 
-Use `workerModel(name)` wherever the workflow sets a model. A shared
-default can use `export const defaults = { model: workerModel("workflow.judge.gpt") };`.
-The shakedown judgement wave selects the family opposite the driver. Its
-sweep and deep legs each pass their own model to `workerModel` when the
-caller supplies one, and use the selected family's judge role otherwise.
-Each leg can override the workflow's effort independently.
-
-A workflow declaring roles takes object arguments. The gateway fills
-`args.workerModels` with the catalogue keys for model names, aliases and the
-declared roles when it creates the run. A child run gets its own bindings.
-On resume, `workerModel` reads the recorded arguments, so changing a role
-alias affects new runs. Selecting a name absent from the snapshot fails at
-the lookup.
+The gateway captures every applicable role before starting the script. Use
+`workerModel(role)` to read its catalogue key, including in a defaults header.
+The run records those keys separately from the original arguments and reuses
+them on resume. Each child run captures its own applicable roles.
 
 ### Agent calls
 

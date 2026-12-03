@@ -40,7 +40,7 @@ use super::held_worker::{
 };
 use super::hold::{replay_has_answered_concurrent_hold, settle_answered_hold};
 use super::host::{HostCommand, HostCommandAdmission};
-use super::journal::recorded_call;
+use super::journal::{is_agent_call_admission_refusal, record_agent_call_refusal, recorded_call};
 use super::parking::RunParking;
 use super::run_event::{
     complete_await_event, complete_event_post, complete_events_delivery, normalise_run_event_kind,
@@ -520,34 +520,104 @@ async fn run_host_commands_inner(
                 let request_json =
                     serde_json::to_value(&request).expect("agent request serialises");
                 let request_hash = journal_args_hash(&request_json);
-                // A replayed entry keeps its recorded admission route. A
-                // started call already passed admission; only fresh calls are
-                // judged against current spend. Every call settles to the
-                // provider route captured by the completed turn.
-                let budget_route = match existing_call
+                if let Some(entry) = existing_call.filter(|entry| {
+                    entry.args_hash == request_hash && is_agent_call_admission_refusal(entry)
+                }) {
+                    seq.fetch_add(1, Ordering::SeqCst);
+                    let error = entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "recorded agent admission refusal".into());
+                    let _ = reply.send(Err(WorkflowHostError::Message(error)));
+                    continue;
+                }
+                let recorded_route = existing_call
                     .and_then(|entry| entry.request.get("provider_route"))
                     .and_then(Value::as_str)
-                {
-                    Some(route) => Some(route.to_string()),
-                    None => match resolve_agent_budget_route(&state, topic_id, &request).await {
-                        Ok(route) => route,
+                    .map(str::to_owned);
+                let recorded_model = existing_call
+                    .and_then(|entry| entry.request.get("catalogue_model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let settled = existing_call
+                    .is_some_and(|entry| matches!(entry.status.as_str(), "completed" | "failed"));
+                let (budget_route, captured_model) = if settled || recorded_route.is_some() {
+                    // A settled call replays without consulting the live catalogue.
+                    (recorded_route, recorded_model)
+                } else {
+                    let pinned = if recorded_model.is_some() {
+                        recorded_model.clone()
+                    } else if request.session.is_none() {
+                        match state.storage.get_workflow_run(run_id).await {
+                            Ok(run) => run.and_then(|run| match request.model.as_ref() {
+                                Some(key)
+                                    if run.models.roles.values().any(|bound| bound == key)
+                                        || run.models.inherited.as_ref() == Some(key) =>
+                                {
+                                    Some(key.clone())
+                                }
+                                Some(_) => None,
+                                None => run.models.inherited,
+                            }),
+                            Err(error) => {
+                                let _ =
+                                    reply.send(Err(WorkflowHostError::Message(error.to_string())));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match resolve_agent_budget_route(&state, topic_id, &request, pinned.as_deref())
+                        .await
+                    {
+                        Ok(choice) => choice,
                         Err(error) => {
-                            seq.fetch_add(1, Ordering::SeqCst);
-                            let _ = reply.send(Err(WorkflowHostError::Message(format!(
-                                "AgentCallError: {error}"
-                            ))));
+                            let error = format!("AgentCallError: {error}");
+                            let recorded = match existing_call {
+                                Some(entry)
+                                    if entry.args_hash == request_hash
+                                        && entry.kind == "agent_call" =>
+                                {
+                                    state
+                                        .fail_workflow_journal_entry(entry.id, &error)
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(|error| error.to_string())
+                                }
+                                Some(_) => Err("NondeterministicReplayError".into()),
+                                None => {
+                                    record_agent_call_refusal(
+                                        &state,
+                                        run_id,
+                                        current_seq,
+                                        request_json,
+                                        request_hash,
+                                        &error,
+                                    )
+                                    .await
+                                }
+                            };
+                            let result = recorded.map_or_else(Err, |_| {
+                                seq.fetch_add(1, Ordering::SeqCst);
+                                Err(error)
+                            });
+                            let _ = reply.send(result.map_err(WorkflowHostError::Message));
                             continue;
                         }
-                    },
+                    }
                 };
                 let route_limit = budget_route
                     .as_ref()
                     .and_then(|route| budget.per_route.get(route).cloned());
                 let mut journal_request = request_json.clone();
-                if let Some(route) = budget_route.as_ref()
+                if let Some(route) = &budget_route
                     && !budget.per_route.is_empty()
                 {
                     journal_request["provider_route"] = Value::String(route.clone());
+                }
+                if let Some(model) = &captured_model {
+                    journal_request["catalogue_model"] = Value::String(model.clone());
                 }
                 if let Some(entry) = existing_call
                     && entry.kind == "wind_down"
@@ -1017,6 +1087,7 @@ async fn run_host_commands_inner(
                                     resolved_working_directory,
                                     cancellation,
                                     &route_admission,
+                                    captured_model.as_deref(),
                                 ))
                                 .await,
                             )
@@ -1050,6 +1121,7 @@ async fn run_host_commands_inner(
                                         resolved_working_directory,
                                         cancellation,
                                         &route_admission,
+                                        captured_model.as_deref(),
                                     ))
                                     .await,
                                 )

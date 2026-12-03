@@ -6,12 +6,12 @@
 // nothing usable.
 
 export const meta = {
-  modelRoles: [
-    "workflow.teardown-audit.sweep.gpt",
-    "workflow.teardown-audit.sweep.claude",
-    "workflow.teardown-audit.adjudicator.gpt",
-    "workflow.teardown-audit.adjudicator.claude"
-  ],
+  modelRoles: {
+    "workflow.teardown-audit.sweep.gpt": {"defaultModel": "openai:gpt-6-luna", "when": {"type": "object", "required": ["auditFamily"], "properties": {"auditFamily": {"const": "gpt"}}}},
+    "workflow.teardown-audit.sweep.claude": {"defaultModel": "anthropic:claude-haiku-4-5", "when": {"type": "object", "required": ["auditFamily"], "properties": {"auditFamily": {"const": "claude"}}}},
+    "workflow.teardown-audit.adjudicator.gpt": {"defaultModel": "openai:gpt-6.1-sol", "when": {"type": "object", "required": ["auditFamily"], "properties": {"auditFamily": {"const": "gpt"}}}},
+    "workflow.teardown-audit.adjudicator.claude": {"defaultModel": "anthropic:claude-opus-5-5", "when": {"type": "object", "required": ["auditFamily"], "properties": {"auditFamily": {"const": "claude"}}}}
+  },
 };
 
 export const defaults = {

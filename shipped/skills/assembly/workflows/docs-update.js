@@ -7,11 +7,11 @@
 // families swapped.
 
 export const meta = {
-  modelRoles: [
-    "workflow.docs-update.writer.claude",
-    "workflow.docs-update.verifier.gpt",
-    "workflow.docs-update.landing.gpt"
-  ],
+  modelRoles: {
+    "workflow.docs-update.writer.claude": {"defaultModel": "anthropic:claude-opus-5-5"},
+    "workflow.docs-update.verifier.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.docs-update.landing.gpt": {"defaultModel": "openai:gpt-6.1-sol"}
+  },
 };
 
 export const defaults = {

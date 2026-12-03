@@ -116,7 +116,10 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
         ModelEndpointConfig {
             provider_id: "test-provider".into(),
             model_id: "test-builder-upstream".into(),
-            aliases: vec!["workflow.build-verify.builder.gpt".into()],
+            aliases: vec![
+                "openai:gpt-6.1-sol".into(),
+                "anthropic:claude-opus-5-5".into(),
+            ],
             ..Default::default()
         },
     );
@@ -187,7 +190,7 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
     assert_eq!(run.source.as_deref(), Some(embedded));
     assert_eq!(run.source_hash, source_hash(embedded));
     assert_eq!(
-        run.args["workerModels"]["workflow.build-verify.builder.gpt"],
+        run.models.roles["workflow.build-verify.builder.gpt"],
         "test-builder"
     );
     let journal = storage

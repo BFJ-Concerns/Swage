@@ -7,11 +7,11 @@
 // winner) for the human and main agent to decide together.
 
 export const meta = {
-  modelRoles: [
-    "workflow.divergent-survey.worker.gpt",
-    "workflow.divergent-survey.worker.claude",
-    "workflow.divergent-survey.proposer.claude"
-  ],
+  modelRoles: {
+    "workflow.divergent-survey.worker.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.divergent-survey.worker.claude": {"defaultModel": "anthropic:claude-opus-5-5"},
+    "workflow.divergent-survey.proposer.claude": {"defaultModel": "anthropic:claude-fable-5-1"}
+  },
 };
 
 // Worker policy — declared once per family; every agent() call spreads its

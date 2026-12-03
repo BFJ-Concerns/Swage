@@ -1,39 +1,30 @@
-//! A workflow chooses a worker by role or by a model named in its arguments.
-//! Capture the catalogue names once, alongside the arguments that select them.
-//! A child gets its own snapshot when created. Replay reads the stored inputs.
+//! Resolve the workflow's applicable roles against one running catalogue.
 
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
-
-use serde_json::{Map, Value};
+use serde_json::Value;
+use swage_storage::WorkflowRunModels;
 use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::turn::{load_session_config, resolve_model_catalogue_entry};
+use crate::turn::load_session_config;
 
-static SHIPPED_MODELS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
-    toml::from_str(include_str!(
-        "../../../../shipped/config/workflow-models.toml"
-    ))
-    .expect("shipped workflow model defaults must be a TOML table of model names")
-});
-
-pub(super) async fn run_arguments(
+pub(super) async fn capture_models(
     state: &AppState,
     topic_id: Uuid,
     source: &str,
-    mut args: Value,
-) -> Result<Value, ApiError> {
+    args: &Value,
+    inherited: Option<String>,
+) -> Result<WorkflowRunModels, ApiError> {
     let roles = swage_workflow::script_meta(source)
         .map_err(ApiError::validation)?
         .model_roles;
+    let mut captured = WorkflowRunModels {
+        inherited,
+        ..Default::default()
+    };
     if roles.is_empty() {
-        return Ok(args);
+        return Ok(captured);
     }
-    let object = args.as_object_mut().ok_or_else(|| {
-        ApiError::validation("a workflow declaring modelRoles needs object arguments".into())
-    })?;
     let topic = state
         .topic_store
         .get(topic_id)
@@ -46,48 +37,47 @@ pub(super) async fn run_arguments(
         swage_config::RESERVED_WORKFLOW_AGENT_ID,
     )
     .map_err(super::internal)?;
-    let mut names = Map::new();
-    // Take the same first alias match as the catalogue lookup. An exact
-    // key always wins, whichever entry contributes the alias.
-    for (key, entry) in &config.models.entries {
-        names.insert(key.clone(), Value::String(key.clone()));
-        for alias in &entry.aliases {
-            names
-                .entry(alias)
-                .or_insert_with(|| Value::String(key.clone()));
+    for (name, role) in roles {
+        let invalid =
+            |reason: String| ApiError::validation(format!("model role '{name}': {reason}"));
+        let condition = swage_core::json_schema_validator(&role.when).map_err(invalid)?;
+        if !condition.is_valid(args) {
+            continue;
         }
+        let choice = match role.override_from.as_deref() {
+            Some(pointer) => {
+                if !valid_pointer(pointer) {
+                    return Err(invalid(format!(
+                        "invalid override JSON Pointer '{pointer}'"
+                    )));
+                }
+                args.pointer(pointer)
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .filter(|choice| !choice.trim().is_empty())
+                            .ok_or_else(|| {
+                                invalid(format!(
+                                    "override at '{pointer}' must name a catalogue model"
+                                ))
+                            })
+                    })
+                    .transpose()?
+                    .unwrap_or(&role.default_model)
+            }
+            None => &role.default_model,
+        };
+        let key = crate::turn::resolve_requested_turn_model(&config, choice)
+            .map_err(|error| invalid(error.to_string()))?;
+        captured.roles.insert(name, key);
     }
-    for role in roles {
-        if let Some(default) = SHIPPED_MODELS.get(&role)
-            && let Some((key, _)) = resolve_model_catalogue_entry(&config.models, default)
-        {
-            names
-                .entry(role)
-                .or_insert_with(|| Value::String(key.into()));
-        }
-    }
-    object.insert("workerModels".into(), Value::Object(names));
-    Ok(args)
+    Ok(captured)
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use super::SHIPPED_MODELS;
-
-    #[test]
-    fn shipped_workflow_roles_match_the_model_defaults() {
-        let mut declared = BTreeSet::new();
-        for skill in ["assembly", "commission", "maestro", "research", "shakedown"] {
-            for file in crate::shipped_skills::workflow_files(skill) {
-                swage_workflow::parse_workflow(file.contents)
-                    .unwrap_or_else(|error| panic!("{}: {error}", file.path));
-                let meta = swage_workflow::script_meta(file.contents)
-                    .unwrap_or_else(|error| panic!("{}: {error}", file.path));
-                declared.extend(meta.model_roles);
-            }
-        }
-        assert_eq!(declared, SHIPPED_MODELS.keys().cloned().collect());
-    }
+fn valid_pointer(pointer: &str) -> bool {
+    (pointer.is_empty() || pointer.starts_with('/'))
+        && pointer
+            .split('~')
+            .skip(1)
+            .all(|escaped| matches!(escaped.as_bytes().first(), Some(b'0' | b'1')))
 }

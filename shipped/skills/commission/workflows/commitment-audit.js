@@ -9,14 +9,14 @@
 // clean-looking result.
 
 export const meta = {
-  modelRoles: [
-    "workflow.commitment-audit.miner.gpt",
-    "workflow.commitment-audit.miner.claude",
-    "workflow.commitment-audit.diff.gpt",
-    "workflow.commitment-audit.diff.claude",
-    "workflow.commitment-audit.hollow.gpt",
-    "workflow.commitment-audit.hollow.claude"
-  ],
+  modelRoles: {
+    "workflow.commitment-audit.miner.gpt": {"defaultModel": "openai:gpt-6-luna"},
+    "workflow.commitment-audit.miner.claude": {"defaultModel": "anthropic:claude-sonnet-5-5"},
+    "workflow.commitment-audit.diff.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.commitment-audit.diff.claude": {"defaultModel": "anthropic:claude-sonnet-5-5"},
+    "workflow.commitment-audit.hollow.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.commitment-audit.hollow.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+  },
 };
 
 // Worker policy — declared once per family; every agent() call spreads its

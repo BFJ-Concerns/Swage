@@ -85,7 +85,7 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
         swage_config::ModelEndpointConfig {
             provider_id: config.providers.default.clone(),
             model_id: "audit-worker".into(),
-            aliases: vec!["workflow.teardown-audit.sweep.gpt".into()],
+            aliases: vec!["openai:gpt-6-luna".into(), "openai:gpt-6.1-sol".into()],
             ..Default::default()
         },
     );
@@ -104,7 +104,7 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
             topic_id: topic.id,
             name: "parent".into(),
             description: String::new(),
-            source: "return await workflow('teardown-audit', {});".into(),
+            source: r#"return await workflow('teardown-audit', {auditFamily: "gpt"});"#.into(),
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
@@ -138,7 +138,7 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
     assert_eq!(child.source.as_deref(), Some(embedded));
     assert_eq!(child.source_hash, source_hash(embedded));
     assert_eq!(
-        child.args["workerModels"]["workflow.teardown-audit.sweep.gpt"],
+        child.models.roles["workflow.teardown-audit.sweep.gpt"],
         "audit-worker"
     );
 }
