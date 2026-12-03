@@ -450,7 +450,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
     ) -> Result<Self::Input, Self::Error> {
         let mut value = succession::summary_request_record(&input);
         let input_model = match &call.step.filler {
-            StepFiller::Workflow { .. } => self.visit.catalogue_key().map(str::to_owned),
+            StepFiller::Workflow { .. } => self.visit.model_key.clone(),
             _ => input.model.clone(),
         };
         value["model"] = json!(input_model);
