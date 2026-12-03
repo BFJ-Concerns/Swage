@@ -52,11 +52,16 @@ pub fn with_saved_defaults(
     port: Option<u16>,
     host: Option<String>,
 ) -> Result<(Option<u16>, Option<String>), ClientError> {
+    if port.is_some() && host.is_some() {
+        return Ok((port, host));
+    }
     let saved = load_install_config()?.unwrap_or_default();
     Ok((port.or(saved.port), host.or(saved.host)))
 }
 
 pub async fn install(args: &InstallArgs) -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    require_development_defaults()?;
     install_at_path(args, install_config_path()).await
 }
 
@@ -81,7 +86,21 @@ async fn install_at_path(args: &InstallArgs, path: PathBuf) -> Result<(), Client
 }
 
 pub async fn uninstall(_args: &UninstallArgs) -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    require_development_defaults()?;
     uninstall_at_path(install_config_path()).await
+}
+
+#[cfg(target_os = "linux")]
+fn require_development_defaults() -> Result<(), ClientError> {
+    use crate::startup::placement_supervisor::launch::InstalledGateway;
+
+    if InstalledGateway::provisioned().map_err(|source| ClientError::MetadataIo { source })? {
+        return Err(ClientError::GatewayStartFailed {
+            reason: "the system socket owns the installed gateway's binding".into(),
+        });
+    }
+    Ok(())
 }
 
 async fn uninstall_at_path(path: PathBuf) -> Result<(), ClientError> {

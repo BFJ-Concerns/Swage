@@ -173,6 +173,7 @@ impl ReleaseOptions {
 struct InstallOptions {
     prefix: PathBuf,
     skip_frontend: bool,
+    placement_manifest: Option<PathBuf>,
     lan_mode: bool,
     host: Option<String>,
     port: Option<u16>,
@@ -183,6 +184,7 @@ impl InstallOptions {
         let mut options = Self {
             prefix: home_dir()?.join(".local/bin"),
             skip_frontend: false,
+            placement_manifest: None,
             lan_mode: false,
             host: None,
             port: None,
@@ -195,6 +197,11 @@ impl InstallOptions {
                         PathBuf::from(args.next().ok_or("missing value after --prefix")?);
                 }
                 "--skip-frontend" => options.skip_frontend = true,
+                "--placement-manifest" => {
+                    options.placement_manifest = Some(PathBuf::from(
+                        args.next().ok_or("missing placement manifest path")?,
+                    ));
+                }
                 "--lan" => options.lan_mode = true,
                 "--host" => {
                     options.host = Some(args.next().ok_or("missing value after --host")?);
@@ -204,7 +211,7 @@ impl InstallOptions {
                 }
                 "-h" | "--help" => {
                     println!(
-                        "Usage: cargo run -p xtask -- install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
+                        "Usage: cargo run -p xtask -- install [--placement-manifest FILE] [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
                     );
                     std::process::exit(0);
                 }
@@ -220,24 +227,6 @@ impl InstallOptions {
                 "--host and --port require --lan; the default installation stays loopback-only"
                     .into(),
             );
-        }
-        Ok(options)
-    }
-
-    fn with_missing_lan_defaults(&self, path: &Path) -> Result<Self> {
-        let saved: Value = match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
-            Err(error) => return Err(error.into()),
-        };
-        let mut options = self.clone();
-        // Initialise an unset LAN binding without forwarding an override for
-        // a saved field. The CLI merges omitted fields with its persisted state.
-        if options.host.is_none() && saved.get("host").is_none_or(Value::is_null) {
-            options.host = Some("0.0.0.0".into());
-        }
-        if options.port.is_none() && saved.get("port").is_none_or(Value::is_null) {
-            options.port = Some(3000);
         }
         Ok(options)
     }
@@ -881,6 +870,16 @@ fn release(options: &ReleaseOptions) -> Result<()> {
 }
 
 fn install(options: &InstallOptions) -> Result<()> {
+    let manifest = options
+        .placement_manifest
+        .as_deref()
+        .unwrap_or_else(|| Path::new("/etc/swage/placement.toml"));
+    ensure_file(
+        manifest,
+        "prepare the Linux placement manifest and pass --placement-manifest FILE. See crates/swage-sandbox/systemd/first-run.md",
+    )?;
+    let manifest = manifest.canonicalize()?;
+
     if options.skip_frontend {
         ensure_file(
             FRONTEND_DIST_INDEX,
@@ -908,27 +907,17 @@ fn install(options: &InstallOptions) -> Result<()> {
         )?;
     }
 
+    let binary = release_binary_path(&cargo_target_directory()?);
+    run_command(
+        "Publishing the system-managed gateway",
+        placement_install_command(&binary, &manifest, options),
+    )?;
     fs::create_dir_all(&options.prefix)?;
     let installed_binary = options.prefix.join(BINARY_NAME);
-    publish_binary_atomically(
-        &release_binary_path(&cargo_target_directory()?),
-        &installed_binary,
-    )?;
+    if installed_binary != Path::new("/usr/bin/swage") {
+        publish_binary_atomically(&binary, &installed_binary)?;
+    }
     println!("==> Installed swage to {}", installed_binary.display());
-
-    let options = if options.lan_mode {
-        let path = swage_config::discovery::effective_root_path().join("service.json");
-        let options = options.with_missing_lan_defaults(&path)?;
-        run_command(
-            "Saving gateway binding defaults",
-            lan_configuration_command(&installed_binary, &options),
-        )?;
-        options
-    } else {
-        options.clone()
-    };
-
-    hot_swap_gateway_if_running(&installed_binary)?;
     print_install_next_steps(
         &options.prefix,
         options.lan_mode,
@@ -970,39 +959,25 @@ fn release_binary_path(target_directory: &Path) -> PathBuf {
     target_directory.join("release").join(BINARY_NAME)
 }
 
-fn lan_configuration_command(binary: &Path, options: &InstallOptions) -> Command {
-    let mut command = Command::new(binary);
-    command.args(["gateway", "set-defaults"]);
-    if let Some(host) = &options.host {
-        command.args(["--host", host]);
-    }
-    if let Some(port) = options.port {
-        command.args(["--port", &port.to_string()]);
+fn placement_install_command(binary: &Path, manifest: &Path, options: &InstallOptions) -> Command {
+    let mut command = Command::new("sudo");
+    command.args([
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "crates/swage-sandbox/systemd/install.py",
+    ]);
+    command.arg(binary).arg(manifest);
+    if options.lan_mode {
+        command.arg("--lan");
+        if let Some(host) = &options.host {
+            command.args(["--host", host]);
+        }
+        if let Some(port) = options.port {
+            command.args(["--port", &port.to_string()]);
+        }
     }
     command
-}
-
-fn hot_swap_gateway_if_running(installed_binary: &Path) -> Result<()> {
-    let status = Command::new(installed_binary)
-        .args(["gateway", "status"])
-        .stderr(Stdio::null())
-        .output()?;
-
-    // Status also succeeds when no gateway exists. Its healthy-running line
-    // is emitted only after the process and live health check both succeed.
-    if !status.status.success()
-        || !String::from_utf8_lossy(&status.stdout)
-            .lines()
-            .any(|line| line.starts_with("Gateway is running (PID "))
-    {
-        return Ok(());
-    }
-
-    run_command("Hot-swapping running gateway", {
-        let mut command = Command::new(installed_binary);
-        command.args(["gateway", "restart"]);
-        command
-    })
 }
 
 fn install_frontend_deps_if_needed() -> Result<()> {
@@ -1579,13 +1554,13 @@ fn option_value(arg: &str) -> &str {
 
 fn print_help() {
     println!(
-        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-design-tokens\n  clippy\n  test\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
+        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-design-tokens\n  clippy\n  test\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--placement-manifest FILE] [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{InstallOptions, lan_configuration_command, release_binary_path};
+    use super::{InstallOptions, placement_install_command, release_binary_path};
     use std::path::Path;
     use std::path::PathBuf;
 
@@ -1699,161 +1674,32 @@ mod tests {
         assert!(output.contains("swage gateway status"), "{output}");
     }
 
-    #[cfg(unix)]
-    fn assert_hot_swap(status_output: &str, status_code: u8, expected_restart: bool) {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::var_os("SWAGE_TEST_SCRATCH_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!(
-                "install-fake-{}-{status_code}-{expected_restart}",
-                std::process::id()
-            ));
-        std::fs::create_dir(&root).unwrap();
-        let binary = root.join("swage");
-        let calls = root.join("calls");
-        // Only this fake can be executed; it records whether restart was requested.
-        std::fs::write(&binary, format!(
-            "#!/bin/sh\ncase \"$*\" in\n'gateway status') printf '%s\\n' '{status_output}'; exit {status_code};;\n'gateway restart') printf restart > \"${{0%/*}}/calls\";;\n*) exit 99;;\nesac\n"
-        )).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let result = super::hot_swap_gateway_if_running(&binary);
-        let restarted = calls.exists();
-        std::fs::remove_dir_all(&root).unwrap();
-        result.unwrap();
-        assert_eq!(
-            restarted, expected_restart,
-            "status {status_output:?} with exit {status_code}"
-        );
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn absent_gateway_stays_stopped() {
-        assert_hot_swap("Gateway is not running", 0, false);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn failed_status_cannot_trigger_restart() {
-        assert_hot_swap("Gateway is running (PID 123)", 1, false);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn proven_running_gateway_is_restarted() {
-        assert_hot_swap(
-            "Gateway is running (PID 123)\n  Address: http://127.0.0.1:4321",
-            0,
-            true,
-        );
-    }
-
-    #[test]
-    fn lan_install_saves_the_requested_binding_with_a_valid_command() {
-        let parsed = InstallOptions::parse(
+    fn lan_install_passes_the_manifest_and_bind_to_the_system_installer() {
+        let options = InstallOptions::parse(
             ["--lan", "--host", "192.0.2.10", "--port", "4321"]
                 .into_iter()
                 .map(str::to_owned),
+        )
+        .unwrap();
+        let command = placement_install_command(
+            Path::new("/isolated/swage"),
+            Path::new("/isolated/placement.toml"),
+            &options,
         );
-        assert!(parsed.is_ok(), "caller-supplied binding was refused");
-        let options = parsed.unwrap();
-        let command = lan_configuration_command(Path::new("/isolated/swage"), &options);
         let args: Vec<_> = command
             .get_args()
             .map(|arg| arg.to_str().unwrap())
             .collect();
-        assert_eq!(
-            args,
-            [
-                "gateway",
-                "set-defaults",
-                "--host",
-                "192.0.2.10",
-                "--port",
-                "4321"
-            ]
-        );
-    }
-
-    fn lan_args_with_saved_defaults(flags: &[&str], saved: Option<&str>) -> Vec<String> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::var_os("SWAGE_TEST_SCRATCH_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!(
-                "install-binding-{}-{}",
-                std::process::id(),
-                NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
-            ));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("service.json");
-        if let Some(saved) = saved {
-            std::fs::write(&path, saved).unwrap();
-        }
-        let parsed = InstallOptions::parse(flags.iter().map(|flag| (*flag).to_owned())).unwrap();
-        let options = parsed.with_missing_lan_defaults(&path).unwrap();
-        let command = lan_configuration_command(Path::new("/isolated/swage"), &options);
-        let args = command
-            .get_args()
-            .map(|arg| arg.to_str().unwrap().to_owned())
-            .collect();
-        std::fs::remove_dir_all(&root).unwrap();
-        args
-    }
-
-    #[test]
-    fn lan_defaults_preserve_unspecified_saved_bindings() {
-        let saved = r#"{"host":"[::1]","port":6789,"config":"chosen-topic"}"#;
-        for (flags, expected) in [
-            (
-                vec!["--lan", "--port", "4321"],
-                vec!["gateway", "set-defaults", "--port", "4321"],
-            ),
-            (
-                vec!["--lan", "--host", "192.0.2.10"],
-                vec!["gateway", "set-defaults", "--host", "192.0.2.10"],
-            ),
-            (vec!["--lan"], vec!["gateway", "set-defaults"]),
-            (
-                vec!["--lan", "--host", "0.0.0.0", "--port", "3000"],
-                vec![
-                    "gateway",
-                    "set-defaults",
-                    "--host",
-                    "0.0.0.0",
-                    "--port",
-                    "3000",
-                ],
-            ),
-        ] {
-            assert_eq!(
-                lan_args_with_saved_defaults(&flags, Some(saved)),
-                expected,
-                "{flags:?}"
-            );
-        }
-        assert_eq!(
-            lan_args_with_saved_defaults(&["--lan"], Some(r#"{"host":"[::1]","port":0}"#)),
-            ["gateway", "set-defaults"]
-        );
-        for saved in [
-            None,
-            Some(r#"{"host":null,"port":null,"config":"chosen-topic"}"#),
-        ] {
-            assert_eq!(
-                lan_args_with_saved_defaults(&["--lan"], saved),
-                [
-                    "gateway",
-                    "set-defaults",
-                    "--host",
-                    "0.0.0.0",
-                    "--port",
-                    "3000"
-                ]
-            );
-        }
+        assert!(args.ends_with(&[
+            "/isolated/swage",
+            "/isolated/placement.toml",
+            "--lan",
+            "--host",
+            "192.0.2.10",
+            "--port",
+            "4321"
+        ]));
     }
 
     #[test]

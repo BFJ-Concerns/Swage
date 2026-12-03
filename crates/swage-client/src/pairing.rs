@@ -15,7 +15,7 @@ pub fn token_path() -> PathBuf {
     root.join("client-pairings.json")
 }
 
-pub(crate) fn origin(address: &str) -> io::Result<String> {
+pub fn origin(address: &str) -> io::Result<String> {
     let url = reqwest::Url::parse(address).map_err(io::Error::other)?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()

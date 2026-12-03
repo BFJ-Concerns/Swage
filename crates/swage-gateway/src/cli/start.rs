@@ -28,6 +28,15 @@ pub(super) async fn run_with_environment(
     args: &StartArgs,
     environment: Option<&super::recovery::GatewayLifecycleEnvironment>,
 ) -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    if let Some(installation) = super::installed::select(args.host.as_deref(), args.port).await? {
+        if args.log_file.is_some() {
+            return Err(ClientError::GatewayStartFailed {
+                reason: "the installed gateway writes to its system journal".into(),
+            });
+        }
+        return super::installed::start(&installation, args.foreground).await;
+    }
     let installed = match environment {
         Some(environment) => {
             super::install::load_install_config_for_root(environment.swage_home())?

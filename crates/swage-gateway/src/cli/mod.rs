@@ -8,6 +8,8 @@
 pub mod completions;
 pub mod device;
 pub mod install;
+#[cfg(target_os = "linux")]
+mod installed;
 pub mod pair;
 pub mod recovery;
 pub mod restart;

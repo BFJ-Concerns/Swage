@@ -76,6 +76,37 @@ async fn read_message(args: &RunArgs, client: &GatewayClient) -> Result<String, 
 
 /// Run one prompt through the gateway and stream the reply to stdout.
 pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    if (args.url.is_none()
+        || crate::startup::placement_supervisor::launch::InstalledGateway::provisioned()
+            .map_err(|source| ClientError::MetadataIo { source })?)
+        && let Some(installation) = super::installed::select(None, None).await?
+    {
+        let origin = super::installed::origin(&installation);
+        if args.url.as_ref().is_none_or(|url| {
+            swage_client::pairing::origin(url).is_ok_and(|requested| requested == origin)
+        }) {
+            let store = super::installed::pairings(&installation)?;
+            let mut client = match store.client_if_paired(&origin)? {
+                Some(client) => client,
+                None => GatewayClient::new_direct(&origin)?,
+            };
+            let code = match &args.pairing_code {
+                Some(code) => Some(code.trim().to_owned()),
+                None if client.operator_token().is_none() => Some(
+                    store
+                        .issue_local_code(&installation.data_directory)
+                        .await?
+                        .pairing_code,
+                ),
+                None => None,
+            };
+            if let Some(code) = code {
+                client.pair_at_installation(&code, &store).await?;
+            }
+            return run_paired(args, client).await;
+        }
+    }
     let url = resolve_gateway_url(args);
     let path = swage_client::pairing::token_path();
     use swage_client::pairing::operator::{OperatorPairings, state_home};
@@ -124,6 +155,10 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
         };
         client.pair_and_remember(code.trim(), &path).await?;
     }
+    run_paired(args, client).await
+}
+
+async fn run_paired(args: &RunArgs, client: GatewayClient) -> Result<(), ClientError> {
     let message = read_message(args, &client).await?;
     let conversation = client
         .create_conversation_with_model(args.model.as_deref())
@@ -183,7 +218,7 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
             Some(_) => {}
             None => {
                 return Err(ClientError::WebSocketFailed {
-                    address: url,
+                    address: client.base_url().to_owned(),
                     message: "gateway closed the stream before the run completed".to_string(),
                 });
             }

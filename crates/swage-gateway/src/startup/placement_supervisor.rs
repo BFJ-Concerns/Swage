@@ -21,6 +21,8 @@ use swage_sandbox::launcher::supervisor::{
 use tokio::net::UnixListener;
 use tokio::process::Command;
 
+pub(crate) mod launch;
+
 const RUN_DIRECTORY: &str = "/run/swage-launch";
 
 #[derive(Deserialize)]

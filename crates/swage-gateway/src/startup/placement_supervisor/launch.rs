@@ -14,7 +14,7 @@ use super::{Installation, owned_file, refused};
 use crate::startup::gateway_bind_address;
 
 const MANIFEST: &str = "/etc/swage/placement.toml";
-const SOCKET_UNIT: &str = "swage-placement-supervisor.socket";
+pub(crate) const SOCKET_UNIT: &str = "swage-placement-supervisor.socket";
 
 /// Installation paths select the existing private bootstrap socket.
 /// The address is for reaching the gateway and conveys no operator proof.
@@ -25,6 +25,16 @@ pub(crate) struct InstalledGateway {
 }
 
 impl InstalledGateway {
+    /// An absent manifest permits only source-build development commands.
+    /// Any existing entry, including an invalid one, must be verified.
+    pub(crate) fn provisioned() -> io::Result<bool> {
+        match fs::symlink_metadata(MANIFEST) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Pass a requested root only for an explicit choice (e.g. SWAGE_HOME).
     /// A failed selection ends an installed start before either mode spawns.
     pub(crate) async fn select(

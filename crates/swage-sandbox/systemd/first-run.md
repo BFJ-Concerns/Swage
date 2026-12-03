@@ -84,6 +84,24 @@ sockets stay in protected storage. Relaxing the per-turn sandbox keeps the
 separate tool UID, projected files and private network for local execution.
 [Worker placement](placement.md) · [Mixed project trees](mixed-tree.md)
 
+## Publishing the installation
+
+Save the manifest as `placement.toml` in the checkout and run
+`just install manifest="$PWD/placement.toml"` as the operator. For a
+private-network install, use `just install-lan manifest="$PWD/placement.toml"
+host=192.0.2.10 port=3000` with the chosen address and port. Later installs
+reuse `/etc/swage/placement.toml` by default.
+
+Before publication, match the account in the unit with the manifest's UID
+and GID, and prepare a worker runtime compatible with the installed build.
+For example, use a minimal root of the same distribution under
+`/usr/lib/swage/worker`, with `/usr/bin/env`, a shell, Git, Python and their
+libraries. Provide `/etc/resolv.conf` inside it with DNS reachable from the
+tool uplink. The installer publishes the Swage executable in this root's
+`usr/bin` and in `/usr/bin` on the host. The runtime and those directories must
+be root-owned. Provision an optional separate `swage-codex` account only for
+a manifest that configures the protected Codex runtime.
+
 ## Starting either way
 
 The installed CLI calls `placement_supervisor::launch::InstalledGateway::select`

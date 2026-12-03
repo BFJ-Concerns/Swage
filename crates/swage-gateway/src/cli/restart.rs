@@ -5,6 +5,19 @@ use swage_client::{error::ClientError, runtime::RuntimeMetadata};
 use crate::cli::{RestartArgs, StartArgs, StopArgs};
 
 pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    if let Some(installation) = super::installed::select(args.host.as_deref(), args.port).await? {
+        if args.log_file.is_some() {
+            return Err(ClientError::GatewayRestartRefused {
+                reason: "the installed gateway writes to its system journal".into(),
+            });
+        }
+        match super::installed::stop(&installation, args.force).await {
+            Ok(()) | Err(ClientError::GatewayNotRunning { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        return super::installed::start(&installation, args.foreground).await;
+    }
     let stop_args = StopArgs { force: args.force };
     // A standalone gateway restarts on the bind it was explicitly started
     // with, unless this command names another. A supervised gateway

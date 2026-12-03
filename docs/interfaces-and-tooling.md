@@ -7,55 +7,30 @@ description: Provider setup and credentials, protocol selection, network access,
 Use this reference to configure gateway access and providers, operate
 sessions, workspaces and devices, or look up the API and plugin interfaces.
 
-For a source build, follow the [README quick start](../README.md#quick-start),
-including its `PATH` step, before running the CLI examples on this page.
+Follow the [README quick start](../README.md#quick-start) to install the
+gateway before running the CLI examples.
 
 ## Network binding
 
-The gateway listens on a single TCP address configured through `ServerConfig`
-(`crates/swage-config/src/model.rs`). The two knobs are **host** (default
-`127.0.0.1`) and **port** (default `3000`).
-
-### Configuration
-
-Set the address in `config.toml`:
-
-```toml
-[server]
-host = "192.0.2.10"
-port = 3000
-```
-
-Or override per invocation with CLI flags:
+The installed gateway starts on the system socket, with a default address of
+`127.0.0.1:3000`. Choose the address during [Linux installation](../crates/swage-sandbox/systemd/first-run.md).
+For example, a new private-network installation can reserve one LAN address:
 
 ```bash
-swage gateway start --host 192.0.2.10 --port 3000
+just install-lan manifest="$PWD/placement.toml" host=192.0.2.10 port=3000
 ```
 
-CLI flags take precedence over `config.toml`. Both `--host` and `--port` are
-accepted by `gateway start`, `gateway restart`, and `gateway set-defaults`.
-The last command saves lifecycle defaults which `start`, `restart`, `status`,
-and `stop` reuse; `gateway clear-defaults` removes them.
-For systemd-managed gateways, the [service restart rules](../README.md#lifecycle)
-apply instead of per-call overrides.
-
-Detached starts write output to the data root's `gateway.log` and print that
-destination after startup. Pass `--log-file PATH` to choose another file, or
-`--foreground` to leave the process and output attached to the terminal.
-
-### Bind address resolution
-
-At startup the gateway parses `host:port` into a `SocketAddr` and binds a TCP
-listener to it (`startup.rs`). If `host` is not a valid IP address or the port
-is already in use, the gateway exits with a diagnostic. The runtime-metadata
-file written for CLI discovery records the address clients should use. It substitutes
-loopback for a wildcard bind and uses the actual port, including one
-assigned by the OS when configured with port `0`.
+The CLI checks that explicit `--host` and `--port` arguments match the
+reserved address. `gateway stop` leaves that address reserved, and
+`gateway restart` activates the next gateway at the same origin.
+`gateway start --foreground` follows the invocation's system journal.
 
 ### Pairing beyond loopback
 
-Bound to loopback, the gateway asks nothing of a request. Bound to any other
-address, it serves a request from another machine only when the request
+Loopback requests pass the network admission gate. Changing security settings,
+switching presets, attaching workspaces and allowing approvals require operator
+proof on every binding. Beyond loopback, the default gate serves a request
+from another machine only when the request
 carries the gateway's token; requests from the gateway's own machine —
 over loopback, or from the one address it is bound to — never need it.
 Bound to every address (`0.0.0.0` or `::`), the gateway has no one address of
@@ -89,8 +64,8 @@ the data root, readable only by its owner. A client gets it by pairing
 once:
 
 1. On the gateway's machine, run `swage gateway pair`. It prints a one-time
-   code that expires after ten minutes; codes are issued only to requests
-   from that machine. Five wrong codes in a row spend every outstanding
+   code that expires after ten minutes. The command reads the selected
+   installation's private pairing slot. Five wrong codes in a row spend every outstanding
    code, so a code cannot be found by trying them all; if a code you
    entered is refused as not found, issue a new one.
 2. Enter the code on the other device:
@@ -101,11 +76,12 @@ once:
    - **Desktop app** — it shows the web UI's pairing prompt when it opens a
      network gateway unpaired.
 
-Each client remembers the token for that gateway and sends it with every
-request, HTTP and WebSocket alike: the command line in `client-pairings.json`
-in its own data root (`SWAGE_HOME`, by default `~/.swage`), the desktop app
-in `gateway-pairings.json` in its profile directory, and the browser as its
-cookie. Nothing is asked again.
+Clients remember their pairing for that origin and present it on later
+requests. The local installed CLI obtains its first pairing from the private
+bootstrap socket and keeps its operator credential under the installation's
+protected state directory. The browser keeps operator proof in storage
+scoped to the gateway origin. It exchanges the proof for a one-use ticket
+when it opens a conversation WebSocket.
 
 The gate is one setting for the whole install, `[server] access`, set under
 **Settings → Security**:

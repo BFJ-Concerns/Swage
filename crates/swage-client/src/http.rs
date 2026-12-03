@@ -73,6 +73,11 @@ impl GatewayClient {
         Self::with_token(address, token.as_deref())
     }
 
+    /// Connect to an installation's reserved TCP listener without an ambient proxy.
+    pub fn new_direct(address: &str) -> Result<Self, ClientError> {
+        Self::build_with_credentials(address, None, None, true)
+    }
+
     pub(crate) fn with_token(address: &str, token: Option<&str>) -> Result<Self, ClientError> {
         Self::with_credentials(address, token, None)
     }
@@ -112,6 +117,15 @@ impl GatewayClient {
         token: Option<&str>,
         operator_token: Option<&str>,
     ) -> Result<Self, ClientError> {
+        Self::build_with_credentials(address, token, operator_token, operator_token.is_some())
+    }
+
+    fn build_with_credentials(
+        address: &str,
+        token: Option<&str>,
+        operator_token: Option<&str>,
+        direct: bool,
+    ) -> Result<Self, ClientError> {
         let sensitive = |token: Option<&str>| {
             token
                 .map(reqwest::header::HeaderValue::from_str)
@@ -135,9 +149,11 @@ impl GatewayClient {
         if let Some(value) = &operator_token {
             headers.insert(crate::pairing::operator::HEADER, value.clone());
         }
-        let client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = if direct { builder.no_proxy() } else { builder };
+        let client = builder
             .build()
             .map_err(|source| ClientError::ConnectionFailed {
                 address: address.to_owned(),
@@ -190,6 +206,23 @@ impl GatewayClient {
         code: &str,
         path: &std::path::Path,
     ) -> Result<(), ClientError> {
+        self.redeem_and_remember(code, Some(path), None).await
+    }
+
+    pub async fn pair_at_installation(
+        &mut self,
+        code: &str,
+        store: &crate::pairing::operator::OperatorPairings,
+    ) -> Result<(), ClientError> {
+        self.redeem_and_remember(code, None, Some(store)).await
+    }
+
+    async fn redeem_and_remember(
+        &mut self,
+        code: &str,
+        path: Option<&std::path::Path>,
+        store: Option<&crate::pairing::operator::OperatorPairings>,
+    ) -> Result<(), ClientError> {
         use swage_protocol::client::access::{PairClientRequest, PairClientResponse};
         let url = format!("{}/api/pair", self.base_url);
         let response = self
@@ -212,6 +245,11 @@ impl GatewayClient {
             })?;
         let origin =
             crate::pairing::origin(&self.base_url).map_err(ClientError::OperatorPairing)?;
+        if store.is_some() && paired.operator_token.is_none() {
+            return Err(ClientError::OperatorPairing(std::io::Error::other(
+                "the installed gateway did not issue operator proof",
+            )));
+        }
         let client = Self::with_credentials(
             &origin,
             Some(&paired.token),
@@ -220,14 +258,20 @@ impl GatewayClient {
         if let Some(operator_token) = paired.operator_token.as_deref() {
             use crate::pairing::operator::{OperatorPairings, state_home};
 
-            state_home()
-                .and_then(|state| OperatorPairings::provision(&state))
-                .and_then(|store| store.client_credential(&origin))
+            let credential = match store {
+                Some(store) => store.client_credential(&origin),
+                None => state_home()
+                    .and_then(|state| OperatorPairings::provision(&state))
+                    .and_then(|store| store.client_credential(&origin)),
+            };
+            credential
                 .and_then(|credential| credential.replace(operator_token))
                 .map_err(ClientError::OperatorPairing)?;
         }
-        crate::pairing::save(path, &origin, &paired.token)
-            .map_err(|source| ClientError::MetadataIo { source })?;
+        if let Some(path) = path {
+            crate::pairing::save(path, &origin, &paired.token)
+                .map_err(|source| ClientError::MetadataIo { source })?;
+        }
         *self = client;
         Ok(())
     }
