@@ -334,7 +334,7 @@ pub struct SandboxConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxNetwork {
-    /// The host's network, directly, as an unsandboxed command reaches it.
+    /// Direct outbound network access.
     #[default]
     Open,
     /// No network at all.

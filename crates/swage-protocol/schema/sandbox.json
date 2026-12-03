@@ -124,6 +124,7 @@
       ]
     },
     "LlmRequest": {
+      "description": "The IPC frame supplies the kind tag. The host echoes the request ID in its reply.",
       "properties": {
         "effort": {
           "anyOf": [
@@ -246,6 +247,124 @@
       ],
       "type": "object"
     },
+    "LocationAccess": {
+      "description": "What a location is asked for.",
+      "enum": [
+        "read",
+        "write"
+      ],
+      "type": "string"
+    },
+    "PlacementGrant": {
+      "additionalProperties": false,
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/LocationAccess"
+        },
+        "path": {
+          "description": "Absolute path in the gateway's filesystem view. The supervisor\nresolves with the operator's access and holds the resulting object\nthrough classification and projection. Operator exclusions apply to\nevery alias and take precedence over every grant.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "access"
+      ],
+      "type": "object"
+    },
+    "PlacementReply": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The supervisor generated the ID and provisioned root, net and the\nprivate call endpoint under `/run/swage-launch/<placement_id>`.",
+          "properties": {
+            "placement_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "status": {
+              "const": "placed",
+              "type": "string"
+            },
+            "tool_uid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "status",
+            "placement_id",
+            "tool_uid"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PlacementRequest": {
+      "additionalProperties": false,
+      "description": "A turn's effective reach. The supervisor owns the identity, exclusions,\nworker entry points, mount destinations and network configuration.",
+      "properties": {
+        "grants": {
+          "items": {
+            "$ref": "#/$defs/PlacementGrant"
+          },
+          "type": "array"
+        },
+        "network": {
+          "$ref": "#/$defs/SandboxNetwork",
+          "description": "Open provides outbound connectivity inside the private namespace."
+        },
+        "worker": {
+          "$ref": "#/$defs/PlacementWorker"
+        },
+        "working_directory": {
+          "description": "Absolute host location to present at /work. This selects a directory\ncovered by a grant and confers no additional access to it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worker",
+        "working_directory",
+        "grants",
+        "network"
+      ],
+      "type": "object"
+    },
+    "PlacementWorker": {
+      "description": "The call transport and installed entry point the supervisor prepares.",
+      "oneOf": [
+        {
+          "enum": [
+            "python",
+            "plugin"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "Tool IPC, including shell and native file operations.",
+          "type": "string"
+        }
+      ]
+    },
     "ResolvedEffort": {
       "description": "The outcome of resolving an intent against a capability — what was\nasked, what is sent, and whether the two differ.",
       "properties": {
@@ -281,6 +400,26 @@
         "control"
       ],
       "type": "object"
+    },
+    "SandboxNetwork": {
+      "description": "What a sandboxed command can reach on the network.",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "Direct outbound network access.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No network at all.",
+          "type": "string"
+        },
+        {
+          "const": "proxy",
+          "description": "Only through the gateway's recording proxy: every destination is\nrecorded, a listed host is reached, and any other host is put to the\nrequest judge.",
+          "type": "string"
+        }
+      ]
     },
     "TokenUsage": {
       "description": "Token usage statistics.",
@@ -331,9 +470,17 @@
     },
     "llm_response": {
       "$ref": "#/$defs/LlmResponse"
+    },
+    "placement_reply": {
+      "$ref": "#/$defs/PlacementReply"
+    },
+    "placement_request": {
+      "$ref": "#/$defs/PlacementRequest"
     }
   },
   "required": [
+    "placement_request",
+    "placement_reply",
     "llm_request",
     "llm_response"
   ],
