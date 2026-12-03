@@ -64,6 +64,16 @@ pub async fn read_security_settings(
 /// Update a scope's supplied security overrides, record the change when
 /// there is one, and return the scope as it now reads.
 pub async fn save_security_settings(
+    operator: &crate::access_gate::operator::OperatorAuthority,
+    state: &AppState,
+    scope: SettingsScope,
+    request: SaveSecuritySettingsRequest,
+) -> Result<SecuritySettingsResponse, ApiError> {
+    save_security_settings_inner(Some(operator), state, scope, request).await
+}
+
+async fn save_security_settings_inner(
+    operator: Option<&crate::access_gate::operator::OperatorAuthority>,
     state: &AppState,
     scope: SettingsScope,
     request: SaveSecuritySettingsRequest,
@@ -74,12 +84,38 @@ pub async fn save_security_settings(
     let prior = resolved.reading(state).await?;
 
     let file = resolved.file();
-    let mut partial = read_partial(&file.path, &file.level).await?;
-    apply_overrides(&mut partial, &request);
-    write_partial(&file.path, &file.level, &partial).await?;
-
-    if file.scope == SettingsScope::Install {
-        apply_to_active_config(state, &partial);
+    if let Some(policy) = &state.operator_policy {
+        let operator = crate::access_gate::operator::OperatorAuthority::require(operator)?;
+        let mut layer = policy
+            .store
+            .read_layer(&file.scope)
+            .map_err(snapshot_error)?
+            .unwrap_or_default();
+        let mut partial = swage_config::PartialConfig::default();
+        layer.apply_to_partial(&mut partial);
+        apply_overrides(&mut partial, &request);
+        layer.overrides = overrides_from_partial(&partial);
+        policy
+            .store
+            .save(operator, &file.scope, &layer)
+            .map_err(snapshot_error)?;
+        if file.scope == SettingsScope::Install {
+            let mut config = state
+                .runtime_config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            policy
+                .store
+                .apply_policy(&mut config, None, None)
+                .map_err(snapshot_error)?;
+        }
+    } else {
+        let mut partial = read_partial(&file.path, &file.level).await?;
+        apply_overrides(&mut partial, &request);
+        write_partial(&file.path, &file.level, &partial).await?;
+        if file.scope == SettingsScope::Install {
+            apply_to_active_config(state, &partial);
+        }
     }
 
     let current = resolved.reading(state).await?;
@@ -95,7 +131,7 @@ pub async fn save_security_settings(
             entity_kind: "security_settings",
             entity_id: &resolved.entity_id(),
             action: "save_security_settings",
-            source: "operator_http",
+            source: operator.map_or("operator_http", |operator| operator.audit_source()),
             session_id: None,
             summary: &format!(
                 "security settings saved for {}: {}",
@@ -515,7 +551,15 @@ impl ResolvedScope {
         let mut layers = Vec::with_capacity(self.files.len());
         let mut chain = vec![swage_config::PartialConfig::from(active.clone())];
         for file in &self.files {
-            let partial = read_partial(&file.path, &file.level).await?;
+            let mut partial = read_partial(&file.path, &file.level).await?;
+            if let Some(policy) = &state.operator_policy {
+                policy
+                    .store
+                    .read_layer(&file.scope)
+                    .map_err(snapshot_error)?
+                    .unwrap_or_default()
+                    .apply_to_partial(&mut partial);
+            }
             layers.push(SecurityLayer {
                 scope: file.scope.clone(),
                 overrides: overrides_from_partial(&partial),
@@ -1057,6 +1101,14 @@ mod tests {
     use swage_storage::{NewTopic, SqliteStorage, Storage};
 
     use super::*;
+
+    async fn save_security_settings(
+        state: &AppState,
+        scope: SettingsScope,
+        request: SaveSecuritySettingsRequest,
+    ) -> Result<SecuritySettingsResponse, ApiError> {
+        save_security_settings_inner(None, state, scope, request).await
+    }
 
     /// The agent ordinary sessions run as.
     const AGENT: &str = "gateway";

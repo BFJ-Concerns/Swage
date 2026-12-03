@@ -177,6 +177,9 @@ async fn handle_connection(
             .list_pending_by_session(session_id)
             .await
             .map_err(|error| crate::error::ApiError::internal(error.to_string()))?;
+        let pending =
+            crate::question::with_protected_confirmations(&state, pending, Some(session_id), None)
+                .map_err(|error| crate::error::ApiError::internal(error.to_string()))?;
         crate::question::deadline::pending_questions(&state, pending).await
     }
     .await;

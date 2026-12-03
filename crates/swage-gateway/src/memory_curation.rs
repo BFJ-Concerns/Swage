@@ -344,7 +344,7 @@ async fn curator_session_config(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    crate::turn::load_session_config(state, &topic.location(), MEMORY_CURATOR_AGENT_ID)
+    crate::turn::load_session_config(state, topic.id, &topic.location(), MEMORY_CURATOR_AGENT_ID)
 }
 
 /// Run one curator turn over a brief in a curator session; the entries its

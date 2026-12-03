@@ -349,8 +349,53 @@ pub async fn save_settings(
     runtime_config.generation.presets = generation_presets;
     runtime.apply(&mut runtime_config.runtime);
 
+    let protected_edit = if let Some(policy) = &state.operator_policy {
+        use swage_protocol::client::security_settings::SettingsScope;
+        let scope = SettingsScope::Install;
+        let before = &previous_config.runtime.tools;
+        let after = &runtime_config.runtime.tools;
+        let permissions_changed = before.permissions != after.permissions;
+        let browser_authority_changed = before.browser.binary_path != after.browser.binary_path
+            || before.browser.allow_hosts != after.browser.allow_hosts;
+        if permissions_changed || browser_authority_changed {
+            let operator = crate::access_gate::operator::OperatorAuthority::require(operator)?;
+            let mut layer = policy
+                .store
+                .read_layer(&scope)
+                .map_err(|error| ApiError::internal(error.to_string()))?
+                .unwrap_or_default();
+            if permissions_changed {
+                layer.permissions = Some(after.permissions.clone().into());
+            }
+            if browser_authority_changed {
+                let browser = layer.browser.get_or_insert_with(Default::default);
+                let resolved: swage_protocol::client::runtime_settings::PartialBrowserToolConfig =
+                    after.browser.clone().into();
+                browser.binary_path = resolved.binary_path;
+                browser.allow_hosts = resolved.allow_hosts;
+            }
+            Some((policy, operator, scope, layer))
+        } else {
+            policy
+                .store
+                .apply_policy(&mut runtime_config, None, None)
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            None
+        }
+    } else {
+        None
+    };
+
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     write_config_atomically(&path, &body).await?;
+    // The ordinary file cannot change policy. Publish a validated policy
+    // edit only after the ordinary settings file has been written.
+    if let Some((policy, operator, scope, layer)) = protected_edit {
+        policy
+            .store
+            .save(operator, &scope, &layer)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+    }
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
     let mut failed_credentials = Vec::new();

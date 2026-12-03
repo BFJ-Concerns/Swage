@@ -129,14 +129,19 @@ impl OperatorPairings {
     /// Root aliases select the same slot. A grantable installation tree
     /// and operator storage must be disjoint.
     pub fn installation_credential(&self, data_root: &Path) -> io::Result<CredentialFile> {
+        Self::installation_slot(&self.directory, data_root).map(CredentialFile)
+    }
+
+    /// Resolve the same installation slot for the trusted supervisor, which
+    /// provisions the directory before changing to the operator account.
+    pub fn installation_slot(directory: &Path, data_root: &Path) -> io::Result<PathBuf> {
         let data_root = data_root.canonicalize()?;
-        if self.directory.starts_with(&data_root) || data_root.starts_with(&self.directory) {
+        let directory = directory.canonicalize()?;
+        if directory.starts_with(&data_root) || data_root.starts_with(&directory) {
             return Err(io::Error::other("operator storage overlaps the data root"));
         }
         let key = storage_key(data_root.as_os_str().as_bytes());
-        Ok(CredentialFile(
-            self.directory.join(format!("gateway-{key}")),
-        ))
+        Ok(directory.join(format!("gateway-{key}")))
     }
 
     /// A per-installation socket selected independently of gateway metadata.

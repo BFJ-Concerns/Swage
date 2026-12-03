@@ -44,13 +44,35 @@ pub(crate) async fn settle(
     Ok(stored.permission_preset.unwrap_or(default))
 }
 
+pub(crate) async fn settle_in_scope(
+    state: &AppState,
+    session: &Session,
+    default: PermissionPreset,
+) -> Result<PermissionPreset, GatewayError> {
+    if let Some(policy) = &state.operator_policy {
+        return policy
+            .database
+            .initialise(session, default)
+            .map_err(|error| GatewayError::ConfigError(error.to_string()));
+    }
+    settle(state.storage.as_ref(), session, default).await
+}
+
 /// The preset `session` runs under, resolving its scope's default where it
 /// has none yet.
 pub(crate) async fn session_preset(
     state: &AppState,
     session: &Session,
 ) -> Result<PermissionPreset, GatewayError> {
-    if let Some(preset) = session.permission_preset {
+    let stored = if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .preset(session)
+            .map_err(|error| GatewayError::ConfigError(error.to_string()))?
+    } else {
+        session.permission_preset
+    };
+    if let Some(preset) = stored {
         return Ok(preset);
     }
     let topic =
@@ -61,8 +83,9 @@ pub(crate) async fn session_preset(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
-    settle(state.storage.as_ref(), session, config.permission_preset).await
+    let config =
+        crate::turn::load_session_config(state, topic.id, &topic.location(), &session.agent_id)?;
+    settle_in_scope(state, session, config.permission_preset).await
 }
 
 async fn read_session(state: &AppState, session_id: Uuid) -> Result<Session, ApiError> {
@@ -118,19 +141,29 @@ pub(crate) async fn switch(
         return Ok(confirmation_required(&question, prior));
     }
 
-    // Any other switch settles the matter the open question asked about.
-    if let Some(question) = pending {
-        withdraw(state, &question).await?;
+    if prior != next
+        && (next == PermissionPreset::ReadOnly || prior == PermissionPreset::Unrestricted)
+    {
+        transition.stop_and_drain().await;
+    }
+    if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .switch(&session, next)
+            .map_err(authority_error)?;
+    } else {
+        if let Some(question) = pending {
+            withdraw(state, &question).await?;
+        }
+        if prior != next {
+            state
+                .storage
+                .set_session_permission_preset(session_id, next)
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+        }
     }
     if prior != next {
-        if next == PermissionPreset::ReadOnly || prior == PermissionPreset::Unrestricted {
-            transition.stop_and_drain().await;
-        }
-        state
-            .storage
-            .set_session_permission_preset(session_id, next)
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))?;
         publish_switch(operator, state, session_id, prior, next, None).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
@@ -169,6 +202,42 @@ pub(crate) async fn decide(
         return Err(ApiError::validation(
             "this question does not offer an answer with that scope".to_string(),
         ));
+    }
+    if let Some(policy) = &state.operator_policy {
+        let session = read_session(state, session_id).await?;
+        let prior = session_preset(state, &session).await?;
+        let place = question_place(state, session_id).await?;
+        match policy
+            .database
+            .decide_confirmation(
+                &session,
+                &place,
+                question.id,
+                approved.then_some(decision.scope),
+                decision.reason,
+            )
+            .map_err(authority_error)?
+        {
+            SessionQuestionResult::ExpiredNow => {
+                deadline::announce_expiry(state, session_id, question).await;
+                return Err(closed_confirmation());
+            }
+            SessionQuestionResult::Closed => return Err(closed_confirmation()),
+            SessionQuestionResult::InTime(()) => {}
+        }
+        if approved && prior != PermissionPreset::Unrestricted {
+            publish_switch(
+                operator,
+                state,
+                session_id,
+                prior,
+                PermissionPreset::Unrestricted,
+                Some((question.id, decision.scope)),
+            )
+            .await?;
+        }
+        crate::service::announce_session_updated(&state.broadcast, session_id);
+        return Ok(());
     }
     let (prior, stored_decision) = if approved {
         let session = read_session(state, session_id).await?;
@@ -230,6 +299,10 @@ pub(crate) async fn decide(
     Ok(())
 }
 
+fn authority_error(error: std::io::Error) -> ApiError {
+    ApiError::internal(error.to_string())
+}
+
 fn closed_confirmation() -> ApiError {
     ApiError::conflict("approval request is already closed; retry the operation".to_string())
 }
@@ -243,11 +316,18 @@ async fn pending_confirmation(
     state: &AppState,
     session_id: Uuid,
 ) -> Result<Option<ApprovalRequest>, ApiError> {
-    let pending = state
-        .storage
-        .list_pending_by_session(session_id)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let pending = if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .pending_questions(Some(session_id))
+            .map_err(authority_error)?
+    } else {
+        state
+            .storage
+            .list_pending_by_session(session_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    };
     Ok(deadline::pending_questions(state, pending)
         .await?
         .into_iter()
@@ -271,7 +351,8 @@ async fn ask_confirmation(
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .ok_or_else(|| ApiError::not_found("topic", session.topic_id))?;
-    let config = crate::turn::load_session_config(state, &topic.location(), &session.agent_id)?;
+    let config =
+        crate::turn::load_session_config(state, topic.id, &topic.location(), &session.agent_id)?;
     let timer = config
         .runtime
         .hitl
@@ -284,26 +365,34 @@ async fn ask_confirmation(
     let (timeout_at, timeout_policy) = timer
         .map(|(at, policy)| (Some(at), policy))
         .unwrap_or_default();
-    let question = state
-        .storage
-        .create_approval(NewApprovalRequest {
-            owner: QuestionOwner::Session(session.id),
-            agent_id: session.agent_id.clone(),
-            subject,
-            offered,
-            tool_name: None,
-            tool_arguments: None,
-            hook_name: None,
-            prompt: CONFIRMATION_PROMPT.to_string(),
-            context: Some(serde_json::json!({
-                "preset": PermissionPreset::Unrestricted,
-                "from": prior,
-            })),
-            timeout_at,
-            timeout_policy,
-        })
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let request = NewApprovalRequest {
+        owner: QuestionOwner::Session(session.id),
+        agent_id: session.agent_id.clone(),
+        subject,
+        offered,
+        tool_name: None,
+        tool_arguments: None,
+        hook_name: None,
+        prompt: CONFIRMATION_PROMPT.to_string(),
+        context: Some(serde_json::json!({
+            "preset": PermissionPreset::Unrestricted,
+            "from": prior,
+        })),
+        timeout_at,
+        timeout_policy,
+    };
+    let question = if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .create_confirmation(session, request)
+            .map_err(authority_error)?
+    } else {
+        state
+            .storage
+            .create_approval(request)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    };
     deadline::arm(state, &question);
     Ok(question)
 }

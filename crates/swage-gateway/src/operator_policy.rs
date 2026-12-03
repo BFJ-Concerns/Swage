@@ -51,9 +51,27 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use swage_client::pairing::operator::OperatorPairings;
-use swage_protocol::client::security_settings::{SecurityOverrides, SettingsScope};
+use swage_protocol::client::security_settings::SettingsScope;
 
 use crate::access_gate::operator::OperatorAuthority;
+
+mod database;
+mod layers;
+
+pub(crate) use database::AuthorityDatabase;
+pub(crate) use layers::PolicyLayer;
+
+pub(crate) struct OperatorPolicy {
+    pub store: OperatorPolicyStore,
+    pub database: AuthorityDatabase,
+}
+
+impl OperatorPolicy {
+    pub(crate) fn open(store: OperatorPolicyStore) -> io::Result<Self> {
+        let database = AuthorityDatabase::open(&store)?;
+        Ok(Self { store, database })
+    }
+}
 
 pub(crate) struct OperatorPolicyStore {
     directory: File,
@@ -110,7 +128,7 @@ impl OperatorPolicyStore {
 
     /// Read just this layer. An absent file inherits. Any other error
     /// prevents the caller from resolving an effective policy.
-    pub(crate) fn read(&self, scope: &SettingsScope) -> io::Result<Option<SecurityOverrides>> {
+    pub(crate) fn read_layer(&self, scope: &SettingsScope) -> io::Result<Option<PolicyLayer>> {
         let mut file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -149,7 +167,7 @@ impl OperatorPolicyStore {
         &self,
         _operator: &OperatorAuthority,
         scope: &SettingsScope,
-        policy: &SecurityOverrides,
+        policy: &PolicyLayer,
     ) -> io::Result<()> {
         let body = toml::to_string_pretty(policy).map_err(io::Error::other)?;
         let directory = self.pinned_directory();
@@ -173,5 +191,255 @@ fn policy_name(scope: &SettingsScope) -> String {
                 .collect();
             format!("{parent}-agent-{digest}.toml")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::DirBuilderExt;
+
+    use axum::extract::FromRequestParts;
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_protocol::client::question::{
+        AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject,
+    };
+    use swage_storage::{
+        SqliteStorage,
+        model::{ApprovalState, NewApprovalRequest, SessionQuestionResult},
+        store::{SessionStore, TopicStore},
+    };
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::access_gate::operator::OperatorPairing;
+
+    fn fixture() -> (tempfile::TempDir, OperatorPairings, PathBuf, PathBuf) {
+        let installation = tempfile::tempdir().unwrap();
+        let root = installation.path().join("instance");
+        std::fs::create_dir(&root).unwrap();
+        let pairings = OperatorPairings::provision(&installation.path().join("state")).unwrap();
+        let directory = installation_directory(&pairings, &root).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        (installation, pairings, root, directory)
+    }
+
+    async fn proof() -> OperatorAuthority {
+        let (mut parts, _) = axum::http::Request::builder()
+            .header(swage_client::pairing::operator::HEADER, "policy fixture")
+            .body(())
+            .unwrap()
+            .into_parts();
+        parts
+            .extensions
+            .insert(OperatorPairing::for_credential("policy fixture"));
+        OperatorAuthority::from_request_parts(&mut parts, &())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolved_security_uses_the_private_scopes_and_keeps_the_runtime_catalogue() {
+        let (_installation, pairings, data, path) = fixture();
+        let store =
+            OperatorPolicyStore::from_supervisor(&pairings, &data, File::open(&path).unwrap())
+                .unwrap();
+        assert!(
+            OperatorPolicyStore::from_supervisor(&pairings, &data, File::open(&data).unwrap())
+                .is_err()
+        );
+        let operator = proof().await;
+        let topic = Uuid::new_v4();
+        let scope = SettingsScope::Topic { topic_id: topic };
+        let mut layer = PolicyLayer::default();
+        layer.overrides.permission_preset = Some(PermissionPreset::ReadOnly);
+        store.save(&operator, &scope, &layer).unwrap();
+        assert_eq!(
+            std::fs::metadata(path.join(policy_name(&scope)))
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let mut ordinary = swage_config::ResolvedConfig::default();
+        ordinary.permission_preset = PermissionPreset::Unrestricted;
+        ordinary.dangerously_skip_permissions = true;
+        ordinary.sandbox.enabled = false;
+        ordinary.runtime.tools.max_output_bytes = 1234;
+        store
+            .apply_policy(&mut ordinary, Some(topic), Some("gateway"))
+            .unwrap();
+        assert_eq!(ordinary.permission_preset, PermissionPreset::ReadOnly);
+        assert!(ordinary.sandbox.enabled);
+        assert!(!ordinary.dangerously_skip_permissions);
+        assert_eq!(ordinary.runtime.tools.max_output_bytes, 1234);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn operator_settings_save_changes_only_the_private_scope_file() {
+        use std::sync::Arc;
+        use swage_protocol::client::security_settings::SaveSecuritySettingsRequest;
+
+        let (_installation, pairings, data, path) = fixture();
+        let ordinary = data.join("config.toml");
+        let original = "permission_preset = 'unrestricted'\n";
+        std::fs::write(&ordinary, original).unwrap();
+        let store =
+            OperatorPolicyStore::from_supervisor(&pairings, &data, File::open(&path).unwrap())
+                .unwrap();
+        let mut config = swage_config::ResolvedConfig::default();
+        store.apply_policy(&mut config, None, None).unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let mut state = crate::state::AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            Arc::new(crate::turn::tests::MockProvider::new(Vec::new())),
+            config,
+            swage_tool::dispatch::ToolDispatcher::allow_all(Vec::new()),
+            None,
+            data,
+        );
+        state.operator_policy = Some(Arc::new(OperatorPolicy::open(store).unwrap()));
+
+        let response = crate::security_settings::save_security_settings(
+            &proof().await,
+            &state,
+            SettingsScope::Install,
+            SaveSecuritySettingsRequest {
+                permission_preset: Some(Some(PermissionPreset::ReadOnly)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.effective.permission_preset,
+            PermissionPreset::ReadOnly
+        );
+        assert_eq!(
+            state.active_config().permission_preset,
+            PermissionPreset::ReadOnly
+        );
+        assert_eq!(std::fs::read_to_string(ordinary).unwrap(), original);
+        assert!(
+            std::fs::read_to_string(path.join("install.toml"))
+                .unwrap()
+                .contains("read_only")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn confirmation_and_remembered_answer_survive_reopen_with_the_protected_preset() {
+        let (_installation, pairings, data, path) = fixture();
+        let open = || {
+            let store =
+                OperatorPolicyStore::from_supervisor(&pairings, &data, File::open(&path).unwrap())
+                    .unwrap();
+            OperatorPolicy::open(store).unwrap()
+        };
+        let policy = open();
+        let ordinary = SqliteStorage::in_memory().unwrap();
+        let topic = ordinary.general_scope().await.unwrap();
+        let mut session = ordinary
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let place = QuestionPlace {
+            session_id: session.id,
+            topic_id: None,
+        };
+        policy
+            .database
+            .initialise(&session, PermissionPreset::Workspace)
+            .unwrap();
+        session.permission_preset = Some(PermissionPreset::Unrestricted);
+        assert_eq!(
+            policy.database.preset(&session).unwrap(),
+            Some(PermissionPreset::Workspace)
+        );
+        let mut changed = session.clone();
+        changed.agent_id = "different".into();
+        assert!(policy.database.preset(&changed).is_err());
+
+        let request = NewApprovalRequest {
+            owner: QuestionOwner::Session(session.id),
+            agent_id: session.agent_id.clone(),
+            subject: QuestionSubject::Unrestricted,
+            offered: vec![AnswerScope::Once, AnswerScope::Session],
+            tool_name: None,
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Fixture confirmation".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+        };
+        let confirmation = policy
+            .database
+            .create_confirmation(&session, request)
+            .unwrap();
+        assert!(
+            policy
+                .database
+                .decide_confirmation(
+                    &session,
+                    &place,
+                    confirmation.id,
+                    Some(AnswerScope::Everywhere),
+                    None
+                )
+                .is_err()
+        );
+        assert_eq!(
+            policy.database.preset(&session).unwrap(),
+            Some(PermissionPreset::Workspace)
+        );
+        assert!(policy.database.answers().unwrap().is_empty());
+        assert_eq!(
+            policy
+                .database
+                .decide_confirmation(
+                    &session,
+                    &place,
+                    confirmation.id,
+                    Some(AnswerScope::Session),
+                    None
+                )
+                .unwrap(),
+            SessionQuestionResult::InTime(())
+        );
+        drop(policy);
+
+        let reopened = open();
+        assert_eq!(
+            reopened.database.preset(&session).unwrap(),
+            Some(PermissionPreset::Unrestricted)
+        );
+        assert_eq!(
+            reopened
+                .database
+                .confirmation(confirmation.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Approved
+        );
+        assert_eq!(reopened.database.answers().unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .database
+                .decide_confirmation(
+                    &session,
+                    &place,
+                    confirmation.id,
+                    Some(AnswerScope::Session),
+                    None
+                )
+                .unwrap(),
+            SessionQuestionResult::Closed
+        );
     }
 }

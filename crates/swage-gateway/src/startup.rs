@@ -44,16 +44,21 @@ pub(crate) fn gateway_bind_address(
 /// connection and the reserved descriptor establish the handoff.
 #[cfg(target_os = "linux")]
 pub(crate) const SUPERVISOR_SOCKET_ENV: &str = "SWAGE_SUPERVISOR_SOCKET";
+#[cfg(target_os = "linux")]
+pub(crate) const POLICY_DIRECTORY_ENV: &str = "SWAGE_POLICY_DIRECTORY";
 
 #[cfg(target_os = "linux")]
-async fn supervised_placement(
-    addr: SocketAddr,
-) -> std::io::Result<
-    Option<(
-        tokio::net::TcpListener,
-        swage_sandbox::launcher::PlacementClient,
-    )>,
-> {
+struct SupervisedPlacement {
+    listener: tokio::net::TcpListener,
+    client: swage_sandbox::launcher::PlacementClient,
+    policy_directory: Option<std::fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+async fn supervised_placement(addr: SocketAddr) -> std::io::Result<Option<SupervisedPlacement>> {
+    use swage_sandbox::launcher::PairedOrigin;
+    use tokio::net::UnixStream;
+
     let Some(socket) = std::env::var_os("SWAGE_PLACEMENT_SOCKET") else {
         return Ok(None);
     };
@@ -76,8 +81,27 @@ async fn supervised_placement(
     tokio::time::timeout(std::time::Duration::from_secs(5), placement.verify())
         .await
         .map_err(std::io::Error::other)??;
-    let listener = open_supervised_listener(std::path::Path::new(&origin_socket), addr).await?;
-    Ok(Some((listener, placement)))
+    let (listener, policy_directory) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let supervisor = UnixStream::connect(&origin_socket).await?;
+            let origin = PairedOrigin::receive_from_supervisor(&supervisor, addr).await?;
+            let policy_directory = if std::env::var_os(POLICY_DIRECTORY_ENV).is_some() {
+                Some(PairedOrigin::receive_policy_directory(&supervisor).await?)
+            } else {
+                None
+            };
+            Ok::<_, std::io::Error>((
+                tokio::net::TcpListener::from_std(origin.into_listener())?,
+                policy_directory,
+            ))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(Some(SupervisedPlacement {
+        listener,
+        client: placement,
+        policy_directory,
+    }))
 }
 
 async fn open_gateway_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
@@ -148,12 +172,6 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         }
     };
 
-    // Every command started for an agent takes the install's pass-through
-    // names (`swage_sandbox::constructed_environment`).
-    swage_sandbox::configure_environment_passthrough(
-        config.sandbox.environment_passthrough.clone(),
-    );
-
     // Apply CLI overrides after loading the base config.
     if let Some(p) = port {
         config.server.port = p;
@@ -168,14 +186,19 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             std::process::exit(1);
         });
     #[cfg(target_os = "linux")]
-    let (reserved_listener, placement_client) = match supervised_placement(addr).await {
-        Ok(Some((listener, client))) => (Some(listener), Some(client)),
-        Ok(None) => (None, None),
-        Err(error) => {
-            eprintln!("Could not start the supervised gateway: {error}");
-            std::process::exit(1);
-        }
-    };
+    let (reserved_listener, placement_client, policy_directory) =
+        match supervised_placement(addr).await {
+            Ok(Some(placement)) => (
+                Some(placement.listener),
+                Some(placement.client),
+                placement.policy_directory,
+            ),
+            Ok(None) => (None, None, None),
+            Err(error) => {
+                eprintln!("Could not start the supervised gateway: {error}");
+                std::process::exit(1);
+            }
+        };
     #[cfg(not(target_os = "linux"))]
     let reserved_listener: Option<tokio::net::TcpListener> = None;
 
@@ -194,6 +217,29 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             }
         }
     };
+    #[cfg(target_os = "linux")]
+    let operator_policy = match policy_directory
+        .map(|directory| {
+            use crate::operator_policy::{OperatorPolicy, OperatorPolicyStore};
+            use swage_client::pairing::operator::{OperatorPairings, state_home};
+
+            let pairings = OperatorPairings::open(&state_home()?)?;
+            let store = OperatorPolicyStore::from_supervisor(&pairings, &root, directory)?;
+            store.apply_policy(&mut config, None, None)?;
+            OperatorPolicy::open(store).map(Arc::new)
+        })
+        .transpose()
+    {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("Could not open the supervisor's operator policy: {error}");
+            std::process::exit(1);
+        }
+    };
+    swage_sandbox::configure_environment_passthrough(
+        config.sandbox.environment_passthrough.clone(),
+    );
+
     // Name the root before anything opens under it: a gateway launched
     // without SWAGE_HOME silently resolves to the operator's own root, and
     // the log line is what makes that visible.
@@ -262,6 +308,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     #[cfg(target_os = "linux")]
     {
         state.placement_client = placement_client;
+        state.operator_policy = operator_policy;
     }
     // The token gate for this binding: a loopback binding is never gated; a
     // private-network binding asks every request from beyond loopback for the

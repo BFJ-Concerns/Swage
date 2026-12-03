@@ -34,6 +34,13 @@ pub async fn list_approvals(
     }
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
+    let approvals = crate::question::with_protected_confirmations(
+        &state,
+        approvals,
+        None,
+        query.agent_id.as_deref(),
+    )
+    .map_err(|error| ApiError::internal(error.to_string()))?;
     let summaries = crate::question::deadline::pending_questions(&state, approvals)
         .await?
         .into_iter()
@@ -101,9 +108,7 @@ pub async fn decide_approval(
         ApprovalDecisionValue::Rejected => ApprovalOutcome::Rejected,
     };
 
-    let approval = state
-        .storage
-        .get_approval(approval_id)
+    let approval = crate::question::approval_for_decision(&state, approval_id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("approval", approval_id))?;

@@ -40,6 +40,21 @@ Provide the installed worker binary, its dependencies and resolver in
 the root-controlled runtime. Keep gateway, CLI and browser custody files
 outside the registered exports.
 
+## Private gateway policy
+
+An installation can set `operator_state_home` to an existing canonical
+state directory. The supervisor provisions the installation's policy
+directory in it and hands an open directory descriptor to the gateway
+with the reserved listener. The gateway applies that store's security
+overrides and uses its private database for preset confirmations. Use
+the same state home for the installation's local CLI.
+
+The state directory and the managed export trees must be disjoint.
+Direct exports use a different backing filesystem from the state
+directory. The supervisor checks the existing ancestors and the mode
+and ownership of the installation directories before giving the
+gateway the descriptor.
+
 ## Placement request
 
 The gateway sends a [PlacementRequest](../../swage-protocol/src/sandbox/placement.rs)

@@ -68,9 +68,13 @@ pub(crate) async fn models_for_session(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {} was not found", session.topic_id))?;
-    let config =
-        crate::turn::load_session_config(state, &topic.location(), RESERVED_WORKFLOW_AGENT_ID)
-            .map_err(|error| error.to_string())?;
+    let config = crate::turn::load_session_config(
+        state,
+        topic.id,
+        &topic.location(),
+        RESERVED_WORKFLOW_AGENT_ID,
+    )
+    .map_err(|error| error.to_string())?;
     let mut ids = config.models.entries.keys().cloned().collect::<Vec<_>>();
     ids.sort();
     let mut models = Vec::with_capacity(ids.len());
@@ -280,8 +284,9 @@ model_id = "claude-opus-5"
 "#,
         )
         .expect("agent configuration");
-        let author_config = crate::turn::load_session_config(&state, &topic.location(), "author")
-            .expect("resolved author configuration");
+        let author_config =
+            crate::turn::load_session_config(&state, topic.id, &topic.location(), "author")
+                .expect("resolved author configuration");
         assert_eq!(author_config.models.default, "author-only");
         let session = storage
             .create_session(NewSession {

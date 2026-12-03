@@ -27,6 +27,7 @@ struct Installation {
     operator_uid: u32,
     operator_gid: u32,
     operator_home: PathBuf,
+    operator_state_home: Option<PathBuf>,
     data_directory: PathBuf,
     runtime_directory: PathBuf,
     tool_uid: u32,
@@ -90,6 +91,7 @@ pub async fn run(config: &Path) -> io::Result<()> {
     let installation: Installation = toml::from_str(&config_text).map_err(io::Error::other)?;
     let directory = prepare_directory()?;
     let _lock = lock_directory(directory)?;
+    let policy_directory = installation.policy_directory()?;
     let tools = Arc::new(installation.tool_worker()?);
     let (origins, origin_path) = Endpoint::bind(directory, "supervisor.sock", &installation)?;
     let (placements, placement_path) = Endpoint::bind(directory, "placement.sock", &installation)?;
@@ -99,7 +101,8 @@ pub async fn run(config: &Path) -> io::Result<()> {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(" ");
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .args([
             "--server-mode",
             "gateway",
@@ -120,12 +123,21 @@ pub async fn run(config: &Path) -> io::Result<()> {
         .current_dir(&installation.operator_home)
         .uid(installation.operator_uid)
         .gid(installation.operator_gid)
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    if let Some(state_home) = &installation.operator_state_home {
+        command
+            .env("XDG_STATE_HOME", state_home)
+            .env(super::POLICY_DIRECTORY_ENV, "1");
+    }
+    let mut child = command.spawn()?;
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("gateway exited before registration"))?;
-    let gateway = Arc::new(GatewayGeneration::new(pid, installation.operator_uid)?);
+    let generation = GatewayGeneration::new(pid, installation.operator_uid)?;
+    let gateway = Arc::new(match policy_directory {
+        Some(directory) => generation.with_policy_directory(directory)?,
+        None => generation,
+    });
 
     let supervisor = tools.serve_generation(gateway, origin, origins, placements);
     tokio::pin!(supervisor);
@@ -151,6 +163,80 @@ pub async fn run(config: &Path) -> io::Result<()> {
 }
 
 impl Installation {
+    fn policy_directory(&self) -> io::Result<Option<File>> {
+        use swage_client::pairing::operator::{DIRECTORY, OperatorPairings};
+
+        let Some(state_home) = &self.operator_state_home else {
+            return Ok(None);
+        };
+        let canonical = state_home.canonicalize()?;
+        if state_home != &canonical || !state_home.is_absolute() {
+            return Err(refused(
+                "operator state home must be the canonical installation path",
+            ));
+        }
+        for path in canonical.ancestors() {
+            let metadata = fs::symlink_metadata(path)?;
+            if !metadata.is_dir()
+                || (metadata.uid() != 0 && metadata.uid() != self.operator_uid)
+                || metadata.mode() & 0o022 != 0
+            {
+                return Err(refused("operator state has a replaceable ancestor"));
+            }
+        }
+        let device = fs::metadata(&canonical)?.dev();
+        let paths_overlap =
+            |left: &Path, right: &Path| left.starts_with(right) || right.starts_with(left);
+        for export in &self.exports {
+            if fs::metadata(&export.backing)?.dev() == device
+                || paths_overlap(&canonical, &export.visible.canonicalize()?)
+                || paths_overlap(&canonical, &export.backing.canonicalize()?)
+            {
+                return Err(refused(
+                    "a direct export can alias the operator state filesystem",
+                ));
+            }
+        }
+        for export in &self.managed_exports {
+            if paths_overlap(&canonical, &export.visible.canonicalize()?)
+                || paths_overlap(&canonical, &export.backing.canonicalize()?)
+            {
+                return Err(refused(
+                    "a managed export overlaps the operator state directory",
+                ));
+            }
+        }
+        let mut directory = canonical;
+        for component in Path::new(DIRECTORY) {
+            directory.push(component);
+            self.provision_private_directory(&directory)?;
+        }
+        let slot = OperatorPairings::installation_slot(&directory, &self.data_directory)?
+            .with_extension("policy");
+        self.provision_private_directory(&slot)?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(slot)?;
+        Ok(Some(directory))
+    }
+
+    fn provision_private_directory(&self, path: &Path) -> io::Result<()> {
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => chown(path, Some(self.operator_uid), Some(self.operator_gid))?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_dir()
+            || metadata.uid() != self.operator_uid
+            || metadata.mode() & 0o7777 != 0o700
+        {
+            return Err(refused("operator policy requires an owner-only directory"));
+        }
+        Ok(())
+    }
+
     fn tool_worker(&self) -> io::Result<RegisteredToolWorker> {
         if self.operator_uid == 0
             || self.operator_gid == 0

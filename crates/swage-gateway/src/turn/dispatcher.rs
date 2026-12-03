@@ -2414,6 +2414,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(turn_id),
                 call_hook: None,
+                tool_surface: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), turn_id),

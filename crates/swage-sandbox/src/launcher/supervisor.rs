@@ -147,12 +147,31 @@ pub struct GatewayGeneration {
     pid: u32,
     uid: u32,
     process: OwnedFd,
+    policy_directory: Option<std::fs::File>,
 }
 
 impl GatewayGeneration {
     pub fn new(pid: u32, uid: u32) -> io::Result<Self> {
         let process = pidfd(pid)?;
-        Ok(Self { pid, uid, process })
+        Ok(Self {
+            pid,
+            uid,
+            process,
+            policy_directory: None,
+        })
+    }
+
+    pub fn with_policy_directory(mut self, directory: std::fs::File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir() || metadata.uid() != self.uid || metadata.mode() & 0o7777 != 0o700 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "policy handoff requires the gateway's private directory",
+            ));
+        }
+        self.policy_directory = Some(directory);
+        Ok(self)
     }
 
     fn verify(&self, socket: &UnixStream) -> io::Result<()> {
@@ -182,7 +201,11 @@ impl GatewayGeneration {
     /// Pass a duplicate of the reserved origin to the serving generation.
     pub async fn offer_origin(&self, socket: &UnixStream, origin: &TcpListener) -> io::Result<()> {
         self.verify(socket)?;
-        descriptor::send(socket, origin).await
+        descriptor::send(socket, origin).await?;
+        if let Some(directory) = &self.policy_directory {
+            descriptor::send_policy_directory(socket, directory).await?;
+        }
+        Ok(())
     }
 }
 

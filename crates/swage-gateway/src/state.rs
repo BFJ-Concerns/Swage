@@ -184,6 +184,7 @@ pub struct AppState {
     pub page_token: Arc<crate::page_token::PageToken>,
     /// Hot-swapped runtime config used by new turns and settings reads.
     pub runtime_config: Arc<RwLock<ResolvedConfig>>,
+    pub(crate) operator_policy: Option<Arc<crate::operator_policy::OperatorPolicy>>,
     /// Hot-swapped provider catalogue used by new turns.
     pub runtime_provider: Arc<RwLock<Arc<dyn LlmProvider>>>,
     /// Hot-swapped base tool dispatcher used to build new turn dispatchers.
@@ -392,6 +393,7 @@ impl AppState {
             host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
+            operator_policy: None,
             runtime_provider: Arc::new(RwLock::new(provider)),
             runtime_tool_dispatcher: Arc::new(RwLock::new(tool_dispatcher)),
             browser_host: Arc::default(),

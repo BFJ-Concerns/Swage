@@ -74,11 +74,18 @@ pub(crate) async fn remember_answer(
             "this answer cannot be remembered for that scope here".to_string(),
         ));
     };
-    state
-        .storage
-        .remember_answer(answer, Some(approval.id))
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .remember(&answer, Some(approval.id))
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+    } else {
+        state
+            .storage
+            .remember_answer(answer, Some(approval.id))
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+    }
     // A remembered location is a grant the turn's sandbox is derived from.
     state.sandbox_grants.changed();
     Ok(())
@@ -158,9 +165,7 @@ async fn remembered_answer_list(
     state: &AppState,
     listed: impl Fn(&RememberedFor) -> bool,
 ) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
-    let answers = state
-        .storage
-        .every_remembered_answer()
+    let answers = stored_answers(state)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .into_iter()
@@ -180,12 +185,19 @@ pub(crate) async fn forget_remembered_answer(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let answer = state
-        .storage
-        .forget_answer(id)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
+    let answer = if let Some(policy) = &state.operator_policy {
+        policy
+            .database
+            .forget(id)
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    } else {
+        state
+            .storage
+            .forget_answer(id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    }
+    .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
 
     match answer.subject {
         QuestionSubject::Location { .. } => state.sandbox_grants.changed(),
@@ -204,6 +216,49 @@ pub(crate) async fn forget_remembered_answer(
         | QuestionSubject::Unrestricted => {}
     }
     Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+async fn stored_answers(
+    state: &AppState,
+) -> Result<Vec<swage_storage::model::StoredRememberedAnswer>, swage_core::StorageError> {
+    if let Some(policy) = &state.operator_policy {
+        return Ok(policy.database.answers()?);
+    }
+    state.storage.every_remembered_answer().await
+}
+
+pub(crate) async fn approval_for_decision(
+    state: &AppState,
+    id: Uuid,
+) -> Result<Option<ApprovalRequest>, swage_core::StorageError> {
+    if let Some(policy) = &state.operator_policy
+        && let Some(question) = policy.database.confirmation(id)?
+    {
+        return Ok(Some(question));
+    }
+    let ordinary = state.storage.get_approval(id).await?;
+    Ok(ordinary.filter(|question| {
+        state.operator_policy.is_none() || question.subject != QuestionSubject::Unrestricted
+    }))
+}
+
+pub(crate) fn with_protected_confirmations(
+    state: &AppState,
+    mut ordinary: Vec<ApprovalRequest>,
+    session: Option<Uuid>,
+    agent: Option<&str>,
+) -> Result<Vec<ApprovalRequest>, swage_core::StorageError> {
+    if let Some(policy) = &state.operator_policy {
+        ordinary.retain(|question| question.subject != QuestionSubject::Unrestricted);
+        ordinary.extend(
+            policy
+                .database
+                .pending_questions(session)?
+                .into_iter()
+                .filter(|question| agent.is_none_or(|agent| question.agent_id == agent)),
+        );
+    }
+    Ok(ordinary)
 }
 
 /// The remembered answers that apply to one session's questions, as read
@@ -241,7 +296,12 @@ impl SessionAnswers {
                 topic_id,
             },
         };
-        match state.storage.remembered_answers(place).await {
+        let answers = if state.operator_policy.is_some() {
+            stored_answers(state).await
+        } else {
+            state.storage.remembered_answers(place).await
+        };
+        match answers {
             Ok(stored) => Self::applying(stored.into_iter().map(|stored| stored.answer), &place),
             Err(error) => {
                 tracing::warn!(session_id = %place.session_id, %error, "cannot read the session's remembered answers");

@@ -94,6 +94,21 @@ impl PairedOrigin {
         Self::from_supervisor(supervisor, listener, expected)
     }
 
+    /// Receive the policy directory on the same authenticated generation
+    /// connection that delivered the reserved HTTP listener.
+    pub async fn receive_policy_directory(supervisor: &UnixStream) -> io::Result<std::fs::File> {
+        require_supervisor(supervisor)?;
+        let directory =
+            std::fs::File::from(descriptor::receive_policy_directory(supervisor).await?);
+        if !directory.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the supervisor's policy descriptor is not a directory",
+            ));
+        }
+        Ok(directory)
+    }
+
     /// Adopt the descriptor received from the authenticated supervisor. The
     /// expected address comes from its installation settings. Use the socket
     /// connected to the installation's protected supervisor endpoint and the

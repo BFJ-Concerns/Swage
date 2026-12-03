@@ -8015,7 +8015,7 @@ async fn session_config_uses_root_retained_at_state_construction() {
     assert_eq!(state.config_root, constructed_root.path());
     let _redirect = SwageHomeGuard::set_to(redirected_root.path());
 
-    let loaded = load_session_config(&state, &ScopeLocation::General, "gateway")
+    let loaded = load_session_config(&state, Uuid::nil(), &ScopeLocation::General, "gateway")
         .expect("load config from retained root");
     assert_eq!(loaded.runtime.communication.message_ttl_secs, 111);
 }

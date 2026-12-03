@@ -1,6 +1,6 @@
 //! Project durable session-question deadlines onto the existing approval surface.
 
-use swage_protocol::client::question::QuestionOwner;
+use swage_protocol::client::question::{QuestionOwner, QuestionSubject};
 use swage_storage::model::{ApprovalRequest, SessionQuestionResult};
 use uuid::Uuid;
 
@@ -16,9 +16,7 @@ pub(crate) async fn pending_questions(
     let mut pending = Vec::with_capacity(candidates.len());
     for question in candidates {
         if let QuestionOwner::Session(session_id) = question.owner {
-            match state
-                .storage
-                .refresh_session_question(session_id, question.id)
+            match refresh(state, session_id, &question)
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))?
             {
@@ -75,11 +73,7 @@ pub(crate) fn arm(state: &AppState, question: &ApprovalRequest) {
                     Ok(_) => continue,
                 }
             }
-            match state
-                .storage
-                .refresh_session_question(session_id, question.id)
-                .await
-            {
+            match refresh(&state, session_id, &question).await {
                 Ok(SessionQuestionResult::ExpiredNow) => {
                     announce_expiry(&state, session_id, &question).await
                 }
@@ -94,8 +88,25 @@ pub(crate) fn arm(state: &AppState, question: &ApprovalRequest) {
     });
 }
 
+async fn refresh(
+    state: &AppState,
+    session: Uuid,
+    question: &ApprovalRequest,
+) -> Result<SessionQuestionResult<()>, swage_core::StorageError> {
+    if let Some(policy) = &state.operator_policy
+        && question.subject == QuestionSubject::Unrestricted
+    {
+        return Ok(policy.database.refresh(session, question.id)?);
+    }
+    state
+        .storage
+        .refresh_session_question(session, question.id)
+        .await
+}
+
 pub(crate) async fn restore_timers(state: &AppState) -> Result<(), swage_core::StorageError> {
-    for question in state.storage.list_all_pending().await? {
+    let ordinary = state.storage.list_all_pending().await?;
+    for question in super::with_protected_confirmations(state, ordinary, None, None)? {
         arm(state, &question);
     }
     Ok(())

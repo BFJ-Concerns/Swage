@@ -65,6 +65,7 @@ clap_complete = "4"
 cron = "0.17"
 chromiumoxide = "0.9.1"
 jsonschema = { workspace = true }
+rusqlite = { workspace = true }
 
 [dev-dependencies]
 swage-gateway = { path = ".", features = ["test-fixtures"] }

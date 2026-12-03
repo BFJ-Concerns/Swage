@@ -217,11 +217,13 @@ pub(crate) async fn apply_dispatch_bounds(
     subject: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
     for bound_agent_id in bound_agent_ids {
-        let bound = super::load_session_config(state, scope, bound_agent_id).map_err(|error| {
-            GatewayError::ConfigError(format!(
-                "failed to load dispatch bound {bound_agent_id:?} for {subject}: {error}"
-            ))
-        })?;
+        let bound = super::load_session_config(state, topic_id, scope, bound_agent_id).map_err(
+            |error| {
+                GatewayError::ConfigError(format!(
+                    "failed to load dispatch bound {bound_agent_id:?} for {subject}: {error}"
+                ))
+            },
+        )?;
         let bound = match crate::service::resolve_effective_agent_definition(
             state.storage.as_ref(),
             bound_agent_id,
@@ -504,10 +506,23 @@ pub(crate) fn worker_placement_metadata_present(
 
 pub(crate) fn load_session_config(
     state: &AppState,
+    topic_id: Uuid,
     scope: &ScopeLocation,
     agent_id: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)
+    let mut config =
+        load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)?;
+    if let Some(policy) = &state.operator_policy {
+        policy
+            .store
+            .apply_policy(
+                &mut config,
+                (!scope.is_general()).then_some(topic_id),
+                Some(agent_id),
+            )
+            .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+    }
+    Ok(config)
 }
 
 /// Resolve the configuration a turn runs under: the running configuration —

@@ -893,7 +893,17 @@ pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::Admi
                 .get_session(session_id)
                 .await?
                 .ok_or(AgentError::SessionNotFound(session_id))?;
-            if session.permission_preset != Some(preset) {
+            let current = if let Some(policy) = &state.operator_policy {
+                Some(
+                    policy
+                        .database
+                        .initialise(&session, preset)
+                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
+                )
+            } else {
+                session.permission_preset
+            };
+            if current != Some(preset) {
                 return Err(AgentError::InvalidConfig(
                     "the delegated session's permission preset changed while starting its turn"
                         .into(),
@@ -947,10 +957,10 @@ impl DelegationHandler for GatewayDelegationHandler {
         let active_workspace_attachment_id =
             sender_filesystem_authority.active_workspace_attachment_id;
         let sender_session_id = sender_filesystem_authority.session_id;
-        let depth_limit =
-            match self.depth_limit {
-                Some(limit) => limit,
-                None => load_session_config(&self.state, &topic.location(), sender_agent_id)
+        let depth_limit = match self.depth_limit {
+            Some(limit) => limit,
+            None => {
+                load_session_config(&self.state, topic.id, &topic.location(), sender_agent_id)
                     .map_err(|error| {
                         AgentError::InvalidConfig(format!(
                             "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
@@ -958,8 +968,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                     })?
                     .runtime
                     .sessions
-                    .max_delegation_depth,
-            };
+                    .max_delegation_depth
+            }
+        };
         let child_depth = self.depth + 1;
         let child_handler = Self {
             state: self.state.clone(),
@@ -1046,7 +1057,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         };
 
         let target_resolved =
-            load_session_config(&self.state, &topic.location(), target_agent_id).map_err(|error| {
+            load_session_config(&self.state, topic.id, &topic.location(), target_agent_id).map_err(|error| {
                 AgentError::InvalidConfig(format!(
                     "failed to load config for delegated agent '{target_agent_id}' in topic '{}': {error}",
                     topic.slug
@@ -1101,8 +1112,8 @@ impl DelegationHandler for GatewayDelegationHandler {
         // session does: the one it started with, or the one it was switched
         // to since. Its configuration and its dispatcher both follow.
         if let Some(existing) = existing_named_child.as_ref() {
-            target_resolved.permission_preset = crate::permission_preset::settle(
-                self.state.storage.as_ref(),
+            target_resolved.permission_preset = crate::permission_preset::settle_in_scope(
+                &self.state,
                 &existing.session,
                 target_resolved.permission_preset,
             )

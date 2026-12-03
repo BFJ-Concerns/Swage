@@ -201,6 +201,7 @@ pub struct ConversationService {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) topic_store: Arc<dyn TopicStore>,
     config: Option<(swage_config::ResolvedConfig, PathBuf)>,
+    operator_policy: Option<Arc<crate::operator_policy::OperatorPolicy>>,
     broadcast: broadcast::Sender<swage_protocol::client::websocket::ServerEvent>,
 }
 
@@ -211,8 +212,31 @@ impl ConversationService {
             storage,
             topic_store,
             config: None,
+            operator_policy: None,
             broadcast,
         }
+    }
+
+    pub(crate) fn for_state(state: &crate::state::AppState) -> Self {
+        let mut service = Self::new(state.storage.clone(), state.topic_store.clone())
+            .with_broadcast(state.broadcast.clone())
+            .with_config(state.active_config(), state.config_root.clone());
+        service.operator_policy = state.operator_policy.clone();
+        service
+    }
+
+    async fn settle_preset(
+        &self,
+        session: &swage_storage::Session,
+        default: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
+        if let Some(policy) = &self.operator_policy {
+            return policy
+                .database
+                .initialise(session, default)
+                .map_err(|error| GatewayError::ConfigError(error.to_string()));
+        }
+        crate::permission_preset::settle(self.storage.as_ref(), session, default).await
     }
 
     pub fn with_broadcast(
@@ -241,12 +265,22 @@ impl ConversationService {
         let Some((active_config, config_root)) = &self.config else {
             return Ok(None);
         };
-        let config = crate::turn::load_session_config_from_root(
+        let mut config = crate::turn::load_session_config_from_root(
             config_root,
             active_config.clone(),
             scope,
             agent_id,
         )?;
+        if let Some(policy) = &self.operator_policy {
+            policy
+                .store
+                .apply_policy(
+                    &mut config,
+                    (!scope.is_general()).then_some(topic_id),
+                    Some(agent_id),
+                )
+                .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+        }
         let config = match crate::service::resolve_effective_agent_definition(
             self.storage.as_ref(),
             agent_id,
@@ -276,7 +310,15 @@ impl ConversationService {
         &self,
         session: &swage_storage::model::Session,
     ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
-        if let Some(preset) = session.permission_preset {
+        let preset = if let Some(policy) = &self.operator_policy {
+            policy
+                .database
+                .preset(session)
+                .map_err(|error| GatewayError::ConfigError(error.to_string()))?
+        } else {
+            session.permission_preset
+        };
+        if let Some(preset) = preset {
             return Ok(preset);
         }
         let topic =
@@ -291,7 +333,7 @@ impl ConversationService {
             .await?
             .map(|config| config.permission_preset)
             .unwrap_or_default();
-        crate::permission_preset::settle(self.storage.as_ref(), session, default).await
+        self.settle_preset(session, default).await
     }
 
     fn resolved_effort(
@@ -378,8 +420,7 @@ impl ConversationService {
         let default = config
             .map(|config| config.permission_preset)
             .unwrap_or_default();
-        let permission_preset =
-            crate::permission_preset::settle(self.storage.as_ref(), &session, default).await?;
+        let permission_preset = self.settle_preset(&session, default).await?;
         self.open_default_surfaces(session.id).await?;
         super::announce_session_updated(&self.broadcast, session.id);
 
@@ -666,8 +707,7 @@ impl ConversationService {
         let default = config
             .map(|config| config.permission_preset)
             .unwrap_or_default();
-        let permission_preset =
-            crate::permission_preset::settle(self.storage.as_ref(), &session, default).await?;
+        let permission_preset = self.settle_preset(&session, default).await?;
         if person_opened {
             self.open_default_surfaces(session.id).await?;
         }

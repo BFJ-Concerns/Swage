@@ -409,7 +409,8 @@ pub(crate) async fn dispatch_client_message(
             }
 
             // Step 3: Look up the approval record in storage.
-            let approval = match state.storage.get_approval(approval_uuid).await {
+            let approval = match crate::question::approval_for_decision(state, approval_uuid).await
+            {
                 Ok(Some(a)) => a,
                 Ok(None) => {
                     let _ = tx.send(ServerEvent::ApprovalDecisionError {
@@ -467,7 +468,12 @@ pub(crate) async fn dispatch_client_message(
                     });
                     return;
                 }
-                let current_state = match state.storage.get_approval(approval_uuid).await {
+                let current_state = match crate::question::approval_for_decision(
+                    state,
+                    approval_uuid,
+                )
+                .await
+                {
                     Ok(approval) => approval.map(|approval| approval.state.to_string()),
                     Err(storage_error) => {
                         tracing::error!(%approval_uuid, %storage_error, "failed to read approval outcome");

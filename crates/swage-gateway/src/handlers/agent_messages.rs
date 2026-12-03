@@ -111,6 +111,7 @@ async fn execute_external_delegate_message(
 
     let target_resolved = crate::turn::load_session_config(
         &state,
+        topic_id,
         &topic.location(),
         &delegate_msg.recipient_agent_id,
     )

@@ -10,18 +10,29 @@ use tokio::net::UnixStream;
 
 /// The byte accompanying SCM_RIGHTS on the supervisor's stream.
 const LISTENER: u8 = b'L';
+const POLICY_DIRECTORY: u8 = b'P';
 
 // The kernel aligns cmsghdr to a machine word. Leave room for a second
 // descriptor so a malformed offer can be received and closed.
 const CONTROL_WORDS: usize = 8;
 
 pub async fn receive(supervisor: &UnixStream) -> io::Result<OwnedFd> {
+    receive_marked(supervisor, LISTENER).await
+}
+
+pub(super) async fn receive_policy_directory(supervisor: &UnixStream) -> io::Result<OwnedFd> {
+    receive_marked(supervisor, POLICY_DIRECTORY).await
+}
+
+async fn receive_marked(supervisor: &UnixStream, marker: u8) -> io::Result<OwnedFd> {
     supervisor
-        .async_io(Interest::READABLE, || receive_once(supervisor.as_raw_fd()))
+        .async_io(Interest::READABLE, || {
+            receive_once(supervisor.as_raw_fd(), marker)
+        })
         .await
 }
 
-fn receive_once(socket: RawFd) -> io::Result<OwnedFd> {
+fn receive_once(socket: RawFd, marker: u8) -> io::Result<OwnedFd> {
     let mut byte = 0_u8;
     let mut payload = libc::iovec {
         iov_base: (&raw mut byte).cast(),
@@ -44,7 +55,7 @@ fn receive_once(socket: RawFd) -> io::Result<OwnedFd> {
     if length == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "supervisor closed before handing over its listener",
+            "supervisor closed before handing over its descriptor",
         ));
     }
 
@@ -72,7 +83,7 @@ fn receive_once(socket: RawFd) -> io::Result<OwnedFd> {
         }
     }
 
-    if byte != LISTENER
+    if byte != marker
         || unexpected_control
         || message.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0
         || descriptors.len() != 1
@@ -80,18 +91,33 @@ fn receive_once(socket: RawFd) -> io::Result<OwnedFd> {
         // All the descriptors received above are closed on this error path.
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "expected one listener descriptor from the supervisor",
+            "expected one marked descriptor from the supervisor",
         ));
     }
     descriptors
         .pop()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing supervisor listener"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing supervisor descriptor"))
 }
 
 pub(super) async fn send(socket: &UnixStream, listener: &impl AsRawFd) -> io::Result<()> {
     socket
         .async_io(Interest::WRITABLE, || {
             send_once(socket.as_raw_fd(), LISTENER, &[listener.as_raw_fd()])
+        })
+        .await
+}
+
+pub(super) async fn send_policy_directory(
+    socket: &UnixStream,
+    directory: &impl AsRawFd,
+) -> io::Result<()> {
+    socket
+        .async_io(Interest::WRITABLE, || {
+            send_once(
+                socket.as_raw_fd(),
+                POLICY_DIRECTORY,
+                &[directory.as_raw_fd()],
+            )
         })
         .await
 }
@@ -140,6 +166,23 @@ mod tests {
 
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_policy_directory_has_its_own_descriptor_marker() {
+        let (supervisor, gateway) = UnixStream::pair().unwrap();
+        let directory = std::fs::File::open(".").unwrap();
+        send_policy_directory(&supervisor, &directory)
+            .await
+            .unwrap();
+        let error = receive(&gateway).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        send_policy_directory(&supervisor, &directory)
+            .await
+            .unwrap();
+        let received = std::fs::File::from(receive_policy_directory(&gateway).await.unwrap());
+        assert!(received.metadata().unwrap().is_dir());
+    }
 
     #[tokio::test]
     async fn receives_a_cloexec_duplicate_and_keeps_the_origin_reserved() {

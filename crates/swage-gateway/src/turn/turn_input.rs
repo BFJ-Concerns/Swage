@@ -216,7 +216,7 @@ pub(crate) async fn resolve_turn_admission_config(
     // Overlay the session's topic and agent layers on the running
     // configuration. A present but invalid scope file fails admission
     // before any user message is written.
-    let config = load_session_config(state, scope, &session.agent_id)?;
+    let config = load_session_config(state, session.topic_id, scope, &session.agent_id)?;
 
     // A durable agent definition, when one exists for this agent, gives the
     // session its character on top of the resolved file config: instructions
@@ -293,8 +293,7 @@ pub(crate) async fn resolve_turn_admission_config(
     // started with, or the one the person switched it to.
     let mut config = config;
     config.permission_preset =
-        crate::permission_preset::settle(state.storage.as_ref(), session, config.permission_preset)
-            .await?;
+        crate::permission_preset::settle_in_scope(state, session, config.permission_preset).await?;
     // The unrestricted preset relaxes the sandbox for this session.
     config.sandbox.enabled =
         super::workspace::session_policy(&config, &state.config).requests_sandbox();
