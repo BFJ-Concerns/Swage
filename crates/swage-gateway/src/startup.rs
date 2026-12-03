@@ -37,6 +37,51 @@ pub(crate) fn gateway_bind_address(
     })
 }
 
+/// A launcher may locate its supervisor here. The credential on the Unix
+/// connection and the reserved descriptor establish the handoff.
+#[cfg(target_os = "linux")]
+pub(crate) const SUPERVISOR_SOCKET_ENV: &str = "SWAGE_SUPERVISOR_SOCKET";
+
+async fn open_gateway_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os(SUPERVISOR_SOCKET_ENV) {
+        return open_supervised_listener(std::path::Path::new(&path), addr).await;
+    }
+
+    tokio::net::TcpListener::bind(addr).await
+}
+
+#[cfg(target_os = "linux")]
+async fn open_supervised_listener(
+    path: &std::path::Path,
+    addr: SocketAddr,
+) -> std::io::Result<tokio::net::TcpListener> {
+    use std::io::{Error, ErrorKind};
+    use std::time::Duration;
+    use swage_sandbox::launcher::PairedOrigin;
+    use tokio::net::UnixStream;
+
+    if !path.is_absolute() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "the launch supervisor socket must have an absolute path",
+        ));
+    }
+    let origin = tokio::time::timeout(Duration::from_secs(5), async {
+        let supervisor = UnixStream::connect(path).await?;
+        PairedOrigin::receive_from_supervisor(&supervisor, addr).await
+    })
+    .await
+    .map_err(|_| {
+        Error::new(
+            ErrorKind::TimedOut,
+            "the launch supervisor did not hand over its listener",
+        )
+    })??;
+
+    tokio::net::TcpListener::from_std(origin.into_listener())
+}
+
 /// Run the gateway to completion.
 ///
 /// Loads configuration, initialises all subsystems, binds the TCP listener,
@@ -469,14 +514,12 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         )
     });
 
-    // Step 10: Bind the TCP listener.
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "Failed to bind to port {} — is something already using it? ({e})",
-                addr.port()
-            );
+    // Step 10: Open the HTTP listener, adopting the reserved socket when
+    // the system supervisor launched this process.
+    let listener = match open_gateway_listener(addr).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("Could not open the gateway listener on {addr} ({error})");
             std::process::exit(1);
         }
     };
