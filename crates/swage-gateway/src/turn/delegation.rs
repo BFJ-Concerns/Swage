@@ -934,7 +934,11 @@ impl DelegationHandler for GatewayDelegationHandler {
             sender_filesystem_authority.active_workspace_attachment_id;
         let sender_session_id = sender_filesystem_authority.session_id;
         let sender_config = load_session_config(&self.state, &topic.location(), sender_agent_id)
-            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+            .map_err(|error| {
+                AgentError::InvalidConfig(format!(
+                    "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
+                ))
+            })?;
         let depth_limit = self
             .depth_limit
             .unwrap_or(sender_config.runtime.sessions.max_delegation_depth);
