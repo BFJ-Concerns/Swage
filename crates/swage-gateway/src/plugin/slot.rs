@@ -516,13 +516,7 @@ impl PluginSlot {
     /// declared left out (an element it was not supplied is dropped), and
     /// adds its warnings and errors. Token totals, remaining budget and
     /// elapsed duration are host-computed.
-    ///
-    /// The assembly runs on the turn's thread synchronously, so the isolate
-    /// is awaited from here through `block_in_place`, which the
-    /// multi-thread runtime the gateway runs on allows; on a
-    /// current-thread runtime the slot cannot run and says so, so the
-    /// kernel's assembly serves there rather than a panic.
-    pub fn context_program(
+    pub async fn context_program(
         &self,
         elements: &[Box<dyn ContextElement>],
         variables: &std::collections::BTreeMap<String, String>,
@@ -531,14 +525,6 @@ impl PluginSlot {
         config: &swage_config::model::ContextConfig,
         named_assembly: impl FnOnce() -> AssemblyOutput,
     ) -> Result<AssemblyOutput, String> {
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| format!("{}: no async runtime to run the slot on", self.plugin))?;
-        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
-            return Err(format!(
-                "{}: the context-program slot needs the multi-thread runtime",
-                self.plugin
-            ));
-        }
         let started = std::time::Instant::now();
         let descriptors = elements
             .iter()
@@ -583,15 +569,14 @@ impl PluginSlot {
             budget: config.budget,
         })
         .expect("context input");
-        let (output, work) = tokio::task::block_in_place(|| {
-            handle.block_on(super::composition::compose(
-                self,
-                input,
-                tokeniser,
-                named_assembly,
-                !crate::turn::is_default_context_assembly(assembly_name),
-            ))
-        })?;
+        let (output, work) = super::composition::compose(
+            self,
+            input,
+            tokeniser,
+            named_assembly,
+            !crate::turn::is_default_context_assembly(assembly_name),
+        )
+        .await?;
         let output: swage_protocol::plugin::ContextProgramOutput = serde_json::from_value(output)
             .map_err(|error| {
             format!("{}: invalid context composition: {error}", self.plugin)
@@ -1809,6 +1794,7 @@ mod tests {
                     );
                     kernel()
                 })
+                .await
                 .expect("the shipped handler serves");
             // Constructors stamp assembly-local identities and timestamps.
             // Compare every provider-facing field, including structured content,
@@ -1899,6 +1885,7 @@ mod tests {
                 &Default::default(),
                 || panic!("no named assembly requested"),
             )
+            .await
             .unwrap();
         assert_eq!(
             serde_json::to_value(&output.report.compaction_applied).unwrap(),
@@ -1938,6 +1925,7 @@ mod tests {
                 &Default::default(),
                 || panic!("no named assembly requested"),
             )
+            .await
             .unwrap();
         assert_eq!(output.messages.len(), 5);
         assert!(output.report.compaction_applied.is_empty());
@@ -1982,6 +1970,7 @@ mod tests {
                 &Default::default(),
                 || panic!("no named assembly requested"),
             )
+            .await
             .unwrap();
         let text = output.report.elements[0]
             .full_text
@@ -2022,6 +2011,7 @@ mod tests {
                 &config,
                 || panic!("no named assembly requested"),
             )
+            .await
             .unwrap();
         assert_eq!(
             json!({ "budget": output.report.budget, "compaction_applied": output.report.compaction_applied }),
@@ -2087,6 +2077,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
+            .await
             .expect("composes");
         assert_eq!(output.messages.len(), 5);
         assert_eq!(output.messages[0].role(), Role::System);
@@ -2125,6 +2116,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
+            .await
             .expect_err("refused");
         assert!(
             error.contains("message 1 of the composition is a tool result without its call"),
@@ -2151,6 +2143,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
+            .await
             .expect_err("refused");
         assert!(
             error.contains("message 0 is the result of tool call 'call-1'"),
@@ -2159,7 +2152,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_a_current_thread_runtime_the_context_program_slot_declines_rather_than_panics() {
+    async fn context_program_awaits_the_isolate_on_a_current_thread_runtime() {
         let slot = slot(
             "composer",
             "[[provides.slots]]\nname = \"context_program\"",
@@ -2170,7 +2163,7 @@ mod tests {
         let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(Element("prompts", "be brief"))];
         let variables = std::collections::BTreeMap::new();
         let tokeniser = swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o");
-        let error = slot
+        let output = slot
             .context_program(
                 &elements,
                 &variables,
@@ -2179,8 +2172,10 @@ mod tests {
                 &swage_config::ResolvedConfig::default().runtime.context,
                 || unreachable!(),
             )
-            .expect_err("declines");
-        assert!(error.contains("needs the multi-thread runtime"), "{error}");
+            .await
+            .expect("the isolate serves");
+        assert_eq!(output.messages.len(), 1);
+        assert_eq!(output.messages[0].role(), Role::System);
     }
 
     #[tokio::test(flavor = "multi_thread")]

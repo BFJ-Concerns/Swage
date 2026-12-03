@@ -31,13 +31,16 @@ fn typescript_bindings_are_regenerated() {
     let cfg = ts_rs::Config::new().with_out_dir(repo_root().join("frontend/src/lib/protocol"));
 
     use plugin::isolate::{
-        PluginCompletionReply, PluginCompletionRequest, PluginHandlerContext, ReplyControlInput,
-        SuccessionSummary,
+        CuratorInput, CuratorOutput, PluginCompletionReply, PluginCompletionRequest,
+        PluginHandlerContext, ReplyControlInput, SuccessionSummary,
     };
     PluginHandlerContext::export_all(&cfg).expect("export plugin handler context");
     ReplyControlInput::export_all(&cfg).expect("export reply control input");
     PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
     PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");
+    CuratorInput::export_all(&cfg).expect("export curator input");
+    CuratorOutput::export_all(&cfg).expect("export curator output");
+    swage_protocol::provider::ToolResult::export_all(&cfg).expect("export tool dispatch output");
     SuccessionSummary::export_all(&cfg).expect("export succession summary");
     plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");

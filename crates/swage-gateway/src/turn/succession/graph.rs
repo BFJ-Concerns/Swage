@@ -71,7 +71,7 @@ pub(in crate::turn) async fn apply_succession(
     turn: SuccessionTurn<'_>,
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
-    assemble: impl FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput,
+    assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
 ) -> SuccessionOutcome {
     let Some(step) = turn.graph.graph.live_step(TurnSlot::Succession) else {
         return SuccessionOutcome {
@@ -189,7 +189,7 @@ pub(in crate::turn) async fn apply_succession(
             session_id: turn.session_id,
             turn_id: Some(turn.turn_id),
         },
-        succeed_over_threshold(site, elements, output, assemble),
+        succeed_over_threshold(site, elements, output, assembler),
     ))
     .await;
     let served = crate::turn::succession_ran(&output.report.compaction_applied)

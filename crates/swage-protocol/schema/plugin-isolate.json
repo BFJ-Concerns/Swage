@@ -9,6 +9,50 @@
       ],
       "type": "string"
     },
+    "CuratorInput": {
+      "additionalProperties": false,
+      "description": "The host composes the brief from an attended conversation or an operator\ninstruction. The serving curator definition supplies its prompt and tools.",
+      "properties": {
+        "brief": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "brief"
+      ],
+      "type": "object"
+    },
+    "CuratorOutput": {
+      "additionalProperties": false,
+      "description": "The reply to a curation pass. After steps may edit the reply. The session,\nturn and ordered page references must match the host's record of the pass.",
+      "properties": {
+        "curator_session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "entries_written": {
+          "description": "Successful memory_write references in call order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reply": {
+          "type": "string"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "curator_session_id",
+        "turn_id",
+        "reply",
+        "entries_written"
+      ],
+      "type": "object"
+    },
     "FinishReason": {
       "description": "Reason the model stopped generating tokens.",
       "oneOf": [
@@ -264,6 +308,49 @@
         "summary"
       ],
       "type": "object"
+    },
+    "ToolCall": {
+      "description": "A specific invocation of a tool by the model.\n\n`call_id` is assigned by the provider and used to correlate this call\nwith its `ToolResult` across async execution boundaries.",
+      "properties": {
+        "arguments": {
+          "description": "Arguments the model supplied, matching the tool's `input_schema`."
+        },
+        "call_id": {
+          "description": "Provider-assigned identifier; links this call to its result.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "name",
+        "arguments"
+      ],
+      "type": "object"
+    },
+    "ToolResult": {
+      "description": "The outcome of executing a tool call.\n\n`is_error` distinguishes a tool that ran but produced an error message\n(e.g. command not found, permission denied) from one that succeeded.\nBoth cases carry a `content` string the model can read.",
+      "properties": {
+        "call_id": {
+          "description": "Matches the `call_id` on the originating `ToolCall`.",
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "is_error": {
+          "description": "True when the tool execution failed; false on success.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "call_id",
+        "content",
+        "is_error"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -273,6 +360,12 @@
     },
     "completion_request": {
       "$ref": "#/$defs/PluginCompletionRequest"
+    },
+    "curator_input": {
+      "$ref": "#/$defs/CuratorInput"
+    },
+    "curator_output": {
+      "$ref": "#/$defs/CuratorOutput"
     },
     "handler_context": {
       "$ref": "#/$defs/PluginHandlerContext"
@@ -293,6 +386,14 @@
     },
     "succession_summary": {
       "$ref": "#/$defs/SuccessionSummary"
+    },
+    "tool_dispatch_input": {
+      "$ref": "#/$defs/ToolCall",
+      "description": "A rewrite keeps the provider's call_id. The host checks the final\nname and arguments under the serving session's grants and approvals."
+    },
+    "tool_dispatch_output": {
+      "$ref": "#/$defs/ToolResult",
+      "description": "The result returned to the model. The host retains the call identity,\nexecution status and audit record when an after step edits the text."
     }
   },
   "required": [
@@ -303,7 +404,11 @@
     "read_secret_reply",
     "completion_request",
     "completion_reply",
-    "succession_summary"
+    "succession_summary",
+    "tool_dispatch_input",
+    "tool_dispatch_output",
+    "curator_input",
+    "curator_output"
   ],
   "title": "PluginIsolateSurface",
   "type": "object"

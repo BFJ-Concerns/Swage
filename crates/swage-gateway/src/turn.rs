@@ -77,7 +77,7 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 #[cfg(test)]
 use context_selection::WORKING_NORMS_FAMILY_FALLBACK;
-use context_selection::{ContextProgram, execute_context_assembly, select_context_assembly};
+use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
 pub(crate) use delegation::*;
 use detached_delivery::deliver_detached_results;
 #[cfg(test)]
@@ -1039,7 +1039,15 @@ async fn coordinate_turn(
 
     let mut context_program = ContextProgram::select(
         state,
-        &config,
+        AssemblySettings {
+            config: &config,
+            name: &assembly_name,
+            variables: &session_variables,
+            tokeniser: &tokeniser,
+            swage_root,
+            scope: &scope,
+            agent_id: &session.agent_id,
+        },
         &active_graph,
         &slot_context,
         topic_id,
@@ -1049,28 +1057,7 @@ async fn coordinate_turn(
         },
     )
     .await;
-    let mut assemble = |elements: &[Box<dyn ContextElement>]| {
-        context_program.assemble(
-            elements,
-            &session_variables,
-            &tokeniser,
-            &assembly_name,
-            &config.runtime.context,
-            || {
-                execute_context_assembly(
-                    &assembly_name,
-                    &config,
-                    elements,
-                    &tokeniser,
-                    Some(swage_root),
-                    &scope,
-                    &session.agent_id,
-                    &session_variables,
-                )
-            },
-        )
-    };
-    let output = assemble(&elements);
+    let output = context_program.assemble(&elements).await;
     let succession::SuccessionOutcome {
         output,
         account: succession_record,
@@ -1092,7 +1079,7 @@ async fn coordinate_turn(
         },
         elements,
         output,
-        assemble,
+        &mut context_program,
     ))
     .await;
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::PluginCallContext;
 use crate::client::plugin::{PluginSettingValue, ReplyControlResult};
-use crate::provider::FinishReason;
+use crate::provider::{FinishReason, ToolCall, ToolResult};
 
 pub type PluginSettings = BTreeMap<String, BTreeMap<String, PluginSettingValue>>;
 
@@ -83,6 +83,26 @@ pub struct SuccessionSummary {
     pub summary: String,
 }
 
+/// The host composes the brief from an attended conversation or an operator
+/// instruction. The serving curator definition supplies its prompt and tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct CuratorInput {
+    pub brief: String,
+}
+
+/// The reply to a curation pass. After steps may edit the reply. The session,
+/// turn and ordered page references must match the host's record of the pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct CuratorOutput {
+    pub curator_session_id: Uuid,
+    pub turn_id: Uuid,
+    pub reply: String,
+    /// Successful memory_write references in call order.
+    pub entries_written: Vec<String>,
+}
+
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 pub struct PluginIsolateSurface {
@@ -96,4 +116,12 @@ pub struct PluginIsolateSurface {
     completion_request: PluginCompletionRequest,
     completion_reply: PluginCompletionReply,
     succession_summary: SuccessionSummary,
+    /// A rewrite keeps the provider's call_id. The host checks the final
+    /// name and arguments under the serving session's grants and approvals.
+    tool_dispatch_input: ToolCall,
+    /// The result returned to the model. The host retains the call identity,
+    /// execution status and audit record when an after step edits the text.
+    tool_dispatch_output: ToolResult,
+    curator_input: CuratorInput,
+    curator_output: CuratorOutput,
 }

@@ -412,7 +412,7 @@ pub(crate) fn diagnosis_models(
 
 /// Return `output` unchanged when the thread ran into no wall and the
 /// context is within the threshold; otherwise the successor's assembly,
-/// produced by `assemble` over the successor's elements, with the pass
+/// produced by `assembler` over the successor's elements, with the pass
 /// recorded in its report. A wall takes precedence; when its diagnosis
 /// cannot be written the failed attempt is recorded and the threshold
 /// decides as it would have.
@@ -420,7 +420,7 @@ pub(super) async fn succeed_over_threshold(
     site: SuccessionSite<'_>,
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
-    mut assemble: impl FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput,
+    assembler: &mut dyn super::context_selection::TurnAssembler,
 ) -> AssemblyOutput {
     let mut output = output;
 
@@ -481,9 +481,10 @@ pub(super) async fn succeed_over_threshold(
                 return reassemble(
                     elements,
                     succession,
-                    &mut assemble,
+                    assembler,
                     std::mem::take(&mut output.report.compaction_applied),
-                );
+                )
+                .await;
             }
             Err(error) => {
                 tracing::warn!(%error, "degradation succession did not run");
@@ -595,9 +596,10 @@ pub(super) async fn succeed_over_threshold(
             reassemble(
                 elements,
                 succession,
-                &mut assemble,
+                assembler,
                 output.report.compaction_applied,
             )
+            .await
         }
         Err(error) => {
             tracing::warn!(%error, "succession did not run; the agent runtime compacts this turn instead");
@@ -642,10 +644,10 @@ fn carried_context(
 
 /// The successor's assembly: every element but history, the succession
 /// element, and the retained history, with the pass's record.
-fn reassemble(
+async fn reassemble(
     elements: Vec<Box<dyn ContextElement>>,
     succession: succession::Succession,
-    assemble: &mut impl FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput,
+    assembler: &mut dyn super::context_selection::TurnAssembler,
     prior_records: Vec<CompactionRecord>,
 ) -> AssemblyOutput {
     let mut successor: Vec<Box<dyn ContextElement>> = elements
@@ -654,7 +656,7 @@ fn reassemble(
         .collect();
     successor.push(Box::new(succession.element));
     successor.push(Box::new(HistoryElement::new(succession.retained_history)));
-    let mut output = assemble(&successor);
+    let mut output = assembler.assemble(&successor).await;
     let mut records = prior_records;
     // This record separates the first assembly's decisions from those made
     // while assembling the successor, even when their names are identical.
@@ -1308,6 +1310,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[async_trait::async_trait]
+    impl<F> super::super::context_selection::TurnAssembler for F
+    where
+        F: FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput + Send,
+    {
+        async fn assemble(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput {
+            self(elements)
+        }
+    }
+
     /// A snapshot store holding one report, as a turn's earlier report would
     /// be read back.
     struct OneReport(Option<String>);
@@ -1667,7 +1679,7 @@ mod tests {
             .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
             .collect();
         let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(HistoryElement::new(history))];
-        let assemble = |elements: &[Box<dyn ContextElement>]| {
+        let mut assemble = |elements: &[Box<dyn ContextElement>]| {
             AssemblyOutput::new_unchecked(
                 elements
                     .iter()
@@ -1703,7 +1715,7 @@ mod tests {
             },
             elements,
             output,
-            assemble,
+            &mut assemble,
         )
         .await
     }
@@ -2128,7 +2140,7 @@ mod tests {
         let history: Vec<_> = (0..8)
             .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
             .collect();
-        let assemble = |elements: &[Box<dyn ContextElement>]| {
+        let mut assemble = |elements: &[Box<dyn ContextElement>]| {
             let mut report = swage_context::report::AssemblyReport::default();
             let history_len = elements
                 .iter()
@@ -2186,7 +2198,7 @@ mod tests {
             site,
             vec![Box::new(HistoryElement::new(history))],
             output,
-            assemble,
+            &mut assemble,
         )
         .await;
         let records = &result.report.compaction_applied;
@@ -2224,7 +2236,7 @@ mod tests {
             let history: Vec<_> = (0..8)
                 .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
                 .collect();
-            let assemble = |elements: &[Box<dyn ContextElement>]| {
+            let mut assemble = |elements: &[Box<dyn ContextElement>]| {
                 AssemblyOutput::new_unchecked(
                     elements
                         .iter()
@@ -2260,7 +2272,7 @@ mod tests {
                 },
                 vec![Box::new(HistoryElement::new(history))],
                 output,
-                assemble,
+                &mut assemble,
             )
             .await;
             let records = &result.report.compaction_applied;
@@ -2317,7 +2329,7 @@ mod tests {
                 .collect();
             let elements: Vec<Box<dyn ContextElement>> =
                 vec![Box::new(HistoryElement::new(history))];
-            let assemble = |elements: &[Box<dyn ContextElement>]| {
+            let mut assemble = |elements: &[Box<dyn ContextElement>]| {
                 AssemblyOutput::new_unchecked(
                     elements
                         .iter()
@@ -2353,7 +2365,7 @@ mod tests {
                 },
                 elements,
                 output,
-                assemble,
+                &mut assemble,
             )
             .await;
             let records = &result.report.compaction_applied;
@@ -2584,7 +2596,7 @@ mod tests {
         let history: Vec<_> = (0..8)
             .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
             .collect();
-        let assemble = |elements: &[Box<dyn ContextElement>]| {
+        let mut assemble = |elements: &[Box<dyn ContextElement>]| {
             AssemblyOutput::new_unchecked(
                 elements
                     .iter()
@@ -2622,7 +2634,7 @@ mod tests {
             site,
             vec![Box::new(HistoryElement::new(history))],
             output,
-            assemble,
+            &mut assemble,
         )
         .await;
         let summary = result
