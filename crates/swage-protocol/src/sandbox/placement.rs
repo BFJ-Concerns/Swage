@@ -33,7 +33,7 @@ pub const MAX_FRAME_BYTES: u32 = 64 * 1024;
 
 /// A turn's effective reach. The supervisor owns the identity, exclusions,
 /// worker entry points, mount destinations and network configuration.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementRequest {
     pub worker: PlacementWorker,
@@ -56,6 +56,8 @@ impl PlacementRequest {
         WorkerStartup {
             program: self.worker.clone(),
             settings: self.settings.clone(),
+            working_directory: self.working_directory.clone(),
+            grants: self.grants.clone(),
             bridges,
         }
     }
@@ -77,7 +79,7 @@ pub enum PlacementWorker {
     Plugin { name: String, revision: u32 },
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementGrant {
     /// Absolute path in the gateway's filesystem view. The supervisor

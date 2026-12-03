@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::placement::PlacementWorker;
+use super::placement::{PlacementGrant, PlacementWorker};
 use crate::client::settings::ToolConfig;
 
 /// Settings copied from the resolved turn before acquiring its worker.
@@ -36,12 +36,18 @@ impl WorkerSettings {
 pub struct WorkerStartup {
     pub program: PlacementWorker,
     pub settings: WorkerSettings,
+    /// The absolute workspace path used to resolve native file requests.
+    pub working_directory: PathBuf,
+    /// The locations projected at their absolute paths in the worker view.
+    pub grants: Vec<PlacementGrant>,
     /// Descriptor order after the call listener on the placement connection.
     pub bridges: BTreeSet<PrivateBridge>,
 }
 
 impl WorkerStartup {
     pub const PATH: &'static str = "/run/swage/startup.json";
+    pub const CALL_SOCKET: &'static str = "/run/swage/worker.sock";
+    pub const PLUGIN_DIRECTORY: &'static str = "/run/swage/plugin";
 }
 
 /// A service exposed at a fixed socket in this placement only.

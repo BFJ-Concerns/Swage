@@ -136,6 +136,8 @@ pub(super) struct TurnSandboxBuild {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SandboxBackend {
     None,
+    #[cfg(target_os = "linux")]
+    Placement,
     Bubblewrap,
     Fallback,
     TestHarness,
@@ -750,10 +752,14 @@ pub(super) fn build_tool_placement(
             ),
         });
     }
-    let output = agent_config
-        .tool_output_directory
-        .as_deref()
-        .map(sandbox_path);
+    let output = if preset.allows_changes() {
+        agent_config
+            .tool_output_directory
+            .as_deref()
+            .map(sandbox_path)
+    } else {
+        None
+    };
     paths.writable.extend(output.iter().cloned());
     let grants = paths
         .authority(&masked)
@@ -1273,6 +1279,14 @@ pub(super) async fn build_turn_sandbox(
     policy: &swage_sandbox::SandboxConfig,
     egress: Option<swage_sandbox::EgressSetup>,
 ) -> Result<TurnSandboxBuild, swage_core::SandboxError> {
+    #[cfg(target_os = "linux")]
+    if state.uses_worker_placements() {
+        return Ok(TurnSandboxBuild {
+            sandbox: None,
+            isolation: ExecutionIsolation::Isolated,
+            backend: SandboxBackend::Placement,
+        });
+    }
     #[cfg(test)]
     if state.test_sandbox_enabled() {
         return Ok(TurnSandboxBuild {
@@ -1583,12 +1597,17 @@ pub(crate) async fn build_gateway_dispatcher(
         }
         _ => crate::tool_executor::PythonBoundary::Host,
     };
+    #[cfg(target_os = "linux")]
+    let python_boundary = if state.uses_worker_placements() {
+        crate::tool_executor::PythonBoundary::Leased(Arc::clone(&turn_sandbox))
+    } else {
+        python_boundary
+    };
     // A process started on the session's behalf — a plugin's brokered
     // process — runs where the turn's commands run: inside the same sandbox
     // policy under bubblewrap, plainly where the turn itself has no
-    // boundary (declared, disabled, or the permitted fallback). It is placed
-    // under the policy this build derived, and a later change does not
-    // reach it.
+    // boundary (declared, disabled, or the permitted fallback). A supervised
+    // process refreshes its placement policy before each invocation.
     let process_placement = Arc::new(
         match (turn_sandbox.backend(), turn_sandbox.policy().await?) {
             (SandboxBackend::Bubblewrap, Some(policy)) => {
@@ -1600,6 +1619,14 @@ pub(crate) async fn build_gateway_dispatcher(
             _ => crate::plugin::process::ProcessPlacement::plain(),
         },
     );
+    #[cfg(target_os = "linux")]
+    let process_placement = if state.uses_worker_placements() {
+        Arc::new(crate::plugin::process::ProcessPlacement::Leased(
+            Arc::clone(&turn_sandbox),
+        ))
+    } else {
+        process_placement
+    };
     let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox
         .runs_tools()
         .then(|| Arc::clone(&turn_sandbox) as Arc<dyn Sandbox>);

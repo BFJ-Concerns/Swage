@@ -190,7 +190,7 @@ impl ToolPlacement {
         tool_uid: u32,
         config: &SandboxConfig,
     ) -> Result<RelaxedWorker, SandboxError> {
-        self.receive_worker(supervisor, tool_uid, config, None)
+        self.receive_worker(supervisor, tool_uid, None, config, None)
             .await
     }
 
@@ -198,44 +198,62 @@ impl ToolPlacement {
         &self,
         supervisor: UnixStream,
         tool_uid: u32,
+        worker_pid: Option<std::num::NonZeroU32>,
         config: &SandboxConfig,
         proxy: Option<placement::PlacementProxy>,
     ) -> Result<RelaxedWorker, SandboxError> {
-        let setup = async {
-            require_supervisor(&supervisor)?;
-            let listener = StdUnixListener::from(descriptor::receive(&supervisor).await?);
-            if listener.local_addr()?.as_pathname()
-                != Some(self.directory().join("worker.sock").as_path())
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "the worker listener belongs to a different placement",
-                ));
-            }
-            listener.set_nonblocking(true)?;
-            let listener = UnixListener::from_std(listener)?;
-            let egress = if let Some(proxy) = proxy {
-                let descriptor = descriptor::receive(&supervisor).await?;
-                Some(proxy.serve(descriptor, &self.directory())?)
-            } else {
-                None
-            };
-            let (stream, _) = listener.accept().await?;
-            drop(listener);
-            Ok::<_, io::Error>((self.worker_transport(stream, tool_uid)?, egress))
-        };
-        let (transport, egress) = tokio::time::timeout(config.tool_call_timeout, setup)
-            .await
-            .map_err(|_| SandboxError::SpawnFailed {
-                message: "timed out waiting for the supervisor's tool worker".into(),
-            })?
+        let (calls, egress) = tokio::time::timeout(
+            config.tool_call_timeout,
+            self.take_worker(&supervisor, proxy),
+        )
+        .await
+        .map_err(|_| SandboxError::SpawnFailed {
+            message: "timed out waiting for the supervisor's tool worker".into(),
+        })?
+        .map_err(|error| SandboxError::SpawnFailed {
+            message: error.to_string(),
+        })?;
+        let pid = self
+            .worker_pid(&calls, tool_uid)
             .map_err(|error| SandboxError::SpawnFailed {
                 message: error.to_string(),
             })?;
-        let connection = HostConnection::new(transport, config);
+        if worker_pid.is_some_and(|expected| expected.get() != pid) {
+            return Err(SandboxError::SpawnFailed {
+                message: "the call peer differs from the process the supervisor started".into(),
+            });
+        }
+        let connection = HostConnection::new(IpcTransport::new(calls), config);
         let mut worker = RelaxedWorker::ready(connection, supervisor).await?;
         worker.egress = egress;
         Ok(worker)
+    }
+
+    async fn take_worker(
+        &self,
+        supervisor: &UnixStream,
+        proxy: Option<placement::PlacementProxy>,
+    ) -> io::Result<(UnixStream, Option<EgressService>)> {
+        require_supervisor(supervisor)?;
+        let listener = StdUnixListener::from(descriptor::receive(supervisor).await?);
+        if listener.local_addr()?.as_pathname()
+            != Some(self.directory().join("worker.sock").as_path())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the worker listener belongs to a different placement",
+            ));
+        }
+        listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(listener)?;
+        let egress = if let Some(proxy) = proxy {
+            let descriptor = descriptor::receive(supervisor).await?;
+            Some(proxy.serve(descriptor, &self.directory())?)
+        } else {
+            None
+        };
+        let (stream, _) = listener.accept().await?;
+        Ok((stream, egress))
     }
 
     /// Accept the worker side of this placement's private call channel.

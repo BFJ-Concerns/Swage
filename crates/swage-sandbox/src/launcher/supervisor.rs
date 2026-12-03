@@ -4,14 +4,15 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::TcpListener;
+use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use swage_protocol::client::settings::SandboxNetwork;
-use swage_protocol::sandbox::placement::{PlacementReply, PlacementRequest};
+use swage_protocol::sandbox::placement::{PlacementReply, PlacementRequest, PlacementWorker};
 use swage_protocol::sandbox::worker::PrivateBridge;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 
@@ -26,6 +27,7 @@ mod worker;
 use network::OpenNetworkLease;
 pub use network::{OpenToolNetwork, ToolSubnets};
 pub use view::{RegisteredExport, RegisteredView, WorkerIdMap};
+use worker::WorkerProcess;
 pub use worker::{ToolUnit, start_tool_unit};
 
 /// Installation-owned inputs for a worker whose grants are independent
@@ -33,6 +35,7 @@ pub use worker::{ToolUnit, start_tool_unit};
 pub struct RegisteredToolWorker {
     pub exports: Vec<RegisteredExport>,
     pub runtime: PathBuf,
+    pub plugins: PathBuf,
     pub ids: WorkerIdMap,
     pub open_network: Option<Arc<OpenToolNetwork>>,
 }
@@ -128,6 +131,9 @@ impl RegisteredToolWorker {
                 &namespace,
                 network,
             )?;
+            if let PlacementWorker::Plugin { name, revision } = &startup.program {
+                view.mount_plugin(&self.plugins, name, *revision)?;
+            }
             Ok::<_, io::Error>((placement, view, startup))
         })
         .await??;
@@ -145,14 +151,7 @@ pub struct GatewayGeneration {
 
 impl GatewayGeneration {
     pub fn new(pid: u32, uid: u32) -> io::Result<Self> {
-        // SAFETY: pidfd_open takes a PID and a zero flags argument. A
-        // successful call gives this process a new descriptor.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::c_uint::from(pid), 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a successful pidfd_open returned ownership of this fd.
-        let process = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+        let process = pidfd(pid)?;
         Ok(Self { pid, uid, process })
     }
 
@@ -187,14 +186,26 @@ impl GatewayGeneration {
     }
 }
 
+fn pidfd(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a PID and a zero flags argument.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::c_uint::from(pid), 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pidfd_open returned ownership of this fd.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
 /// A placement whose resource owner cleans up on drop, including when the
 /// reply fails or the gateway closes before taking the listener.
 pub struct PreparedPlacement<Resources> {
     pub placement: ToolPlacement,
     pub tool_uid: u32,
+    pub worker_pid: NonZeroU32,
     pub listener: UnixListener,
     pub bridges: BTreeMap<PrivateBridge, UnixListener>,
     pub resources: Resources,
+    process: Option<WorkerProcess>,
 }
 
 /// Serve one authenticated request. `prepare` owns partial resources while
@@ -209,6 +220,7 @@ where
 {
     gateway.verify(&stream)?;
     let request: PlacementRequest = read_frame(&mut stream).await?;
+    let managed = !matches!(request.worker, PlacementWorker::Tool);
     let expected_bridges = request.worker_startup().bridges;
     let mut unexpected = [0; 1];
     let prepared = tokio::select! {
@@ -220,9 +232,11 @@ where
     let PreparedPlacement {
         placement,
         tool_uid,
+        worker_pid,
         listener,
         bridges,
         resources,
+        process,
     } = match prepared {
         Ok(placement) => placement,
         Err(error) => {
@@ -235,11 +249,11 @@ where
             .await;
         }
     };
-    if !bridges.keys().copied().eq(expected_bridges) {
+    if !bridges.keys().copied().eq(expected_bridges) || (managed && process.is_none()) {
         return write_frame(
             &mut stream,
             &PlacementReply::Refused {
-                reason: "the worker's private bridges could not be prepared".into(),
+                reason: "the worker's private endpoints or lifecycle could not be prepared".into(),
             },
         )
         .await;
@@ -249,6 +263,7 @@ where
         &PlacementReply::Placed {
             placement_id: placement.id(),
             tool_uid,
+            worker_pid,
         },
     )
     .await?;
@@ -257,9 +272,30 @@ where
     for listener in bridges.into_values() {
         descriptor::send(&stream, &listener).await?;
     }
-    let status = expect_close(stream.read(&mut unexpected).await);
-    drop(resources);
-    status
+    if let Some(process) = process.filter(|_| managed) {
+        tokio::select! {
+            status = stream.read(&mut unexpected) => {
+                expect_close(status)?;
+                process.kill()?;
+                process.exited().await?;
+            }
+            exit = process.exited() => exit?,
+        }
+        let status = process.exit_status().await;
+        drop(resources);
+        match std::fs::symlink_metadata(placement.directory()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("the worker placement was not released")),
+        }
+        let bytes = serde_json::to_vec(&status?).map_err(io::Error::other)?;
+        stream.write_all(&bytes).await?;
+        stream.shutdown().await
+    } else {
+        let status = expect_close(stream.read(&mut unexpected).await);
+        drop(resources);
+        status
+    }
 }
 
 fn expect_close(status: io::Result<usize>) -> io::Result<()> {
@@ -385,9 +421,11 @@ mod tests {
                 Ok(PreparedPlacement {
                     placement,
                     tool_uid: 62001,
+                    worker_pid: NonZeroU32::MIN,
                     listener,
                     bridges: BTreeMap::new(),
                     resources,
+                    process: None,
                 })
             })
             .await
@@ -396,7 +434,8 @@ mod tests {
         let reply: PlacementReply = read_frame(&mut client).await.unwrap();
         assert!(matches!(reply, PlacementReply::Placed {
             placement_id: id,
-            tool_uid: 62001
+            tool_uid: 62001,
+            ..
         } if id == placement_id));
         let descriptor = descriptor::receive(&client).await.unwrap();
         assert!(!released.load(Ordering::SeqCst));
@@ -424,9 +463,11 @@ mod tests {
                 Ok(PreparedPlacement {
                     placement: ToolPlacement::new(uuid::Uuid::new_v4()),
                     tool_uid: 62001,
+                    worker_pid: NonZeroU32::MIN,
                     listener,
                     bridges: BTreeMap::from([(bridge, egress)]),
                     resources: (),
+                    process: None,
                 })
             })
             .await

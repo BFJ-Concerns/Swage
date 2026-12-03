@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use async_trait::async_trait;
 use swage_protocol::sandbox::placement::MAX_FRAME_BYTES;
 pub use swage_protocol::sandbox::placement::{PlacementWorker, ProcessExit};
+pub use swage_protocol::sandbox::worker::WorkerStartup;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Take};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -111,5 +112,37 @@ impl ProcessLease {
     pub async fn cancel(mut self) -> io::Result<ProcessExit> {
         self.release.shutdown().await?;
         self.wait_for_exit().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_releases_the_write_half_and_waits_for_the_exit_report() {
+        let (gateway, mut supervisor) = UnixStream::pair().unwrap();
+        let (report, release) = gateway.into_split();
+        let lease = ProcessLease {
+            placement_id: Uuid::nil(),
+            pid: NonZeroU32::MIN,
+            release,
+            report: report.take(u64::from(MAX_FRAME_BYTES) + 1),
+            bytes: Vec::new(),
+            _egress: None,
+        };
+        let monitor = tokio::spawn(async move {
+            assert_eq!(supervisor.read(&mut [0; 1]).await.unwrap(), 0);
+            supervisor
+                .write_all(br#"{"exited":{"code":7}}"#)
+                .await
+                .unwrap();
+            supervisor.shutdown().await.unwrap();
+        });
+        assert!(matches!(
+            lease.cancel().await.unwrap(),
+            ProcessExit::Exited { code: 7 }
+        ));
+        monitor.await.unwrap();
     }
 }

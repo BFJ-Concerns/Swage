@@ -54,6 +54,11 @@ pub struct Cli {
     #[arg(long, hide = true, conflicts_with = "sandbox_mode")]
     pub leased_tool_worker: bool,
 
+    /// HTTP bridge in a leased process's private network namespace.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    pub leased_egress_helper: bool,
+
     /// Internal entry point for the installation's root service.
     #[cfg(target_os = "linux")]
     #[arg(long, hide = true)]

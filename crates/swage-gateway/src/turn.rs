@@ -105,6 +105,8 @@ use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
     request_sandbox_degradation_approval,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use sandbox_policy::WorkerPlacement;
 pub(crate) use sandbox_policy::{SandboxGrants, TurnSandbox};
 pub use turn_input::TurnInput;
 pub(crate) use turn_input::*;
@@ -1905,6 +1907,7 @@ mod output_scratch_regressions {
             storage.clone(),
             None,
             vec![],
+            false,
         );
         let state = AppState::new_with_config_root(
             storage.clone(),

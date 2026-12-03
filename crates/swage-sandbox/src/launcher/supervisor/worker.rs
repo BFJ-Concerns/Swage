@@ -3,14 +3,125 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::num::{NonZeroU8, NonZeroU32};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
+use swage_protocol::sandbox::placement::ProcessExit;
 use swage_protocol::sandbox::worker::WorkerStartup;
 use tokio::net::UnixListener;
 
-use super::{PreparedPlacement, ToolPlacement};
+use super::{PreparedPlacement, ToolPlacement, pidfd};
+
+pub(super) struct WorkerProcess {
+    unit: String,
+    pidfd: tokio::io::unix::AsyncFd<OwnedFd>,
+}
+
+impl WorkerProcess {
+    pub(super) async fn exited(&self) -> io::Result<()> {
+        self.pidfd.readable().await.map(|_| ())
+    }
+
+    pub(super) fn kill(&self) -> io::Result<()> {
+        // SAFETY: the pidfd is held and no siginfo pointer is supplied.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.get_ref().as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    pub(super) async fn exit_status(&self) -> io::Result<ProcessExit> {
+        // The pidfd can wake before the service manager records waitid's
+        // result. Keep the unit loaded until it has observed the same exit.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let output = tokio::process::Command::new("/usr/bin/systemctl")
+                    .args([
+                        "--system",
+                        "show",
+                        "--property=ExecMainCode,ExecMainStatus",
+                        "--",
+                        &self.unit,
+                    ])
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                if !output.status.success() {
+                    return Err(io::Error::other(
+                        "could not read the worker unit's exit status",
+                    ));
+                }
+                if let Some(exit) = parse_exit(&String::from_utf8_lossy(&output.stdout))? {
+                    return Ok(exit);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+fn parse_exit(output: &str) -> io::Result<Option<ProcessExit>> {
+    let number = |key| {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|text| text.parse::<i32>().ok())
+    };
+    match (number("ExecMainCode="), number("ExecMainStatus=")) {
+        (Some(0), Some(0)) => Ok(None),
+        (Some(libc::CLD_EXITED), Some(value)) => u8::try_from(value)
+            .map(|code| Some(ProcessExit::Exited { code }))
+            .map_err(io::Error::other),
+        (Some(libc::CLD_KILLED | libc::CLD_DUMPED), Some(value)) => {
+            let signal = u8::try_from(value)
+                .ok()
+                .and_then(NonZeroU8::new)
+                .ok_or_else(|| io::Error::other("invalid worker exit signal"))?;
+            Ok(Some(ProcessExit::Signalled { signal }))
+        }
+        _ => Err(io::Error::other("invalid worker exit status")),
+    }
+}
+
+fn main_pid(unit: &str) -> io::Result<NonZeroU32> {
+    let output = std::process::Command::new("/usr/bin/systemctl")
+        .args([
+            "--system",
+            "show",
+            "--value",
+            "--property=MainPID",
+            "--",
+            unit,
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("could not read the worker unit PID"));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(io::Error::other)
+}
 
 /// Resources retained through worker shutdown. The view owns the mount and
 /// network cleanup, after the worker and every child have stopped.
@@ -89,13 +200,20 @@ pub async fn start_tool_unit<View: Send + 'static>(
                 "could not start the tool worker ({status})"
             )));
         }
+        let worker_pid = main_pid(&resources.unit)?;
+        let process = WorkerProcess {
+            unit: resources.unit.clone(),
+            pidfd: tokio::io::unix::AsyncFd::new(pidfd(worker_pid.get())?)?,
+        };
 
         Ok(PreparedPlacement {
             placement,
             tool_uid,
+            worker_pid,
             listener,
             bridges,
             resources,
+            process: Some(process),
         })
     })
     .await?
@@ -106,4 +224,28 @@ fn bind_worker_socket(path: &Path, uid: u32, gid: u32) -> io::Result<UnixListene
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     chown(path, Some(uid), Some(gid))?;
     Ok(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_exit_reports_distinguish_exit_signal_and_unsettled_status() {
+        let exited = format!("ExecMainCode={}\nExecMainStatus=7\n", libc::CLD_EXITED);
+        assert!(matches!(
+            parse_exit(&exited).unwrap(),
+            Some(ProcessExit::Exited { code: 7 })
+        ));
+        let killed = format!("ExecMainCode={}\nExecMainStatus=9\n", libc::CLD_KILLED);
+        assert!(
+            matches!(parse_exit(&killed).unwrap(), Some(ProcessExit::Signalled { signal }) if signal.get() == 9)
+        );
+        assert!(
+            parse_exit("ExecMainCode=0\nExecMainStatus=0\n")
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_exit("ExecMainStatus=0\n").is_err());
+    }
 }

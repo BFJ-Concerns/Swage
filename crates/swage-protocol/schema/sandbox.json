@@ -616,16 +616,29 @@
           "type": "array",
           "uniqueItems": true
         },
+        "grants": {
+          "description": "The locations projected at their absolute paths in the worker view.",
+          "items": {
+            "$ref": "#/$defs/PlacementGrant"
+          },
+          "type": "array"
+        },
         "program": {
           "$ref": "#/$defs/PlacementWorker"
         },
         "settings": {
           "$ref": "#/$defs/WorkerSettings"
+        },
+        "working_directory": {
+          "description": "The absolute workspace path used to resolve native file requests.",
+          "type": "string"
         }
       },
       "required": [
         "program",
         "settings",
+        "working_directory",
+        "grants",
         "bridges"
       ],
       "type": "object"

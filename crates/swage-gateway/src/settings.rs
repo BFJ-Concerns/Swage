@@ -369,6 +369,7 @@ pub async fn save_settings(
         &state.config_root,
         &state.browser_host,
         state.plugins.tools(),
+        state.uses_worker_placements(),
     );
     // Keep observed speech failures until the voice configuration changes or a
     // speech retry succeeds; an unrelated settings save is not a voice check.

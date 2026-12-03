@@ -631,16 +631,7 @@ pub(crate) async fn require_native_file_write_access(
     ctx: &dyn ToolContext,
     device_owned: bool,
 ) -> Result<(), ToolError> {
-    let paths: Vec<&str> = match tool_name {
-        "file_write" => params["path"].as_str().into_iter().collect(),
-        "file_edit" => params["changes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|change| super::file_edit::parse_change_path(change, tool_name))
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => return Ok(()),
-    };
+    let paths = native_write_paths(tool_name, params)?;
     if paths.is_empty() {
         return Ok(());
     }
@@ -674,6 +665,56 @@ pub(crate) async fn require_native_file_write_access(
         }
         require_runtime_read_only(ctx, &path, tool_name)?;
         require_attachment_write_access(&attachments, &path, tool_name)?;
+    }
+    Ok(())
+}
+
+fn native_write_paths<'a>(tool_name: &str, params: &'a Value) -> Result<Vec<&'a str>, ToolError> {
+    match tool_name {
+        "file_write" => Ok(params["path"].as_str().into_iter().collect()),
+        "file_edit" => params["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|change| super::file_edit::parse_change_path(change, tool_name))
+            .collect(),
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn preflight_placed_file(
+    tool_name: &str,
+    params: &Value,
+    ctx: &dyn ToolContext,
+) -> Result<(), ToolError> {
+    match tool_name {
+        "file_read" | "file_list" | "file_search" => {
+            let path = params["path"].as_str().unwrap_or(".");
+            resolve_context_path(ctx, path).map_err(|_| {
+                location_approval_error(
+                    tool_name,
+                    ctx,
+                    path,
+                    LocationAccess::Read,
+                    tool_name != "file_read",
+                )
+            })?;
+        }
+        "file_write" | "file_edit" => {
+            for path in native_write_paths(tool_name, params)? {
+                let resolved = if tool_name == "file_write" {
+                    resolve_new_context_path(ctx, path)
+                } else {
+                    resolve_context_path_for_access(ctx, path, LocationAccess::Write)
+                }
+                .map_err(|_| {
+                    location_approval_error(tool_name, ctx, path, LocationAccess::Write, false)
+                })?;
+                require_workspace_write_access(ctx, &resolved.path, tool_name).await?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

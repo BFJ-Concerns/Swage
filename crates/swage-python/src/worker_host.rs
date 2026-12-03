@@ -15,6 +15,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use swage_config::model::PythonExecuteToolConfig;
+#[cfg(target_os = "linux")]
+use swage_sandbox::launcher::managed::ProcessLease;
 use swage_sandbox::{ChildProcessManager, EgressSetup, SandboxConfig, find_bwrap};
 
 use crate::runtime_resolver::{PythonRuntimeError, ResolvedPythonRuntime};
@@ -83,7 +85,7 @@ pub trait NestedToolHost: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct PythonWorkerRuntime {
     config: PythonExecuteToolConfig,
-    runtime: Arc<ResolvedPythonRuntime>,
+    runtime: Option<Arc<ResolvedPythonRuntime>>,
 }
 
 impl PythonWorkerRuntime {
@@ -91,8 +93,17 @@ impl PythonWorkerRuntime {
         let runtime = ResolvedPythonRuntime::resolve(&config)?;
         Ok(Self {
             config,
-            runtime: Arc::new(runtime),
+            runtime: Some(Arc::new(runtime)),
         })
+    }
+
+    /// A runtime whose interpreter is resolved inside its worker placement.
+    #[cfg(target_os = "linux")]
+    pub fn supervised(config: PythonExecuteToolConfig) -> Self {
+        Self {
+            config,
+            runtime: None,
+        }
     }
 
     pub fn config(&self) -> &PythonExecuteToolConfig {
@@ -133,6 +144,19 @@ impl PythonWorkerRuntime {
             WorkerBoundary::Host => Placement::Host,
             WorkerBoundary::Sandboxed(policy) => Placement::Sandboxed(Some(policy)),
             WorkerBoundary::Governed(policy) => Placement::Governed(policy),
+            #[cfg(target_os = "linux")]
+            WorkerBoundary::Leased(placement) => {
+                let worker = leased::acquire(placement.as_ref(), &self.config).await?;
+                return Ok(ReadyWorker {
+                    child: WorkerChild::Leased(Some(worker.lease)),
+                    transport: worker.calls,
+                    sandboxed: true,
+                    uses_worker_directory: false,
+                    _worker_dir: None,
+                    _egress_proxy: None,
+                    _egress_bridge: None,
+                });
+            }
         };
         self.spawn_worker(placement, egress).await
     }
@@ -142,6 +166,11 @@ impl PythonWorkerRuntime {
         placement: Placement,
         egress: Option<EgressSetup>,
     ) -> Result<ReadyWorker, PythonWorkerError> {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            PythonWorkerError::SandboxUnavailable(
+                "a supervised Python runtime needs a worker placement".into(),
+            )
+        })?;
         let sandboxed = matches!(placement, Placement::Sandboxed(_));
         if sandboxed && !self.sandbox_supported() {
             return Err(PythonWorkerError::SandboxUnavailable(
@@ -184,15 +213,15 @@ impl PythonWorkerRuntime {
                 });
                 std::fs::write(worker_dir.bootstrap_path(), BOOTSTRAP_SCRIPT)
                     .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))?;
-                build_sandboxed_command(&self.runtime, &worker_dir, policy, proxy.as_ref())?
+                build_sandboxed_command(runtime, &worker_dir, policy, proxy.as_ref())?
             }
             Placement::Governed(policy) => {
-                let mut command = build_governed_command(&self.runtime, &worker_dir, policy)?;
+                let mut command = build_governed_command(runtime, &worker_dir, policy)?;
                 command.kill_on_drop(true);
                 command
             }
             Placement::Host => {
-                let mut command = build_unsandboxed_command(&self.runtime, &worker_dir);
+                let mut command = build_unsandboxed_command(runtime, &worker_dir);
                 command.kill_on_drop(true);
                 command
             }
@@ -243,13 +272,13 @@ impl PythonWorkerRuntime {
 
         match startup_result {
             Ok(transport) => Ok(ReadyWorker {
-                child,
+                child: WorkerChild::Local(child),
                 transport,
                 sandboxed,
                 uses_worker_directory: sandboxed && !scoped,
                 _egress_proxy: proxy,
                 _egress_bridge: bridge,
-                _worker_dir: worker_dir,
+                _worker_dir: Some(worker_dir),
             }),
             Err(error) => {
                 let _ = stop_worker_process(&mut child, sandboxed).await;
@@ -303,8 +332,8 @@ impl PythonWorkerRuntime {
         tool_host: Option<&dyn NestedToolHost>,
     ) -> Result<PythonExecutionResult, PythonWorkerError> {
         let request_id = Uuid::new_v4().to_string();
-        worker
-            .transport
+        let transport = &mut worker.transport;
+        transport
             .send(&HostToWorkerMessage::Execute {
                 request_id: request_id.clone(),
                 payload: Box::new(payload),
@@ -315,8 +344,7 @@ impl PythonWorkerRuntime {
             let mut remaining = timeout;
             loop {
                 let waited_from = tokio::time::Instant::now();
-                let Ok(message) = tokio::time::timeout(remaining, worker.transport.receive()).await
-                else {
+                let Ok(message) = tokio::time::timeout(remaining, transport.receive()).await else {
                     return Err(PythonWorkerError::ExecutionTimeout(timeout.as_secs()));
                 };
                 remaining = remaining.saturating_sub(waited_from.elapsed());
@@ -354,7 +382,7 @@ impl PythonWorkerRuntime {
                                 error: Some(error),
                             },
                         };
-                        worker.transport.send(&reply).await?;
+                        transport.send(&reply).await?;
                     }
                     WorkerToHostMessage::ExecutionResult {
                         request_id: incoming_request_id,
@@ -391,8 +419,20 @@ impl PythonWorkerRuntime {
                     }
                 }
             }
-        }
-        .await;
+        };
+        #[cfg(target_os = "linux")]
+        let execution = match &mut worker.child {
+            WorkerChild::Leased(Some(lease)) => tokio::select! {
+                result = execution => result,
+                exit = lease.wait_for_exit() => Err(PythonWorkerError::Protocol(match exit {
+                    Ok(status) => format!("worker exited during execution: {status:?}"),
+                    Err(error) => format!("worker exit could not be confirmed: {error}"),
+                })),
+            },
+            _ => execution.await,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let execution = execution.await;
 
         let shutdown_result = worker.shutdown().await;
         if shutdown_result.is_err() {
@@ -460,7 +500,7 @@ impl Drop for WorkerEgressBridge {
 
 /// Where a turn's Python worker runs: the boundary the turn's own commands
 /// run under.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum WorkerBoundary {
     /// On the host with no boundary: the turn's sandbox is switched off.
     Host,
@@ -471,6 +511,8 @@ pub enum WorkerBoundary {
     /// machine where bubblewrap cannot run, as the turn's shell commands run
     /// there.
     Governed(SandboxConfig),
+    #[cfg(target_os = "linux")]
+    Leased(Arc<dyn swage_sandbox::launcher::managed::ProcessPlacement>),
 }
 
 /// [`WorkerBoundary`] as a spawn sees it, where a warm sandboxed worker
@@ -482,22 +524,46 @@ enum Placement {
 }
 
 pub struct ReadyWorker {
-    child: ChildProcessManager,
+    child: WorkerChild,
     transport: WorkerTransport,
     sandboxed: bool,
     uses_worker_directory: bool,
-    _worker_dir: WorkerDirectory,
+    _worker_dir: Option<WorkerDirectory>,
     _egress_proxy: Option<swage_sandbox::egress::EgressProxy>,
     _egress_bridge: Option<WorkerEgressBridge>,
 }
 
+enum WorkerChild {
+    Local(ChildProcessManager),
+    #[cfg(target_os = "linux")]
+    Leased(Option<ProcessLease>),
+}
+
+#[cfg(test)]
+impl WorkerChild {
+    fn is_running(&mut self) -> bool {
+        match self {
+            Self::Local(child) => child.is_running(),
+            #[cfg(target_os = "linux")]
+            Self::Leased(child) => child.is_some(),
+        }
+    }
+}
+
 impl ReadyWorker {
     fn execution_working_directory<'a>(&'a self, logical_working_directory: &'a Path) -> &'a Path {
+        #[cfg(target_os = "linux")]
+        if matches!(self.child, WorkerChild::Leased(_)) {
+            return Path::new("/work");
+        }
         if self.uses_worker_directory {
             // Sandboxed workers are pooled before a turn supplies its logical
             // workspace, so only the worker directory is guaranteed mounted.
             // Host-side nested tools still receive the logical workspace.
-            self._worker_dir.work_dir()
+            self._worker_dir
+                .as_ref()
+                .expect("the pooled worker has a local work directory")
+                .work_dir()
         } else {
             logical_working_directory
         }
@@ -511,16 +577,11 @@ impl ReadyWorker {
             .await?
         {
             WorkerToHostMessage::ShutdownAck => {
-                // Keep the sandbox's lifeline open while a worker that
-                // acknowledged shutdown exits on its own.
-                let _lifeline = self.child.take_stdin();
-                tokio::time::timeout(Duration::from_secs(2), self.child.wait_for_exit())
+                tokio::time::timeout(Duration::from_secs(2), self.wait_for_exit())
                     .await
                     .map_err(|_| {
                         PythonWorkerError::Protocol("worker did not exit after shutdown".into())
                     })?
-                    .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))?;
-                Ok(())
             }
             other => Err(PythonWorkerError::Protocol(format!(
                 "expected shutdown_ack, got {other:?}"
@@ -528,26 +589,74 @@ impl ReadyWorker {
         }
     }
 
+    async fn wait_for_exit(&mut self) -> Result<(), PythonWorkerError> {
+        match &mut self.child {
+            WorkerChild::Local(child) => {
+                // Keep the sandbox's lifeline open while the acknowledged
+                // worker exits on its own.
+                let _lifeline = child.take_stdin();
+                child.wait_for_exit().await.map(|_| ()).map_err(exit_failed)
+            }
+            #[cfg(target_os = "linux")]
+            WorkerChild::Leased(lease) => {
+                let Some(lease) = lease.as_mut() else {
+                    return Ok(());
+                };
+                match lease.wait_for_exit().await.map_err(exit_failed)? {
+                    swage_sandbox::launcher::managed::ProcessExit::Exited { code: 0 } => Ok(()),
+                    status => Err(PythonWorkerError::Protocol(format!(
+                        "worker exit: {status:?}"
+                    ))),
+                }
+            }
+        }
+    }
+
     pub async fn terminate(&mut self) {
         if self.shutdown().await.is_err() {
-            let _ = stop_worker_process(&mut self.child, self.sandboxed).await;
+            match &mut self.child {
+                WorkerChild::Local(child) => {
+                    let _ = stop_worker_process(child, self.sandboxed).await;
+                }
+                #[cfg(target_os = "linux")]
+                WorkerChild::Leased(lease) => cancel_lease(lease).await,
+            }
         }
     }
 
     pub async fn force_kill(&mut self) {
-        if self.sandboxed {
-            let _ = stop_worker_process(&mut self.child, true).await;
-        } else {
-            let _ = self.child.force_kill();
+        match &mut self.child {
+            WorkerChild::Local(child) if self.sandboxed => {
+                let _ = stop_worker_process(child, true).await;
+            }
+            WorkerChild::Local(child) => {
+                let _ = child.force_kill();
+            }
+            #[cfg(target_os = "linux")]
+            WorkerChild::Leased(lease) => cancel_lease(lease).await,
         }
     }
 
     #[cfg(test)]
     pub fn pid(&self) -> u32 {
-        self.child.pid()
+        match &self.child {
+            WorkerChild::Local(child) => child.pid(),
+            #[cfg(target_os = "linux")]
+            WorkerChild::Leased(lease) => lease.as_ref().map_or(0, ProcessLease::pid),
+        }
     }
 }
 
+fn exit_failed(error: impl std::fmt::Display) -> PythonWorkerError {
+    PythonWorkerError::SpawnFailed(error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+async fn cancel_lease(lease: &mut Option<ProcessLease>) {
+    if let Some(lease) = lease.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), lease.cancel()).await;
+    }
+}
 async fn stop_worker_process(
     child: &mut ChildProcessManager,
     sandboxed: bool,
@@ -842,12 +951,12 @@ mod tests {
 
         PythonWorkerRuntime {
             config,
-            runtime: Arc::new(ResolvedPythonRuntime {
+            runtime: Some(Arc::new(ResolvedPythonRuntime {
                 executable_path,
                 runtime_root: None,
                 environment,
                 read_only_mounts: vec![],
-            }),
+            })),
         }
     }
 

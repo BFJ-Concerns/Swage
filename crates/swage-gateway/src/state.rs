@@ -513,6 +513,17 @@ impl AppState {
             .get_or_init(crate::host_sandbox::HostSandbox::probe)
     }
 
+    pub(crate) fn uses_worker_placements(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.placement_client.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     pub fn active_config(&self) -> ResolvedConfig {
         self.runtime_config
             .read()

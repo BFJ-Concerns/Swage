@@ -327,7 +327,11 @@ impl PluginService {
     /// Bring a package up the way its manifest says: an isolate, built now
     /// and refused if its script does not load; or a process plugin, whose
     /// processes start on each session's first call.
-    async fn start_execution(&self, package: &PluginPackage) -> Result<Execution, String> {
+    async fn start_execution(
+        &self,
+        package: &PluginPackage,
+        revision: u32,
+    ) -> Result<Execution, String> {
         match package.manifest.profile() {
             Profile::Isolate => {
                 let script = package
@@ -340,7 +344,7 @@ impl PluginService {
                     .map_err(|error| error.to_string())
             }
             Profile::Process => {
-                let spec = ProcessSpec::new(&package.manifest, &package.root)
+                let spec = ProcessSpec::new(&package.manifest, &package.root, revision)
                     .ok_or_else(|| "the package names no process".to_owned())?;
                 Ok(Execution::Process(ProcessPlugin::new(
                     spec,
@@ -408,7 +412,7 @@ impl PluginService {
             };
             let (manifest, execution) = match read_package(Path::new(&active.install_dir)) {
                 Ok(package) => {
-                    let execution = self.start_execution(&package).await;
+                    let execution = self.start_execution(&package, active.revision).await;
                     (package.manifest, execution)
                 }
                 Err(error) => {
@@ -669,7 +673,10 @@ impl PluginService {
         }
         let installed_package = install_package(&package, &self.plugins_root, next_revision)
             .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
-        let execution = match self.start_execution(&installed_package).await {
+        let execution = match self
+            .start_execution(&installed_package, next_revision)
+            .await
+        {
             Ok(execution) => execution,
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&target);
@@ -1176,6 +1183,7 @@ pub(crate) fn refresh_tool_dispatcher(state: &AppState) {
         &state.config_root,
         &state.browser_host,
         state.plugins.tools(),
+        state.uses_worker_placements(),
     );
     state.replace_tool_dispatcher(dispatcher);
 }

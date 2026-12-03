@@ -239,6 +239,40 @@ pub(crate) struct TurnSandbox {
     shut_down: AtomicBool,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct WorkerPlacement {
+    pub(crate) boundary: String,
+    request: swage_protocol::sandbox::placement::PlacementRequest,
+    client: swage_sandbox::launcher::PlacementClient,
+    egress: Option<swage_sandbox::EgressSetup>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for WorkerPlacement {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkerPlacement")
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl swage_sandbox::launcher::managed::ProcessPlacement for WorkerPlacement {
+    async fn acquire(
+        &self,
+        program: swage_protocol::sandbox::placement::PlacementWorker,
+    ) -> std::io::Result<swage_sandbox::launcher::managed::ManagedProcess> {
+        let mut request = self.request.clone();
+        request.worker = program;
+        self.client
+            .acquire_process(&request, self.egress.clone())
+            .await
+    }
+}
+
 impl TurnSandbox {
     /// Start the turn's sandbox under the policy the record gives now, or
     /// none where the configuration switches the sandbox off.
@@ -318,53 +352,110 @@ impl TurnSandbox {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn execute_placed_shell(
+    pub(crate) async fn worker_placement(
         &self,
-        client: &swage_sandbox::launcher::PlacementClient,
-        params: serde_json::Value,
-        ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<serde_json::Value, swage_core::ToolError> {
-        use swage_core::ToolError;
-
-        let failure = |message: String| ToolError::ExecutionFailed {
-            name: "shell".into(),
-            message,
+        call: &dyn swage_tool::context::ToolContext,
+    ) -> Result<WorkerPlacement, swage_core::SandboxError> {
+        let _current = self.current().await?;
+        let client = self.source.state.placement_client.clone().ok_or_else(|| {
+            swage_core::SandboxError::Unavailable {
+                message: "the installation has no placement supervisor".into(),
+            }
+        })?;
+        let request = self.placement_request(call).await?;
+        let recording_turn = if request.network == swage_config::SandboxNetwork::Proxy {
+            self.source.turn_id
+        } else {
+            None
         };
-        if self.shut_down.load(Ordering::SeqCst) {
-            return Err(failure("the turn has shut down".into()));
-        }
-        let _current = self
-            .current()
-            .await
-            .map_err(|error| failure(error.to_string()))?;
-        let roots = PolicyRoots::from_environment(&self.source.state.config_root)
-            .map_err(|error| failure(error.to_string()))?;
-        let workspace = self.source.workspace_policy().await;
-        let request = super::dispatcher::build_tool_placement(
+        let boundary = serde_json::to_string(&(&request, recording_turn)).map_err(|error| {
+            swage_core::SandboxError::SpawnFailed {
+                message: error.to_string(),
+            }
+        })?;
+        Ok(WorkerPlacement {
+            boundary,
+            request,
+            client,
+            egress: self.egress.clone(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn placement_request(
+        &self,
+        call: &dyn swage_tool::context::ToolContext,
+    ) -> Result<swage_protocol::sandbox::placement::PlacementRequest, swage_core::SandboxError>
+    {
+        use swage_protocol::client::question::LocationAccess;
+
+        let roots = PolicyRoots::from_environment(&self.source.state.config_root)?;
+        let mut workspace = self.source.workspace_policy().await;
+        // The context starts with the turn's original roots. Only answers
+        // added for this call can extend the policy read from storage now.
+        workspace.remembered_locations.extend(
+            call.allowed_paths()
+                .iter()
+                .filter(|path| !self.source.agent_config.allowed_paths.contains(path))
+                .map(|path| (path.clone(), LocationAccess::Write))
+                .chain(
+                    call.read_granted_paths()
+                        .iter()
+                        .map(|path| (path.clone(), LocationAccess::Read)),
+                ),
+        );
+        super::dispatcher::build_tool_placement(
             &self.source.agent_config,
             &workspace,
             &roots,
             &self.source.config,
             self.live.is_some(),
         )
-        .map_err(|error| failure(error.to_string()))?;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn execute_placed_tool(
+        &self,
+        client: &swage_sandbox::launcher::PlacementClient,
+        name: &str,
+        params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        use swage_core::ToolError;
+
+        let failure = |message: String| ToolError::ExecutionFailed {
+            name: name.into(),
+            message,
+        };
+        let refused = |message| failure(message).before_execution();
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(refused("the turn has shut down".into()));
+        }
+        let _current = self
+            .current()
+            .await
+            .map_err(|error| refused(error.to_string()))?;
+        let request = self
+            .placement_request(ctx)
+            .await
+            .map_err(|error| refused(error.to_string()))?;
         let timeout = std::time::Duration::from_secs(request.settings.shell_timeout_secs);
         let config = swage_sandbox::SandboxConfig::builder()
             .working_directory("/work")
             .tool_call_timeout(timeout.saturating_add(std::time::Duration::from_secs(30)))
             .build()
-            .map_err(|error| failure(error.to_string()))?;
+            .map_err(|error| refused(error.to_string()))?;
         let mut worker = client
             .acquire_tool(&request, &config, self.egress.clone())
             .await
-            .map_err(|error| failure(error.to_string()))?;
+            .map_err(|error| refused(error.to_string()))?;
         ctx.mark_execution_started();
         let result = worker
-            .execute("shell", params)
+            .execute(name, params)
             .await
             .map_err(|error| failure(error.to_string()).execution_uncertain())?;
         if let Err(error) = worker.shutdown().await {
-            tracing::warn!(%error, "leased shell worker did not acknowledge shutdown");
+            tracing::warn!(%error, "leased tool worker did not acknowledge shutdown");
         }
         match result.error {
             Some(message) => Err(failure(message)),

@@ -20,6 +20,7 @@ fn fixture() -> PathBuf {
 
 fn spec(grants: Vec<HostGrant>, args: Vec<String>, idle: Duration) -> ProcessSpec {
     ProcessSpec {
+        revision: 1,
         plugin: "fixture".into(),
         command: fixture(),
         args,

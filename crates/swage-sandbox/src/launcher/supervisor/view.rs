@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use swage_protocol::client::question::LocationAccess;
-use swage_protocol::sandbox::placement::{PlacementRequest, PlacementWorker};
+use swage_protocol::sandbox::placement::PlacementRequest;
 
 use crate::launcher::ToolPlacement;
 
@@ -61,6 +61,35 @@ pub struct RegisteredView<Network> {
 }
 
 impl<Network> RegisteredView<Network> {
+    pub(super) fn mount_plugin(
+        &self,
+        packages: &Path,
+        name: &str,
+        revision: u32,
+    ) -> io::Result<()> {
+        if !matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(component)] if *component == name
+        ) || revision == 0
+        {
+            return Err(refused("expected an installed plugin name and revision"));
+        }
+        let packages = directory_handle(packages)?;
+        let package = open_beneath(
+            &packages,
+            &Path::new(name).join(revision.to_string()),
+            true,
+            libc::RESOLVE_NO_XDEV,
+        )?;
+        let target = self.directory.join("package");
+        fs::create_dir(&target)?;
+        mount(
+            &fd_path(&package),
+            &target,
+            &["--no-canonicalize", "--bind", "-o", "ro,nosuid,nodev"],
+        )
+    }
+
     /// Assemble the fixed runtime, exact registered grants and /work alias.
     /// The network argument carries the independently provisioned namespace
     /// and its lifetime guard.
@@ -175,25 +204,35 @@ impl<Network> RegisteredView<Network> {
         let group_map = format!("{}:{}:1", ids.operator_gid, ids.tool_gid);
         let staging = root.join("run/swage/export");
         fs::create_dir(&staging)?;
+        let staging_file = root.join("run/swage/export-file");
+        File::create_new(&staging_file)?;
         let mut projected = Vec::<&Path>::new();
         for (backing, path, access) in &plan {
+            let directory = backing.metadata()?.is_dir();
             let target = if let Some(parent) = projected
                 .iter()
                 .rev()
                 .find(|parent| path.starts_with(parent))
             {
-                pin_reserved_slot(&root, parent, path)?
+                pin_reserved_slot(&root, parent, path, directory)?
             } else {
-                fs::create_dir_all(root.join(path))?;
-                pin_directory(&root, path)?
+                let destination = root.join(path);
+                if directory {
+                    fs::create_dir_all(&destination)?;
+                } else {
+                    fs::create_dir_all(destination.parent().expect("a grant has a parent"))?;
+                    File::create_new(&destination)?;
+                }
+                open_beneath(&directory_handle(&root)?, path, directory, 0)?
             };
+            let staging = if directory { &staging } else { &staging_file };
             let options = match access {
                 LocationAccess::Read => "ro,nosuid,nodev",
                 LocationAccess::Write => "rw,nosuid,nodev",
             };
             mount(
                 &fd_path(backing),
-                &staging,
+                staging,
                 &[
                     "--internal-only",
                     "--no-canonicalize",
@@ -211,11 +250,12 @@ impl<Network> RegisteredView<Network> {
                     options,
                 ],
             )?;
-            attach_at(&staging, &target)?;
-            detach(&staging)?;
+            attach_at(staging, &target)?;
+            detach(staging)?;
             projected.push(path);
         }
         fs::remove_dir(&staging)?;
+        fs::remove_file(&staging_file)?;
 
         let relative = worker_relative(&request.working_directory)?;
         let work = pin_directory(&root, relative)?;
@@ -239,6 +279,12 @@ impl<Network> RegisteredView<Network> {
 
 impl<Network> Drop for RegisteredView<Network> {
     fn drop(&mut self) {
+        if let Err(error) = detach(&self.directory.join("package"))
+            && !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOENT))
+        {
+            tracing::error!(%error, "retaining placement after plugin package unmount failed");
+            return;
+        }
         if self.has_root_mount
             && let Err(error) = detach(&self.directory.join("root"))
         {
@@ -313,16 +359,22 @@ fn plan(
     request: &PlacementRequest,
     exports: &[RegisteredExport],
 ) -> io::Result<Vec<(File, PathBuf, LocationAccess)>> {
-    if !matches!(request.worker, PlacementWorker::Tool) {
-        return Err(refused("this view serves only tool IPC workers"));
-    }
     let mut grants = BTreeMap::<PathBuf, (File, LocationAccess, u64)>::new();
     for grant in &request.grants {
         let path = worker_relative(&grant.path)?;
         if path.as_os_str().is_empty()
-            || ["work", "tmp", "dev", "proc", "sys", "run", "home/tool"]
-                .iter()
-                .any(|reserved| path.starts_with(reserved) || Path::new(reserved).starts_with(path))
+            || [
+                "work",
+                "tmp",
+                "dev",
+                "proc",
+                "sys",
+                "run",
+                "home/tool",
+                "usr",
+            ]
+            .iter()
+            .any(|reserved| path.starts_with(reserved) || Path::new(reserved).starts_with(path))
         {
             return Err(refused(
                 "a requested grant overlaps a reserved worker location",
@@ -346,7 +398,7 @@ fn plan(
         let backing = if relative.as_os_str().is_empty() {
             export.backing.try_clone()?
         } else {
-            open_beneath(&export.backing, relative, libc::RESOLVE_NO_XDEV)?
+            open_beneath(&export.backing, relative, false, libc::RESOLVE_NO_XDEV)?
         };
         let identity = verify_identity(&grant.path, &backing)?;
         if grants.iter().any(|(other, (_, _, device))| {
@@ -408,7 +460,10 @@ fn worker_relative(path: &Path) -> io::Result<&Path> {
 fn verify_identity(visible: &Path, backing: &File) -> io::Result<fs::Metadata> {
     let resolved = fs::symlink_metadata(visible)?;
     let pinned = backing.metadata()?;
-    if !resolved.is_dir() || resolved.dev() != pinned.dev() || resolved.ino() != pinned.ino() {
+    if !(resolved.is_dir() || resolved.is_file())
+        || resolved.dev() != pinned.dev()
+        || resolved.ino() != pinned.ino()
+    {
         return Err(refused(
             "the visible grant no longer names the registered export",
         ));
@@ -429,22 +484,26 @@ fn runtime_entries(runtime: &Path) -> io::Result<Vec<fs::DirEntry>> {
 }
 
 fn pin_directory(root: &Path, relative: &Path) -> io::Result<File> {
-    let root = OpenOptions::new()
+    pin_beneath(&directory_handle(root)?, relative)
+}
+
+fn directory_handle(root: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)?;
-    pin_beneath(&root, relative)
+        .open(root)
 }
 
 fn pin_beneath(root: &File, relative: &Path) -> io::Result<File> {
-    open_beneath(root, relative, 0)
+    open_beneath(root, relative, true, 0)
 }
 
-fn open_beneath(root: &File, relative: &Path, extra: u64) -> io::Result<File> {
+fn open_beneath(root: &File, relative: &Path, directory: bool, extra: u64) -> io::Result<File> {
     let path = CString::new(relative.as_os_str().as_bytes())?;
     // SAFETY: all integer fields of open_how accept zero.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    let directory_flag = if directory { libc::O_DIRECTORY } else { 0 };
+    how.flags = (libc::O_PATH | directory_flag | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | extra;
     // SAFETY: root is open and path and how are valid for the call.
     let fd = unsafe {
@@ -463,19 +522,25 @@ fn open_beneath(root: &File, relative: &Path, extra: u64) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd as libc::c_int) })
 }
 
-fn pin_reserved_slot(root: &Path, parent: &Path, slot: &Path) -> io::Result<File> {
+fn pin_reserved_slot(root: &Path, parent: &Path, slot: &Path, directory: bool) -> io::Result<File> {
     let suffix = slot.strip_prefix(parent).map_err(io::Error::other)?;
     let mut current = pin_directory(root, parent)?;
-    for component in suffix.components() {
+    let mut components = suffix.components().peekable();
+    while let Some(component) = components.next() {
         let metadata = current.metadata()?;
         let writable_by_tools = metadata.mode() & 0o022 != 0;
         if metadata.uid() != 0 || (writable_by_tools && metadata.mode() & 0o1000 == 0) {
             return Err(refused("the nested export requires a protected mount slot"));
         }
-        current = pin_beneath(&current, Path::new(component.as_os_str()))?;
+        current = open_beneath(
+            &current,
+            Path::new(component.as_os_str()),
+            directory || components.peek().is_some(),
+            0,
+        )?;
     }
     let metadata = current.metadata()?;
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 || metadata.is_dir() != directory {
         return Err(refused(
             "the nested export's mount slot must belong to root",
         ));
@@ -546,7 +611,7 @@ fn refused(message: &str) -> io::Error {
 mod tests {
     use super::*;
     use swage_protocol::client::settings::SandboxNetwork;
-    use swage_protocol::sandbox::placement::PlacementGrant;
+    use swage_protocol::sandbox::placement::{PlacementGrant, PlacementWorker};
 
     fn grant(path: &Path, access: LocationAccess) -> PlacementGrant {
         PlacementGrant {
@@ -664,10 +729,16 @@ mod tests {
         .unwrap();
         let fixture = tempfile::tempdir().unwrap();
         let project = fixture.path().join("project");
+        let auxiliary = fixture.path().join("auxiliary");
         let runtime = fixture.path().join("runtime");
         let protected = project.join("operator");
         let reference = project.join("reference");
         fs::create_dir(&runtime).unwrap();
+        fs::create_dir(&auxiliary).unwrap();
+        mount(Path::new("tmpfs"), &auxiliary, &["-t", "tmpfs"]).unwrap();
+        let guide = auxiliary.join("guide");
+        fs::write(&guide, "single-file grant").unwrap();
+        fs::write(auxiliary.join("neighbour"), "outside the grant").unwrap();
         fs::create_dir(&project).unwrap();
         mount(Path::new("tmpfs"), &project, &["-t", "tmpfs"]).unwrap();
         chown(&project, Some(0), Some(1000)).unwrap();
@@ -702,6 +773,7 @@ mod tests {
             )
             .unwrap(),
             export(&reference, LocationAccess::Read),
+            export(&auxiliary, LocationAccess::Read),
         ];
         let namespace = private_loopback().unwrap();
         let operator_grant = request(&protected, vec![grant(&protected, LocationAccess::Read)]);
@@ -710,7 +782,10 @@ mod tests {
             let directory = fixture.path().join("placement");
             let view = RegisteredView::prepare_in(
                 directory.clone(),
-                &request(&project, vec![grant(&project, access)]),
+                &request(
+                    &project,
+                    vec![grant(&project, access), grant(&guide, LocationAccess::Read)],
+                ),
                 &exports,
                 &runtime,
                 &ids,
@@ -719,6 +794,14 @@ mod tests {
             )
             .unwrap();
             let work = directory.join("root/work");
+            let guide_view = directory
+                .join("root")
+                .join(guide.strip_prefix("/").unwrap());
+            assert_eq!(
+                fs::read_to_string(&guide_view).unwrap(),
+                "single-file grant"
+            );
+            assert!(!guide_view.with_file_name("neighbour").exists());
             assert!(!work.join("operator/fixture").exists());
             assert_eq!(work.join("draft").metadata().unwrap().uid(), ids.tool_uid);
             let result = write_as_tool(&File::open(&work).unwrap(), ids.tool_uid, ids.tool_gid);
@@ -777,6 +860,7 @@ mod tests {
         drop(exports);
         detach(&backing).unwrap();
         detach(&project).unwrap();
+        detach(&auxiliary).unwrap();
     }
 
     fn write_as_tool(directory: &File, uid: u32, gid: u32) -> io::Result<()> {

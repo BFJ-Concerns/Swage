@@ -239,6 +239,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         &root,
         &browser_host_slot,
         Vec::new(),
+        cfg!(target_os = "linux") && reserved_listener.is_some(),
     );
     let browser_host = browser_host_slot.get().cloned();
 
@@ -1011,6 +1012,7 @@ pub(crate) fn build_tool_dispatcher(
     config_root: &std::path::Path,
     browser_host: &std::sync::OnceLock<Arc<crate::browser::BrowserHost>>,
     plugin_tools: Vec<Arc<dyn crate::tool::Tool>>,
+    supervised: bool,
 ) -> crate::tool::ToolDispatcher {
     let browser_host = browser_host.get_or_init(|| {
         crate::browser::BrowserHost::new(crate::browser::BrowserConfig::from_tool_config(
@@ -1023,6 +1025,7 @@ pub(crate) fn build_tool_dispatcher(
         storage,
         Some(Arc::clone(browser_host)),
         plugin_tools,
+        supervised,
     )
 }
 
@@ -1031,6 +1034,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     storage: Arc<dyn swage_storage::store::Storage>,
     browser_host: Option<Arc<crate::browser::BrowserHost>>,
     plugin_tools: Vec<Arc<dyn crate::tool::Tool>>,
+    supervised: bool,
 ) -> crate::tool::ToolDispatcher {
     use crate::tool::{
         Tool, agent_definition::AgentDefinitionTool, browser::browser_tools,
@@ -1136,7 +1140,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
     // Python switched off in the configuration is the operator's choice,
     // and nothing to warn about.
     if config.runtime.tools.python_execute.enabled {
-        all_tools.push(Arc::new(python_execute_tool(config, storage)));
+        all_tools.push(Arc::new(python_execute_tool(config, storage, supervised)));
     } else {
         info!("tools.python_execute.enabled is false; python_execute is not offered");
     }
@@ -1156,11 +1160,16 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 fn python_execute_tool(
     config: &swage_config::ResolvedConfig,
     storage: Arc<dyn swage_storage::store::Storage>,
+    supervised: bool,
 ) -> crate::tool::python_execute::PythonExecuteTool {
     use crate::tool::python_execute::PythonExecuteTool;
-    let runtime = match swage_python::PythonWorkerRuntime::new(
-        config.runtime.tools.python_execute.clone(),
-    ) {
+    let settings = config.runtime.tools.python_execute.clone();
+    let runtime = match supervised {
+        #[cfg(target_os = "linux")]
+        true => Ok(swage_python::PythonWorkerRuntime::supervised(settings)),
+        _ => swage_python::PythonWorkerRuntime::new(settings),
+    };
+    let runtime = match runtime {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
             let reason = format!(
@@ -1170,7 +1179,7 @@ fn python_execute_tool(
             return PythonExecuteTool::unavailable(reason, storage);
         }
     };
-    let warm_host_workers = !config.sandbox.enabled;
+    let warm_host_workers = !supervised && !config.sandbox.enabled;
     match swage_python::WorkerPool::new(Arc::clone(&runtime), warm_host_workers) {
         Ok(pool) => {
             info!("Python worker runtime available — python_execute tool registered");
@@ -3237,6 +3246,7 @@ mod tests {
             std::path::Path::new(".swage"),
             &std::sync::OnceLock::new(),
             Vec::new(),
+            false,
         );
 
         assert!(
@@ -3262,6 +3272,7 @@ mod tests {
             std::path::Path::new(".swage"),
             &std::sync::OnceLock::new(),
             Vec::new(),
+            false,
         );
         let registry = dispatcher.registry();
 
@@ -3288,6 +3299,7 @@ mod tests {
             std::path::Path::new(".swage"),
             &std::sync::OnceLock::new(),
             Vec::new(),
+            false,
         );
         let registry = dispatcher.registry();
         let offered = registry.offered(registry.list().into_iter().map(str::to_string).collect());
@@ -3359,6 +3371,7 @@ mod tests {
             std::path::Path::new(".swage"),
             &std::sync::OnceLock::new(),
             Vec::new(),
+            false,
         );
 
         assert!(
@@ -3384,6 +3397,7 @@ mod tests {
             std::path::Path::new(".swage"),
             &std::sync::OnceLock::new(),
             Vec::new(),
+            false,
         );
 
         assert!(dispatcher.registry().get("python_execute").is_none());
@@ -3406,6 +3420,7 @@ mod tests {
             std::path::Path::new(".swage"),
             &std::sync::OnceLock::new(),
             Vec::new(),
+            false,
         );
 
         let tool = dispatcher
@@ -3435,6 +3450,7 @@ mod tests {
             std::path::Path::new(".swage"),
             &std::sync::OnceLock::new(),
             Vec::new(),
+            false,
         );
 
         assert!(
@@ -3453,6 +3469,7 @@ mod tests {
             std::path::Path::new(".swage"),
             &std::sync::OnceLock::new(),
             Vec::new(),
+            false,
         );
 
         assert!(
@@ -3503,6 +3520,7 @@ mod tests {
                 Arc::new(PluginTool("shell")) as Arc<dyn crate::tool::Tool>,
                 Arc::new(PluginTool("browser_click")),
             ],
+            false,
         );
 
         let shell = dispatcher.registry().get("shell").expect("built-in shell");

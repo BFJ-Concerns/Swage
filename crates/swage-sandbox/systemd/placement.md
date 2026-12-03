@@ -90,7 +90,9 @@ socket alone at
 `PrivateBridge::EgressProxy.worker_path()` inside the view.
 
 The unit starts the installed `swage --leased-tool-worker` in `/work`.
-It reads the startup record before Ready. Here shell commands get 12
+It reads the startup record before Ready. The native file tools take the
+record's typed grants after the gateway checks location and attachment
+authority. Here shell commands get 12
 seconds, shell and file output are capped at 4096 bytes, and the shell's
 HTTP proxy points to the worker's loopback bridge.
 
@@ -107,6 +109,7 @@ let egress = EgressService::for_placement(
     descriptor::receive(&supervisor).await?,
     &placement.directory(),
     turn_egress,
+    control_aliases,
 )?;
 ```
 
@@ -147,6 +150,12 @@ cgroup is empty and the placement resources are released, the supervisor
 writes the program's exit report (for example `{"exited":{"code":0}}`)
 on the control connection and closes it. A lost connection without a
 complete report leaves the exit status unknown.
+
+The unit retains its status until stopped. The supervisor holds a pidfd
+for its main process and reads that process's exit from the service
+manager before retiring the unit. Each program takes over the launcher
+through exec, so the call peer and the reported PID identify the same
+process.
 
 A plugin placement selects an installed name and revision. The unit runs
 the pinned manifest's command and arguments inside the view and supplies

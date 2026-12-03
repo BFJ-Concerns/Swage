@@ -70,6 +70,25 @@ impl ResolvedPythonRuntime {
         Self::resolve_bundled_root(path)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resolve_leased(path: &Path) -> Result<Self, PythonRuntimeError> {
+        let invalid = || PythonRuntimeError::InvalidRuntimePath {
+            path: path.to_owned(),
+        };
+        let path = path.canonicalize().map_err(|_| invalid())?;
+        // Registered grants cannot overlap the installed worker runtime.
+        if !path.starts_with("/usr")
+            || bundled_python_executable(&path).is_some_and(|executable| {
+                executable
+                    .canonicalize()
+                    .map_or(true, |path| !path.starts_with("/usr"))
+            })
+        {
+            return Err(invalid());
+        }
+        Self::resolve_explicit(&path)
+    }
+
     fn resolve_bundled_root(path: &Path) -> Result<Self, PythonRuntimeError> {
         if !looks_like_runtime_dir(path) {
             return Err(PythonRuntimeError::InvalidRuntimePath {

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,10 +11,13 @@ use std::time::Duration;
 use serde::{Serialize, de::DeserializeOwned};
 use swage_core::SandboxError;
 use swage_protocol::client::settings::SandboxNetwork;
-use swage_protocol::sandbox::placement::{MAX_FRAME_BYTES, PlacementReply, PlacementRequest};
+use swage_protocol::sandbox::placement::{
+    MAX_FRAME_BYTES, PlacementReply, PlacementRequest, PlacementWorker,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+use super::managed::ManagedProcess;
 use super::{RelaxedWorker, ToolPlacement, require_supervisor};
 use crate::egress::EgressService;
 use crate::{EgressSetup, SandboxConfig};
@@ -65,22 +69,66 @@ impl PlacementClient {
         config: &SandboxConfig,
         egress: Option<EgressSetup>,
     ) -> Result<RelaxedWorker, SandboxError> {
-        use swage_protocol::sandbox::placement::PlacementWorker;
-
         if !matches!(request.worker, PlacementWorker::Tool) {
             return Err(SandboxError::Unavailable {
                 message: "this transport serves tool IPC workers".into(),
             });
         }
+        let (placement, supervisor, tool_uid, worker_pid, proxy) = self
+            .request(request, egress)
+            .await
+            .map_err(|error| SandboxError::SpawnFailed {
+                message: error.to_string(),
+            })?;
+        placement
+            .receive_worker(supervisor, tool_uid, Some(worker_pid), config, proxy)
+            .await
+    }
+
+    /// Acquire a supervisor-owned Python or plugin process. Its caller
+    /// completes the runtime's own Ready exchange on the adopted socket.
+    pub async fn acquire_process(
+        &self,
+        request: &PlacementRequest,
+        egress: Option<EgressSetup>,
+    ) -> io::Result<ManagedProcess> {
+        if matches!(request.worker, PlacementWorker::Tool) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a runtime process is required",
+            ));
+        }
+        let acquire = async {
+            let (placement, supervisor, tool_uid, worker_pid, proxy) =
+                self.request(request, egress).await?;
+            let (calls, proxy) = placement.take_worker(&supervisor, proxy).await?;
+            placement.managed_process(supervisor, calls, tool_uid, worker_pid, proxy)
+        };
+        tokio::time::timeout(Duration::from_secs(30), acquire)
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    async fn request(
+        &self,
+        request: &PlacementRequest,
+        egress: Option<EgressSetup>,
+    ) -> io::Result<(
+        ToolPlacement,
+        UnixStream,
+        u32,
+        NonZeroU32,
+        Option<PlacementProxy>,
+    )> {
         let proxy = match (request.network, egress) {
             (SandboxNetwork::Proxy, Some(setup)) => Some(PlacementProxy {
                 setup,
                 excluded: Arc::clone(&self.control_aliases),
             }),
             (SandboxNetwork::Proxy, None) => {
-                return Err(SandboxError::Unavailable {
-                    message: "a proxy placement requires the turn's egress policy".into(),
-                });
+                return Err(io::Error::other(
+                    "a proxy placement requires the turn's egress policy",
+                ));
             }
             _ => None,
         };
@@ -93,24 +141,23 @@ impl PlacementClient {
         };
         let (supervisor, reply) = tokio::time::timeout(Duration::from_secs(30), prepare)
             .await
-            .map_err(|_| SandboxError::SpawnFailed {
-                message: "timed out waiting for tool placement".into(),
-            })?
-            .map_err(|error| SandboxError::SpawnFailed {
-                message: format!("tool placement request failed: {error}"),
-            })?;
+            .map_err(io::Error::other)??;
         match reply {
             PlacementReply::Placed {
                 placement_id,
                 tool_uid,
-            } => {
-                ToolPlacement::new(placement_id)
-                    .receive_worker(supervisor, tool_uid, config, proxy)
-                    .await
-            }
-            PlacementReply::Refused { reason } => Err(SandboxError::Unavailable {
-                message: format!("tool placement refused: {reason}"),
-            }),
+                worker_pid,
+            } => Ok((
+                ToolPlacement::new(placement_id),
+                supervisor,
+                tool_uid,
+                worker_pid,
+                proxy,
+            )),
+            PlacementReply::Refused { reason } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("tool placement refused: {reason}"),
+            )),
         }
     }
 }

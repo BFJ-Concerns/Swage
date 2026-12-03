@@ -197,6 +197,7 @@ impl Installation {
         Ok(RegisteredToolWorker {
             exports,
             runtime: self.tool_runtime.clone(),
+            plugins: self.data_directory.join(crate::plugin::PLUGINS_DIR),
             ids: WorkerIdMap {
                 operator_uid: self.operator_uid,
                 operator_gid: self.operator_gid,

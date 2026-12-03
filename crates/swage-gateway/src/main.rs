@@ -20,6 +20,9 @@ use swage_gateway::tool::{
 use swage_tool::context::ToolContext;
 use swage_tool::tool::Tool;
 
+#[cfg(target_os = "linux")]
+mod leased_process;
+
 struct EchoTool;
 
 #[async_trait]
@@ -147,10 +150,34 @@ async fn main() {
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    if cli.leased_egress_helper {
+        if let Err(error) = swage_sandbox::run_leased_egress_helper().await {
+            eprintln!("Worker egress bridge failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if cli.sandbox_mode || cli.leased_tool_worker {
         let result = async {
             if cli.leased_tool_worker {
-                return swage_sandbox::run_leased_tool_worker(build_sandbox_agent_tools).await;
+                let startup = swage_sandbox::read_worker_startup().map_err(|error| {
+                    swage_core::SandboxError::SpawnFailed {
+                        message: error.to_string(),
+                    }
+                })?;
+                #[cfg(target_os = "linux")]
+                if !matches!(
+                    startup.program,
+                    swage_protocol::sandbox::placement::PlacementWorker::Tool
+                ) {
+                    return Err(swage_core::SandboxError::SpawnFailed {
+                        message: leased_process::exec(startup).await.to_string(),
+                    });
+                }
+                return swage_sandbox::run_leased_tool_worker(startup, build_sandbox_agent_tools)
+                    .await;
             }
             let config = swage_sandbox::child_sandbox_config_from_env()?;
             let tools = config

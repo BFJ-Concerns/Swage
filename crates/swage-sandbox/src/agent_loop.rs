@@ -6,7 +6,7 @@
 //! proxied through the host.
 
 mod leased;
-pub use leased::run_leased_tool_worker;
+pub use leased::{read_worker_startup, run_leased_egress_helper, run_leased_tool_worker};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -138,7 +138,7 @@ pub(crate) async fn run_loop(
 async fn serve_tools(
     mut conn: AgentConnection,
     tools: Vec<Box<dyn Tool>>,
-    ctx: SandboxToolContext,
+    ctx: impl ToolContext,
 ) -> Result<(), SandboxError> {
     // Index tools by name for O(1) lookup per request.
     let tool_map: HashMap<String, Box<dyn Tool>> = tools
