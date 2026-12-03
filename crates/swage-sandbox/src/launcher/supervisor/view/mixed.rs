@@ -493,6 +493,24 @@ for index in range(384):
         entry.write("result")
 assert open("/work/new-383").read() == "result"
 assert open("/work/existing-383").read() == ""
+with open("/work/temporary", "x+b") as temporary:
+    temporary.write(b"original")
+    temporary.flush()
+    os.unlink("/work/temporary")
+    with open("/work/temporary", "xb") as replacement:
+        replacement.write(b"replacement")
+    fd = temporary.fileno()
+    os.ftruncate(fd, 4)
+    os.fchmod(fd, 0o640)
+    modified = 1_700_000_000_000_000_000
+    os.utime(fd, ns=(modified, modified))
+    attrs = os.fstat(fd)
+    assert attrs.st_size == 4
+    assert attrs.st_mode & 0o777 == 0o640
+    assert attrs.st_mtime_ns == modified
+    temporary.seek(0)
+    assert temporary.read() == b"orig"
+assert open("/work/temporary", "rb").read() == b"replacement"
 assert open("/work/guide-symlink").read() == "reference"
 assert open("/work/guide-alias").read() == "reference"
 assert not {"operator", "hidden-alias", "unknown"}.intersection(os.listdir("/work"))

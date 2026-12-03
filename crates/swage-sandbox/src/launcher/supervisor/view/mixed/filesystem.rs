@@ -39,10 +39,19 @@ struct OpenFile {
     inode: Inode,
     file: File,
     writable: bool,
+    access: Access,
 }
 
 fn fuse_error(error: io::Error) -> Errno {
     Errno::from_i32(error.raw_os_error().unwrap_or(libc::EIO))
+}
+
+fn require_access(actual: Access, required: Access) -> io::Result<Access> {
+    match actual {
+        Access::Hidden => Err(errno(libc::ENOENT)),
+        actual if actual < required => Err(errno(libc::EACCES)),
+        _ => Ok(actual),
+    }
 }
 
 macro_rules! settle {
@@ -97,15 +106,25 @@ impl View {
         Ok(tree)
     }
 
-    fn allowed(&self, tree: &Catalogue, ino: Inode, required: Access) -> io::Result<()> {
-        match tree.access(self.policy, ino)? {
-            Access::Hidden => Err(errno(libc::ENOENT)),
-            actual if actual < required => Err(errno(libc::EACCES)),
-            _ => Ok(()),
-        }
+    fn allowed(&self, tree: &Catalogue, ino: Inode, required: Access) -> io::Result<Access> {
+        require_access(tree.access(self.policy, ino)?, required)
     }
 
-    fn attributes(&self, tree: &Catalogue, ino: Inode, stat: &Metadata) -> io::Result<FileAttr> {
+    fn handle_access(
+        &self,
+        tree: &Catalogue,
+        file: &OpenFile,
+        required: Access,
+    ) -> io::Result<Access> {
+        if tree.node(file.inode).is_ok() {
+            return self.allowed(tree, file.inode, required);
+        }
+        // The catalogue never reuses inode numbers. After the last name is
+        // removed, this handle still refers to the object it opened.
+        require_access(file.access, required)
+    }
+
+    fn attributes(&self, ino: Inode, stat: &Metadata, access: Access) -> io::Result<FileAttr> {
         let mut attr = FileAttr::try_from(stat).map_err(io::Error::other)?;
         attr.ino = INodeNo(ino);
         attr.perm &= 0o1777;
@@ -116,10 +135,7 @@ impl View {
             if attr.gid == self.ids.operator_gid {
                 attr.gid = self.ids.tool_gid;
             }
-            if tree
-                .access(self.policy, ino)
-                .is_ok_and(|access| access != Access::Writable)
-            {
+            if access != Access::Writable {
                 attr.perm &= !0o222;
             }
         }
@@ -127,8 +143,8 @@ impl View {
     }
 
     fn attr(&self, tree: &Catalogue, ino: Inode) -> io::Result<FileAttr> {
-        self.allowed(tree, ino, Access::ReadOnly)?;
-        self.attributes(tree, ino, &tree.metadata(ino)?)
+        let access = self.allowed(tree, ino, Access::ReadOnly)?;
+        self.attributes(ino, &tree.metadata(ino)?, access)
     }
 
     fn as_operator<T>(&self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -136,7 +152,13 @@ impl View {
         operation()
     }
 
-    fn handle(&self, ino: Inode, file: File, writable: bool) -> io::Result<FileHandle> {
+    fn handle(
+        &self,
+        ino: Inode,
+        file: File,
+        writable: bool,
+        access: Access,
+    ) -> io::Result<FileHandle> {
         let mut handles = self.handles.lock().map_err(|_| errno(libc::EIO))?;
         handles.next += 1;
         let next = handles.next;
@@ -146,23 +168,33 @@ impl View {
                 inode: ino,
                 file,
                 writable,
+                access,
             },
         );
         Ok(FileHandle(next))
     }
 
-    fn with_handle<T>(
+    fn with_open_file<T>(
         &self,
         ino: INodeNo,
-        fh: FileHandle,
+        fh: Option<FileHandle>,
         f: impl FnOnce(&OpenFile) -> io::Result<T>,
     ) -> io::Result<T> {
         let handles = self.handles.lock().map_err(|_| errno(libc::EIO))?;
-        let file = handles
-            .files
-            .get(&fh.0)
-            .filter(|file| file.inode == ino.0)
-            .ok_or_else(|| errno(libc::EBADF))?;
+        let file = match fh {
+            Some(fh) => handles
+                .files
+                .get(&fh.0)
+                .filter(|file| file.inode == ino.0)
+                .ok_or_else(|| errno(libc::EBADF)),
+            // Linux can request attributes using just the open file's
+            // inode, even after the path to that inode has been removed.
+            None => handles
+                .files
+                .values()
+                .find(|file| file.inode == ino.0)
+                .ok_or_else(|| errno(libc::ESTALE)),
+        }?;
         f(file)
     }
 
@@ -225,9 +257,9 @@ impl Filesystem for View {
             let tree = self.lock(request)?;
             let path = tree.child(parent.0, name)?;
             let ino = tree.inode(&path)?;
-            self.allowed(&tree, ino, Access::ReadOnly)?;
+            let access = self.allowed(&tree, ino, Access::ReadOnly)?;
             let stat = self.as_operator(|| tree.metadata_at(ino, &path))?;
-            self.attributes(&tree, ino, &stat)
+            self.attributes(ino, &stat, access)
         })();
         settle!(reply, result, |attr| reply.entry(
             &TTL,
@@ -239,12 +271,11 @@ impl Filesystem for View {
     fn getattr(&self, request: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let result = (|| {
             let tree = self.lock(request)?;
-            if let Some(fh) = fh {
-                if tree.node(ino.0).is_ok() {
-                    self.allowed(&tree, ino.0, Access::ReadOnly)?;
-                }
-                let stat = self.with_handle(ino, fh, |file| file.file.metadata())?;
-                self.attributes(&tree, ino.0, &stat)
+            if fh.is_some() || tree.node(ino.0).is_err() {
+                self.with_open_file(ino, fh, |open| {
+                    let access = self.handle_access(&tree, open, Access::ReadOnly)?;
+                    self.attributes(ino.0, &open.file.metadata()?, access)
+                })
             } else {
                 self.attr(&tree, ino.0)
             }
@@ -273,7 +304,7 @@ impl Filesystem for View {
         let result = (|| {
             let (options, write) = options(flags.0)?;
             let tree = self.lock(request)?;
-            self.allowed(
+            let access = self.allowed(
                 &tree,
                 ino.0,
                 if write {
@@ -287,7 +318,7 @@ impl Filesystem for View {
                 return Err(errno(libc::EINVAL));
             }
             let file = self.as_operator(|| options.open(fd_path(&pin)))?;
-            self.handle(ino.0, file, write)
+            self.handle(ino.0, file, write, access)
         })();
         settle!(reply, result, |handle| reply
             .opened(handle, self.open_flags()));
@@ -309,7 +340,7 @@ impl Filesystem for View {
             if tree.node(ino.0).is_ok() {
                 self.allowed(&tree, ino.0, Access::ReadOnly)?;
             }
-            self.with_handle(ino, fh, |open| {
+            self.with_open_file(ino, Some(fh), |open| {
                 let mut data = vec![0; size as usize];
                 let count = open.file.read_at(&mut data, offset)?;
                 data.truncate(count);
@@ -336,7 +367,7 @@ impl Filesystem for View {
             if tree.node(ino.0).is_ok() {
                 self.allowed(&tree, ino.0, Access::Writable)?;
             }
-            self.with_handle(ino, fh, |open| {
+            self.with_open_file(ino, Some(fh), |open| {
                 if !open.writable {
                     return Err(errno(libc::EBADF));
                 }
@@ -382,7 +413,7 @@ impl Filesystem for View {
     ) {
         let result = (|| {
             let _tree = self.lock(request)?;
-            self.with_handle(ino, fh, |open| {
+            self.with_open_file(ino, Some(fh), |open| {
                 if datasync {
                     open.file.sync_data()
                 } else {
@@ -457,7 +488,7 @@ impl Filesystem for View {
             })?;
             let ino = tree.record_created(&path)?;
             let attr = self.attr(&tree, ino)?;
-            Ok((attr, self.handle(ino, file, write)?))
+            Ok((attr, self.handle(ino, file, write, Access::Writable)?))
         })();
         settle!(reply, result, |(attr, fh)| reply.created(
             &TTL,
@@ -550,10 +581,43 @@ impl Filesystem for View {
     ) {
         let result = (|| {
             let tree = self.lock(request)?;
-            self.allowed(&tree, ino.0, Access::Writable)?;
             if uid.is_some() || gid.is_some() || flags.is_some() {
                 return Err(errno(libc::EPERM));
             }
+            let permissions = mode.map(|mode| Permissions::from_mode(mode & 0o1777));
+            let times = (atime.is_some() || mtime.is_some()).then(|| {
+                let mut times = fs::FileTimes::new();
+                let time = |value| match value {
+                    TimeOrNow::SpecificTime(time) => time,
+                    TimeOrNow::Now => std::time::SystemTime::now(),
+                };
+                if let Some(atime) = atime {
+                    times = times.set_accessed(time(atime));
+                }
+                if let Some(mtime) = mtime {
+                    times = times.set_modified(time(mtime));
+                }
+                times
+            });
+            if fh.is_some() || (size.is_none() && tree.node(ino.0).is_err()) {
+                return self.with_open_file(ino, fh, |open| {
+                    let access = self.handle_access(&tree, open, Access::Writable)?;
+                    self.as_operator(|| {
+                        if let Some(size) = size {
+                            open.file.set_len(size)?;
+                        }
+                        if let Some(permissions) = permissions {
+                            open.file.set_permissions(permissions)?;
+                        }
+                        if let Some(times) = times {
+                            open.file.set_times(times)?;
+                        }
+                        Ok(())
+                    })?;
+                    self.attributes(ino.0, &open.file.metadata()?, access)
+                });
+            }
+            self.allowed(&tree, ino.0, Access::Writable)?;
             let pin = tree.pin(ino.0)?;
             if pin.metadata()?.file_type().is_symlink() {
                 return Err(errno(libc::EOPNOTSUPP));
@@ -561,27 +625,12 @@ impl Filesystem for View {
             let path = fd_path(&pin);
             self.as_operator(|| {
                 if let Some(size) = size {
-                    if let Some(fh) = fh {
-                        self.with_handle(ino, fh, |open| open.file.set_len(size))?;
-                    } else {
-                        OpenOptions::new().write(true).open(&path)?.set_len(size)?;
-                    }
+                    OpenOptions::new().write(true).open(&path)?.set_len(size)?;
                 }
-                if let Some(mode) = mode {
-                    fs::set_permissions(&path, Permissions::from_mode(mode & 0o1777))?;
+                if let Some(permissions) = permissions {
+                    fs::set_permissions(&path, permissions)?;
                 }
-                if atime.is_some() || mtime.is_some() {
-                    let mut times = fs::FileTimes::new();
-                    let time = |value| match value {
-                        TimeOrNow::SpecificTime(time) => time,
-                        TimeOrNow::Now => std::time::SystemTime::now(),
-                    };
-                    if let Some(atime) = atime {
-                        times = times.set_accessed(time(atime));
-                    }
-                    if let Some(mtime) = mtime {
-                        times = times.set_modified(time(mtime));
-                    }
+                if let Some(times) = times {
                     File::open(&path)?.set_times(times)?;
                 }
                 Ok(())
