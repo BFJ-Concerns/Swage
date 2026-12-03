@@ -240,6 +240,12 @@ impl MessageStore for SqliteStorage {
                             continue;
                         }
                         tx.execute(
+                            "UPDATE messages SET content = ?2, transcript_only = 0,
+                                 branch_input_source_id = NULL
+                             WHERE branch_input_source_id = ?1",
+                            params![id.to_string(), content],
+                        )?;
+                        tx.execute(
                             "UPDATE turn_input_accounts SET outcome = 'admitted'
                              WHERE batch_turn_id = ?1 AND message_id = ?2 AND outcome = 'awaiting'",
                             params![turn_id, id.to_string()],
@@ -248,7 +254,11 @@ impl MessageStore for SqliteStorage {
                 }
                 QueuedInputAdmission::Refused => {
                     tx.execute(
-                        &format!("UPDATE messages SET attachments = '[]' WHERE {AWAITING}"),
+                        &format!(
+                            "UPDATE messages SET attachments = '[]', branch_input_source_id = NULL
+                             WHERE ({AWAITING}) OR branch_input_source_id IN
+                                 (SELECT id FROM messages WHERE {AWAITING})"
+                        ),
                         params![turn_id],
                     )?;
                 }
@@ -348,10 +358,17 @@ impl MessageStore for SqliteStorage {
                 params![message_id.to_string(), refused_turn_id.to_string()],
             )?;
             match refusal {
-                QueuedMessageRefusal::Kept => tx.execute(
-                    "UPDATE messages SET turn_id = ?2, attachments = '[]' WHERE id = ?1",
-                    params![message_id.to_string(), refused_turn_id.to_string()],
-                )?,
+                QueuedMessageRefusal::Kept => {
+                    tx.execute(
+                        "UPDATE messages SET turn_id = ?2, attachments = '[]' WHERE id = ?1",
+                        params![message_id.to_string(), refused_turn_id.to_string()],
+                    )?;
+                    tx.execute(
+                        "UPDATE messages SET attachments = '[]', branch_input_source_id = NULL
+                         WHERE branch_input_source_id = ?1",
+                        params![message_id.to_string()],
+                    )?
+                }
                 QueuedMessageRefusal::Discarded => tx.execute(
                     "DELETE FROM messages WHERE id = ?1",
                     params![message_id.to_string()],
