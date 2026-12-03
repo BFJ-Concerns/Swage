@@ -1630,6 +1630,7 @@ pub(crate) async fn build_gateway_dispatcher(
     let environment = Arc::new(DispatcherEnvironment {
         call_policy,
         state: state.clone(),
+        plugin_completion_config: Arc::new(config.clone()),
         permissions,
         ws_tx,
         call_hook,
@@ -1708,6 +1709,7 @@ impl DelegatedTools {
 struct DispatcherEnvironment {
     call_policy: swage_tool::session_policy::TurnCallPolicy,
     state: AppState,
+    plugin_completion_config: Arc<swage_config::ResolvedConfig>,
     permissions: swage_tool::permission::PermissionConfig,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
     device: Option<crate::device::RegisteredDevice>,
@@ -1728,11 +1730,18 @@ impl DispatcherEnvironment {
         let state = &self.state;
         let call_policy = self.call_policy;
         let permissions = self.permissions.clone();
-        let ws_tx = self.ws_tx.clone();
-        let device = self.device.clone();
-        let inner_strategy = self.inner_strategy.clone();
-        let process_placement = Arc::clone(&self.process_placement);
-        let call_hook = self.call_hook.clone();
+        let strategy = || {
+            GatewayExecutionStrategy::new(
+                self.inner_strategy.clone(),
+                self.ws_tx.clone(),
+                self.device.clone(),
+                Arc::clone(&state.secret_manager),
+                Arc::clone(&state.storage),
+                Some(state.clone()),
+            )
+            .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
+            .with_call_policy(call_policy)
+        };
         let dispatcher = ToolDispatcher::new(
             Arc::clone(&registry),
             permissions.clone(),
@@ -1745,7 +1754,7 @@ impl DispatcherEnvironment {
         // The plugin hooks the turn's revision attaches at `tool_call` see
         // every call the model raises before the gates — a rewrite is what the
         // gates then check, as if the model had raised it.
-        let dispatcher = match call_hook {
+        let dispatcher = match self.call_hook.clone() {
             Some(hook) => dispatcher.with_call_hook(hook),
             None => dispatcher,
         };
@@ -1759,8 +1768,8 @@ impl DispatcherEnvironment {
         // Calls a host-side tool makes on the session's behalf — a plugin's
         // `callTool` — run through a dispatcher of the same registry and
         // permissions over a strategy of the same shape, so they meet the gates
-        // the model's own calls meet. It carries no session dispatcher of its
-        // own: a nested call does not nest further. Nor does it carry the
+        // the model's own calls meet. Python can call its built-in helpers,
+        // whose registry excludes Python itself. This dispatcher lacks the
         // `tool_call` hook: that point sees the model's calls, and a plugin's
         // own call waiting on a hook served by the same isolate — which runs
         // one invocation at a time — would wait on itself.
@@ -1797,17 +1806,7 @@ impl DispatcherEnvironment {
             false,
         )
         .with_call_policy(call_policy)
-        .with_execution_strategy(Arc::new(
-            GatewayExecutionStrategy::new(
-                inner_strategy.clone(),
-                ws_tx.clone(),
-                device.clone(),
-                state.secret_manager.clone(),
-                state.storage.clone(),
-                Some(state.clone()),
-            )
-            .with_call_policy(call_policy),
-        ));
+        .with_execution_strategy(Arc::new(strategy()));
         let python_execution = crate::tool_executor::PythonExecution {
             boundary: self.python_boundary.clone(),
             egress: self.python_egress.clone(),
@@ -1817,31 +1816,16 @@ impl DispatcherEnvironment {
 
         let session_dispatcher = Arc::new(
             session_dispatcher_base.with_execution_strategy(Arc::new(
-                GatewayExecutionStrategy::new(
-                    inner_strategy.clone(),
-                    ws_tx.clone(),
-                    device.clone(),
-                    state.secret_manager.clone(),
-                    state.storage.clone(),
-                    Some(state.clone()),
-                )
-                .with_process_placement(Arc::clone(&process_placement))
-                .with_call_policy(call_policy),
+                strategy()
+                    .with_process_placement(Arc::clone(&self.process_placement))
+                    .with_python_execution(python_execution.clone()),
             )),
         );
         Ok(dispatcher.with_execution_strategy(Arc::new(
-            GatewayExecutionStrategy::new(
-                inner_strategy,
-                ws_tx,
-                device,
-                state.secret_manager.clone(),
-                state.storage.clone(),
-                Some(state.clone()),
-            )
-            .with_python_execution(python_execution)
-            .with_session_dispatcher(session_dispatcher)
-            .with_process_placement(process_placement)
-            .with_call_policy(call_policy),
+            strategy()
+                .with_python_execution(python_execution)
+                .with_session_dispatcher(session_dispatcher)
+                .with_process_placement(Arc::clone(&self.process_placement)),
         )))
     }
 }
