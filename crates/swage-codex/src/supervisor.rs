@@ -1,6 +1,5 @@
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
-use serde_json::{Value, json};
 use swage_sandbox::ChildProcessManager;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, broadcast};
@@ -216,17 +215,8 @@ impl AppServerSupervisor {
             });
         }
         let client = AppServerClient::new(stdin, stdout, self.config.request_timeout);
-        let result = match client
-            .request(
-                "initialize",
-                json!({
-                    "clientInfo": {"name":"swage", "version":env!("CARGO_PKG_VERSION")},
-                    "capabilities": {"experimentalApi":true}
-                }),
-            )
-            .await
-        {
-            Ok(result) => result,
+        let user_agent = match client.initialise().await {
+            Ok(user_agent) => user_agent,
             Err(error) => {
                 let _ = process.graceful_shutdown(Duration::from_secs(1)).await;
                 register_start_failure(&mut state);
@@ -236,18 +226,6 @@ impl AppServerSupervisor {
                 return Err(error.into());
             }
         };
-        if let Err(error) = client.notify("initialized", json!({})).await {
-            let _ = process.graceful_shutdown(Duration::from_secs(1)).await;
-            register_start_failure(&mut state);
-            let _ = self.events.send(RuntimeEvent::Stopped {
-                reason: format!("initialised notification failed: {error}"),
-            });
-            return Err(error.into());
-        }
-        let user_agent = result
-            .get("userAgent")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
         let _ = self.events.send(RuntimeEvent::Initialised {
             user_agent: user_agent.clone(),
         });

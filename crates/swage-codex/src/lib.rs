@@ -5,6 +5,7 @@
 
 mod client;
 pub mod fake;
+pub mod protected;
 mod protocol;
 mod supervisor;
 
