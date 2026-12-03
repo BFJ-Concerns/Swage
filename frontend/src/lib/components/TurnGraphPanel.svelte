@@ -156,7 +156,7 @@
               <dd>
                 <ol class="plain">
                   {#each selectedRevision.graph.steps as step, index (index)}
-                    <li><code>{step.id}</code> — {step.slot}: {fillerLabel(step.filler)}</li>
+                    <li><code>{step.id}</code> — {step.position && step.position !== "body" ? `${step.position} ` : ""}{step.slot}: {fillerLabel(step.filler)}</li>
                   {/each}
                 </ol>
               </dd>
