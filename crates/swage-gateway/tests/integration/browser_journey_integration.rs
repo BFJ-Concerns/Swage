@@ -1439,9 +1439,13 @@ struct FixtureBrowser {
 
 impl FixtureBrowser {
     fn new(settings: BrowserToolConfig) -> Self {
-        let root = std::path::Path::new(settings.binary_path.as_deref().unwrap())
+        let binary = settings
+            .binary_path
+            .as_deref()
+            .expect("fixture sets an isolated Chromium launcher");
+        let root = std::path::Path::new(binary)
             .parent()
-            .unwrap();
+            .expect("fixture launcher lives under the browser test root");
         let host = BrowserHost::new(BrowserConfig::from_tool_config(&settings, root));
         Self { host, settings }
     }
@@ -1598,7 +1602,10 @@ async fn start_browser_tool_server(
         None,
         root.to_path_buf(),
     );
-    let browser = state.browser_host_for_tests().await.unwrap();
+    let browser = state
+        .browser_host_for_tests()
+        .await
+        .expect("the fixture gateway owns a browser host");
     let router = build_router(state);
     let (addr, _server) = start_live_server(router.clone()).await;
     (router, addr, browser)
