@@ -65,7 +65,7 @@ impl OperatorPairing {
 
     fn verify(&self, token: &str) -> Option<OperatorAuthority> {
         let digest = Sha256::digest(token.as_bytes());
-        constant_time_eq(&self.digest, &digest).then_some(OperatorAuthority(()))
+        constant_time_eq(&self.digest, &digest).then_some(OperatorAuthority("operator_http"))
     }
 
     pub(crate) fn admits<B>(request: &Request<B>) -> bool {
@@ -153,7 +153,7 @@ impl OperatorPairing {
             .unwrap_or_else(|error| error.into_inner());
         if tickets.get(&key)?.matches(origin, session) {
             tickets.remove(&key)?;
-            Some(OperatorAuthority(()))
+            Some(OperatorAuthority("operator_websocket"))
         } else {
             None
         }
@@ -179,9 +179,17 @@ fn ticket_binding(headers: &HeaderMap) -> Option<([u8; 32], &str)> {
 
 /// Proof for this caller. A mutation takes it as an argument so that every
 /// transport reaching the mutation must supply the same evidence.
-pub struct OperatorAuthority(());
+pub struct OperatorAuthority(&'static str);
 
 impl OperatorAuthority {
+    pub(crate) fn for_websocket(self) -> Self {
+        Self("operator_websocket")
+    }
+
+    pub(crate) fn audit_source(&self) -> &'static str {
+        self.0
+    }
+
     pub(crate) fn require(authority: Option<&Self>) -> Result<&Self, ApiError> {
         authority.ok_or_else(Self::unpaired)
     }

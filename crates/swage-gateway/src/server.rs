@@ -736,7 +736,7 @@ mod tests {
     use super::build_router;
     use crate::{state::AppState, turn::tests::MockProvider};
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn security_controls_require_distinct_operator_proof() {
         use axum::extract::ConnectInfo;
         use axum::http::{StatusCode, header};

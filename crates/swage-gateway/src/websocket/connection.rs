@@ -85,7 +85,9 @@ pub async fn ws_handler(
     } else {
         ws
     };
-    let operator = operator.or(ticket);
+    let operator = operator
+        .map(crate::access_gate::operator::OperatorAuthority::for_websocket)
+        .or(ticket);
     if let Some(rejection) = check_upgrade_preconditions(&state, session_id).await {
         if rejection.code() == ErrorCode::AlreadyConnected {
             // Browsers hide HTTP upgrade refusals. Use the existing error

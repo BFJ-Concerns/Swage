@@ -108,6 +108,10 @@ async fn post_json(router: &Router, uri: &str, body: Value) -> (StatusCode, Valu
                 .method("POST")
                 .uri(uri)
                 .header("content-type", "application/json")
+                .header(
+                    swage_client::pairing::operator::HEADER,
+                    crate::support::TEST_OPERATOR,
+                )
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
@@ -318,7 +322,7 @@ async fn audit_trail_survives_restart_for_approvals_deliveries_and_runs() {
     let db_path = dir.path().join("operator-audit.db");
     let storage = Arc::new(SqliteStorage::open(&db_path).unwrap());
     let state = test_state(Arc::clone(&storage));
-    let router = build_router(state.clone());
+    let router = crate::support::operator_router(build_router(state.clone()));
     let (_topic_id, session_id, thread_id) = seed_session(&storage).await;
 
     let turn = storage

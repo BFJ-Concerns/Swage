@@ -94,7 +94,7 @@ pub(crate) async fn read(
 /// like any other (`decide`). The question outlives the request and a
 /// restart, and every client reading the preset sees it.
 pub(crate) async fn switch(
-    _operator: &OperatorAuthority,
+    operator: &OperatorAuthority,
     state: &AppState,
     session_id: Uuid,
     request: SwitchPermissionPresetRequest,
@@ -131,7 +131,7 @@ pub(crate) async fn switch(
             .set_session_permission_preset(session_id, next)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        publish_switch(state, session_id, prior, next, None).await?;
+        publish_switch(operator, state, session_id, prior, next, None).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(PermissionPresetResponse::Current { preset: next })
@@ -140,7 +140,7 @@ pub(crate) async fn switch(
 /// Settle the person's answer to a session's unrestricted confirmation. The
 /// answer, remembered scope and preset settle in one transaction.
 pub(crate) async fn decide(
-    _operator: &OperatorAuthority,
+    operator: &OperatorAuthority,
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
@@ -217,6 +217,7 @@ pub(crate) async fn decide(
     }
     if let Some(prior) = prior.filter(|prior| *prior != PermissionPreset::Unrestricted) {
         publish_switch(
+            operator,
             state,
             session_id,
             prior,
@@ -337,6 +338,7 @@ fn confirmation_required(
 
 /// Publish the committed switch and record the answer that confirmed it.
 async fn publish_switch(
+    operator: &OperatorAuthority,
     state: &AppState,
     session_id: Uuid,
     prior: PermissionPreset,
@@ -354,7 +356,7 @@ async fn publish_switch(
             entity_kind: "session_permission_preset",
             entity_id: &session_id.to_string(),
             action: "switch_permission_preset",
-            source: "operator_http",
+            source: operator.audit_source(),
             session_id: Some(session_id),
             summary: &format!(
                 "session switched from the {} preset to the {} preset",
@@ -480,6 +482,39 @@ mod tests {
             .filter(|event| event.metadata["action"] == "switch_permission_preset")
             .map(|event| event.metadata)
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_socket_confirmation_records_the_operator_transport() {
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
+        let response = ask(&state, session_id, PermissionPreset::Unrestricted).await;
+        let question = state
+            .storage
+            .get_approval(approval_id(&response))
+            .await
+            .unwrap()
+            .unwrap();
+        let operator = crate::access_gate::operator::paired_operator().for_websocket();
+        crate::approval_scope::decide_approval(
+            Some(&operator),
+            &state,
+            &question,
+            ApprovalDecision {
+                decision: ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Once,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let events = switches(&storage, session_id).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["source"], "operator_websocket");
+        assert_eq!(
+            events[0]["new_state"]["approval_id"],
+            question.id.to_string()
+        );
     }
 
     /// A switch reaches a page the session left open: a site the old preset
