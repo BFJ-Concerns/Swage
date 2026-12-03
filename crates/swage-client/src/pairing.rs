@@ -1,5 +1,7 @@
 //! Client-owned gateway tokens, keyed by gateway origin.
 
+pub mod operator;
+
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

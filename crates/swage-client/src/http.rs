@@ -70,7 +70,7 @@ impl GatewayClient {
         Self::with_token(address, token.as_deref())
     }
 
-    fn with_token(address: &str, token: Option<&str>) -> Result<Self, ClientError> {
+    pub(crate) fn with_token(address: &str, token: Option<&str>) -> Result<Self, ClientError> {
         let mut headers = reqwest::header::HeaderMap::new();
         let token = token
             .map(reqwest::header::HeaderValue::from_str)
