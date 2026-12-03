@@ -176,7 +176,7 @@ impl<Network> RegisteredView<Network> {
         let staging = root.join("run/swage/export");
         fs::create_dir(&staging)?;
         let mut projected = Vec::<&Path>::new();
-        for (export, path, access) in &plan {
+        for (backing, path, access) in &plan {
             let target = if let Some(parent) = projected
                 .iter()
                 .rev()
@@ -192,7 +192,7 @@ impl<Network> RegisteredView<Network> {
                 LocationAccess::Write => "rw,nosuid,nodev",
             };
             mount(
-                &fd_path(&export.backing),
+                &fd_path(backing),
                 &staging,
                 &[
                     "--internal-only",
@@ -309,14 +309,14 @@ fn attach_at(source: &Path, destination: &File) -> io::Result<()> {
     }
 }
 
-fn plan<'a>(
+fn plan(
     request: &PlacementRequest,
-    exports: &'a [RegisteredExport],
-) -> io::Result<Vec<(&'a RegisteredExport, PathBuf, LocationAccess)>> {
+    exports: &[RegisteredExport],
+) -> io::Result<Vec<(File, PathBuf, LocationAccess)>> {
     if !matches!(request.worker, PlacementWorker::Tool) {
         return Err(refused("this view serves only tool IPC workers"));
     }
-    let mut grants = BTreeMap::<PathBuf, (&RegisteredExport, LocationAccess, u64)>::new();
+    let mut grants = BTreeMap::<PathBuf, (File, LocationAccess, u64)>::new();
     for grant in &request.grants {
         let path = worker_relative(&grant.path)?;
         if path.as_os_str().is_empty()
@@ -330,14 +330,25 @@ fn plan<'a>(
         }
         let export = exports
             .iter()
-            .find(|export| export.visible == grant.path)
+            .filter(|export| grant.path.starts_with(&export.visible))
+            .max_by_key(|export| export.visible.components().count())
             .ok_or_else(|| refused("the requested location has no registered export"))?;
         if !export.access.includes(grant.access) {
             return Err(refused(
                 "the registered export does not allow the requested access",
             ));
         }
-        let identity = verify_identity(&export.visible, &export.backing)?;
+        verify_identity(&export.visible, &export.backing)?;
+        let relative = grant
+            .path
+            .strip_prefix(&export.visible)
+            .map_err(io::Error::other)?;
+        let backing = if relative.as_os_str().is_empty() {
+            export.backing.try_clone()?
+        } else {
+            open_beneath(&export.backing, relative, libc::RESOLVE_NO_XDEV)?
+        };
+        let identity = verify_identity(&grant.path, &backing)?;
         if grants.iter().any(|(other, (_, _, device))| {
             *device == identity.dev() && (path.starts_with(other) || other.starts_with(path))
         }) {
@@ -353,7 +364,7 @@ fn plan<'a>(
             ));
         }
         if grants
-            .insert(path.to_path_buf(), (export, grant.access, identity.dev()))
+            .insert(path.to_path_buf(), (backing, grant.access, identity.dev()))
             .is_some()
         {
             return Err(refused("the placement repeats a location grant"));
@@ -379,7 +390,7 @@ fn plan<'a>(
     }
     Ok(grants
         .into_iter()
-        .map(|(path, (export, access, _))| (export, path, access))
+        .map(|(path, (backing, access, _))| (backing, path, access))
         .collect())
 }
 
@@ -426,11 +437,15 @@ fn pin_directory(root: &Path, relative: &Path) -> io::Result<File> {
 }
 
 fn pin_beneath(root: &File, relative: &Path) -> io::Result<File> {
+    open_beneath(root, relative, 0)
+}
+
+fn open_beneath(root: &File, relative: &Path, extra: u64) -> io::Result<File> {
     let path = CString::new(relative.as_os_str().as_bytes())?;
     // SAFETY: all integer fields of open_how accept zero.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | extra;
     // SAFETY: root is open and path and how are valid for the call.
     let fd = unsafe {
         libc::syscall(
@@ -600,6 +615,22 @@ mod tests {
     }
 
     #[test]
+    fn a_registered_export_covers_new_directories_beneath_it() {
+        let project = tempfile::tempdir().unwrap();
+        let exports = [export(project.path(), LocationAccess::Write)];
+        let scratch = project.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let request = request(&scratch, vec![grant(&scratch, LocationAccess::Write)]);
+        let plan = plan(&request, &exports).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(
+            plan[0].0.metadata().unwrap().ino(),
+            scratch.metadata().unwrap().ino()
+        );
+        assert_eq!(plan[0].1, scratch.strip_prefix("/").unwrap());
+    }
+
+    #[test]
     fn working_directory_pin_does_not_follow_symlinks() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("directory");
@@ -673,6 +704,8 @@ mod tests {
             export(&reference, LocationAccess::Read),
         ];
         let namespace = private_loopback().unwrap();
+        let operator_grant = request(&protected, vec![grant(&protected, LocationAccess::Read)]);
+        assert!(plan(&operator_grant, &exports).is_err());
         for access in [LocationAccess::Read, LocationAccess::Write] {
             let directory = fixture.path().join("placement");
             let view = RegisteredView::prepare_in(

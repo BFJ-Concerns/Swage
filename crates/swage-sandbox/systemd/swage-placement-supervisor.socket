@@ -1,0 +1,9 @@
+[Unit]
+Description=Reserved Swage gateway origin
+
+[Socket]
+ListenStream=127.0.0.1:3000
+ReusePort=no
+
+[Install]
+WantedBy=sockets.target

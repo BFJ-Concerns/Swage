@@ -173,6 +173,8 @@ pub struct AppState {
     /// The token gate on a binding beyond loopback; open until startup reads
     /// the binding and the token (crate::access_gate).
     pub access_gate: crate::access_gate::SharedAccessGate,
+    #[cfg(target_os = "linux")]
+    pub(crate) placement_client: Option<swage_sandbox::launcher::PlacementClient>,
     /// Whether this machine can run the per-turn sandbox, probed once per
     /// process on first read — at startup in a running gateway
     /// (crate::host_sandbox).
@@ -385,6 +387,8 @@ impl AppState {
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
+            #[cfg(target_os = "linux")]
+            placement_client: None,
             host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),

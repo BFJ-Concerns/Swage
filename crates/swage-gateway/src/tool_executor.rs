@@ -319,6 +319,8 @@ impl ToolExecutionStrategy for SandboxedExecutor {
 pub struct GatewayExecutionStrategy {
     /// Optional inner strategy — e.g. `SandboxedExecutor` when sandbox is enabled.
     inner: Option<Arc<dyn ToolExecutionStrategy>>,
+    #[cfg(target_os = "linux")]
+    placement_turn: Option<Arc<crate::turn::TurnSandbox>>,
     python_execution: Option<PythonExecution>,
     /// WebSocket sender for sub-tool lifecycle events inside Python.
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -355,6 +357,8 @@ impl GatewayExecutionStrategy {
     ) -> Self {
         Self {
             inner,
+            #[cfg(target_os = "linux")]
+            placement_turn: None,
             python_execution: None,
             ws_tx,
             device,
@@ -384,6 +388,20 @@ impl GatewayExecutionStrategy {
 
     pub fn with_python_execution(mut self, execution: PythonExecution) -> Self {
         self.python_execution = Some(execution);
+        self
+    }
+
+    pub(crate) fn with_placement_turn(mut self, turn: &Arc<crate::turn::TurnSandbox>) -> Self {
+        #[cfg(target_os = "linux")]
+        if self
+            .app_state
+            .as_ref()
+            .is_some_and(|state| state.placement_client.is_some())
+        {
+            self.placement_turn = Some(Arc::clone(turn));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (&mut self, turn);
         self
     }
 
@@ -454,6 +472,25 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 &device_ctx,
             )
             .await;
+        }
+
+        #[cfg(target_os = "linux")]
+        if tool_name == "shell"
+            && let Some(client) = self
+                .app_state
+                .as_ref()
+                .and_then(|state| state.placement_client.as_ref())
+        {
+            let turn = self
+                .placement_turn
+                .as_ref()
+                .ok_or_else(|| ToolError::ExecutionFailed {
+                    name: tool_name.into(),
+                    message: "a supervised shell requires a turn's placement".into(),
+                })?;
+            return turn
+                .execute_placed_shell(client, resolved_params, ctx)
+                .await;
         }
 
         if tool.requires_device_execution() {

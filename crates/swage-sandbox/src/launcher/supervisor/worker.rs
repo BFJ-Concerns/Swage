@@ -31,7 +31,6 @@ impl<View> Drop for ToolUnit<View> {
             if let Some(view) = self.view.take() {
                 std::mem::forget(view);
             }
-            return;
         }
     }
 }

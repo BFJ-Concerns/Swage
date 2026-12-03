@@ -138,6 +138,15 @@ async fn main() {
     }
     let cli = Cli::parse();
 
+    #[cfg(target_os = "linux")]
+    if let Some(config) = cli.placement_supervisor {
+        if let Err(error) = swage_gateway::startup::placement_supervisor::run(&config).await {
+            eprintln!("Gateway supervisor failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if cli.sandbox_mode || cli.leased_tool_worker {
         let result = async {
             if cli.leased_tool_worker {

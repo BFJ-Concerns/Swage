@@ -317,6 +317,61 @@ impl TurnSandbox {
         self.runs_tools
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn execute_placed_shell(
+        &self,
+        client: &swage_sandbox::launcher::PlacementClient,
+        params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        use swage_core::ToolError;
+
+        let failure = |message: String| ToolError::ExecutionFailed {
+            name: "shell".into(),
+            message,
+        };
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(failure("the turn has shut down".into()));
+        }
+        let _current = self
+            .current()
+            .await
+            .map_err(|error| failure(error.to_string()))?;
+        let roots = PolicyRoots::from_environment(&self.source.state.config_root)
+            .map_err(|error| failure(error.to_string()))?;
+        let workspace = self.source.workspace_policy().await;
+        let request = super::dispatcher::build_tool_placement(
+            &self.source.agent_config,
+            &workspace,
+            &roots,
+            &self.source.config,
+            self.live.is_some(),
+        )
+        .map_err(|error| failure(error.to_string()))?;
+        let timeout = std::time::Duration::from_secs(request.settings.shell_timeout_secs);
+        let config = swage_sandbox::SandboxConfig::builder()
+            .working_directory("/work")
+            .tool_call_timeout(timeout.saturating_add(std::time::Duration::from_secs(30)))
+            .build()
+            .map_err(|error| failure(error.to_string()))?;
+        let mut worker = client
+            .acquire_tool(&request, &config, self.egress.clone())
+            .await
+            .map_err(|error| failure(error.to_string()))?;
+        ctx.mark_execution_started();
+        let result = worker
+            .execute("shell", params)
+            .await
+            .map_err(|error| failure(error.to_string()).execution_uncertain())?;
+        if let Err(error) = worker.shutdown().await {
+            tracing::warn!(%error, "leased shell worker did not acknowledge shutdown");
+        }
+        match result.error {
+            Some(message) => Err(failure(message)),
+            None => Ok(result.output),
+        }
+    }
+
     /// The policy the turn's commands run under now, or none where the
     /// sandbox is switched off. A command started outside the turn's own
     /// sandbox process — a Python worker — asks at each start and holds the

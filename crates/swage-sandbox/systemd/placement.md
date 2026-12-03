@@ -1,5 +1,47 @@
 # Projecting a tool placement
 
+## Installation
+
+`swage-placement-supervisor.socket` owns the listening address.
+`swage-placement-supervisor.service` reads the root-owned
+`/etc/swage/placement.toml` and starts the gateway with the operator's UID
+and primary GID. The gateway uses the installation's data and runtime
+directories. The manifest selects the runtime, registered exports and
+network resources available to the separate `swage-tool` account.
+
+```toml
+operator_uid = 1000
+operator_gid = 1000
+operator_home = "/home/operator"
+data_directory = "/home/operator/.swage"
+runtime_directory = "/run/user/1000"
+tool_uid = 62001
+tool_gid = 62001
+tool_runtime = "/usr/lib/swage/worker"
+control_aliases = ["198.51.100.10"]
+
+[[exports]]
+visible = "/srv/project"
+backing = "/run/swage-launch/exports/project"
+access = "write"
+
+[uplink]
+interface = "eth0"
+
+[[uplink.subnets]]
+ipv4 = "192.0.2.0"
+ipv6 = "fd42:5::"
+```
+
+Supply the UID and GID of the installed `swage-tool` account. Each uplink
+subnet entry reserves one concurrent placement. Configure control aliases
+with the routed IP addresses for the installation's control endpoints.
+Provide the installed worker binary, its dependencies and resolver in
+the root-controlled runtime. Keep gateway, CLI and browser custody files
+outside the registered exports.
+
+## Placement request
+
 The gateway sends a [PlacementRequest](../../swage-protocol/src/sandbox/placement.rs)
 on a fresh, private connection to the root supervisor. Only the gateway
 generation the supervisor launched can acquire a placement. This request places

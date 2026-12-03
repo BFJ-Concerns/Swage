@@ -653,6 +653,130 @@ pub(crate) fn private_path_covering(path: &Path, roots: &PolicyRoots) -> Option<
     })
 }
 
+struct TurnFilesystem {
+    directory: PathBuf,
+    attachments: Vec<TrustedWorkspacePath>,
+    remembered: Vec<(PathBuf, LocationAccess)>,
+    writable: Vec<PathBuf>,
+}
+
+impl TurnFilesystem {
+    fn resolve(
+        agent_config: &AgentConfig,
+        workspace_policy: Option<&TrustedWorkspacePolicy>,
+    ) -> Self {
+        let working_directory = sandbox_path(&agent_config.working_directory);
+        let policy = workspace_policy.into_iter();
+        let mut attachments: Vec<_> = policy
+            .clone()
+            .flat_map(|policy| policy.active_workspace.iter().chain(&policy.attachments))
+            .filter_map(|grant| match grant.path.try_exists() {
+                Ok(true) => Some(TrustedWorkspacePath {
+                    path: sandbox_path(&grant.path),
+                    ..grant.clone()
+                }),
+                Ok(false) => {
+                    tracing::warn!(path = %grant.path.display(), "workspace path missing from sandbox configuration");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(path = %grant.path.display(), %error, "cannot check the workspace path for sandbox configuration");
+                    None
+                }
+            })
+            .collect();
+        attachments.extend(
+            policy
+                .clone()
+                .flat_map(|policy| &policy.read_only_limits)
+                .filter(|path| path.exists())
+                .map(|path| TrustedWorkspacePath {
+                    path: sandbox_path(path),
+                    is_trusted: false,
+                    can_read: false,
+                    can_write: false,
+                }),
+        );
+        let remembered: Vec<_> = policy
+            .flat_map(|policy| &policy.remembered_locations)
+            .filter(|(path, _)| path.exists())
+            .map(|(path, access)| (sandbox_path(path), *access))
+            .collect();
+        let mut writable = Vec::new();
+        if agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch) {
+            writable.push(working_directory.clone());
+        }
+        Self {
+            directory: working_directory,
+            attachments,
+            remembered,
+            writable,
+        }
+    }
+
+    fn authority<'a>(&'a self, masked: &'a [PathBuf]) -> FilesystemAuthority<'a> {
+        FilesystemAuthority {
+            writable_roots: &self.writable,
+            attachments: &self.attachments,
+            remembered: &self.remembered,
+            masked_paths: masked,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn build_tool_placement(
+    agent_config: &AgentConfig,
+    workspace_policy: &TrustedWorkspacePolicy,
+    roots: &PolicyRoots,
+    config: &swage_config::ResolvedConfig,
+    requests_sandbox: bool,
+) -> Result<swage_protocol::sandbox::placement::PlacementRequest, swage_core::SandboxError> {
+    use swage_protocol::sandbox::placement::{PlacementGrant, PlacementRequest, PlacementWorker};
+    use swage_protocol::sandbox::worker::WorkerSettings;
+
+    let mut paths = TurnFilesystem::resolve(agent_config, Some(workspace_policy));
+    let masked = masked_paths(roots);
+    let preset = config.permission_preset;
+    if paths
+        .authority(&masked)
+        .sandbox_access(&paths.directory, preset)
+        .is_none()
+    {
+        return Err(swage_core::SandboxError::Unavailable {
+            message: format!(
+                "no current workspace grant for the turn's working directory {}",
+                paths.directory.display()
+            ),
+        });
+    }
+    let output = agent_config
+        .tool_output_directory
+        .as_deref()
+        .map(sandbox_path);
+    paths.writable.extend(output.iter().cloned());
+    let grants = paths
+        .authority(&masked)
+        .sandbox_mounts(preset)
+        .into_iter()
+        .map(|(path, access)| PlacementGrant {
+            path: path.to_path_buf(),
+            access,
+        })
+        .collect();
+    Ok(PlacementRequest {
+        worker: PlacementWorker::Tool,
+        working_directory: paths.directory,
+        grants,
+        network: if requests_sandbox {
+            config.sandbox.network
+        } else {
+            swage_config::SandboxNetwork::Open
+        },
+        settings: WorkerSettings::from_turn(&config.runtime.tools, output),
+    })
+}
+
 /// The policy a turn's sandbox runs under: reads everywhere but the masked
 /// private paths and the gateway's data root (unless a grant names it),
 /// writes the workspace as its grant allows, the workspace's git metadata,
@@ -663,59 +787,15 @@ pub(crate) fn build_sandbox_config(
     roots: &PolicyRoots,
     config: &swage_config::ResolvedConfig,
 ) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-    let working_directory = sandbox_path(&agent_config.working_directory);
+    let paths = TurnFilesystem::resolve(agent_config, workspace_policy);
+    let working_directory = paths.directory.clone();
     let host_network = config.sandbox.network == swage_config::SandboxNetwork::Open;
     let mut builder = swage_sandbox::SandboxConfig::builder()
         .working_directory(&working_directory)
         .tool_runtime(config.runtime.tools.clone())
         .host_network(host_network);
     let masked = masked_paths(roots);
-    let policy = workspace_policy.into_iter();
-    let mut attachments: Vec<_> = policy
-        .clone()
-        .flat_map(|policy| policy.active_workspace.iter().chain(&policy.attachments))
-        .filter_map(|grant| match grant.path.try_exists() {
-            Ok(true) => Some(TrustedWorkspacePath {
-                path: sandbox_path(&grant.path),
-                ..grant.clone()
-            }),
-            Ok(false) => {
-                tracing::warn!(path = %grant.path.display(), "workspace path missing from sandbox configuration");
-                None
-            }
-            Err(error) => {
-                tracing::warn!(path = %grant.path.display(), %error, "cannot check the workspace path for sandbox configuration");
-                None
-            }
-        })
-        .collect();
-    attachments.extend(
-        policy
-            .clone()
-            .flat_map(|policy| &policy.read_only_limits)
-            .filter(|path| path.exists())
-            .map(|path| TrustedWorkspacePath {
-                path: sandbox_path(path),
-                is_trusted: false,
-                can_read: false,
-                can_write: false,
-            }),
-    );
-    let remembered: Vec<_> = policy
-        .flat_map(|policy| &policy.remembered_locations)
-        .filter(|(path, _)| path.exists())
-        .map(|(path, access)| (sandbox_path(path), *access))
-        .collect();
-    let mut writable = Vec::new();
-    if agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch) {
-        writable.push(working_directory.clone());
-    }
-    let workspace_authority = FilesystemAuthority {
-        writable_roots: &writable,
-        attachments: &attachments,
-        remembered: &remembered,
-        masked_paths: &masked,
-    };
+    let workspace_authority = paths.authority(&masked);
     // Extra mounts for execution do not grant a choice of working directory.
     let preset = config.permission_preset;
     if workspace_authority
@@ -730,7 +810,7 @@ pub(crate) fn build_sandbox_config(
         });
     }
 
-    let mut write_roots = writable.clone();
+    let mut write_roots = paths.writable.clone();
     if preset.allows_changes()
         && let LocationDecision::Granted(root) =
             workspace_authority.resolve(&working_directory, LocationAccess::Write)
@@ -1603,6 +1683,7 @@ pub(crate) async fn build_gateway_dispatcher(
             state.storage.clone(),
             Some(state.clone()),
         )
+        .with_placement_turn(&turn_sandbox)
         .with_call_policy(call_policy),
     ));
     // A turn the person runs without the sandbox confines nothing, its
@@ -1625,6 +1706,7 @@ pub(crate) async fn build_gateway_dispatcher(
                 state.storage.clone(),
                 Some(state.clone()),
             )
+            .with_placement_turn(&turn_sandbox)
             .with_process_placement(Arc::clone(&process_placement))
             .with_call_policy(call_policy),
         )),
@@ -1639,6 +1721,7 @@ pub(crate) async fn build_gateway_dispatcher(
                 state.storage.clone(),
                 Some(state.clone()),
             )
+            .with_placement_turn(&turn_sandbox)
             .with_python_execution(python_execution)
             .with_session_dispatcher(session_dispatcher)
             .with_process_placement(process_placement)

@@ -1,0 +1,335 @@
+//! Launch an installed gateway on the listener held by the system manager.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::net::{IpAddr, TcpListener};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{
+    DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Deserialize;
+use swage_protocol::client::question::LocationAccess;
+use swage_sandbox::launcher::supervisor::{
+    GatewayGeneration, OpenToolNetwork, RegisteredExport, RegisteredToolWorker, ToolSubnets,
+    WorkerIdMap,
+};
+use tokio::net::UnixListener;
+use tokio::process::Command;
+
+const RUN_DIRECTORY: &str = "/run/swage-launch";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Installation {
+    operator_uid: u32,
+    operator_gid: u32,
+    operator_home: PathBuf,
+    data_directory: PathBuf,
+    runtime_directory: PathBuf,
+    tool_uid: u32,
+    tool_gid: u32,
+    tool_runtime: PathBuf,
+    exports: Vec<Export>,
+    uplink: Option<Uplink>,
+    #[serde(default)]
+    control_aliases: Vec<IpAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    visible: PathBuf,
+    backing: PathBuf,
+    access: LocationAccess,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Uplink {
+    interface: String,
+    subnets: Vec<Subnet>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Subnet {
+    ipv4: Option<std::net::Ipv4Addr>,
+    ipv6: Option<std::net::Ipv6Addr>,
+}
+
+/// Run the root service for one gateway generation. Its socket unit retains
+/// the original origin through service restarts.
+pub async fn run(config: &Path) -> io::Result<()> {
+    // SAFETY: geteuid takes no arguments.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(refused("the installation supervisor requires root"));
+    }
+    // SAFETY: changing the dedicated supervisor process's supplementary
+    // groups leaves children with only their configured primary group.
+    if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let origin = Arc::new(activation_listener()?);
+    let address = origin.local_addr()?;
+    let mut config_text = String::new();
+    owned_file(config)?.read_to_string(&mut config_text)?;
+    let installation: Installation = toml::from_str(&config_text).map_err(io::Error::other)?;
+    let tools = Arc::new(installation.tool_worker()?);
+
+    let directory = prepare_directory()?;
+    let _lock = lock_directory(directory)?;
+    let (origins, origin_path) = Endpoint::bind(directory, "supervisor.sock", &installation)?;
+    let (placements, placement_path) = Endpoint::bind(directory, "placement.sock", &installation)?;
+    let excluded = installation
+        .control_aliases
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([
+            "--server-mode",
+            "gateway",
+            "start",
+            "--host",
+            &address.ip().to_string(),
+            "--port",
+            &address.port().to_string(),
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &installation.operator_home)
+        .env("SWAGE_HOME", &installation.data_directory)
+        .env("XDG_RUNTIME_DIR", &installation.runtime_directory)
+        .env(super::SUPERVISOR_SOCKET_ENV, &origin_path.0)
+        .env("SWAGE_PLACEMENT_SOCKET", &placement_path.0)
+        .env("SWAGE_PLACEMENT_CONTROL_ALIASES", excluded)
+        .current_dir(&installation.operator_home)
+        .uid(installation.operator_uid)
+        .gid(installation.operator_gid)
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child
+        .id()
+        .ok_or_else(|| io::Error::other("gateway exited before registration"))?;
+    let gateway = Arc::new(GatewayGeneration::new(pid, installation.operator_uid)?);
+
+    let supervisor = tools.serve_generation(gateway, origin, origins, placements);
+    tokio::pin!(supervisor);
+    tokio::select! {
+        result = &mut supervisor => result?,
+        () = crate::shutdown::graceful_shutdown() => {
+            // SAFETY: the supervisor owns this child and has not reaped it.
+            let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            if result != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                return Err(io::Error::last_os_error());
+            }
+            supervisor.await?;
+        }
+    }
+    let status = child.wait().await?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "the installed gateway ended with {status}"
+        )))
+    }
+}
+
+impl Installation {
+    fn tool_worker(&self) -> io::Result<RegisteredToolWorker> {
+        if self.operator_uid == 0
+            || self.operator_gid == 0
+            || self.tool_uid == 0
+            || self.tool_gid == 0
+            || self.operator_uid == self.tool_uid
+            || self.operator_gid == self.tool_gid
+        {
+            return Err(refused(
+                "the operator and tool accounts must be separate non-root identities",
+            ));
+        }
+        if [
+            &self.operator_home,
+            &self.data_directory,
+            &self.runtime_directory,
+            &self.tool_runtime,
+        ]
+        .iter()
+        .any(|path| !path.is_absolute())
+        {
+            return Err(refused("the installation paths must be absolute"));
+        }
+        let exports = self
+            .exports
+            .iter()
+            .map(|export| {
+                let backing = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                    .open(&export.backing)?;
+                RegisteredExport::new(export.visible.clone(), backing, export.access)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let open_network = self
+            .uplink
+            .as_ref()
+            .map(|uplink| {
+                OpenToolNetwork::new(
+                    uplink.interface.clone(),
+                    self.control_aliases.clone(),
+                    uplink
+                        .subnets
+                        .iter()
+                        .map(|subnet| ToolSubnets {
+                            ipv4: subnet.ipv4,
+                            ipv6: subnet.ipv6,
+                        })
+                        .collect(),
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
+        Ok(RegisteredToolWorker {
+            exports,
+            runtime: self.tool_runtime.clone(),
+            ids: WorkerIdMap {
+                operator_uid: self.operator_uid,
+                operator_gid: self.operator_gid,
+                tool_uid: self.tool_uid,
+                tool_gid: self.tool_gid,
+            },
+            open_network,
+        })
+    }
+}
+
+fn activation_listener() -> io::Result<TcpListener> {
+    let pid = std::process::id().to_string();
+    if std::env::var("LISTEN_PID").as_deref() != Ok(pid.as_str())
+        || std::env::var("LISTEN_FDS").as_deref() != Ok("1")
+    {
+        return Err(refused(
+            "the system manager must supply one reserved listener",
+        ));
+    }
+    const LISTEN_FD: libc::c_int = 3;
+    // SAFETY: F_SETFD validates the inherited descriptor and takes an integer flag.
+    if unsafe { libc::fcntl(LISTEN_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the service manager transferred ownership of this descriptor.
+    let listener = TcpListener::from(unsafe { OwnedFd::from_raw_fd(LISTEN_FD) });
+    let mut option = 0 as libc::c_int;
+    let mut length = std::mem::size_of_val(&option) as libc::socklen_t;
+    // SAFETY: SO_ACCEPTCONN writes one integer to option.
+    let result = unsafe {
+        libc::getsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&raw mut option).cast(),
+            &raw mut length,
+        )
+    };
+    if result != 0 || option != 1 {
+        return Err(refused(
+            "the activation descriptor must be a listening socket",
+        ));
+    }
+    Ok(listener)
+}
+
+fn prepare_directory() -> io::Result<&'static Path> {
+    let directory = Path::new(RUN_DIRECTORY);
+    if let Err(error) = fs::DirBuilder::new().mode(0o755).create(directory)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error);
+    }
+    let metadata = fs::symlink_metadata(directory)?;
+    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(refused("the runtime directory must be controlled by root"));
+    }
+    Ok(directory)
+}
+
+fn lock_directory(directory: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join("supervisor.lock"))?;
+    check_owned(&file)?;
+    // SAFETY: file owns the descriptor for the lifetime of the lock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+fn owned_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    check_owned(&file)?;
+    Ok(file)
+}
+
+fn check_owned(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(refused("the supervisor requires a root-controlled file"));
+    }
+    Ok(())
+}
+
+struct Endpoint(PathBuf);
+
+impl Endpoint {
+    fn bind(
+        directory: &Path,
+        name: &str,
+        installation: &Installation,
+    ) -> io::Result<(UnixListener, Self)> {
+        let path = directory.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path)?,
+            Ok(_) => return Err(refused("a supervisor socket path is already occupied")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let listener = UnixListener::bind(&path)?;
+        let endpoint = Self(path);
+        fs::set_permissions(&endpoint.0, fs::Permissions::from_mode(0o600))?;
+        chown(
+            &endpoint.0,
+            Some(installation.operator_uid),
+            Some(installation.operator_gid),
+        )?;
+        Ok((listener, endpoint))
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_file(&self.0) {
+            tracing::warn!(%error, "could not remove a gateway supervisor socket");
+        }
+    }
+}
+
+fn refused(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}

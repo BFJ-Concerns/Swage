@@ -53,6 +53,11 @@ pub struct Cli {
     /// Internal entry point for a supervisor-leased tool worker.
     #[arg(long, hide = true, conflicts_with = "sandbox_mode")]
     pub leased_tool_worker: bool,
+
+    /// Internal entry point for the installation's root service.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    pub placement_supervisor: Option<std::path::PathBuf>,
 }
 
 // ---------------------------------------------------------------------------

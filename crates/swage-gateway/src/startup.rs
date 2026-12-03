@@ -21,6 +21,9 @@ use swage_config::LogLevel;
 use swage_storage::{ChannelQueueStore, WorkflowStore};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
+pub mod placement_supervisor;
+
 const CODEX_COMPLETION_UNSUPPORTED_REASON: &str = "Codex turns run through the App Server harness";
 
 pub(crate) fn gateway_bind_address(
@@ -41,6 +44,41 @@ pub(crate) fn gateway_bind_address(
 /// connection and the reserved descriptor establish the handoff.
 #[cfg(target_os = "linux")]
 pub(crate) const SUPERVISOR_SOCKET_ENV: &str = "SWAGE_SUPERVISOR_SOCKET";
+
+#[cfg(target_os = "linux")]
+async fn supervised_placement(
+    addr: SocketAddr,
+) -> std::io::Result<
+    Option<(
+        tokio::net::TcpListener,
+        swage_sandbox::launcher::PlacementClient,
+    )>,
+> {
+    let Some(socket) = std::env::var_os("SWAGE_PLACEMENT_SOCKET") else {
+        return Ok(None);
+    };
+    let origin_socket = std::env::var_os(SUPERVISOR_SOCKET_ENV).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a placement supervisor requires the installation's reserved origin",
+        )
+    })?;
+    let aliases = std::env::var("SWAGE_PLACEMENT_CONTROL_ALIASES")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(std::io::Error::other)?;
+    let placement = swage_sandbox::launcher::PlacementClient::new(
+        std::path::Path::new(&socket),
+        aliases.into(),
+    )?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), placement.verify())
+        .await
+        .map_err(std::io::Error::other)??;
+    let listener = open_supervised_listener(std::path::Path::new(&origin_socket), addr).await?;
+    Ok(Some((listener, placement)))
+}
 
 async fn open_gateway_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     #[cfg(target_os = "linux")]
@@ -129,6 +167,17 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             eprintln!("{error}");
             std::process::exit(1);
         });
+    #[cfg(target_os = "linux")]
+    let (reserved_listener, placement_client) = match supervised_placement(addr).await {
+        Ok(Some((listener, client))) => (Some(listener), Some(client)),
+        Ok(None) => (None, None),
+        Err(error) => {
+            eprintln!("Could not start the supervised gateway: {error}");
+            std::process::exit(1);
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let reserved_listener: Option<tokio::net::TcpListener> = None;
 
     // Step 2: Initialise logging from (possibly overridden) configuration.
     init_logging(&config);
@@ -210,6 +259,10 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     state.browser_host = browser_host_slot;
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
+    #[cfg(target_os = "linux")]
+    {
+        state.placement_client = placement_client;
+    }
     // The token gate for this binding: a loopback binding is never gated; a
     // private-network binding asks every request from beyond loopback for the
     // token in the data root, generated now if absent.
@@ -516,7 +569,11 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
 
     // Step 10: Open the HTTP listener, adopting the reserved socket when
     // the system supervisor launched this process.
-    let listener = match open_gateway_listener(addr).await {
+    let listener_result = match reserved_listener {
+        Some(listener) => Ok(listener),
+        None => open_gateway_listener(addr).await,
+    };
+    let listener = match listener_result {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!("Could not open the gateway listener on {addr} ({error})");
