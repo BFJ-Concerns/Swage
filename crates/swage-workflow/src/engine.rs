@@ -1,3 +1,5 @@
+mod metadata;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,16 +105,20 @@ pub struct ScriptMeta {
 }
 
 /// Read an optional leading portable `export const meta = { … };` header.
+/// Each top-level key is a double-quoted JSON string or matches
+/// `[A-Za-z_$][A-Za-z0-9_$]*`. Comments may surround members and their
+/// colons. Unsupported or repeated keys are errors even on unknown fields.
 pub fn script_meta(source: &str) -> Result<ScriptMeta, String> {
     let Some((object, _)) = split_meta_header(source)? else {
         return Ok(ScriptMeta::default());
     };
+    let fields = metadata::Fields::parse(object)?;
     Ok(ScriptMeta {
-        name: meta_string_field(object, "name"),
-        description: meta_string_field(object, "description"),
-        task: meta_string_field(object, "task"),
-        argument_schema: meta_json_field(object, "argumentSchema")?,
-        model_roles: meta_json_field(object, "modelRoles")?.unwrap_or_default(),
+        name: fields.string("name"),
+        description: fields.string("description"),
+        task: fields.string("task"),
+        argument_schema: fields.json("argumentSchema")?,
+        model_roles: fields.json("modelRoles")?.unwrap_or_default(),
     })
 }
 
@@ -142,132 +148,6 @@ fn split_meta_header(source: &str) -> Result<Option<(&str, &str)>, String> {
         body = after_semicolon;
     }
     Ok(Some((&object[..=end], body)))
-}
-
-/// Extract a double-quoted portable metadata value from either JavaScript or
-/// JSON object syntax. The portable runtime emits unquoted JavaScript keys.
-fn meta_string_field(object: &str, field: &str) -> Option<String> {
-    meta_value_range(object, field)
-        .and_then(|(start, end)| serde_json::from_str(&object[start..end]).ok())
-}
-
-/// Locate a metadata value without confusing nested commas for another field.
-/// Both string metadata and JSON-valued metadata use this one walk so their
-/// JavaScript-header handling stays identical.
-fn meta_value_range(object: &str, field: &str) -> Option<(usize, usize)> {
-    let bytes = object.as_bytes();
-    let mut index = 1;
-    while index < bytes.len() {
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace)
-            || bytes.get(index) == Some(&b',')
-        {
-            index += 1;
-        }
-        let (key, after_key) = if bytes.get(index) == Some(&b'"') {
-            json_string_at(object, index)?
-        } else {
-            let key_start = index;
-            while bytes
-                .get(index)
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'$'))
-            {
-                index += 1;
-            }
-            if key_start == index {
-                return None;
-            }
-            (object[key_start..index].to_owned(), index)
-        };
-        index = after_key;
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-        if bytes.get(index) != Some(&b':') {
-            return None;
-        }
-        index += 1;
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-        let value_start = index;
-        let mut value_end = skip_meta_value(object, index);
-        if bytes.get(value_end.saturating_sub(1)) == Some(&b',') {
-            value_end -= 1;
-        }
-        if key == field {
-            return Some((value_start, value_end));
-        }
-        index = value_end;
-    }
-    None
-}
-
-/// Structured metadata is JSON even when the enclosing header uses bare keys.
-fn meta_json_field<T: serde::de::DeserializeOwned>(
-    object: &str,
-    field: &str,
-) -> Result<Option<T>, String> {
-    meta_value_range(object, field)
-        .map(|(start, end)| serde_json::from_str(&object[start..end]))
-        .transpose()
-        .map_err(|error| format!("invalid workflow meta {field}: {error}"))
-}
-
-/// Return the decoded JSON string at `start` and the first byte after it.
-fn json_string_at(source: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = source.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut index = start + 1;
-    while let Some(byte) = bytes.get(index) {
-        if *byte == b'\\' {
-            index += 2;
-        } else if *byte == b'"' {
-            index += 1;
-            return serde_json::from_str(&source[start..index])
-                .ok()
-                .map(|value| (value, index));
-        } else {
-            index += 1;
-        }
-    }
-    None
-}
-
-/// Advance through one metadata value without mistaking nested commas for a
-/// following field. Metadata only saves string fields, but unrelated object,
-/// array, and scalar fields must not hide later `name` or `description` data.
-fn skip_meta_value(source: &str, start: usize) -> usize {
-    let bytes = source.as_bytes();
-    let mut index = start;
-    let mut depth = 0usize;
-    while let Some(byte) = bytes.get(index) {
-        match *byte {
-            b'"' | b'\'' | b'`' => {
-                let quote = *byte;
-                index += 1;
-                while let Some(byte) = bytes.get(index) {
-                    if *byte == b'\\' {
-                        index += 2;
-                    } else if *byte == quote {
-                        index += 1;
-                        break;
-                    } else {
-                        index += 1;
-                    }
-                }
-                continue;
-            }
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' if depth > 0 => depth -= 1,
-            b'}' if depth == 0 => return index,
-            b',' if depth == 0 => return index + 1,
-            _ => {}
-        }
-        index += 1;
-    }
-    index
 }
 
 /// Splits optional portable `meta` and `defaults` headers off a script
@@ -2288,6 +2168,22 @@ mod tests {
             dollar_key_form.description.as_deref(),
             Some("valid JavaScript key")
         );
+    }
+
+    #[test]
+    fn portable_meta_distinguishes_an_unreadable_key_from_an_absent_declaration() {
+        let source = r#"export const meta = {
+            $extension_1: { hint: "comma, brace}" }, // unrelated to the argument contract
+            "argument\u0053chema" /* schema */ : {"type":"object"},
+        };"#;
+        let meta = script_meta(source).expect("decoded JSON key");
+        assert_eq!(meta.argument_schema, Some(json!({"type": "object"})));
+        assert_eq!(meta.name, None);
+
+        for member in ["'name': 1", "['name']: 1", "...other", "1st: 1", "name"] {
+            let source = format!("export const meta = {{ argumentSchema: {{}}, {member} }};");
+            assert!(script_meta(&source).is_err(), "accepted {member}");
+        }
     }
 
     #[test]

@@ -2675,8 +2675,16 @@ pub struct WorkflowRunWorkerPlacement {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkflowRunModels {
     pub roles: std::collections::BTreeMap<String, String>,
+    /// The scope supplying the catalogue when the run serves a graph step.
+    pub catalogue_scope: Option<WorkflowCatalogueScope>,
     /// The calling turn's catalogue key when the run serves a graph step.
     pub inherited: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkflowCatalogueScope {
+    pub topic_id: Uuid,
+    pub agent_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

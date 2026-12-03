@@ -438,3 +438,27 @@ pub async fn assert_workflow_discovery(storage: &dyn swage_storage::Storage, tur
         .expect("persisted thread");
     assert_eq!(run.dispatching_session_id, Some(thread.session_id));
 }
+
+/// Register a global agent definition with nothing of its own, so a test can
+/// name `agent_id` as a delegation target: every caller-named agent must be a
+/// visible definition.
+pub async fn register_agent<S>(storage: &S, agent_id: &str)
+where
+    S: swage_storage::AgentDefinitionStore + ?Sized,
+{
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: agent_id.into(),
+            topic_id: None,
+            display_name: agent_id.into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("register the test agent's definition");
+}

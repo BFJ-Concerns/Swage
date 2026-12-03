@@ -13,30 +13,25 @@ pub(super) async fn capture_models(
     topic_id: Uuid,
     source: &str,
     args: &Value,
-    inherited: Option<String>,
+    mut captured: WorkflowRunModels,
 ) -> Result<WorkflowRunModels, ApiError> {
     let roles = swage_workflow::script_meta(source)
         .map_err(ApiError::validation)?
         .model_roles;
-    let mut captured = WorkflowRunModels {
-        inherited,
-        ..Default::default()
-    };
-    if roles.is_empty() {
+    if roles.is_empty() && captured.inherited.is_none() {
         return Ok(captured);
     }
-    let topic = state
-        .topic_store
-        .get(topic_id)
-        .await
-        .map_err(super::internal)?
-        .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
-    let config = load_session_config(
-        state,
-        &topic.location(),
-        swage_config::RESERVED_WORKFLOW_AGENT_ID,
-    )
-    .map_err(super::internal)?;
+    let config = match &captured.catalogue_scope {
+        Some(scope) => scoped_catalogue_config(state, scope).await?,
+        None => catalogue_config(state, topic_id, swage_config::RESERVED_WORKFLOW_AGENT_ID).await?,
+    };
+    if let Some(key) = &captured.inherited
+        && !config.models.entries.contains_key(key)
+    {
+        return Err(ApiError::validation(format!(
+            "inherited workflow model '{key}' is no longer configured"
+        )));
+    }
     for (name, role) in roles {
         let invalid =
             |reason: String| ApiError::validation(format!("model role '{name}': {reason}"));
@@ -72,6 +67,35 @@ pub(super) async fn capture_models(
         captured.roles.insert(name, key);
     }
     Ok(captured)
+}
+
+pub(super) async fn scoped_catalogue_config(
+    state: &AppState,
+    scope: &swage_storage::WorkflowCatalogueScope,
+) -> Result<swage_config::ResolvedConfig, ApiError> {
+    catalogue_config(
+        state,
+        scope.topic_id,
+        scope
+            .agent_id
+            .as_deref()
+            .unwrap_or(swage_config::RESERVED_WORKFLOW_AGENT_ID),
+    )
+    .await
+}
+
+async fn catalogue_config(
+    state: &AppState,
+    topic_id: Uuid,
+    agent_id: &str,
+) -> Result<swage_config::ResolvedConfig, ApiError> {
+    let topic = state
+        .topic_store
+        .get(topic_id)
+        .await
+        .map_err(super::internal)?
+        .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
+    load_session_config(state, &topic.location(), agent_id).map_err(super::internal)
 }
 
 fn valid_pointer(pointer: &str) -> bool {

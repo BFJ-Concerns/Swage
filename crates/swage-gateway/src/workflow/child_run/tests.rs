@@ -2,15 +2,21 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use serde_json::Value;
-use swage_protocol::client::workflow::StartWorkflowRunRequest;
+use swage_protocol::client::workflow::{
+    CreateWorkflowScriptRequest, StartInlineWorkflowRunRequest, StartWorkflowRunRequest,
+    UpdateWorkflowScriptRequest, WorkflowJournalEntryKind, WorkflowJournalEntryStatus,
+    WorkflowRunState,
+};
 use swage_storage::{NewWorkflowScript, SqliteStorage, Storage, TopicStore, WorkflowStore};
 
 use crate::error::{Json, Path};
 use crate::state::AppState;
-use crate::workflow::resumption::resume_run;
+use crate::workflow::resumption::{resume_owed_workflow_runs, resume_run};
 use crate::workflow::start::{source_hash, start_saved_run};
 use crate::workflow::test_support::{
-    research_sweep_id, research_sweep_source, wait_for_terminal, workflow_test_state,
+    GatedRoundProvider, WorkflowTestApi, research_sweep_id, research_sweep_source, scripted_state,
+    scripted_text_output, wait_for_active_workflow_run_release, wait_for_terminal,
+    workflow_test_state,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -314,4 +320,343 @@ async fn a_child_run_cannot_compose_further() {
         .expect("present");
     assert_eq!(run.state, "completed");
     assert_eq!(run.final_output, Some(serde_json::json!("undefined")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_refuses_arguments_its_schema_rules_out_before_it_starts() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "needs-target".into(),
+            description: String::new(),
+            source: r#"export const meta = {"name": "needs-target", "argumentSchema": {"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}}}};
+return { got: args.target };"#
+                .into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("child script");
+    let (parent, _) = storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "parent".into(),
+            description: String::new(),
+            source: r#"
+                try {
+                    await workflow("needs-target", {});
+                    return "started";
+                } catch (error) {
+                    return { name: error.name, message: error.message };
+                }
+            "#
+            .into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("parent script");
+    let Json(started) = start_saved_run(
+        State(state.clone()),
+        Path(parent.id),
+        Json(StartWorkflowRunRequest {
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_terminal(&state, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    let refusal = run.final_output.expect("the parent caught the refusal");
+    assert_eq!(refusal["name"], "WorkflowArgumentsError", "{refusal}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("\"target\" is a required property")),
+        "{refusal}"
+    );
+    assert!(
+        storage
+            .find_child_workflow_run(started.id, 0)
+            .await
+            .expect("query")
+            .is_none(),
+        "no child run is created for refused arguments"
+    );
+    let journal = storage
+        .list_workflow_journal(started.id)
+        .await
+        .expect("journal");
+    let call = journal
+        .iter()
+        .find(|entry| entry.kind == "workflow_call")
+        .expect("the refusal occupies a journal position");
+    assert_eq!((call.seq, call.status.as_str()), (0, "failed"));
+    assert_eq!(
+        call.error_message.as_deref(),
+        Some(
+            format!(
+                "WorkflowArgumentsError: {}",
+                refusal["message"].as_str().expect("message")
+            )
+            .as_str()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caught_child_argument_refusal_replays_after_schema_change() {
+    Box::pin(assert_child_refusal_replays_after_change(
+        ChildRefusal::Arguments,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caught_missing_child_refusal_replays_after_installation() {
+    Box::pin(assert_child_refusal_replays_after_change(
+        ChildRefusal::Missing,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caught_child_role_refusal_replays_after_model_installation() {
+    Box::pin(assert_child_refusal_replays_after_change(
+        ChildRefusal::Model,
+    ))
+    .await;
+}
+
+enum ChildRefusal {
+    Arguments,
+    Missing,
+    Model,
+}
+
+async fn assert_child_refusal_replays_after_change(refusal: ChildRefusal) {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic").id;
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(topic);
+    let strict_source = r#"export const meta = {"name": "primary", "argumentSchema": {"type": "object", "required": ["target"]}};
+return "newly admitted";"#;
+    let role_source = r#"export const meta = {modelRoles: {"reviewer": {"defaultModel": "review"}},
+argumentSchema: {"type": "object"}};
+return workerModel("reviewer");"#;
+    let (primary_source, error_name, error_detail) = match refusal {
+        ChildRefusal::Arguments => (
+            Some(strict_source),
+            "WorkflowArgumentsError",
+            "\"target\" is a required property",
+        ),
+        ChildRefusal::Missing => (
+            None,
+            "WorkflowReferenceError",
+            "workflow script \"primary\" was not found",
+        ),
+        ChildRefusal::Model => (
+            Some(role_source),
+            "WorkflowArgumentsError",
+            "unknown model 'review'",
+        ),
+    };
+    let primary_id = if let Some(source) = primary_source {
+        let (primary, _) = storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: topic,
+                name: "primary".into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: Default::default(),
+                authoring_session_id: None,
+            })
+            .await
+            .expect("primary child");
+        Some(primary.id)
+    } else {
+        None
+    };
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic,
+            name: "fallback".into(),
+            description: String::new(),
+            source: "return 'recorded fallback';".into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("fallback child");
+
+    let round_opened = Arc::new(tokio::sync::Notify::new());
+    let stopping = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(GatedRoundProvider {
+            round_opened: round_opened.clone(),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let api = WorkflowTestApi::start(stopping.clone()).await;
+    let parent = StartInlineWorkflowRunRequest {
+        source: r#"
+            try {
+                return await workflow("primary", args);
+            } catch (error) {
+                if (error.name !== "EXPECTED_ERROR") throw error;
+                const fallback = await workflow("fallback");
+                const answer = await agent("finish after the fallback");
+                return { refusal: error.message, fallback, answer };
+            }
+        "#
+        .replace("EXPECTED_ERROR", error_name),
+        args: serde_json::json!({}),
+        budget: None,
+    };
+    let started = api.start_inline(topic, parent.clone()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(15), round_opened.notified())
+        .await
+        .expect("parent reached the call after its fallback");
+    let before = api.detail(started.id).await;
+
+    drop(api);
+    crate::shutdown::shutdown_active_turns(&stopping).await;
+    wait_for_active_workflow_run_release(&stopping, started.id).await;
+    storage
+        .record_gateway_interruption(chrono::Utc::now())
+        .await
+        .expect("record the gateway restart");
+    let (restarted, provider) = scripted_state(&storage, vec![scripted_text_output("resumed")]);
+    if matches!(refusal, ChildRefusal::Model) {
+        let mut config = restarted.active_config();
+        config.models.entries.insert(
+            "review".into(),
+            swage_config::ModelEndpointConfig {
+                model_id: "review-wire".into(),
+                ..Default::default()
+            },
+        );
+        restarted.replace_runtime(
+            config,
+            restarted.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+    }
+    let api = WorkflowTestApi::start(restarted.clone()).await;
+    if !matches!(refusal, ChildRefusal::Model) {
+        let client = reqwest::Client::new();
+        let update = match primary_id {
+            Some(id) => client
+                .put(format!("http://{}/api/workflow-scripts/{id}", api.address))
+                .json(&UpdateWorkflowScriptRequest {
+                    source: Some(strict_source.replace(r#", "required": ["target"]"#, "")),
+                    ..Default::default()
+                }),
+            None => client
+                .post(format!(
+                    "http://{}/api/topics/{topic}/workflow-scripts",
+                    api.address
+                ))
+                .json(&CreateWorkflowScriptRequest {
+                    name: "primary".into(),
+                    description: String::new(),
+                    source: "return 'newly admitted';".into(),
+                    delivery_grant: None,
+                    captured_sources_grant: None,
+                }),
+        };
+        update
+            .send()
+            .await
+            .expect("make the primary child available over HTTP")
+            .error_for_status()
+            .expect("the definition change succeeds");
+    }
+
+    assert_eq!(resume_owed_workflow_runs(&restarted).await, 1);
+    wait_for_terminal(&restarted, started.id).await;
+    let resumed = api.detail(started.id).await;
+    let child_calls = |detail: &swage_protocol::client::workflow::WorkflowRunDetailResponse| {
+        detail
+            .journal
+            .iter()
+            .filter(|entry| entry.kind == WorkflowJournalEntryKind::WorkflowCall)
+            .map(|entry| {
+                (
+                    entry.id,
+                    entry.seq,
+                    entry.status,
+                    entry.error_message.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        resumed.run.state,
+        WorkflowRunState::Completed,
+        "recovery error: {:?}; original child call positions: {:?}",
+        resumed.run.error_message,
+        child_calls(&before)
+    );
+    let output = resumed.run.final_output.as_ref().expect("parent output");
+    assert_eq!(output["fallback"], "recorded fallback");
+    assert_eq!(output["answer"], "resumed");
+    assert_eq!(resumed.run.args, started.args);
+    assert_eq!(resumed.run.source_hash, started.source_hash);
+    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+
+    let original = child_calls(&before);
+    assert_eq!(child_calls(&resumed), original);
+    let [
+        (_, 0, WorkflowJournalEntryStatus::Failed, Some(error)),
+        (_, 1, WorkflowJournalEntryStatus::Completed, None),
+    ] = original.as_slice()
+    else {
+        panic!("expected the refusal and fallback at separate positions: {original:?}");
+    };
+    assert_eq!(
+        error,
+        &format!(
+            "{error_name}: {}",
+            output["refusal"].as_str().expect("refusal")
+        )
+    );
+    assert!(error.contains(error_detail), "{error}");
+    assert!(
+        storage
+            .find_child_workflow_run(started.id, 0)
+            .await
+            .expect("read refused position")
+            .is_none(),
+        "the refusal must not start a child during recovery"
+    );
+    let fresh = api.start_inline(topic, parent).await;
+    wait_for_terminal(&restarted, fresh.id).await;
+    assert_eq!(
+        api.detail(fresh.id).await.run.final_output,
+        Some(serde_json::json!(
+            if matches!(refusal, ChildRefusal::Model) {
+                "review"
+            } else {
+                "newly admitted"
+            }
+        )),
+        "the available child accepts a fresh invocation with the same arguments"
+    );
 }

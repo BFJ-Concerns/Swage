@@ -319,7 +319,7 @@ pub(crate) async fn process_turn_with_composition_and_model(
     composition: DispatchContextComposition,
     agent_call_scope: Option<Uuid>,
     requested_model: Option<String>,
-    admitted_workflow_model: Option<swage_config::ModelEndpointConfig>,
+    admitted_workflow_model: Option<Box<crate::turn::WorkflowTurnModel>>,
     provider_failure_observer: Option<ProviderFailureObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,

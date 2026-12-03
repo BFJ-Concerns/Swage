@@ -143,7 +143,8 @@ pub(super) async fn session_tool_surface(
         .as_ref()
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
     {
-        let permissions = build_permission_config(config, &state.active_config(), remembered_answers);
+        let permissions =
+            build_permission_config(config, &state.active_config(), remembered_answers);
         let protocol = config.default_provider_protocol();
         state
             .plugins
