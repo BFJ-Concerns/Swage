@@ -126,6 +126,11 @@ export interface StreamingStore {
   cancelTurn(): Promise<void>;
 }
 
+function isTerminalMessage(message: MessageView): boolean {
+  return ["completed", "refused", "incomplete", "failed", "interrupted", "cancelled"]
+    .includes(message.turn_state ?? "");
+}
+
 const UNCONFIRMED_SEND = "The gateway has no record of this message after reconnecting.";
 
 // Cancellation records the stop decision without asserting completed effects.
@@ -202,7 +207,11 @@ export interface StreamingStoreOptions {
 
 export function createStreamingStore(
   options?: StreamingStoreOptions,
-): StreamingStore {
+): StreamingStore & {
+  streamFor(conversationId: string | null): ConversationStreamState;
+  recordedTurnEnding(conversationId: string): (messages: MessageView[], turnId?: string) => boolean;
+  handleServerEvent(event: ServerEvent, conversationId?: string, recovering?: boolean): void;
+} {
   interface InternalStreamState {
     isStreamingStore: Writable<boolean>;
     streamedContentStore: Writable<string>;
@@ -227,6 +236,7 @@ export function createStreamingStore(
       message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0];
       personMessageCount: number;
       acknowledged?: boolean;
+      turnId?: string;
     };
     /** The thread the running turn was sent on; null is the root thread. */
     threadId: string | null;
@@ -339,22 +349,21 @@ export function createStreamingStore(
   function pushAssistantMessage(
     conversationId: string | null,
     content: string,
-    turn_state: Extract<
-      MessageView["turn_state"],
-      "completed" | "refused" | "incomplete" | "failed" | "interrupted" | "cancelled"
-    >,
+    turn_state: Parameters<ConversationStore["appendAssistantMessage"]>[0]["turn_state"],
     turn_id?: string,
     tool_calls?: ToolCallView[],
     failure_message?: string,
   ): void {
     // The reply belongs to the thread the turn was sent on, whatever the
     // person is looking at when it completes.
-    const threadId = streams.get(conversationId)?.threadId ?? null;
+    const conversation = options?.conversationStore?.activeConversation;
+    const threadId = streams.get(conversationId)?.threadId ??
+      (conversation?.id === conversationId ? conversation?.root_thread_id : undefined);
     options?.conversationStore?.appendAssistantMessage({
       content,
       timestamp: new Date().toISOString(),
       turn_state,
-      ...(threadId === null ? {} : { thread_id: threadId }),
+      ...(threadId === undefined ? {} : { thread_id: threadId }),
       ...(turn_id === undefined ? {} : { turn_id }),
       ...(tool_calls === undefined ? {} : { tool_calls }),
       ...(failure_message === undefined ? {} : { failure_message }),
@@ -378,12 +387,22 @@ export function createStreamingStore(
         {
           turn_state: turnState,
           tool_calls: [],
+          thread_id: stream.threadId,
           ...(stream.queuedTurnId ? { turn_id: stream.queuedTurnId } : {}),
           ...(failureMessage ? { failure_message: failureMessage } : {}),
         }, conversationId,
       );
     }
     stream.streamedContentStore.set("");
+  }
+
+  function recordedRequestFor(
+    request: InternalStreamState["pendingRequest"],
+    messages: MessageView[],
+  ): MessageView | undefined {
+    if (!request) return;
+    const candidate = messages.filter(isPersonsMessage)[request.personMessageCount];
+    return candidate?.content === request.message.content ? candidate : undefined;
   }
 
   // ---- Public interface -------------------------------------------------------
@@ -429,7 +448,7 @@ export function createStreamingStore(
       return streamView(currentStreamState()).turnAwaitingAnswer;
     },
 
-    handleServerEvent(event: ServerEvent, conversationId?: string): void {
+    handleServerEvent(event: ServerEvent, conversationId?: string, recovering = false): void {
       const ownerId = conversationId ?? currentConversationId();
       const stream = streamStateFor(ownerId);
       // A reply action's question is no sign the gateway took a send: the
@@ -439,6 +458,7 @@ export function createStreamingStore(
           event.type === "tool_start" || turnQuestion ||
           event.type === "provider_retry_started")) {
         stream.pendingRequest.acknowledged = true;
+        if ("turn_id" in event && event.turn_id) stream.pendingRequest.turnId = event.turn_id;
       }
       switch (event.type) {
         case "token":
@@ -565,7 +585,7 @@ export function createStreamingStore(
           const settleCalls = interrupted || refused || code === "agent_error";
           if (interrupted && !get(stream.streamedContentStore) && options?.conversationStore?.settleUnansweredRequest) {
             options.conversationStore.settleUnansweredRequest(
-              { turn_state: "interrupted", tool_calls: toolCalls }, ownerId,
+              { turn_state: "interrupted", tool_calls: toolCalls, thread_id: stream.threadId }, ownerId,
             );
           } else {
             settleResponse(
@@ -609,6 +629,7 @@ export function createStreamingStore(
               {
                 turn_state: "cancelled",
                 tool_calls: settledCalls,
+                thread_id: stream.threadId,
                 ...(stream.queuedTurnId ? { turn_id: stream.queuedTurnId } : {}),
               },
               ownerId,
@@ -702,6 +723,16 @@ export function createStreamingStore(
           // startTurn for it.
           options?.conversationStore?.clearQueuedMessages?.(event.session_id, event.queued_ids);
           if (stream.queuedTurnId === event.turn_id) break;
+          if (recovering) {
+            // The previous turn ended while we were away. Keep the part
+            // we saw until the record supplies its output and outcome.
+            const content = get(stream.streamedContentStore);
+            const calls = get(stream.activeToolCallsStore);
+            if (content || calls.length) {
+              pushAssistantMessage(ownerId, content, null, stream.queuedTurnId ?? stream.pendingRequest?.turnId, calls);
+            }
+            dropTurnQuestions(stream);
+          }
           stream.queuedTurnId = event.turn_id;
           stream.pendingRequest = undefined;
           stream.threadId = event.thread_id;
@@ -758,6 +789,17 @@ export function createStreamingStore(
       }
     },
 
+    recordedTurnEnding(conversationId) {
+      const stream = streams.get(conversationId);
+      const request = stream?.pendingRequest;
+      const activeId = stream?.queuedTurnId ??
+        (stream && get(stream.pendingApprovalsStore).find(isTurnQuestion)?.turn_id);
+      return (messages, turnId) => {
+        const id = turnId ?? activeId ?? request?.turnId ?? recordedRequestFor(request, messages)?.turn_id;
+        return !!id && messages.some((row) => row.turn_id === id && isTerminalMessage(row));
+      };
+    },
+
     reconcileAfterReconnect(
       recoveredTurnGeneration: number,
       conversationId = currentConversationId(),
@@ -770,24 +812,19 @@ export function createStreamingStore(
       if (!stream || !get(stream.isStreamingStore) ||
           stream.activeTurnGeneration !== recoveredTurnGeneration || !recoveredMessages) return;
 
-      const lastMessage = recoveredMessages.at(-1);
-      const isApprovalTurn = get(stream.pendingApprovalsStore).some(
-        (approval) => approval.turn_id && lastMessage?.turn_id === approval.turn_id,
-      );
-      const isQueuedTurn = stream.queuedTurnId && lastMessage?.turn_id === stream.queuedTurnId;
+      const latest = recoveredMessages.at(-1);
       const request = stream.pendingRequest;
       const isQueued = request && queued?.some((input) => input.client_id === request.message.client_id);
+      const recordedRequest = isQueued ? undefined : recordedRequestFor(request, recoveredMessages);
+      const turnId = stream.queuedTurnId ?? request?.turnId ?? recordedRequest?.turn_id ??
+        get(stream.pendingApprovalsStore).find(isTurnQuestion)?.turn_id;
       let unsent = false;
-      let isRequestTurn = false;
       if (request && !isQueued) {
-        // Ordinary recorded inputs have no client ID. Compare the thread's
-        // person-authored rows with the transcript before this send, so
-        // resending identical text does not match an earlier request.
-        const personMessages = recoveredMessages.filter(isPersonsMessage);
-        const recordedRequest = personMessages[request.personMessageCount];
-        isRequestTurn = Boolean(recordedRequest?.turn_id && recordedRequest.turn_id === lastMessage?.turn_id);
+        // The ordinary recorded input has no client id. Its position among
+        // person-authored rows distinguishes a repeat of identical text.
         if (recordedRequest) {
           request.acknowledged = true;
+          request.turnId = recordedRequest.turn_id ?? undefined;
         } else if (!reportMissingRequest) {
           const visibleMessages = options?.conversationStore?.activeConversation?.messages ?? [];
           if (!visibleMessages.some((message) => message.client_id === request.message.client_id)) {
@@ -795,16 +832,14 @@ export function createStreamingStore(
           }
           return;
         } else if (!request.acknowledged) {
-          unsent = !["pending", "processing", "delegating", "awaiting_approval"].includes(lastMessage?.turn_state ?? "");
+          unsent = !["pending", "processing", "delegating", "awaiting_approval"].includes(latest?.turn_state ?? "");
         }
       }
 
-      const terminal = ["completed", "refused", "incomplete", "failed", "interrupted", "cancelled"]
-        .includes(lastMessage?.turn_state ?? "");
-      if (!unsent && !isQueued && (!terminal || (
-        lastMessage?.role !== "assistant" && lastMessage?.origin !== "platform" &&
-        !isApprovalTurn && !isQueuedTurn && !isRequestTurn
-      ))) return;
+      const terminal = turnId
+        ? recoveredMessages.some((row) => row.turn_id === turnId && isTerminalMessage(row))
+        : !request && latest && isTerminalMessage(latest) && (latest.role === "assistant" || latest.origin === "platform");
+      if (!unsent && !isQueued && !terminal) return;
 
       if (unsent && request) {
         options?.conversationStore?.appendOptimisticUserMessage({

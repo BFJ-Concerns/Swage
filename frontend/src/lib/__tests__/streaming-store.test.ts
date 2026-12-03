@@ -1583,7 +1583,7 @@ describe("interrupted turns", () => {
     if (content) {
       expect(conv.getMessages().find((m) => m.role === "assistant")?.turn_state).toBe("interrupted");
     } else {
-      expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [] }, "test-conversation");
+      expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [], thread_id: null }, "test-conversation");
     }
     expect(store.turnError?.message).toBe(message);
     expect(store.isStreaming).toBe(false);
@@ -1636,6 +1636,7 @@ describe("an undeliverable message beside a turn this tab only reads", () => {
       turn_state: "failed",
       tool_calls: [],
       failure_message: "Not connected",
+      thread_id: null,
     }, "test-conversation");
   });
 });
@@ -1647,7 +1648,7 @@ describe("gateway shutdown", () => {
     const store = createStreamingStore({ conversationStore: { ...conv, settleUnansweredRequest } });
     store.startTurn("question");
     store.handleServerEvent({ type: "shutdown", reason: "admin shutdown request" });
-    expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [] }, "test-conversation");
+    expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [], thread_id: null }, "test-conversation");
   });
 
   it("keeps a partial reply as interrupted", () => {

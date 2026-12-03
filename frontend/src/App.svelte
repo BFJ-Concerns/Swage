@@ -18,13 +18,13 @@
   import { onDestroy, onMount } from "svelte";
   import AppLayout from "./lib/components/AppLayout.svelte";
   import PairingDialog from "./lib/components/PairingDialog.svelte";
-  import { getConversation, getThread } from "./lib/api/conversations";
+  import { getConversation } from "./lib/api/conversations";
   import { fetchSettings } from "./lib/api/settings";
   import { openSharedWorkSurfaceChannel } from "./lib/api/work-surface";
   import { listEffectiveAgentDefinitions } from "./lib/api/agent-definitions";
   import type { EffectiveAgentDefinitionResponse } from "./lib/protocol/EffectiveAgentDefinitionResponse";
   import type { ConversationStore } from "./lib/stores/conversations";
-  import type { ConversationDetail } from "./lib/types";
+  import type { ConversationDetail, MessageView } from "./lib/types";
   import { ApiError } from "./lib/api/error";
   import { createConversationStore } from "./lib/stores/conversations";
   import { createConnectionStore } from "./lib/stores/connection";
@@ -32,7 +32,6 @@
   import {
     createStreamingStore,
     withConversationAutoCreate,
-    type StreamingStore,
   } from "./lib/stores/streaming";
   import { createTopicStore } from "./lib/stores/topics";
   import { watchOpenConversation } from "./lib/open-conversation-updates";
@@ -55,39 +54,45 @@
   const topicStore = createTopicStore();
   const conversationStore = createConversationStore();
 
-  // A turn can outlive the socket it began on. While recovering it, follow
-  // the gateway's session updates as well as the new socket.
-  let streamingStore: StreamingStore;
-  const recoveringTurns = new Map<string, { generation: number; reportMissingRequest: boolean }>();
+  // A turn can outlive its socket and the view that sent it. Keep its
+  // thread and generation until the gateway record accounts for the ending.
+  let streamingStore: ReturnType<typeof createStreamingStore>;
+  type TurnRecovery = {
+    generation: number;
+    threadId: string | null;
+    reportMissingRequest: boolean;
+    ending?: {
+      accepts(record: ConversationDetail): boolean;
+      visibleMessages: MessageView[];
+    };
+  };
+  const recoveringTurns = new Map<string, TurnRecovery>();
 
-  function recoveringTurn(conversationId: string) {
+  function recoveringTurn(conversationId: string): TurnRecovery | undefined {
     const recovery = recoveringTurns.get(conversationId);
-    const stream = streamingStore.streamFor?.(conversationId);
-    if (recovery && stream?.isStreaming && stream.activeTurnGeneration === recovery.generation) {
-      return recovery;
-    }
+    if (recovery && (recovery.ending || (
+      connectionStore.hasLocalStream(conversationId) &&
+      streamingStore.streamFor(conversationId).activeTurnGeneration === recovery.generation
+    ))) return recovery;
     recoveringTurns.delete(conversationId);
     return undefined;
   }
 
-  function streamIsInView(conversation: ConversationDetail, streamThreadId: string | null | undefined): boolean {
-    const activeThreadId = conversationStore.activeThreadId ?? null;
-    if (!streamThreadId || streamThreadId === conversation.root_thread_id) return activeThreadId === null;
-    return streamThreadId === activeThreadId;
-  }
-
-  async function refreshOpenConversation(): Promise<void> {
-    const conversationId = conversationStore.activeConversation?.id;
-    if (!conversationId) return;
-    const recovery = recoveringTurn(conversationId);
-    await conversationStore.refreshActiveConversation(
-      () => !recovery || recoveringTurn(conversationId) === recovery,
-    );
-    const refreshed = conversationStore.activeConversation;
-    if (recovery && recoveringTurn(conversationId) === recovery && refreshed?.id === conversationId &&
-        streamIsInView(refreshed, streamingStore.streamFor?.(conversationId).threadId)) {
+  async function refreshRecoveringTurn(conversationId: string, recovery: TurnRecovery): Promise<void> {
+    const ending = recovery.ending;
+    const isCurrent = () => recoveringTurn(conversationId) === recovery && recovery.ending === ending;
+    const record = await conversationStore.refreshConversationRecord(conversationId, recovery.threadId, {
+      isCurrent,
+      accepts: ending?.accepts,
+      before: ending?.visibleMessages,
+      reportFailure: true,
+    });
+    if (!record || !isCurrent()) return;
+    if (ending) {
+      recoveringTurns.delete(conversationId);
+    } else {
       streamingStore.reconcileAfterReconnect(
-        recovery.generation, conversationId, refreshed.messages, refreshed.queued, recovery.reportMissingRequest,
+        recovery.generation, conversationId, record.messages, record.queued, recovery.reportMissingRequest,
       );
       recoveringTurn(conversationId);
     }
@@ -96,95 +101,76 @@
   async function refreshObservedConversation(): Promise<void> {
     const conversationId = conversationStore.activeConversation?.id;
     if (!conversationId) return;
-    if (recoveringTurn(conversationId)) {
-      await refreshOpenConversation();
+    const recovery = recoveringTurn(conversationId);
+    if (recovery && conversationStore.branchIdFor(conversationId, recovery.threadId) === (conversationStore.activeThreadId ?? null)) {
+      await refreshRecoveringTurn(conversationId, recovery);
+      return;
+    }
+
+    if (conversationStore.historyRecoveryIncomplete) {
+      await conversationStore.refreshConversationRecord(conversationId, conversationStore.activeThreadId ?? null, { reportFailure: true });
       return;
     }
 
     // A session signal can arrive before a locally sent request reaches the
     // gateway. Its transcript may still be empty while the socket opens.
-    const stream = streamingStore.streamFor?.(conversationId);
-    const generation = stream?.activeTurnGeneration;
+    const stream = streamingStore.streamFor(conversationId);
+    const generation = stream.activeTurnGeneration;
     const isObserving = () => connectionStore.status !== "connected" &&
       !connectionStore.hasLocalStream(conversationId) &&
-      stream?.activeTurnGeneration === generation;
+      stream.activeTurnGeneration === generation;
     if (isObserving()) await conversationStore.refreshActiveConversation(isObserving);
-  }
-
-  async function refreshRecoveringConversation(conversationId: string): Promise<void> {
-    const recovery = recoveringTurn(conversationId);
-    try {
-      const recovered = await getConversation(conversationId);
-      const threadId = streamingStore.streamFor?.(conversationId).threadId;
-      const root = !threadId || threadId === recovered.root_thread_id;
-      const messages = root ? recovered.messages : (await getThread(threadId)).messages;
-      if (recovery && recoveringTurn(conversationId) !== recovery) return;
-      if (root && streamIsInView(recovered, threadId)) {
-        conversationStore.replaceActiveConversationIfCurrent?.(recovered);
-      }
-      if (recovery) {
-        streamingStore.reconcileAfterReconnect(
-          recovery.generation, conversationId, messages, recovered.queued, recovery.reportMissingRequest,
-        );
-        recoveringTurn(conversationId);
-      }
-    } catch {
-      // A failed read leaves the local stream visible for the next update.
-    }
   }
 
   const connectionStore = createConnectionStore({
     // The gateway offers every waiting question when a connection opens.
     onConnected: (conversationId) => streamingStore.awaitQuestionReplay(conversationId),
-    onReconnect: async (conversationId, sentPendingMessages) => {
+    onReconnect: (conversationId, sentPendingMessages) => {
       streamingStore.clearConnectionError(conversationId);
-      const stream = streamingStore.streamFor?.(conversationId);
-      if (stream?.isStreaming) {
+      const stream = streamingStore.streamFor(conversationId);
+      if (connectionStore.hasLocalStream(conversationId)) {
         recoveringTurns.set(conversationId, {
           generation: stream.activeTurnGeneration,
+          threadId: stream.threadId,
           // A frame sent on this socket may still be on its way when the
           // HTTP read completes. Wait for the gateway to account for it.
           reportMissingRequest: !sentPendingMessages,
         });
       }
-      const active = conversationStore.activeConversation;
-      if (active?.id === conversationId && streamIsInView(active, stream?.threadId)) {
-        await refreshOpenConversation().catch(() => {});
-      } else {
-        await refreshRecoveringConversation(conversationId);
+      const recovery = recoveringTurn(conversationId);
+      if (recovery) void refreshRecoveringTurn(conversationId, recovery);
+
+      const selectedThread = conversationStore.activeThreadId ?? null;
+      if (conversationStore.activeConversation?.id === conversationId &&
+          (!recovery || conversationStore.branchIdFor(conversationId, recovery.threadId) !== selectedThread)) {
+        void conversationStore.refreshConversationRecord(conversationId, selectedThread, { reportFailure: true });
       }
     },
   });
 
-  // The streaming store needs both dependencies so it can push committed messages
-  // to the conversation history and dispatch outgoing messages via the connection.
-  streamingStore = createStreamingStore({
-    conversationStore,
-    connectionStore,
-  });
-
-  async function recoverCompletedReply(conversationId: string, threadId: string | null, turnId: string): Promise<void> {
-    try {
-      const conversation = await getConversation(conversationId);
-      const branchId = threadId === conversation.root_thread_id ? null : threadId;
-      const transcript = branchId === null ? conversation : await getThread(branchId);
-      const reply = transcript.messages.find((message) =>
-        message.role === "assistant" && message.turn_id === turnId);
-      if (reply) conversationStore.adoptRecordedReply(conversationId, branchId, reply);
-    } catch {
-      // Keep the stream's visible reply if the transcript is unavailable.
-    }
-  }
+  streamingStore = createStreamingStore({ conversationStore, connectionStore });
 
   connectionStore.onServerEvent((event, conversationId) => {
-    if (event.type === "turn_complete" && recoveringTurn(conversationId)) {
-      // A replacement socket can report completion after missing some tokens.
-      // Invalidate earlier snapshots and read the reply the gateway saved.
-      const threadId = streamingStore.streamFor?.(conversationId).threadId ?? null;
-      recoveringTurns.delete(conversationId);
-      void recoverCompletedReply(conversationId, threadId, event.turn_id);
+    const recovery = recoveringTurn(conversationId);
+    const recordedEnding = recovery && !recovery.ending && streamingStore.recordedTurnEnding(conversationId);
+    streamingStore.handleServerEvent(event, conversationId, Boolean(recordedEnding));
+    if (recordedEnding && (
+      !connectionStore.hasLocalStream(conversationId) ||
+      streamingStore.streamFor(conversationId).activeTurnGeneration !== recovery.generation
+    )) {
+      // Settle the live controls immediately. A second read includes the
+      // recorded ending and retires any read that began while it was running.
+      const turnId = event.type === "turn_complete" || event.type === "output_schema_failed" ? event.turn_id : undefined;
+      const active = conversationStore.activeConversation;
+      recovery.ending = {
+        accepts: (record) => recordedEnding(record.messages, turnId),
+        visibleMessages: active?.id === conversationId &&
+          (conversationStore.branchIdFor(conversationId, recovery.threadId) === conversationStore.activeThreadId ||
+            active.root_thread_id === undefined)
+          ? active.messages : [],
+      };
+      void refreshRecoveringTurn(conversationId, recovery);
     }
-    streamingStore.handleServerEvent(event, conversationId);
   });
 
   // Surfaces and session lists share the gateway’s page-wide signal channel.
@@ -340,6 +326,9 @@
     },
     get isLoading() {
       return conversationStore.isLoading;
+    },
+    get historyRecoveryIncomplete() {
+      return conversationStore.historyRecoveryIncomplete;
     },
     get activeThreadId() {
       return conversationStore.activeThreadId;
@@ -569,7 +558,8 @@
       openConversationId: () => conversationStore.activeConversation?.id ?? null,
       holdsSocket: () => {
         const id = conversationStore.activeConversation?.id;
-        return connectionStore.status === "connected" && (id === undefined || recoveringTurn(id) === undefined);
+        return connectionStore.status === "connected" && !conversationStore.historyRecoveryIncomplete &&
+          (id === undefined || recoveringTurn(id) === undefined);
       },
       refresh: refreshObservedConversation,
     }),
@@ -657,8 +647,10 @@
     }
     function refreshUnseenRecovery(id: string): void {
       const active = conversationStore.activeConversation;
-      if (active?.id === id && streamIsInView(active, streamingStore.streamFor?.(id).threadId)) return;
-      if (recoveringTurn(id) !== undefined) void refreshRecoveringConversation(id);
+      const recovery = recoveringTurn(id);
+      if (!recovery) return;
+      if (active?.id === id && conversationStore.branchIdFor(id, recovery.threadId) === (conversationStore.activeThreadId ?? null)) return;
+      void refreshRecoveringTurn(id, recovery);
     }
     function refreshUnseenRecoveries(): void {
       for (const id of recoveringTurns.keys()) refreshUnseenRecovery(id);
