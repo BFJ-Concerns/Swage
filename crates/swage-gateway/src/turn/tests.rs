@@ -14598,9 +14598,14 @@ async fn completed_detached_result_reaches_parent_next_turn() {
             .expect("delegate tool result should be stored"),
     )
     .expect("delegate tool result should be JSON");
-    assert_eq!(
-        detached_output["status"], "processing",
-        "the gated child is still awaiting its provider"
+    // The returned state was sampled when the delegate call returned.
+    // The child can still be preparing its turn at that point.
+    assert!(
+        matches!(
+            detached_output["status"].as_str(),
+            Some("pending" | "processing")
+        ),
+        "the delegate returned a nonterminal state: {detached_output}"
     );
     assert_eq!(detached_output["completion_mode"], "detach");
     assert!(
@@ -14656,6 +14661,11 @@ async fn completed_detached_result_reaches_parent_next_turn() {
         .await
         .expect("list child turns before release");
     assert_eq!(child_turns.len(), 1, "expected one child turn");
+    assert_eq!(
+        child_turns[0].state,
+        TurnState::Processing,
+        "the child is processing once its gated provider stream has started"
+    );
     assert!(
         state
             .storage
