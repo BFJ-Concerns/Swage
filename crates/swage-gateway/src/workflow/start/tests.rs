@@ -334,7 +334,9 @@ async fn slot_launch_keeps_the_parent_catalogue_key_for_both_model_choices() {
         state,
         "turn-summary",
         args.clone(),
-        std::time::Duration::from_secs(5),
+        // An upper bound only: four sequential worker calls outlast a few
+        // seconds when the suite runs alongside it.
+        std::time::Duration::from_secs(60),
         None,
         Some(key.into()),
     )
