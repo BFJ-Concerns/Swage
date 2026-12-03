@@ -14,6 +14,9 @@ use super::tests::{Fixture, Package, fixture_with_package};
 use super::*;
 
 async fn fixture(mut config: ResolvedConfig) -> Fixture {
+    // Skip questions for the fixture's unsandboxed calls so these tests
+    // can exercise routing and grants.
+    config.dangerously_skip_permissions = true;
     config.runtime.tools.permissions.allow = ["check_route", "run_python", "python_execute"]
         .map(str::to_owned)
         .to_vec();
