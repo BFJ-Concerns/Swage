@@ -130,7 +130,7 @@ describe("WorkflowRunDetail", () => {
     });
 
     expect(document.body.textContent).toContain("This run dispatched no workers.");
-    expect(document.body.textContent).toContain("Calls refused before dispatch");
+    expect(document.body.textContent).toContain("Dispatch refusals");
     expect(document.body.textContent).toContain("Unavailable reviewer");
     expect(document.body.textContent).toContain("no agent definition named 'reviewer'");
     expect(document.body.textContent).not.toContain("failed before usage was reported");

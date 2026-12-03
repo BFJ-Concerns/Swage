@@ -285,7 +285,7 @@
   {/if}
 
   {#if loadState === "loaded" && refusedCalls.length}
-    <h3>Calls refused before dispatch</h3>
+    <h3>Dispatch refusals</h3>
     <ul class="calls">
       {#each refusedCalls as entry (entry.id)}
         <li class="call">
