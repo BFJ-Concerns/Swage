@@ -133,6 +133,105 @@ async fn malformed_external_delegate_composition_is_rejected_before_dispatcher_p
     );
 }
 
+/// A delegated child executes without a session of its own, so a refused
+/// build's audit belongs to whoever asked for it: the sender turn and its
+/// session, or the message itself when no turn sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_setup_refusal_is_recorded_under_its_sender() {
+    use swage_agent::MessageRouter;
+    use swage_core::MessageKind;
+    use swage_storage::model::{NewSession, NewThread, NewTurn, TurnState};
+    use swage_storage::store::{ThreadStore, TurnStore};
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let session = storage
+        .create_session(NewSession {
+            agent_id: "agent-a".into(),
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: "agent-a".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let sender_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "agent-a".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegate".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let router = MessageRouter::new(state.storage.clone(), None);
+    let mut messages = Vec::new();
+    for sender_turn_id in [Some(sender_turn.id), None] {
+        let message = router
+            .send_message(swage_storage::NewAgentMessage {
+                sender_agent_id: "agent-a".into(),
+                recipient_agent_id: "agent-b".into(),
+                kind: MessageKind::Delegate,
+                correlation_id: None,
+                payload: serde_json::json!({"task": "inspect"}),
+            })
+            .await
+            .expect("delegate message");
+        state.fail_next_dispatcher_builds(1);
+        Box::pin(execute_external_delegate_message(
+            state.clone(),
+            message.clone(),
+            topic.id,
+            sender_turn_id,
+        ))
+        .await
+        .expect_err("a delegated build whose sandbox fails is refused");
+        messages.push(message.id);
+    }
+
+    let failures: Vec<_> = state
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "sandbox_setup_failed")
+        .collect();
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    let from_turn = failures
+        .iter()
+        .find(|event| event.entity_kind == "turn")
+        .expect("the refusal sent from a turn");
+    assert_eq!(from_turn.session_id, Some(session.id));
+    assert_eq!(from_turn.entity_id, sender_turn.id.to_string());
+    let from_message = failures
+        .iter()
+        .find(|event| event.entity_kind == "agent_message")
+        .expect("the refusal sent without a turn");
+    assert_eq!(from_message.session_id, None);
+    assert_eq!(from_message.entity_id, messages[1].to_string());
+    assert!(
+        failures
+            .iter()
+            .all(|event| event.metadata["agent_id"] == "agent-b")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn external_delegate_post_executes_granted_approval_gated_tool_without_parking() {
     use std::sync::atomic::{AtomicUsize, Ordering};

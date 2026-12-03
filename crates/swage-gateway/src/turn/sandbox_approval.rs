@@ -25,6 +25,9 @@ use swage_protocol::client::question::QuestionSubject;
 pub(super) enum SandboxDegradationApproval {
     Approved,
     Rejected,
+    /// Nobody answered before the question's timer ran out, and its timeout
+    /// policy ends the turn as a refusal would — but nobody refused.
+    Expired,
     Interrupted,
     Cancelled,
 }
@@ -191,7 +194,7 @@ pub(super) async fn request_sandbox_degradation_approval(
             });
             crate::service::announce_session_updated(&state.broadcast, session_id);
             match timeout_policy {
-                ApprovalTimeoutPolicy::Reject => SandboxDegradationApproval::Rejected,
+                ApprovalTimeoutPolicy::Reject => SandboxDegradationApproval::Expired,
                 ApprovalTimeoutPolicy::Interrupt => SandboxDegradationApproval::Interrupted,
             }
         }

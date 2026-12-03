@@ -40,7 +40,12 @@ pub async fn archive_inactive_sessions(
         return Ok(Vec::new());
     };
     let inactive_before = now - delay;
-    let executing: Vec<Uuid> = state.active_turns.lock().await.keys().copied().collect();
+    let executing: Vec<Uuid> = state
+        .turn_ownership
+        .held_sessions()
+        .await
+        .into_iter()
+        .collect();
     let archived = state
         .storage
         .archive_inactive_sessions(inactive_before, &executing)
@@ -171,11 +176,7 @@ mod tests {
         let stale = session_spoken(&storage, 5).await;
         let busy = session_spoken(&storage, 5).await;
         let recent = session_spoken(&storage, 1).await;
-        state
-            .active_turns
-            .lock()
-            .await
-            .insert(busy, CancellationToken::new());
+        state.occupy_session(busy, CancellationToken::new()).await;
 
         let mut signals = state.broadcast.subscribe();
         let archived = archive_inactive_sessions(&state, Utc::now())

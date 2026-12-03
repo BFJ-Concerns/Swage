@@ -36,8 +36,4 @@ runtime_policy: PythonRuntimePolicy,
 /**
  * An interpreter to use in place of the one the policy finds.
  */
-runtime_path?: string | null,
-/**
- * Whether execution refuses to run outside the sandbox.
- */
-require_sandbox: boolean, };
+runtime_path?: string | null, };

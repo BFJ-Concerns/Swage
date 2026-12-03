@@ -91,7 +91,7 @@ pub async fn snapshot_presence(state: &AppState) -> PresenceSnapshotResponse {
         .collect::<Vec<_>>();
     drop(presence);
 
-    let active_turn_count = state.active_turns.lock().await.len();
+    let active_turn_count = state.turn_ownership.held().await.len();
     let active_connection_count = state.active_connections.lock().await.len();
     PresenceSnapshotResponse {
         gateway: PresenceGatewayResponse {
