@@ -787,3 +787,174 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
         .expect("result exists");
     assert_eq!(result.status, MessageStatus::Failed);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
+    use swage_core::{FinishReason, StreamChunk};
+    use swage_storage::store::{
+        AgentMessageStore, AuditStore, ThreadStore, ToolCallStore, TurnStore,
+    };
+
+    const LOCATION: &str = "tools.inspect_marker";
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "inspect".into(),
+                name: "inspect_marker".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "Inspection complete.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.experimentation.locations.insert(
+        LOCATION.into(),
+        swage_config::model::ExperimentLocationConfig {
+            enabled: true,
+            forced_variant: Some("marker-b".into()),
+        },
+    );
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(provider),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    for (owner, marker) in [("marker-a", "A"), ("marker-b", "B")] {
+        let path = root.path().join(owner);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(
+            path.join("plugin.toml"),
+            format!(
+                r#"
+            name = "{owner}"
+            description = "Tool fixture."
+            version = "1"
+            script = "plugin.js"
+            variant_of = "{LOCATION}"
+
+            [[provides.tools]]
+            name = "inspect_marker"
+            description = "Read a marker."
+            parameters = {{ type = "object" }}
+        "#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            path.join("plugin.js"),
+            format!(r#"swage.provide.tool("inspect_marker", () => ({{ marker: "{marker}" }}));"#),
+        )
+        .unwrap();
+        state.plugins.install(&path, &[], None).await.unwrap();
+        state
+            .plugins
+            .set_enablement(owner, None, true, None)
+            .await
+            .unwrap();
+    }
+    let response = build_router(state)
+        .oneshot(
+            Request::post("/api/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "sender_agent_id": "sender",
+                        "recipient_agent_id": "child",
+                        "kind": "delegate",
+                        "topic_id": topic.id,
+                        "payload": { "task": "Inspect the marker." },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let message_id = body_json(response).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let message = storage
+                .get_agent_message(message_id)
+                .await
+                .unwrap()
+                .unwrap();
+            match message.status {
+                swage_core::MessageStatus::Delivered => break,
+                swage_core::MessageStatus::Failed => panic!("{:?}", message.failure_reason),
+                _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let sessions = storage.list_sessions_by_agent_id("child").await.unwrap();
+    let [session] = sessions.as_slice() else {
+        panic!("{sessions:?}")
+    };
+    let threads = storage.list_by_session(session.id).await.unwrap();
+    let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
+    let [child_turn] = turns.as_slice() else {
+        panic!("{turns:?}")
+    };
+    let calls = storage
+        .list_tool_calls_by_turn(child_turn.id)
+        .await
+        .unwrap();
+    let [tool_call] = calls.as_slice() else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(tool_call.status.as_deref(), Some("success"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(tool_call.result.as_ref().unwrap()).unwrap()["marker"],
+        "B",
+    );
+    let events = storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap();
+    let draws: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "variant_selected" && event.entity_id == LOCATION)
+        .collect();
+    assert_eq!(draws.len(), 1);
+    assert_eq!(draws[0].metadata["variant"], "marker-b");
+    assert_eq!(draws[0].metadata["reason"], "forced");
+    assert_eq!(
+        draws[0].metadata["turn_id"],
+        serde_json::json!(child_turn.id)
+    );
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let [definition] = request.tool_definitions.as_slice() else {
+            panic!("{:?}", request.tool_definitions);
+        };
+        assert_eq!(definition["name"], "inspect_marker");
+        assert_eq!(definition["description"], "Read a marker.");
+        assert!(!definition.to_string().contains("marker-b"));
+    }
+}

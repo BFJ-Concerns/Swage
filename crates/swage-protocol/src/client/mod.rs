@@ -123,6 +123,8 @@ pub struct ClientSurface {
     install_plugin_request: plugin::InstallPluginRequest,
     plugin_enablement_request: plugin::PluginEnablementRequest,
     plugin_settings_section_values: plugin::PluginSettingsSectionValues,
+    reply_control_offers: plugin::ReplyControlOffers,
+    invoke_offered_reply_control: plugin::InvokeOfferedReplyControlRequest,
     invoke_reply_control: plugin::InvokeReplyControlRequest,
     reply_control_result: plugin::ReplyControlResult,
     turn_graph: turn_graph::TurnGraphResponse,

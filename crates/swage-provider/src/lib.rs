@@ -35,7 +35,7 @@ pub use provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, UnsupportedLlmProvider,
 };
 pub use registry::{Registry, RegistryError, ResolvedModel};
-pub use translated::{EndpointTranslator, TranslatedProvider};
+pub use translated::{EndpointRound, EndpointTranslator, TranslatedProvider};
 pub use voice::{
     OpenAiVoiceProvider, SpeechRequest, SpeechResponse, TranscriptionRequest,
     TranscriptionResponse, UnsupportedVoiceProvider, VoiceCapabilities, VoiceModelRoutes,

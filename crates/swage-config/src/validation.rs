@@ -703,11 +703,18 @@ pub fn validate_resolved_catalog_references(
         .collect::<Vec<_>>();
     plugin_providers.sort_by_key(|(provider_id, _)| *provider_id);
     for (provider_id, provider) in plugin_providers {
-        let adapter_named = provider
-            .adapter
-            .as_deref()
-            .and_then(|adapter| adapter.split_once('/'))
-            .is_some_and(|(plugin, name)| !plugin.is_empty() && !name.is_empty());
+        let adapter_named =
+            provider
+                .adapter
+                .as_deref()
+                .is_some_and(|adapter| match adapter.split_once('/') {
+                    Some((plugin, name)) => {
+                        !plugin.is_empty() && !name.is_empty() && !name.contains('/')
+                    }
+                    None => adapter
+                        .strip_prefix("providers.")
+                        .is_some_and(|name| !name.is_empty()),
+                });
         if !adapter_named {
             problems.push(make_problem(
                 file_path,
@@ -715,7 +722,7 @@ pub fn validate_resolved_catalog_references(
                 ConfigProblemKind::SemanticError {
                     message: format!(
                         "provider '{provider_id}' is served by a plugin and names its adapter \
-                         as '<plugin>/<provider>', the plugin's name and the provider it declares"
+                         as 'providers.<function>' or '<plugin>/<provider>'"
                     ),
                 },
             ));

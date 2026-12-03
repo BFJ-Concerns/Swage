@@ -1,12 +1,13 @@
 use super::{
     AgentError, AppState, Arc, BuildAuditOwner, CancellationToken, DELEGATED_CHILDREN_METADATA_KEY,
     DelegationExecutor, DelegationHandler, DispatchContextComposition, GatewayDispatcherRequest,
-    NewAgentMessage, ResolvedToolRoot, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
-    WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
-    WORKER_PLACEMENT_CWD_METADATA_KEY, WORKFLOW_CALL_TOOLS_METADATA_KEY,
-    add_dispatch_bound_task_definition_ids, apply_agent_definition, apply_dispatch_bounds,
-    apply_dispatch_task_bounds, apply_workflow_call_tools, available_skills_for_agent,
-    build_agent_config_for_topic_workspace, build_approval_registrar, build_assembly_elements,
+    NewAgentMessage, ResolvedToolRoot, ToolDispatcher, Uuid,
+    WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY, WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY,
+    WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY, WORKER_PLACEMENT_CWD_METADATA_KEY,
+    WORKFLOW_CALL_TOOLS_METADATA_KEY, add_dispatch_bound_task_definition_ids,
+    apply_agent_definition, apply_dispatch_bounds, apply_dispatch_task_bounds,
+    apply_workflow_call_tools, available_skills_for_agent, build_agent_config_for_topic_workspace,
+    build_approval_registrar, build_assembly_elements,
     build_gateway_dispatcher_for_unattended_execution, build_session_environment,
     configuration_hierarchy, dispatch_bound_agent_ids_for_turn, dispatch_bound_metadata,
     dispatch_bound_task_definition_ids_for_turn, effective_tool_permissions_record,
@@ -219,6 +220,7 @@ struct GatewayDelegatedContextAssembler {
     /// The tools the child's own dispatcher offers it, by name: the standing
     /// text follows them.
     offered_tools: swage_tool::registry::OfferedTools,
+    delegated_tools: Option<super::dispatcher::DelegatedTools>,
 }
 
 pub(crate) fn delegated_context_assembler(
@@ -231,6 +233,7 @@ pub(crate) fn delegated_context_assembler(
     effective_tool_permissions: swage_protocol::client::context::EffectiveToolPermissions,
     composition: DispatchContextComposition,
     offered_tools: swage_tool::registry::OfferedTools,
+    delegated_tools: Option<super::dispatcher::DelegatedTools>,
 ) -> Arc<dyn DelegationContextAssembler> {
     let swage_root = resolve_swage_root(&state).to_path_buf();
     Arc::new(GatewayDelegatedContextAssembler {
@@ -244,6 +247,7 @@ pub(crate) fn delegated_context_assembler(
         effective_tool_permissions,
         composition,
         offered_tools,
+        delegated_tools,
     })
 }
 
@@ -293,6 +297,18 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     "task prompt variant record unavailable; serving the definition default");
             }
         }
+        let dispatcher = match &self.delegated_tools {
+            Some(tools) => Some(
+                tools
+                    .bind(session, turn_id)
+                    .await
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
+            ),
+            None => None,
+        };
+        let offered_tools = dispatcher
+            .as_ref()
+            .map_or_else(|| self.offered_tools.clone(), ToolDispatcher::offered);
         let active_skills = load_active_skills_for_agent(
             &self.state,
             session.id,
@@ -322,10 +338,8 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             crate::memory::load_memory_index(&self.swage_root, &self.topic.location())
                 .await
                 .into_element(swage_context::memory::MemoryReach::for_tools(
-                    self.offered_tools
-                        .is_offered(crate::tool::memory::MEMORY_READ_TOOL),
-                    self.offered_tools
-                        .is_offered(crate::tool::memory::MEMORY_WRITE_TOOL),
+                    offered_tools.is_offered(crate::tool::memory::MEMORY_READ_TOOL),
+                    offered_tools.is_offered(crate::tool::memory::MEMORY_WRITE_TOOL),
                 )),
         );
         let reference_materials = crate::material::load_reference_materials(
@@ -333,8 +347,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             session.id,
             &self.topic,
             swage_context::materials::MaterialReach::for_tools(
-                self.offered_tools
-                    .is_offered(crate::tool::material::MATERIAL_READ_TOOL),
+                offered_tools.is_offered(crate::tool::material::MATERIAL_READ_TOOL),
             ),
             context_choices.material_quoting,
         )
@@ -381,7 +394,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             reference_materials,
             environment,
             available_skills,
-            self.offered_tools.clone(),
+            offered_tools,
             self.config.default_model_id(),
             context_choices.working_norms_scaffold,
             &hierarchy,
@@ -422,6 +435,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 report: assembly_report,
             });
         Ok(DelegatedAssembly {
+            tool_dispatcher: dispatcher,
             messages: output.messages,
             report,
         })
@@ -1293,6 +1307,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let target_dispatcher_build = build_gateway_dispatcher_for_unattended_execution(
             &self.state,
             GatewayDispatcherRequest {
+                tool_surface: None,
                 config: &effective_target_resolved,
                 agent_config: &target_agent_config,
                 session_metadata: Some(&session_metadata),
@@ -1323,8 +1338,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .offered_tools()
                     .contains(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
             );
-            // A delegated child serves the authored frame, as its agent
-            // config does: its session draws no variant of its own.
+            // A delegated child serves the authored delivered-material frame.
             let history = match super::history::rebuild_thread_history_messages_with_retrieval(
                 &self.state,
                 existing.thread_id,
@@ -1378,6 +1392,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 effective_tool_permissions_record(&effective_target_resolved),
                 composition.clone(),
                 target_dispatcher.offered(),
+                target_dispatcher_build.delegated_tools,
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
         };
@@ -1446,7 +1461,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                                 topic_id,
                                 target_agent_config,
                                 target_context_transfer_config,
-                                Some(target_dispatcher),
+                                None,
                                 session_metadata,
                                 child_cancel_token.clone(),
                                 Some(started_tx),
@@ -1558,7 +1573,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                             topic_id,
                             target_agent_config,
                             target_context_transfer_config,
-                            Some(target_dispatcher),
+                            None,
                             session_metadata,
                             child_cancel_token.clone(),
                             Some(started_tx),

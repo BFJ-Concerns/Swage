@@ -291,6 +291,14 @@ pub fn build_router(state: AppState) -> Router {
                 .put(handlers::plugins::save_plugin_settings_section),
         )
         .route(
+            "/api/conversations/{id}/reply-controls",
+            get(handlers::plugins::list_reply_controls),
+        )
+        .route(
+            "/api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}",
+            post(handlers::plugins::invoke_offered_reply_control),
+        )
+        .route(
             "/api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}",
             post(handlers::plugins::invoke_reply_control),
         )

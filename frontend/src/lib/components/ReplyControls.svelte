@@ -41,7 +41,7 @@
   let running = $state<string | null>(null);
   let outcome = $state<{ message: string; failed: boolean } | null>(null);
 
-  const key = (available: AvailableReplyControl) => `${available.plugin}/${available.control.name}`;
+  const key = (available: AvailableReplyControl) => available.function;
   const opened = $derived(controls.find((available) => key(available) === open) ?? null);
 
   async function run(available: AvailableReplyControl, input: string | null) {
