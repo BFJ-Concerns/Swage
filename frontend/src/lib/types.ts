@@ -154,8 +154,6 @@ export type MessageView = Omit<
   // Absent on a message appended locally before the gateway has recorded
   // it; only a recorded message can be branched from.
   id?: string;
-  /** Identifies an optimistic send until the gateway records it. */
-  client_id?: string;
   thread_id?: string;
   turn_id?: string | null;
   role: "user" | "assistant";

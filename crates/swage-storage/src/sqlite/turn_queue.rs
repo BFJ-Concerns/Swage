@@ -909,6 +909,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let recorded = crate::store::MessageStore::list_messages_by_thread(&reopened, thread_id)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].client_id, held.client_id);
         assert_eq!(
             (listed, drained.attended),
             (vec![held], false),

@@ -669,6 +669,7 @@ mod tests {
         for (role, content) in said {
             storage
                 .append_message(AppendMessage {
+                    client_id: None,
                     thread_id: thread.id,
                     turn_id: None,
                     role: *role,
@@ -1131,6 +1132,7 @@ mod tests {
         let messages = vec![
             swage_storage::model::Message {
                 id: Uuid::new_v4(),
+                client_id: None,
                 thread_id: Uuid::new_v4(),
                 turn_id: None,
                 role: Role::User,
@@ -1146,6 +1148,7 @@ mod tests {
             },
             swage_storage::model::Message {
                 id: Uuid::new_v4(),
+                client_id: None,
                 thread_id: Uuid::new_v4(),
                 turn_id: None,
                 role: Role::User,

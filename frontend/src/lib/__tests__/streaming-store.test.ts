@@ -151,10 +151,22 @@ describe("reconnect reconciliation", () => {
     );
     expect(appendOptimisticUserMessage.mock.lastCall?.[0]).not.toHaveProperty("failure_message");
 
-    messages = [{
-      role: "user", content: "Sent while the socket was opening",
-      timestamp: "2026-10-04T20:00:00Z", turn_state: "completed", turn_id: "recorded",
-    }];
+    const clientId = appendOptimisticUserMessage.mock.calls[0][0].client_id;
+    messages = [
+      {
+        id: "another-request", client_id: "another-client",
+        role: "user", content: "Sent while the socket was opening",
+        timestamp: "2026-10-04T20:00:00Z", turn_state: "completed", turn_id: "other",
+      },
+    ];
+    store.reconcileAfterReconnect(generation, "conv-1", messages, [], false);
+    expect(store.isStreaming).toBe(true);
+
+    messages.push({
+      id: "recorded-request", client_id: clientId,
+      role: "user", content: "Input after canonicalisation",
+      timestamp: "2026-10-04T20:00:01Z", turn_state: "completed", turn_id: "recorded",
+    });
     store.reconcileAfterReconnect(generation, "conv-1", messages, [], false);
     expect(store.isStreaming).toBe(false);
   });

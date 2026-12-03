@@ -107,6 +107,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
     for index in 0..101 {
         storage
             .append_message(AppendMessage {
+                client_id: None,
                 thread_id: thread.id,
                 attachments: Vec::new(),
                 turn_id: None,

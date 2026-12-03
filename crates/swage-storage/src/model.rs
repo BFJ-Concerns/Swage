@@ -3200,6 +3200,7 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: Some(Uuid::new_v4()),
@@ -3234,6 +3235,7 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: None,

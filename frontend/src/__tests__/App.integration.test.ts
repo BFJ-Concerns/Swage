@@ -90,6 +90,12 @@ const websocketHarness = vi.hoisted(() => {
       return clientsByConversation.get(conversationId);
     },
     factory: vi.fn(createClient),
+    submittedClientId(conversationId?: string) {
+      const client = conversationId ? clientsByConversation.get(conversationId) : clients.at(-1);
+      const event = client?.send.mock.lastCall?.[0];
+      if (event?.type !== "send_message" || !event.client_id) throw new Error("No submitted client ID");
+      return event.client_id;
+    },
     fireEvent(event: ServerEvent, conversationId?: string) {
       (conversationId
         ? clientsByConversation.get(conversationId)
@@ -2046,6 +2052,8 @@ describe("App", () => {
         id: "conv-a",
         messages: [
           {
+            id: "request-a",
+            client_id: websocketHarness.submittedClientId("conv-a"),
             role: "user",
             content: "A needs recovery",
             timestamp: "2026-04-07T12:03:00Z",
@@ -2143,6 +2151,7 @@ describe("App", () => {
     });
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
     expect(websocketHarness.client.send).toHaveBeenLastCalledWith(expect.objectContaining({ content }));
+    return websocketHarness.submittedClientId();
   }
 
   function reconnectConversation() {
@@ -2188,13 +2197,13 @@ describe("App", () => {
     { state: "failed", event: { type: "error", code: "agent_error", message: "Provider failed" } },
   ] as const)("recovers the recorded $state turn after a socket misses part of it", async ({ state, event }) => {
     await openForReconnect();
-    submitReconnectMessage(recoveredRequest.content);
+    const clientId = submitReconnectMessage(recoveredRequest.content);
     websocketHarness.fireEvent({ type: "token", content: "Visible before disconnect" });
 
     const processing = Promise.withResolvers<ConversationDetail>();
     const recorded = reconnectDetail({
       messages: [
-        { ...recoveredRequest, turn_state: state },
+        { ...recoveredRequest, client_id: clientId, turn_state: state },
         {
           id: "reply-1", thread_id: rootThread, role: "assistant", origin: "assistant",
           turn_id: "turn-1", timestamp: "2026-04-07T12:00:02Z", turn_state: state,
@@ -2215,7 +2224,7 @@ describe("App", () => {
     await settleUi();
 
     // The first read captured processing even though the terminal read saw the whole account.
-    processing.resolve(reconnectDetail({ messages: [{ ...recoveredRequest, turn_state: "processing" }] }));
+    processing.resolve(reconnectDetail({ messages: [{ ...recoveredRequest, client_id: clientId, turn_state: "processing" }] }));
     await settleUi();
 
     const transcript = document.querySelector(".message-display")!;
@@ -2276,7 +2285,7 @@ describe("App", () => {
     vi.mocked(conversationsApi.listBranches).mockResolvedValue([branch]);
     vi.mocked(conversationsApi.getThread).mockResolvedValue(branchDetail);
     await openForReconnect();
-    submitReconnectMessage(recoveredRequest.content);
+    const clientId = submitReconnectMessage(recoveredRequest.content);
     websocketHarness.fireEvent({ type: "token", content: "Root fragment" });
     await switchReconnectThread(branchThread, "Branch history");
 
@@ -2292,7 +2301,7 @@ describe("App", () => {
 
     const recorded = reconnectDetail({
       messages: [
-        { ...recoveredRequest, turn_state: "completed" },
+        { ...recoveredRequest, client_id: clientId, turn_state: "completed" },
         {
           id: "root-reply", thread_id: rootThread, role: "assistant", turn_id: "turn-1",
           timestamp: "2026-04-07T12:00:02Z", turn_state: "completed", content: "The complete root reply",
@@ -2300,7 +2309,7 @@ describe("App", () => {
       ],
     });
     terminal.resolve(recorded);
-    processing.resolve(reconnectDetail({ messages: [{ ...recoveredRequest, turn_state: "processing" }] }));
+    processing.resolve(reconnectDetail({ messages: [{ ...recoveredRequest, client_id: clientId, turn_state: "processing" }] }));
     vi.mocked(conversationsApi.getConversation).mockResolvedValue(recorded);
     await settleUi();
     expect(document.querySelector(".message-display")?.textContent).not.toContain("The complete root reply");
@@ -2310,13 +2319,13 @@ describe("App", () => {
 
   it("recovers an older turn when the replacement socket first announces its queued successor", async () => {
     await openForReconnect();
-    submitReconnectMessage(recoveredRequest.content);
+    const clientId = submitReconnectMessage(recoveredRequest.content);
     websocketHarness.fireEvent({ type: "token", content: "Older reply fragment" });
 
     const processing = Promise.withResolvers<ConversationDetail>();
     vi.mocked(conversationsApi.getConversation).mockReturnValueOnce(processing.promise).mockResolvedValue(reconnectDetail({
       messages: [
-        { ...recoveredRequest, turn_state: "completed" },
+        { ...recoveredRequest, client_id: clientId, turn_state: "completed" },
         {
           id: "reply-1", thread_id: rootThread, role: "assistant", turn_id: "turn-1",
           timestamp: "2026-04-07T12:00:02Z", turn_state: "completed", content: "The recovered older reply",
@@ -2329,7 +2338,7 @@ describe("App", () => {
       turn_id: "successor", queued_ids: ["queued-input"],
     });
     websocketHarness.fireEvent({ type: "token", content: "The queued reply is streaming" });
-    processing.resolve(reconnectDetail({ messages: [{ ...recoveredRequest, turn_state: "processing" }] }));
+    processing.resolve(reconnectDetail({ messages: [{ ...recoveredRequest, client_id: clientId, turn_state: "processing" }] }));
 
     const transcript = document.querySelector(".message-display")!;
     await vi.waitFor(() => expect(transcript.textContent).toContain("The recovered older reply"));
@@ -2346,7 +2355,7 @@ describe("App", () => {
     });
     try {
       await openForReconnect();
-      submitReconnectMessage(recoveredRequest.content);
+      const clientId = submitReconnectMessage(recoveredRequest.content);
       websocketHarness.fireEvent({ type: "token", content: "Only the visible part" });
       vi.mocked(conversationsApi.getConversation).mockRejectedValue(new Error("Connection interrupted"));
       reconnectConversation();
@@ -2362,7 +2371,7 @@ describe("App", () => {
       submitReconnectMessage("A send after the read failed");
       vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
         messages: [
-          { ...recoveredRequest, turn_state: "completed" },
+          { ...recoveredRequest, client_id: clientId, turn_state: "completed" },
           {
             id: "reply-1", thread_id: rootThread, role: "assistant", turn_id: "turn-1",
             timestamp: "2026-04-07T12:00:02Z", turn_state: "completed", content: "The complete reply",
@@ -2393,18 +2402,6 @@ describe("App", () => {
       timestamp: "2026-04-07T12:00:01Z",
       turn_id: turnId,
     };
-    const processing = makeConversationDetail({
-      id, messages: [{ ...request, turn_state: "processing" }],
-    });
-    const completed = makeConversationDetail({
-      id, messages: [
-        { ...request, turn_state: "completed" },
-        {
-          id: "reply-1", role: "assistant", content: "First half. Second half.",
-          timestamp: "2026-04-07T12:00:02Z", turn_id: turnId, turn_state: "completed",
-        },
-      ],
-    });
 
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([makeTopic()]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
@@ -2430,6 +2427,19 @@ describe("App", () => {
       flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
     }
     submit(request.content);
+    const clientId = websocketHarness.submittedClientId();
+    const processing = makeConversationDetail({
+      id, messages: [{ ...request, client_id: clientId, turn_state: "processing" }],
+    });
+    const completed = makeConversationDetail({
+      id, messages: [
+        { ...request, client_id: clientId, turn_state: "completed" },
+        {
+          id: "reply-1", role: "assistant", content: "First half. Second half.",
+          timestamp: "2026-04-07T12:00:02Z", turn_id: turnId, turn_state: "completed",
+        },
+      ],
+    });
     websocketHarness.fireEvent({ type: "token", content: "First half. " });
     await settleUi();
     expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain("First half.");

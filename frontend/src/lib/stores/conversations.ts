@@ -14,7 +14,6 @@ import type {
 import type { MessageView as WireMessageView } from "../protocol/MessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "../protocol/QueuedMessageView";
 import * as api from "../api/conversations";
-import { isPersonsMessage } from "../message-authorship";
 
 type QueuedSource = { id: string; clientId?: string | null };
 
@@ -228,8 +227,8 @@ export function createConversationStore(): ConversationStore & {
   }
 
   // Keep the record's ordering and supplement it with local rows the read
-  // hasn't accounted for. Direct sends have a position in the person's
-  // transcript. Queued sends also have an acknowledgement with a client id.
+  // hasn't accounted for. The submission ID follows a send into the queue
+  // and transcript; the gateway's message ID identifies a recorded row.
   function reconcileMessages(
     recorded: MessageView[],
     current: MessageView[],
@@ -240,26 +239,23 @@ export function createConversationStore(): ConversationStore & {
     const replies = new Set(recorded.filter((message) => message.role === "assistant")
       .map((message) => message.turn_id).filter(Boolean));
     const previous = new Set(before);
-    const requests = recorded.filter(isPersonsMessage);
+    const submissions = new Map<string, number>();
+    recorded.forEach((message, index) => {
+      if (message.client_id) submissions.set(message.client_id, index);
+    });
     const merged = [...recorded];
     const localRows: MessageView[] = [];
-    let requestIndex = 0;
     for (const row of current) {
-      const recordedRequest = isPersonsMessage(row) ? requests[requestIndex] : undefined;
-      if (row.id !== undefined && isPersonsMessage(row)) requestIndex += 1;
-      const position = row.id === undefined ? undefined : recordedPositions.get(row.id);
+      const position = row.id !== undefined ? recordedPositions.get(row.id) :
+        row.client_id ? submissions.get(row.client_id) : undefined;
       if (position !== undefined) {
-        merged[position] = preferSettledMessage(row, recorded[position]);
+        if (row.id !== undefined || !previous.has(row)) {
+          merged[position] = preferSettledMessage(row, merged[position]);
+        }
         continue;
       }
       if (row.id === undefined && row.client_id) {
         if (confirmedClients.has(row.client_id)) continue;
-        if (recordedRequest?.content === row.content) {
-          requestIndex += 1;
-          const position = recorded.indexOf(recordedRequest);
-          if (!previous.has(row)) merged[position] = preferSettledMessage(row, recordedRequest);
-          continue;
-        }
       } else if (row.id === undefined && (
         previous.has(row) || (row.role === "assistant" && row.turn_id && replies.has(row.turn_id))
       )) continue;
@@ -406,15 +402,21 @@ export function createConversationStore(): ConversationStore & {
       ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
     };
 
-    const messages = activeConversation.messages.filter((existing) =>
-      !queuedSource?.clientId || existing.id !== undefined || existing.client_id !== queuedSource.clientId,
+    const clientId = message.client_id;
+    const sameSubmission = (existing: MessageView) => clientId !== undefined && existing.client_id === clientId;
+    if (message.id === undefined && activeConversation.messages.some((existing) =>
+      existing.id !== undefined && sameSubmission(existing)
+    )) return;
+
+    const messages = [...activeConversation.messages];
+    const recordedIndex = message.id === undefined ? -1 : messages.findIndex((existing) => existing.id === message.id);
+    const optimisticIndex = clientId === undefined ? -1 : messages.findIndex((existing) =>
+      existing.id === undefined && sameSubmission(existing),
     );
-    const existingIndex = messages.findIndex((existing) =>
-      message.id !== undefined ? existing.id === message.id :
-        message.client_id !== undefined && existing.client_id === message.client_id,
-    );
+    const existingIndex = recordedIndex < 0 ? optimisticIndex : recordedIndex;
     if (existingIndex < 0) messages.push(appendedMessage);
     else messages[existingIndex] = preferSettledMessage(messages[existingIndex], appendedMessage);
+    if (recordedIndex >= 0 && optimisticIndex >= 0) messages.splice(optimisticIndex, 1);
 
     activeConversationStore.set({
       ...activeConversation,
@@ -648,6 +650,7 @@ export function createConversationStore(): ConversationStore & {
       appendMessage({
         ...(message.attachments?.length ? { attachments: message.attachments } : {}),
         id: message.id,
+        client_id: message.client_id ?? queuedSource?.clientId ?? undefined,
         role: message.role === "assistant" ? "assistant" : "user",
         origin: message.origin,
         content: message.content,

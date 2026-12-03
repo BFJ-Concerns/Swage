@@ -5,7 +5,6 @@
 
 import { derived, fromStore, get, writable, type Writable } from "svelte/store";
 
-import { isPersonsMessage } from "../message-authorship";
 import { randomUuid } from "../random-uuid";
 import type { AnswerScope } from "../protocol/AnswerScope";
 import type { Effort } from "../protocol/Effort";
@@ -233,8 +232,7 @@ export function createStreamingStore(
     activeTurnGeneration: number;
     queuedTurnId: string | null;
     pendingRequest?: {
-      message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0];
-      personMessageCount: number;
+      message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0] & { client_id: string };
       acknowledged?: boolean;
       turnId?: string;
     };
@@ -401,8 +399,7 @@ export function createStreamingStore(
     messages: MessageView[],
   ): MessageView | undefined {
     if (!request) return;
-    const candidate = messages.filter(isPersonsMessage)[request.personMessageCount];
-    return candidate?.content === request.message.content ? candidate : undefined;
+    return messages.find((message) => message.id !== undefined && message.client_id === request.message.client_id);
   }
 
   // ---- Public interface -------------------------------------------------------
@@ -792,10 +789,11 @@ export function createStreamingStore(
     recordedTurnEnding(conversationId) {
       const stream = streams.get(conversationId);
       const request = stream?.pendingRequest;
-      const activeId = stream?.queuedTurnId ??
-        (stream && get(stream.pendingApprovalsStore).find(isTurnQuestion)?.turn_id);
+      const queuedTurnId = stream?.queuedTurnId;
+      const approvalTurnId = stream && get(stream.pendingApprovalsStore).find(isTurnQuestion)?.turn_id;
       return (messages, turnId) => {
-        const id = turnId ?? activeId ?? request?.turnId ?? recordedRequestFor(request, messages)?.turn_id;
+        const id = turnId ?? queuedTurnId ?? recordedRequestFor(request, messages)?.turn_id ??
+          request?.turnId ?? approvalTurnId;
         return !!id && messages.some((row) => row.turn_id === id && isTerminalMessage(row));
       };
     },
@@ -816,15 +814,13 @@ export function createStreamingStore(
       const request = stream.pendingRequest;
       const isQueued = request && queued?.some((input) => input.client_id === request.message.client_id);
       const recordedRequest = isQueued ? undefined : recordedRequestFor(request, recoveredMessages);
-      const turnId = stream.queuedTurnId ?? request?.turnId ?? recordedRequest?.turn_id ??
+      const turnId = stream.queuedTurnId ?? recordedRequest?.turn_id ?? request?.turnId ??
         get(stream.pendingApprovalsStore).find(isTurnQuestion)?.turn_id;
       let unsent = false;
       if (request && !isQueued) {
-        // The ordinary recorded input has no client id. Its position among
-        // person-authored rows distinguishes a repeat of identical text.
         if (recordedRequest) {
           request.acknowledged = true;
-          request.turnId = recordedRequest.turn_id ?? undefined;
+          request.turnId = recordedRequest.turn_id ?? request.turnId;
         } else if (!reportMissingRequest) {
           const visibleMessages = options?.conversationStore?.activeConversation?.messages ?? [];
           if (!visibleMessages.some((message) => message.client_id === request.message.client_id)) {
@@ -904,8 +900,6 @@ export function createStreamingStore(
       if (conversationId && conversation) {
         stream.pendingRequest = {
           message: { ...message, ...(recordedThread ? { thread_id: recordedThread } : {}) },
-          personMessageCount: conversation.messages.filter((row) =>
-            isPersonsMessage(row) && row.failure_message !== UNCONFIRMED_SEND).length,
         };
       }
       options?.conversationStore?.appendOptimisticUserMessage(message);

@@ -345,6 +345,7 @@ mod tests {
         );
         storage
             .append_message(AppendMessage {
+                client_id: None,
                 thread_id: thread.id,
                 attachments: Vec::new(),
                 turn_id: Some(turn.id),

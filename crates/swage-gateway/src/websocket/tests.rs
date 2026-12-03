@@ -689,6 +689,7 @@ fn message_appended_serialises_the_recorded_view() {
         session_id,
         message: swage_protocol::client::conversation::MessageView {
             id: message_id,
+            client_id: None,
             thread_id: Uuid::new_v4(),
             turn_id: None,
             role: "user".into(),
@@ -716,6 +717,7 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
         session_id: mine,
         message: swage_protocol::client::conversation::MessageView {
             id: Uuid::new_v4(),
+            client_id: None,
             thread_id: Uuid::new_v4(),
             turn_id: None,
             role: "user".into(),

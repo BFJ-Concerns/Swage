@@ -61,6 +61,7 @@ pub(crate) async fn append_platform_message(
     let recorded = state
         .storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id: message.thread_id,
             turn_id: message.turn_id,
             role: Role::User,

@@ -171,6 +171,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         text: content,
         attachments,
         origin,
+        client_id,
         ..
     } = input;
 
@@ -525,6 +526,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
             state
                 .storage
                 .append_message(AppendMessage {
+                    client_id,
                     thread_id,
                     attachments: attachment_records(&attachments),
                     turn_id: Some(prepared_turn_id),

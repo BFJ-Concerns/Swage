@@ -722,6 +722,7 @@ async fn seed_history(storage: &MockStorage, session_id: Uuid, count: usize) -> 
     for index in 0..count {
         storage
             .append_message(AppendMessage {
+                client_id: None,
                 thread_id,
                 attachments: Vec::new(),
                 turn_id: None,
@@ -1784,6 +1785,7 @@ async fn continuity_degradation_successor_keeps_established_facts_beside_the_dia
     let thread_id = seed_history(&storage, session_id, 8).await;
     storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id,
             attachments: vec![],
             turn_id: None,
@@ -1824,6 +1826,7 @@ async fn continuity_degradation_successor_keeps_established_facts_beside_the_dia
         .unwrap();
     storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id,
             attachments: vec![],
             turn_id: Some(validated_turn),
@@ -5190,6 +5193,7 @@ impl ThreadStore for MockStorage {
             let message_id = Uuid::new_v4();
             db.messages.push(swage_storage::Message {
                 id: message_id,
+                client_id: message.client_id,
                 thread_id: branch.child_thread_id,
                 attachments: Vec::new(),
                 turn_id: message.turn_id,
@@ -5680,6 +5684,7 @@ impl MessageStore for MockStorage {
     async fn create_message(&self, message: NewMessage) -> Result<Message, StorageError> {
         let m = Message {
             id: Uuid::new_v4(),
+            client_id: None,
             thread_id: message.thread_id,
             attachments: message.attachments,
             turn_id: message.turn_id,
@@ -5714,6 +5719,7 @@ impl MessageStore for MockStorage {
             .map_or(0, |max_position| max_position + 1);
         let created = Message {
             id: Uuid::new_v4(),
+            client_id: message.client_id,
             thread_id: message.thread_id,
             attachments: message.attachments,
             turn_id: message.turn_id,
@@ -6568,6 +6574,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         for item in &queued {
             messages.push(
                 self.append_message(swage_storage::model::AppendMessage {
+                    client_id: item.client_id,
                     thread_id,
                     turn_id: Some(turn.id),
                     role: Role::User,
@@ -22462,6 +22469,7 @@ async fn a_stored_attachment_outside_the_contract_fails_the_history_rebuild() {
     let thread_id = Uuid::new_v4();
     storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id,
             attachments: vec![serde_json::json!({"kind": "hologram", "url": "x"})],
             turn_id: None,
@@ -22497,6 +22505,7 @@ async fn delivered_delegation_results_survive_the_history_rebuild() {
     // model. Pin both halves.
     storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: None,
@@ -22510,6 +22519,7 @@ async fn delivered_delegation_results_survive_the_history_rebuild() {
         .unwrap();
     storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: None,
@@ -22562,6 +22572,7 @@ async fn delivered_material_is_framed_for_the_model_and_an_addressed_brief_is_no
     ] {
         storage
             .append_message(AppendMessage {
+                client_id: None,
                 thread_id,
                 attachments: Vec::new(),
                 turn_id: None,
@@ -22615,6 +22626,7 @@ async fn a_long_delivered_tool_result_replays_inside_the_whole_frame() {
     ] {
         storage
             .append_message(AppendMessage {
+                client_id: None,
                 thread_id,
                 attachments: Vec::new(),
                 turn_id: Some(turn_id),
@@ -22737,6 +22749,7 @@ async fn an_interrupted_turns_tool_round_is_settled_at_recovery_and_replayed() {
         .unwrap();
     storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id: thread.id,
             attachments: Vec::new(),
             turn_id: Some(turn.id),
@@ -22857,6 +22870,7 @@ async fn assistantless_delegated_round_follows_the_delegated_task() {
     for content in ["Inherited Background Context", "Delegated Task"] {
         storage
             .append_message(AppendMessage {
+                client_id: None,
                 thread_id,
                 attachments: Vec::new(),
                 turn_id: Some(turn_id),

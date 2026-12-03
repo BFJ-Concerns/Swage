@@ -325,6 +325,7 @@ mod tests {
 
     fn append_msg(thread_id: Uuid, role: Role, content: &str) -> AppendMessage {
         AppendMessage {
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: None,

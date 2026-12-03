@@ -441,6 +441,13 @@ test("branches from a running request without inheriting its activity", async ({
   const threads = branchPage.getByRole("combobox", { name: "Active thread" });
   await expect(threads).not.toHaveValue("");
   const branch = await threads.inputValue();
+  const rootRecord = await (await page.request.get(`/api${new URL(page.url()).pathname}`)).json();
+  const branchRecord = await (await page.request.get(`/api/threads/${branch}`)).json();
+  const rootRequest = rootRecord.messages.find((message: { role: string }) => message.role === "user");
+  const branchRequest = branchRecord.messages.find((message: { role: string }) => message.role === "user");
+  expect(rootRequest.client_id).toEqual(expect.any(String));
+  expect(branchRequest.client_id).toBe(rootRequest.client_id);
+  expect(branchRequest.id).not.toBe(rootRequest.id);
   await expect(request).toContainText("keep the main thread running");
   await expect(branchPage.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 
@@ -534,8 +541,14 @@ test("reconnects mid-stream and restores the completed conversation", async ({ p
     });
   });
   let openingSocket: WebSocketRoute | undefined;
-  const reconnect = await holdReconnect(page, (socket) => {
+  let clientId: string | undefined;
+  const reconnect = await holdReconnect(page, (socket, gateway) => {
     openingSocket = socket;
+    socket.onMessage((message) => {
+      const event = JSON.parse(String(message));
+      if (event.type === "send_message") clientId = event.client_id;
+      gateway.send(message);
+    });
   }, (socket, gateway) => {
     // The replacement receives the terminal event even when it misses the tail.
     gateway.onMessage((message) => {
@@ -554,9 +567,13 @@ test("reconnects mid-stream and restores the completed conversation", async ({ p
   await reconnect();
   await expect(page.getByText("Reconnecting")).not.toBeVisible();
   const snapshot = await (await recovery).json();
+  expect(clientId).toEqual(expect.any(String));
   expect(snapshot.messages).toEqual(expect.arrayContaining([
-    expect.objectContaining({ content: prompt, turn_state: "processing" }),
+    expect.objectContaining({ content: prompt, turn_state: "processing", client_id: clientId }),
   ]));
+  const request = page.getByLabel("Your message").filter({ hasText: prompt });
+  await expect(request).toHaveCount(1);
+  await expect(request.getByRole("button", { name: "Branch from this message" })).toBeVisible();
 
   await writeFile(join(root, `reconnect-${gateId}`), "");
   await expect(reply).toContainText("First half before disconnect. Second half after reconnect.");
@@ -625,10 +642,12 @@ test("stops generating when reconnect recovers an output-limited reply", async (
 for (const ending of ["reply", "failure"] as const) {
   test(`recovers a queued turn that settles with a ${ending} across a disconnect`, async ({ page }) => {
     let disconnected = false;
+    let queuedClientId: string | undefined;
     const reconnect = await holdReconnect(page, (socket, gateway) => {
       let runningQueuedTurn = false;
       gateway.onMessage((message) => {
         const event = JSON.parse(String(message));
+        if (event.type === "message_queued") queuedClientId = event.queued.client_id;
         if (event.type === "queue_drained") runningQueuedTurn = true;
         if (runningQueuedTurn && !disconnected && (event.type === "turn_complete" || event.type === "error")) {
           disconnected = true;
@@ -654,6 +673,11 @@ for (const ending of ["reply", "failure"] as const) {
       await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
     }
     await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
+    const snapshot = await (await page.request.get(`/api${new URL(page.url()).pathname}`)).json();
+    expect(queuedClientId).toEqual(expect.any(String));
+    expect(snapshot.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ content: input, client_id: queuedClientId }),
+    ]));
   });
 }
 
