@@ -1,3 +1,6 @@
+mod metadata;
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,8 +9,8 @@ use swage_isolate::{HostCalls, IsolateError, IsolateLimits, Program, Termination
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::WorkflowHost;
 use crate::host_calls::WorkflowHostCalls;
+use crate::{ModelRole, WorkflowHost};
 
 pub(crate) fn named_host_error(error: &str, fallback: &str) -> (String, String) {
     const NAMES: [(&str, &str); 20] = [
@@ -86,8 +89,7 @@ pub struct ScriptCapabilities {
     pub captured_sources: bool,
 }
 
-/// Metadata carried by portable workflow scripts. It is deliberately save-time
-/// information: the caged runtime never exposes it to the script.
+/// Portable declarations the host reads from a workflow before execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptMeta {
     pub name: Option<String>,
@@ -98,18 +100,25 @@ pub struct ScriptMeta {
     /// Optional JSON Schema governing the value passed as this workflow's
     /// arguments. Header metadata stays outside the caged runtime.
     pub argument_schema: Option<Value>,
+    /// Model choices keyed by the role name used in `workerModel(role)`.
+    pub model_roles: BTreeMap<String, ModelRole>,
 }
 
 /// Read an optional leading portable `export const meta = { … };` header.
+/// Each top-level key is a double-quoted JSON string or matches
+/// `[A-Za-z_$][A-Za-z0-9_$]*`. Comments may surround members and their
+/// colons. Unsupported or repeated keys are errors even on unknown fields.
 pub fn script_meta(source: &str) -> Result<ScriptMeta, String> {
     let Some((object, _)) = split_meta_header(source)? else {
         return Ok(ScriptMeta::default());
     };
+    let fields = metadata::Fields::parse(object)?;
     Ok(ScriptMeta {
-        name: meta_string_field(object, "name"),
-        description: meta_string_field(object, "description"),
-        task: meta_string_field(object, "task"),
-        argument_schema: meta_json_field(object, "argumentSchema")?,
+        name: fields.string("name"),
+        description: fields.string("description"),
+        task: fields.string("task"),
+        argument_schema: fields.json("argumentSchema")?,
+        model_roles: fields.json("modelRoles")?.unwrap_or_default(),
     })
 }
 
@@ -139,131 +148,6 @@ fn split_meta_header(source: &str) -> Result<Option<(&str, &str)>, String> {
         body = after_semicolon;
     }
     Ok(Some((&object[..=end], body)))
-}
-
-/// Extract a double-quoted portable metadata value from either JavaScript or
-/// JSON object syntax. The portable runtime emits unquoted JavaScript keys.
-fn meta_string_field(object: &str, field: &str) -> Option<String> {
-    meta_value_range(object, field)
-        .and_then(|(start, end)| serde_json::from_str(&object[start..end]).ok())
-}
-
-/// Locate a metadata value without confusing nested commas for another field.
-/// Both string metadata and JSON-valued metadata use this one walk so their
-/// JavaScript-header handling stays identical.
-fn meta_value_range(object: &str, field: &str) -> Option<(usize, usize)> {
-    let bytes = object.as_bytes();
-    let mut index = 1;
-    while index < bytes.len() {
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace)
-            || bytes.get(index) == Some(&b',')
-        {
-            index += 1;
-        }
-        let (key, after_key) = if bytes.get(index) == Some(&b'"') {
-            json_string_at(object, index)?
-        } else {
-            let key_start = index;
-            while bytes
-                .get(index)
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'$'))
-            {
-                index += 1;
-            }
-            if key_start == index {
-                return None;
-            }
-            (object[key_start..index].to_owned(), index)
-        };
-        index = after_key;
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-        if bytes.get(index) != Some(&b':') {
-            return None;
-        }
-        index += 1;
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-        let value_start = index;
-        let mut value_end = skip_meta_value(object, index);
-        if bytes.get(value_end.saturating_sub(1)) == Some(&b',') {
-            value_end -= 1;
-        }
-        if key == field {
-            return Some((value_start, value_end));
-        }
-        index = value_end;
-    }
-    None
-}
-
-/// Read one metadata value as JSON. Schema values deliberately use JSON even
-/// though metadata accepts JavaScript-style unquoted keys around them: JSON
-/// Schema itself is a JSON document and must be portable across script hosts.
-fn meta_json_field(object: &str, field: &str) -> Result<Option<Value>, String> {
-    meta_value_range(object, field)
-        .map(|(start, end)| serde_json::from_str(&object[start..end]))
-        .transpose()
-        .map_err(|error| format!("workflow meta {field} must be valid JSON Schema: {error}"))
-}
-
-/// Return the decoded JSON string at `start` and the first byte after it.
-fn json_string_at(source: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = source.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut index = start + 1;
-    while let Some(byte) = bytes.get(index) {
-        if *byte == b'\\' {
-            index += 2;
-        } else if *byte == b'"' {
-            index += 1;
-            return serde_json::from_str(&source[start..index])
-                .ok()
-                .map(|value| (value, index));
-        } else {
-            index += 1;
-        }
-    }
-    None
-}
-
-/// Advance through one metadata value without mistaking nested commas for a
-/// following field. Metadata only saves string fields, but unrelated object,
-/// array, and scalar fields must not hide later `name` or `description` data.
-fn skip_meta_value(source: &str, start: usize) -> usize {
-    let bytes = source.as_bytes();
-    let mut index = start;
-    let mut depth = 0usize;
-    while let Some(byte) = bytes.get(index) {
-        match *byte {
-            b'"' | b'\'' | b'`' => {
-                let quote = *byte;
-                index += 1;
-                while let Some(byte) = bytes.get(index) {
-                    if *byte == b'\\' {
-                        index += 2;
-                    } else if *byte == quote {
-                        index += 1;
-                        break;
-                    } else {
-                        index += 1;
-                    }
-                }
-                continue;
-            }
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' if depth > 0 => depth -= 1,
-            b'}' if depth == 0 => return index,
-            b',' if depth == 0 => return index + 1,
-            _ => {}
-        }
-        index += 1;
-    }
-    index
 }
 
 /// Splits optional portable `meta` and `defaults` headers off a script
@@ -479,6 +363,26 @@ impl WorkflowEngine {
         host: Option<Arc<dyn WorkflowHost>>,
         capabilities: ScriptCapabilities,
     ) -> Result<String, WorkflowEngineError> {
+        self.execute_with_models(
+            source,
+            args_json,
+            cancellation,
+            host,
+            capabilities,
+            &BTreeMap::new(),
+        )
+        .await
+    }
+
+    pub async fn execute_with_models(
+        &self,
+        source: &str,
+        args_json: &str,
+        cancellation: CancellationToken,
+        host: Option<Arc<dyn WorkflowHost>>,
+        capabilities: ScriptCapabilities,
+        models: &BTreeMap<String, String>,
+    ) -> Result<String, WorkflowEngineError> {
         let (defaults_json, source) =
             extract_defaults(source).map_err(WorkflowEngineError::Script)?;
         let host_calls = host.map(|host| {
@@ -495,6 +399,27 @@ impl WorkflowEngine {
             Some(cancellation.clone()),
         )?;
         program.set_global_json("args", args_json)?;
+        program.set_global_json(
+            "__workerModels",
+            &serde_json::to_string(models)
+                .map_err(|error| WorkflowEngineError::Runtime(error.to_string()))?,
+        )?;
+        program.execute(
+            "swage:worker-model",
+            r#"(() => {
+                const models = globalThis.__workerModels;
+                const hasOwn = Object.hasOwn;
+                delete globalThis.__workerModels;
+                globalThis.workerModel = (name) => {
+                    if (typeof name !== "string" || !hasOwn(models, name)) {
+                        const error = new Error(`no configured worker model for '${name}' at run start`);
+                        error.name = "InvalidAgentOptionError";
+                        throw error;
+                    }
+                    return models[name];
+                };
+            })();"#.to_owned(),
+        )?;
         // The defaults header is a JavaScript object literal, evaluated as one.
         program.execute(
             "swage:workflow-defaults",
@@ -2080,12 +2005,21 @@ mod tests {
                 .unwrap()
                 .push_back(json!({"payload": decision}));
         }
-        let output = WorkflowEngine::new(EngineLimits::default()).execute_hosted(
+        let output = WorkflowEngine::new(EngineLimits::default()).execute_with_models(
             source,
             r#"{"briefPath":"brief.md","worktree":".","commissionPath":"commission.md",
                 "spinePath":"spine.md","verificationPath":"verification.md","unitDir":"unit",
                 "mergePolicy":"direct-merge","annexeConfigPath":"config.toml","proofMode":"mutation"}"#,
             CancellationToken::new(), Some(Arc::clone(&host) as Arc<dyn WorkflowHost>), ScriptCapabilities::default(),
+                &BTreeMap::from([
+                    ("workflow.build-verify.builder.gpt".into(), "builder".into()),
+                    ("workflow.build-verify.verifier.claude".into(), "verifier".into()),
+                    ("workflow.docs-update.writer.claude".into(), "writer".into()),
+                    ("workflow.docs-update.verifier.gpt".into(), "verifier".into()),
+                    ("workflow.docs-update.landing.gpt".into(), "land".into()),
+                    ("workflow.estate-unit.builder.gpt".into(), "builder".into()),
+                    ("workflow.estate-unit.verifier.claude".into(), "verifier".into()),
+                ]),
         ).await.expect("pipeline decision run");
         (serde_json::from_str(&output).unwrap(), host)
     }
@@ -2189,6 +2123,7 @@ mod tests {
                 description: Some("runs unchanged".into()),
                 task: None,
                 argument_schema: None,
+                model_roles: Default::default(),
             }
         );
     }
@@ -2210,6 +2145,7 @@ mod tests {
                 description: Some("quoted keys".into()),
                 task: None,
                 argument_schema: None,
+                model_roles: Default::default(),
             }
         );
         assert_eq!(
@@ -2219,6 +2155,7 @@ mod tests {
                 description: Some("bare keys".into()),
                 task: None,
                 argument_schema: None,
+                model_roles: Default::default(),
             }
         );
 
@@ -2231,6 +2168,22 @@ mod tests {
             dollar_key_form.description.as_deref(),
             Some("valid JavaScript key")
         );
+    }
+
+    #[test]
+    fn portable_meta_distinguishes_an_unreadable_key_from_an_absent_declaration() {
+        let source = r#"export const meta = {
+            $extension_1: { hint: "comma, brace}" }, // unrelated to the argument contract
+            "argument\u0053chema" /* schema */ : {"type":"object"},
+        };"#;
+        let meta = script_meta(source).expect("decoded JSON key");
+        assert_eq!(meta.argument_schema, Some(json!({"type": "object"})));
+        assert_eq!(meta.name, None);
+
+        for member in ["'name': 1", "['name']: 1", "...other", "1st: 1", "name"] {
+            let source = format!("export const meta = {{ argumentSchema: {{}}, {member} }};");
+            assert!(script_meta(&source).is_err(), "accepted {member}");
+        }
     }
 
     #[test]
@@ -2302,10 +2255,15 @@ mod tests {
             .expect("complete JavaScript example")
             .0;
 
+        let meta = script_meta(example).expect("example role declarations");
         for (args, checker_model) in [
             (r#"{"cwd":"/work","area":"request validation"}"#, None),
             (
-                r#"{"cwd":"/work","area":"request validation","checkerModel":"second"}"#,
+                r#"{"cwd":"/work","area":"request validation","check":{}}"#,
+                Some("local:gpt-oss-120b"),
+            ),
+            (
+                r#"{"cwd":"/work","area":"request validation","check":{"model":"second"}}"#,
                 Some("second"),
             ),
         ] {
@@ -2316,27 +2274,38 @@ mod tests {
                 .lock()
                 .unwrap()
                 .extend([Ok(finding.clone()), Ok(verdict.clone())]);
+            let mut bindings = BTreeMap::from([(
+                "finder".into(),
+                meta.model_roles["finder"].default_model.clone(),
+            )]);
+            if let Some(model) = checker_model {
+                bindings.insert("checker".into(), model.into());
+            }
             let output = WorkflowEngine::new(EngineLimits::default())
-                .execute_hosted(
+                .execute_with_models(
                     example,
                     args,
                     CancellationToken::new(),
                     Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
                     ScriptCapabilities::default(),
+                    &bindings,
                 )
                 .await
                 .expect("the documented script runs as written");
 
-            assert_eq!(
-                serde_json::from_str::<Value>(&output).expect("workflow output"),
-                json!({"finding": finding, "verdict": verdict, "confirmed": true})
-            );
             let requests = host.agent_requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0].model, None);
-            assert_eq!(requests[1].model.as_deref(), checker_model);
-            assert_eq!(requests[1].cwd.as_deref(), Some("/work"));
-            assert!(requests[1].prompt.contains("length unchecked"));
+            assert_eq!(requests[0].model.as_deref(), Some("local:qwen3-coder"));
+            let expected = if let Some(model) = checker_model {
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[1].model.as_deref(), Some(model));
+                assert_eq!(requests[1].cwd.as_deref(), Some("/work"));
+                assert!(requests[1].prompt.contains("length unchecked"));
+                json!({"finding": finding, "verdict": verdict, "confirmed": true})
+            } else {
+                assert_eq!(requests.len(), 1);
+                json!({"finding": finding, "verdict": null})
+            };
+            assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), expected);
         }
     }
 
@@ -3141,7 +3110,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn shipped_triage_workflow_runs_its_unchanged_agentless_calls() {
+    async fn shipped_triage_workflow_dispatches_its_configured_workers() {
         let host = Arc::new(SurfaceHost::new());
         host.agent_outputs.lock().unwrap().extend([
             Ok(json!({
@@ -3153,7 +3122,7 @@ mod tests {
             Ok(json!("proposal written")),
         ]);
         let output = WorkflowEngine::new(EngineLimits::default())
-            .execute_hosted(
+            .execute_with_models(
                 include_str!("../../../shipped/skills/assembly/workflows/triage-wave.js"),
                 r#"{
                     "repo":".","commissionPath":"commission.md","spinePath":"spine.md",
@@ -3164,9 +3133,19 @@ mod tests {
                 CancellationToken::new(),
                 Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
                 ScriptCapabilities::default(),
+                &BTreeMap::from([
+                    (
+                        "workflow.triage-wave.proposer.gpt".into(),
+                        "proposal-worker".into(),
+                    ),
+                    (
+                        "workflow.triage-wave.reducer.gpt".into(),
+                        "reducer-worker".into(),
+                    ),
+                ]),
             )
             .await
-            .expect("unchanged shipped workflow");
+            .expect("shipped workflow");
         assert_eq!(
             serde_json::from_str::<Value>(&output).expect("workflow output"),
             json!({"proposals": 1, "summary": "proposal written", "document": "proposal.md"})
@@ -3175,16 +3154,51 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].agent, None);
         assert_eq!(requests[0].label.as_deref(), Some("propose:0"));
+        assert_eq!(requests[0].model.as_deref(), Some("proposal-worker"));
         assert_eq!(
             requests[0].effort,
             Some(swage_protocol::client::settings::Effort::Low)
         );
         assert_eq!(requests[1].agent, None);
         assert_eq!(requests[1].label.as_deref(), Some("reduce"));
+        assert_eq!(requests[1].model.as_deref(), Some("reducer-worker"));
         assert_eq!(
             requests[1].effort,
             Some(swage_protocol::client::settings::Effort::Medium)
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_judgement_wave_uses_opposite_family_and_per_run_override() {
+        let host = Arc::new(SurfaceHost::new());
+        WorkflowEngine::new(EngineLimits::default())
+            .execute_with_models(
+                include_str!("../../../shipped/skills/shakedown/workflows/judgement-wave.js"),
+                r#"{
+                    "driverFamily":"gpt",
+                    "findingsRef":"severity vocabulary",
+                    "deep":{"model":"deep-alias","effort":"high"},
+                    "sessions":[{"id":"session","evidenceDir":"/evidence","charter":"fixture","riskTier":"high","sampleSize":1}]
+                }"#,
+                CancellationToken::new(),
+                Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
+                ScriptCapabilities::default(),
+                &BTreeMap::from([
+                    ("workflow.judge.claude.sweep".into(), "opposite-family".into()),
+                    ("workflow.judge.claude.deep".into(), "deep-override".into()),
+                ]),
+            )
+            .await
+            .expect("shipped judgement wave");
+        let requests = host.agent_requests.lock().unwrap();
+        let model_for = |label| {
+            requests
+                .iter()
+                .find(|request| request.label.as_deref() == Some(label))
+                .and_then(|request| request.model.as_deref())
+        };
+        assert_eq!(model_for("sweep:session"), Some("opposite-family"));
+        assert_eq!(model_for("deep:session"), Some("deep-override"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3216,7 +3230,7 @@ mod tests {
             &source[hold_end..verify_start]
         );
         WorkflowEngine::new(EngineLimits::default())
-            .execute_hosted(
+            .execute_with_models(
                 &source,
                 r#"{
                     "briefPath":"brief.md","worktree":".",
@@ -3227,6 +3241,10 @@ mod tests {
                 CancellationToken::new(),
                 Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
                 ScriptCapabilities::default(),
+                &BTreeMap::from([(
+                    "workflow.estate-unit.builder.gpt".into(),
+                    "estate-builder".into(),
+                )]),
             )
             .await
             .expect("shipped workflow through build stage");

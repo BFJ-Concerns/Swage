@@ -1,12 +1,16 @@
+use std::sync::Arc;
+
 use axum::extract::State;
 use serde_json::Value;
+use swage_config::{ModelEndpointConfig, ProviderEndpointConfig, ResolvedConfig};
 use swage_protocol::client::workflow::{StartWorkflowRunRequest, UpdateWorkflowScriptRequest};
-use swage_storage::{TopicStore, WorkflowStore};
+use swage_storage::{SqliteStorage, TopicStore, WorkflowStore};
 use uuid::Uuid;
 
 use super::{get_script, list_scripts, update_script};
 
 use crate::error::{Json, Path};
+use crate::state::AppState;
 use crate::workflow::start::{source_hash, start_saved_run};
 use crate::workflow::test_support::{
     research_sweep_source, wait_for_terminal, workflow_test_state,
@@ -99,7 +103,34 @@ async fn updating_an_absent_workflow_script_returns_not_found() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn listed_shipped_carried_workflow_can_start_but_not_update() {
-    let (state, storage) = workflow_test_state();
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let mut config = ResolvedConfig::default();
+    config.providers.default = "test-provider".into();
+    config
+        .providers
+        .entries
+        .insert("test-provider".into(), ProviderEndpointConfig::default());
+    config.models.default = "test-builder".into();
+    config.models.entries.insert(
+        "test-builder".into(),
+        ModelEndpointConfig {
+            provider_id: "test-provider".into(),
+            model_id: "test-builder-upstream".into(),
+            aliases: vec![
+                "openai:gpt-6.1-sol".into(),
+                "anthropic:claude-opus-5-5".into(),
+            ],
+            ..Default::default()
+        },
+    );
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
     let Json(list) = list_scripts(State(state.clone()), Path(topic.id))
@@ -158,6 +189,10 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
     assert_eq!(run.carrying_skill.as_deref(), Some("assembly"));
     assert_eq!(run.source.as_deref(), Some(embedded));
     assert_eq!(run.source_hash, source_hash(embedded));
+    assert_eq!(
+        run.models.roles["workflow.build-verify.builder.gpt"],
+        "test-builder"
+    );
     let journal = storage
         .list_workflow_journal(started.id)
         .await
@@ -168,4 +203,83 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
         }),
         "run: {run:?}; journal: {journal:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shipped_blind_rederivation_resolves_only_the_roles_for_its_stages() {
+    use crate::workflow::staffing::capture_models;
+    use serde_json::json;
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let source = crate::shipped_skills::workflow_files("commission")
+        .find(|file| file.path.ends_with("/blind-rederivation.js"))
+        .expect("shipped blind rederivation")
+        .contents;
+    let mut config = state.active_config();
+    let designer_role = "workflow.blind-rederivation.designer.claude";
+    let comparison_models = [
+        (
+            "workflow.blind-rederivation.comparison.claude",
+            "anthropic:claude-opus-5-5",
+        ),
+        (
+            "workflow.blind-rederivation.comparison.gpt",
+            "openai:gpt-6.1-sol",
+        ),
+    ];
+    let model_entry = |key: &str| ModelEndpointConfig {
+        provider_id: config.providers.default.clone(),
+        model_id: key.into(),
+        ..Default::default()
+    };
+    config.models.entries.insert(
+        "anthropic:claude-fable-5-1".into(),
+        model_entry("anthropic:claude-fable-5-1"),
+    );
+    let install = |config| {
+        state.replace_runtime(
+            crate::test_support::with_mock_provider_entries(config),
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+    };
+    install(config.clone());
+
+    for args in [
+        json!({}),
+        json!({"existing": null}),
+        json!({"existing": ""}),
+        json!({"existing": " \t\r\n"}),
+        json!({"existing": "\u{a0}\u{1680}\u{2009}\u{2028}\u{202f}\u{3000}\u{feff}"}),
+    ] {
+        let bindings = capture_models(&state, topic.id, source, &args, Default::default())
+            .await
+            .expect("derivation needs only the designer");
+        assert_eq!(bindings.roles.len(), 1, "{args}");
+        assert_eq!(bindings.roles[designer_role], "anthropic:claude-fable-5-1");
+    }
+
+    // U+0085 is Unicode whitespace but JavaScript trim() leaves it in the text.
+    let args = json!({"existing": " \u{85}\n "});
+    for (role, model) in comparison_models {
+        let error = capture_models(&state, topic.id, source, &args, Default::default())
+            .await
+            .expect_err("comparison requires each comparator at admission");
+        assert!(error.message().contains(role), "{error}");
+        assert!(error.message().contains(model), "{error}");
+        config
+            .models
+            .entries
+            .insert(model.into(), model_entry(model));
+        install(config.clone());
+    }
+    let bindings = capture_models(&state, topic.id, source, &args, Default::default())
+        .await
+        .expect("comparison can run with both comparators and the designer");
+    assert_eq!(bindings.roles.len(), 3);
+    assert_eq!(bindings.roles[designer_role], "anthropic:claude-fable-5-1");
+    for (role, model) in comparison_models {
+        assert_eq!(bindings.roles[role], model);
+    }
 }

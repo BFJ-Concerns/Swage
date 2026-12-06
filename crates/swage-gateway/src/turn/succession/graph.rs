@@ -128,6 +128,7 @@ pub(in crate::turn) async fn apply_succession(
         },
         threshold: &crate::turn::compaction_threshold(turn.config),
         model: Some(turn.config.default_model_id()).filter(|model| !model.is_empty()),
+        model_key: Some(turn.config.models.default.as_str()).filter(|key| !key.is_empty()),
         focus: turn.focus,
         variables: turn.variables,
         tokeniser: turn.tokeniser,
@@ -179,6 +180,11 @@ pub(super) struct SummaryVisit<'a> {
 }
 
 impl SummaryVisit<'_> {
+    fn catalogue_key(&self) -> Option<&str> {
+        let key = self.turn.config.models.default.as_str();
+        (!key.is_empty()).then_some(key)
+    }
+
     pub(super) async fn run(
         &self,
         body: &Summariser,
@@ -299,7 +305,15 @@ impl SummaryExecutor<'_> {
             }
             StepFiller::Workflow { name } => {
                 implementation = Some(format!("workflow {name}"));
-                run_summary_workflow(turn.state, name, input, Some(turn.session_id)).await
+                run_summary_workflow(
+                    turn.state,
+                    name,
+                    input,
+                    Some(turn.session_id),
+                    Some(turn.topic_id),
+                    self.visit.catalogue_key(),
+                )
+                .await
             }
             StepFiller::Builtin => Err(SuccessionError::Summariser(
                 "there is no built-in succession transform".into(),
@@ -332,7 +346,12 @@ impl SlotExecutor for SummaryExecutor<'_> {
         call: StepInvocation<'_>,
         mut input: Self::Input,
     ) -> Result<Self::Input, Self::Error> {
-        let value = succession::summary_request_record(&input);
+        let mut value = succession::summary_request_record(&input);
+        let input_model = match &call.step.filler {
+            StepFiller::Workflow { .. } => self.visit.catalogue_key().map(str::to_owned),
+            _ => input.model.clone(),
+        };
+        value["model"] = json!(input_model);
         self.transform(
             call,
             value,
@@ -346,7 +365,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
                 }
                 // The transform supplies messages. The turn retains its selected
                 // provider route and generation limits.
-                if output.model != input.model
+                if output.model != input_model
                     || output.max_tokens != input.max_tokens
                     || output.temperature != input.temperature
                 {
@@ -380,7 +399,12 @@ impl SlotExecutor for SummaryExecutor<'_> {
     ) -> Result<Self::Output, Self::Error> {
         let result = self
             .body
-            .complete(input, self.visit.provider.as_ref(), self.calls)
+            .complete(
+                input,
+                self.visit.catalogue_key(),
+                self.visit.provider.as_ref(),
+                self.calls,
+            )
             .await;
         self.visit
             .record_step(

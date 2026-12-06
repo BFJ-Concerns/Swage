@@ -1699,6 +1699,16 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         id: Uuid,
         error_message: &str,
+    ) -> Result<WorkflowJournalRecord, StorageError> {
+        self.fail_workflow_journal_entry_with_request(id, error_message, None)
+            .await
+    }
+    /// Settles the failure and any request annotations in the same write.
+    async fn fail_workflow_journal_entry_with_request(
+        &self,
+        id: Uuid,
+        error_message: &str,
+        request: Option<serde_json::Value>,
     ) -> Result<WorkflowJournalRecord, StorageError>;
     async fn record_workflow_call_dispatch(
         &self,
@@ -3764,10 +3774,11 @@ mod tests {
         ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }
-        async fn fail_workflow_journal_entry(
+        async fn fail_workflow_journal_entry_with_request(
             &self,
             _: Uuid,
             _: &str,
+            _: Option<serde_json::Value>,
         ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }

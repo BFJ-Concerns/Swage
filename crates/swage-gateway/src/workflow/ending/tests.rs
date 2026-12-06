@@ -102,7 +102,7 @@ async fn returned_run_accounts_its_workers_and_offers_no_partial_results() {
         Path(topic.id),
         Json(StartInlineWorkflowRunRequest {
             source: r#"
-                const survey = await agent("survey the ground", {agent: "default", label: "survey"});
+                const survey = await agent("survey the ground", {agent: "gateway", label: "survey"});
                 return { survey };
             "#
             .into(),
@@ -120,7 +120,7 @@ async fn returned_run_accounts_its_workers_and_offers_no_partial_results() {
     assert_eq!(account.workers.done[0].label.as_deref(), Some("survey"));
     assert_eq!(
         account.workers.done[0].agent_definition_id.as_deref(),
-        Some("default")
+        Some("gateway")
     );
     assert!(account.workers.done[0].termination.is_none());
     assert!(account.workers.failed.is_empty());
@@ -203,7 +203,7 @@ async fn failed_run_surfaces_its_completed_worker_as_a_partial_result() {
         Path(topic.id),
         Json(StartInlineWorkflowRunRequest {
             source: r#"
-                await agent("survey the ground", {agent: "default", label: "survey"});
+                await agent("survey the ground", {agent: "gateway", label: "survey"});
                 throw new Error("the run failed after the survey");
             "#
             .into(),
@@ -256,7 +256,7 @@ async fn failed_run_accounts_for_the_worker_that_actually_failed() {
         Json(StartInlineWorkflowRunRequest {
             source: r#"
                 await agent("survey the ground", {
-                    agent: "default",
+                    agent: "gateway",
                     label: "failed survey",
                     maxAttempts: 1,
                 });
@@ -306,7 +306,7 @@ async fn a_run_that_threw_under_wind_down_names_the_closing_boundary_as_its_endi
         Json(StartInlineWorkflowRunRequest {
             source: r#"
                 const burst = [0, 1, 2, 3].map((i) =>
-                    agentStart(`work ${i}`, {agent: "default", label: `worker ${i}`})
+                    agentStart(`work ${i}`, {agent: "gateway", label: `worker ${i}`})
                 );
                 await Promise.all(
                     burst.map((handle) => handle.result.catch((error) => error.name))
@@ -364,9 +364,9 @@ async fn cancelling_a_run_reads_its_in_flight_worker_as_cut_short_not_failed() {
         Path(topic.id),
         Json(StartInlineWorkflowRunRequest {
             source: r#"
-                const first = agentStart("finish this", {agent: "default", label: "finishing", maxAttempts: 1});
+                const first = agentStart("finish this", {agent: "gateway", label: "finishing", maxAttempts: 1});
                 await first.result;
-                const second = agentStart("never answered", {agent: "default", label: "hanging", maxAttempts: 1});
+                const second = agentStart("never answered", {agent: "gateway", label: "hanging", maxAttempts: 1});
                 return await second.result;
             "#
             .into(),

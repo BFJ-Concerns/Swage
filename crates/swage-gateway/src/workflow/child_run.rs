@@ -5,14 +5,14 @@
 //! return value is the parent's journalled result.
 
 use serde_json::Value;
-use swage_storage::NewWorkflowRun;
+use swage_storage::{NewWorkflowRun, WorkflowRunModels};
 use swage_workflow::{WorkflowCallRequest, engine_version};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::engine_supervision::launch_existing_run;
 use super::resolution::{EffectiveWorkflow, discover_skills_for_topic, resolve_workflow_by_name};
-use super::start::source_hash;
+use super::start::{check_workflow_arguments, source_hash};
 
 use crate::state::AppState;
 
@@ -28,7 +28,7 @@ pub(super) async fn complete_workflow_call_entry(
     parent_seq: u64,
     request: WorkflowCallRequest,
     cancellation: CancellationToken,
-    resolved_script: Option<EffectiveWorkflow>,
+    admission: Option<AdmittedChildWorkflow>,
 ) -> Result<Value, String> {
     let parent = state
         .storage
@@ -92,9 +92,37 @@ pub(super) async fn complete_workflow_call_entry(
             _ => child,
         },
         None => {
-            let script = match resolved_script {
-                Some(script) => script,
-                None => resolve_composed_workflow(state, parent_run_id, topic_id, &request).await?,
+            let AdmittedChildWorkflow { script, models } = match admission {
+                Some(admitted) => admitted,
+                None => {
+                    let admission =
+                        match find_composed_workflow(state, parent_run_id, topic_id, &request)
+                            .await?
+                        {
+                            Some(script) => {
+                                admit_child_workflow(
+                                    state,
+                                    parent_run_id,
+                                    topic_id,
+                                    &request,
+                                    script,
+                                )
+                                .await?
+                            }
+                            None => Err(missing_composed_workflow(&request.name)),
+                        };
+                    match admission {
+                        Ok(admitted) => admitted,
+                        Err(refusal) => {
+                            state
+                                .storage
+                                .fail_workflow_journal_entry(entry_id, &refusal)
+                                .await
+                                .map_err(|error| error.to_string())?;
+                            return Err(refusal);
+                        }
+                    }
+                }
             };
             let inline_identity = script.inline_identity();
             let parent_budget = parent
@@ -104,6 +132,7 @@ pub(super) async fn complete_workflow_call_entry(
             let record = state
                 .storage
                 .create_workflow_run(NewWorkflowRun {
+                    models,
                     topic_id,
                     parent_run_id: Some(parent_run_id),
                     parent_seq: Some(parent_seq),
@@ -121,7 +150,7 @@ pub(super) async fn complete_workflow_call_entry(
                         .is_none()
                         .then(|| script.source.clone()),
                     source_hash: source_hash(&script.source),
-                    args: request.args.clone(),
+                    args: request.args,
                     // The child inherits the parent's limits rather than
                     // running unbounded. Coarse — each child gets the full
                     // allowance again rather than drawing down a shared
@@ -171,6 +200,12 @@ pub(super) async fn complete_workflow_call_entry(
         tokio::select! {
             () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
             () = cancellation.cancelled() => {
+                // The gateway stopping halts the child as it halts the
+                // parent, and both resume at the next start: the child is
+                // not the parent's to cancel then.
+                if state.workflow_shutdown.is_cancelled() {
+                    return Err("WorkflowCancelledError: the gateway is stopping".into());
+                }
                 if let Some(token) = state.active_workflow_runs.lock().await.get(&child.id) {
                     token.cancel();
                 }
@@ -196,12 +231,55 @@ pub(super) async fn complete_workflow_call_entry(
     }
 }
 
-pub(super) async fn resolve_composed_workflow(
+pub(super) struct AdmittedChildWorkflow {
+    script: EffectiveWorkflow,
+    models: WorkflowRunModels,
+}
+
+/// Validate a child before recording it as work the gateway can start.
+pub(super) async fn admit_child_workflow(
     state: &AppState,
     parent_run_id: Uuid,
     topic_id: Uuid,
     request: &WorkflowCallRequest,
-) -> Result<EffectiveWorkflow, String> {
+    script: EffectiveWorkflow,
+) -> Result<Result<AdmittedChildWorkflow, String>, String> {
+    let refusal = |error| format!("WorkflowArgumentsError: {:?}: {error}", request.name);
+    if let Err(error) = check_workflow_arguments(script.argument_schema.as_ref(), &request.args) {
+        return Ok(Err(refusal(error)));
+    }
+    let model_context = state
+        .storage
+        .get_workflow_run(parent_run_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|parent| WorkflowRunModels {
+            inherited: parent.models.inherited,
+            catalogue_scope: parent.models.catalogue_scope,
+            roles: Default::default(),
+        })
+        .unwrap_or_default();
+    match super::staffing::capture_models(
+        state,
+        topic_id,
+        &script.source,
+        &request.args,
+        model_context,
+    )
+    .await
+    {
+        Ok(models) => Ok(Ok(AdmittedChildWorkflow { script, models })),
+        Err(error) if error.status().is_server_error() => Err(error.message().to_owned()),
+        Err(error) => Ok(Err(refusal(error.message().to_owned()))),
+    }
+}
+
+pub(super) async fn find_composed_workflow(
+    state: &AppState,
+    parent_run_id: Uuid,
+    topic_id: Uuid,
+    request: &WorkflowCallRequest,
+) -> Result<Option<EffectiveWorkflow>, String> {
     let parent = state
         .storage
         .get_workflow_run(parent_run_id)
@@ -212,15 +290,11 @@ pub(super) async fn resolve_composed_workflow(
         .and_then(|run| run.dispatch_bound_agent_ids.last())
         .map(String::as_str);
     let skills = discover_skills_for_topic(state, topic_id, agent_id).await?;
-    let script = resolve_workflow_by_name(state, topic_id, &request.name, &skills)
-        .await?
-        .ok_or_else(|| {
-            format!(
-                "WorkflowReferenceError: workflow script {:?} was not found",
-                request.name
-            )
-        })?;
-    Ok(script)
+    resolve_workflow_by_name(state, topic_id, &request.name, &skills).await
+}
+
+pub(super) fn missing_composed_workflow(name: &str) -> String {
+    format!("WorkflowReferenceError: workflow script {name:?} was not found")
 }
 
 #[cfg(test)]

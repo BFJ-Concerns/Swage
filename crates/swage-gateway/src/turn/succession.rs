@@ -74,6 +74,7 @@ pub(super) struct SuccessionSite<'a> {
     pub diagnosis_providers: DiagnosisProviders<'a>,
     pub threshold: &'a CompactionThreshold,
     pub model: Option<&'a str>,
+    pub model_key: Option<&'a str>,
     /// The agent's shaping instructions for the summary, from the turn
     /// request.
     pub focus: Option<&'a str>,
@@ -109,6 +110,7 @@ pub(crate) enum Summariser {
     Workflow {
         name: String,
         state: Box<AppState>,
+        topic_id: Option<Uuid>,
         /// The session the run is dispatched for, so the run's record names
         /// the turn it served.
         session_id: Option<Uuid>,
@@ -158,6 +160,7 @@ impl Summariser {
     async fn succeed(
         &self,
         request: SuccessionRequest<'_>,
+        model_key: Option<&str>,
         instructions: &str,
         provider: &dyn LlmProvider,
         tokeniser: &TiktokenTokeniser,
@@ -166,7 +169,7 @@ impl Summariser {
         succession::succeed_with(
             request,
             instructions,
-            |completion| self.complete(completion, provider, calls),
+            |completion| self.complete(completion, model_key, provider, calls),
             tokeniser,
         )
         .await
@@ -175,6 +178,7 @@ impl Summariser {
     async fn complete(
         &self,
         completion: CompletionRequest,
+        model_key: Option<&str>,
         provider: &dyn LlmProvider,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
@@ -184,6 +188,7 @@ impl Summariser {
             Self::Workflow {
                 name,
                 state,
+                topic_id,
                 session_id,
             } => {
                 let mut input = succession::summary_request_record(&completion);
@@ -191,7 +196,10 @@ impl Summariser {
                     .as_object_mut()
                     .expect("summary request is an object")
                     .retain(|name, _| matches!(name.as_str(), "messages" | "model"));
-                let output = run_summary_workflow(state, name, input, *session_id).await?;
+                input["model"] = serde_json::json!(model_key);
+                let output =
+                    run_summary_workflow(state, name, input, *session_id, *topic_id, model_key)
+                        .await?;
                 summary_text(output)
             }
         }
@@ -203,6 +211,8 @@ async fn run_summary_workflow(
     name: &str,
     input: serde_json::Value,
     session_id: Option<Uuid>,
+    topic_id: Option<Uuid>,
+    model_key: Option<&str>,
 ) -> Result<serde_json::Value, SuccessionError> {
     Box::pin(crate::workflow::run_saved_workflow_for_slot(
         state.clone(),
@@ -210,6 +220,8 @@ async fn run_summary_workflow(
         input,
         std::time::Duration::from_secs(120),
         session_id,
+        topic_id,
+        model_key.map(str::to_owned),
     ))
     .await
     .map_err(SuccessionError::Summariser)
@@ -530,6 +542,7 @@ pub(super) async fn succeed_over_threshold(
             site.summariser
                 .succeed(
                     request(),
+                    site.model_key,
                     instructions,
                     site.provider,
                     site.tokeniser,
@@ -546,6 +559,7 @@ pub(super) async fn succeed_over_threshold(
                     .summariser
                     .succeed(
                         request(),
+                        site.model_key,
                         instructions,
                         site.provider,
                         site.tokeniser,
@@ -1658,6 +1672,7 @@ mod tests {
                 diagnosis_providers: DiagnosisProviders::both(provider),
                 threshold: &threshold,
                 model: None,
+                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
@@ -1887,6 +1902,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
@@ -2048,6 +2064,7 @@ mod tests {
                 diagnosis_providers: DiagnosisProviders::both(&provider),
                 threshold: &threshold,
                 model: None,
+                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
@@ -2136,6 +2153,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
@@ -2211,6 +2229,7 @@ mod tests {
                     diagnosis_providers: DiagnosisProviders::both(&provider),
                     threshold: &threshold,
                     model: None,
+                    model_key: None,
                     focus: None,
                     variables: &variables,
                     tokeniser: &tokeniser,
@@ -2303,6 +2322,7 @@ mod tests {
                     diagnosis_providers: DiagnosisProviders::both(&provider),
                     threshold: &threshold,
                     model: None,
+                    model_key: None,
                     focus: None,
                     variables: &variables,
                     tokeniser: &tokeniser,
@@ -2570,6 +2590,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,

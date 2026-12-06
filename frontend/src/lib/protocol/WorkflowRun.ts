@@ -2,6 +2,7 @@
 import type { WorkflowBudget } from "./WorkflowBudget";
 import type { WorkflowRunHandover } from "./WorkflowRunHandover";
 import type { WorkflowRunInterruption } from "./WorkflowRunInterruption";
+import type { WorkflowRunModelBindings } from "./WorkflowRunModelBindings";
 import type { WorkflowRunState } from "./WorkflowRunState";
 import type { WorkflowRunTerminalAccount } from "./WorkflowRunTerminalAccount";
 
@@ -25,7 +26,7 @@ source?: string | null,
 /**
  * SHA-256 of the exact source executed by this run.
  */
-source_hash: string, state: WorkflowRunState, args: unknown, budget: WorkflowBudget, final_output?: unknown, handover?: WorkflowRunHandover | null,
+source_hash: string, state: WorkflowRunState, args: unknown, models: WorkflowRunModelBindings, budget: WorkflowBudget, final_output?: unknown, handover?: WorkflowRunHandover | null,
 /**
  * The run's terminal account: how it ended and where its workers stood.
  * Absent only while the run is still going.

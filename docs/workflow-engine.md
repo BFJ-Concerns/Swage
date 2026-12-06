@@ -82,15 +82,35 @@ Reaching a limit stops the script and fails the run. The audit trail records
 A script may open with a `export const meta = { ... };` header declaring
 portable metadata: `name`, `description`, `task` (an opaque identity for
 grouping runs of the same task), and `argumentSchema` (a JSON Schema
-for validating arguments). Named starts of saved or carried workflows and
-the succession slot check that schema. Inline starts and children started
-with `workflow(name, args)` skip this check. The meta header is parsed at save time;
-the caged runtime never sees it.
+for validating arguments). The gateway checks the declared schema before
+starting a run, including inline runs, child calls and saved succession
+workflows. The engine runs the script body with the original arguments.
 
 A script may open with `export const defaults = { ... };` to set default
 options (agent name, model, schema) merged into every `agent()` and
 `agentStart()` call. Call-site values override; unset fields fall through to
 the default.
+
+### Choosing worker models
+
+Declare the roles a workflow uses in `meta.modelRoles`. Each role has a
+`defaultModel` from the Settings catalogue. An optional `when` JSON Schema
+selects the runs that need the role, and `overrideFrom` is an optional JSON
+Pointer into the caller's arguments. An explicit override must resolve.
+Catalogue keys take precedence over unique aliases.
+
+The gateway captures every applicable role before starting the script. Use
+`workerModel(role)` to read its catalogue key, including in a defaults header.
+The run records those keys separately from the original arguments and reuses
+them on resume. Each child run captures its own applicable roles. If the
+parent catches a role refusal, replay returns the recorded refusal even if
+the model becomes available later.
+
+A saved graph workflow uses the calling turn's catalogue for role resolution
+and inherits its selected key for calls without a model. The run stays in
+the saved workflow's execution scope. Read the captured keys under
+`run.models` in the run detail response, or under `metadata.models` in the
+`workflow_run` start event.
 
 ### Agent calls
 

@@ -161,7 +161,7 @@ pub(crate) use swage_tool::session_policy::TurnAttendance;
 // Turn record exists.
 #[tracing::instrument(
     name = "turn",
-    skip(state, input, ws_tx, subscription, authority, composition, compaction_focus),
+    skip(state, input, ws_tx, subscription, authority, composition, compaction_focus, admitted_workflow_model),
     fields(turn_id = tracing::field::Empty),
 )]
 #[allow(clippy::too_many_arguments)]
@@ -181,6 +181,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     agent_call_scope: Option<Uuid>,
     compaction_focus: Option<String>,
     requested_model: Option<String>,
+    admitted_workflow_model: Option<Box<crate::turn::WorkflowTurnModel>>,
     provider_failure_observer: Option<ProviderFailureObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
@@ -218,6 +219,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         agent_call_scope,
         compaction_focus,
         requested_model,
+        admitted_workflow_model,
         provider_failure_observer,
         workflow_run_id,
         reuse_persisted_input,
@@ -279,6 +281,7 @@ async fn coordinate_turn(
     agent_call_scope: Option<Uuid>,
     compaction_focus: Option<String>,
     requested_model: Option<String>,
+    admitted_workflow_model: Option<Box<crate::turn::WorkflowTurnModel>>,
     provider_failure_observer: Option<ProviderFailureObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
@@ -367,7 +370,7 @@ async fn coordinate_turn(
     // and replace the cached write bit before assembly or sandbox creation.
     reauthorise_worker_placement_for_turn(state, &mut session).await?;
 
-    let (config, task_defines_output_retries, browser) = {
+    let (mut config, task_defines_output_retries, browser) = {
         let _settings = state.config_updates.lock().await;
         let (config, output_retries) =
             resolve_turn_admission_config(state, &scope, &session).await?;
@@ -379,15 +382,25 @@ async fn coordinate_turn(
         (config, output_retries, Arc::new(browser))
     };
 
+    // Worker grants still resolve in the execution scope. Admission supplies
+    // only the catalogue snapshot and choice that its allowance covered.
+    let (model_key, model_source) = match admitted_workflow_model {
+        Some(admitted) => {
+            admitted.catalogue.apply(&mut config);
+            (admitted.key.or(requested_model), Some(admitted.source))
+        }
+        None => (requested_model, None),
+    };
     let (config, effective_model_source, selected_model_id) = resolve_turn_model_and_attachments(
         state,
         config,
-        requested_model.as_deref(),
+        model_key.as_deref(),
         session.selected_model_id.as_deref(),
         session_id,
         &attachments,
     )
     .await?;
+    let effective_model_source = model_source.unwrap_or(effective_model_source);
 
     // Skill discovery, topic memory loading, and assembly search paths all use
     // the root retained when this application state was constructed.
@@ -1598,6 +1611,7 @@ fn summariser_named(
             succession::Summariser::Workflow {
                 name: name.clone(),
                 state: Box::new(state.clone()),
+                topic_id,
                 session_id: Some(session_id),
             },
             None,

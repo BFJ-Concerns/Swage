@@ -54,6 +54,13 @@ pub(super) async fn spawn_live_server(
     storage: Arc<MockStorage>,
 ) -> (String, tokio::task::JoinHandle<()>, Arc<MockStorage>) {
     let (router, storage) = make_router_with_provider(provider, storage);
+    serve_test_router(router, storage).await
+}
+
+pub(super) async fn serve_test_router(
+    router: Router,
+    storage: Arc<MockStorage>,
+) -> (String, tokio::task::JoinHandle<()>, Arc<MockStorage>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test listener");
