@@ -18,6 +18,8 @@ use crate::turn::{
     resolve_authorised_worker_directory,
 };
 
+use super::journal::journal_entry_at;
+
 pub(super) fn store_worker_placement(
     placement: ResolvedWorkerDirectory,
 ) -> WorkflowRunWorkerPlacement {
@@ -80,7 +82,7 @@ pub(super) async fn provision_worker_command(
     };
     let request = serde_json::json!({"cwd": cwd, "isolation": isolation});
     let hash = journal_args_hash(&request);
-    let existing = replay.get(current_seq as usize);
+    let existing = journal_entry_at(replay, current_seq);
     if let Some(entry) = existing {
         if entry.kind != "worker_placement" || entry.args_hash != hash {
             Err("NondeterministicReplayError".into())
@@ -196,7 +198,7 @@ pub(super) async fn resolve_worker_directory_command(
     };
     let request = serde_json::json!({"cwd": cwd, "isolation": null});
     let hash = journal_args_hash(&request);
-    let existing = replay.get(current_seq as usize);
+    let existing = journal_entry_at(replay, current_seq);
     if let Some(entry) = existing {
         if entry.kind != "worker_placement" || entry.args_hash != hash {
             Err("NondeterministicReplayError".into())

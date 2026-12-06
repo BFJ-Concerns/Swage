@@ -107,6 +107,33 @@ pub async fn resolve_effective_agent_definition(
         .map(stored_definition))
 }
 
+/// Admit an agent a caller names to run in a topic — a new session, a
+/// delegation, an agent message or a workflow agent call. The name must be
+/// an agent id, visible to the topic, and selectable: the platform's own
+/// curator runs only where the platform runs it. Admission comes before
+/// anything reads the agent's files, so a name never becomes a path to an
+/// unregistered directory.
+pub async fn admit_named_agent(
+    storage: &dyn Storage,
+    agent_id: &str,
+    topic_id: Uuid,
+) -> Result<EffectiveAgentDefinition, GatewayError> {
+    if !super::is_lowercase_identifier(agent_id) {
+        return Err(GatewayError::ValidationError(format!(
+            "{agent_id:?} is not an agent id: agent ids are lowercase ASCII letters, digits, and hyphens"
+        )));
+    }
+    match resolve_effective_agent_definition(storage, agent_id, topic_id).await? {
+        None => Err(GatewayError::ValidationError(format!(
+            "no agent definition named '{agent_id}' is visible to this topic"
+        ))),
+        Some(definition) if !definition.selectable => Err(GatewayError::ValidationError(format!(
+            "'{agent_id}' is the platform's own agent and runs only where the platform runs it"
+        ))),
+        Some(definition) => Ok(definition),
+    }
+}
+
 /// Read the effective registry for a topic. Topic definitions shadow global
 /// definitions with the same id; definitions from every other topic remain
 /// invisible. The shipped gateway agent is the only entry present without a

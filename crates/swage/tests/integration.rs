@@ -1,9 +1,7 @@
 //! Integration tests for the public `swage::` facade.
 //!
-//! These tests only use re-exported `swage::` paths to prove the public
-//! streaming surface is complete after the sessionful API removal.
-
-#![cfg(feature = "integration")]
+//! Build and run agents through the public exports, with real SQLite storage
+//! and a scripted provider.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use swage::SwageBuilder;
 use swage::agent::context::TurnExecutionContext;
 use swage::agent::{AgentBuilder, AgentConfig, AgentEvent, TurnRequest};
 use swage::core::ToolError;
@@ -111,12 +110,14 @@ impl LlmProvider for StreamingProvider {
         let chunks = self
             .rounds
             .lock()
-            .unwrap()
+            .expect("scripted provider round lock")
             .pop()
             .expect("mock provider ran out of rounds");
         Box::pin(stream::iter(chunks))
     }
 }
+
+const TEST_CREDENTIAL: &str = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
 
 struct AppendAfterResponseHook;
 
@@ -130,7 +131,7 @@ impl Hook for AppendAfterResponseHook {
         match event {
             HookEvent::AfterResponse { content } => {
                 HookOutcome::ContinueModified(Box::new(HookEvent::AfterResponse {
-                    content: format!("{content} [checked]"),
+                    content: format!("{content} [checked] {TEST_CREDENTIAL}"),
                 }))
             }
             _ => HookOutcome::Continue,
@@ -162,6 +163,10 @@ async fn setup() -> (Arc<SqliteStorage>, Uuid, Uuid, Uuid) {
     (storage, topic.id, session.id, thread.id)
 }
 
+fn agent_config() -> AgentConfig {
+    AgentConfig::new("agent-a").with_workspace(std::env::temp_dir(), vec![])
+}
+
 fn turn_request(
     topic_id: Uuid,
     session_id: Uuid,
@@ -177,8 +182,10 @@ fn turn_request(
         },
         user_message: user_message.to_string(),
         assembled_context: vec![ChatMessage::new(Role::User, user_message)],
+        compaction_focus: None,
         parent_turn_id: None,
         existing_turn_id: None,
+        effort: None,
         cancellation_token: CancellationToken::new(),
     }
 }
@@ -206,8 +213,9 @@ async fn facade_streaming_turn_persists_turn_and_messages() {
             finish_reason: Some(FinishReason::Stop),
         },
     ]]));
-    let agent = AgentBuilder::new()
-        .config(AgentConfig::new("agent-a"))
+    let agent = SwageBuilder::new()
+        .agent_id("agent-a")
+        .agent_config(agent_config())
         .provider(provider)
         .storage(storage.clone())
         .build()
@@ -275,7 +283,7 @@ async fn facade_streaming_turn_supports_hooks_redaction_and_schema_retry() {
         ],
         vec![
             StreamChunk::Delta {
-                content: "{\"answer\":\"sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ\"}".into(),
+                content: r#"{"answer":"checked JSON"}"#.into(),
             },
             StreamChunk::Usage(TokenUsage {
                 input_tokens: 2,
@@ -290,7 +298,7 @@ async fn facade_streaming_turn_supports_hooks_redaction_and_schema_retry() {
     registry.register(HookRegistration::new(Arc::new(AppendAfterResponseHook)));
 
     let agent = AgentBuilder::new()
-        .config(AgentConfig::new("agent-a").with_output_schema(
+        .config(agent_config().with_output_schema(
             json!({
                 "type": "object",
                 "properties": {
@@ -321,16 +329,11 @@ async fn facade_streaming_turn_supports_hooks_redaction_and_schema_retry() {
 
     assert_eq!(provider.call_count(), 2);
     assert!(outbound.response.contains("[checked]"));
-    assert!(
-        !outbound
-            .response
-            .contains("sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ")
-    );
+    assert!(outbound.response.contains("[REDACTED:"));
+    assert!(!outbound.response.contains(TEST_CREDENTIAL));
     assert_eq!(
         outbound.structured_output,
-        Some(json!({
-            "answer": "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ"
-        }))
+        Some(json!({"answer": "checked JSON"}))
     );
 
     let events = collect_events(event_rx);
@@ -364,7 +367,7 @@ async fn facade_streaming_turn_emits_tool_and_turn_lifecycle_events() {
         ],
     ]));
     let agent = AgentBuilder::new()
-        .config(AgentConfig::new("agent-a"))
+        .config(agent_config())
         .provider(provider)
         .storage(storage)
         .tool_dispatcher(ToolDispatcher::allow_all(vec![
@@ -395,8 +398,8 @@ async fn facade_streaming_turn_emits_tool_and_turn_lifecycle_events() {
         AgentEvent::ToolStart {
             call_id,
             tool_name,
-            ..
             display_summary: None,
+            ..
         }
         if call_id == "call_echo" && tool_name == "echo"
     )));

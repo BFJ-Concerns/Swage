@@ -5,13 +5,10 @@ export const meta = {
 };
 
 export const defaults = {
-  // The driver default is the exploration family's strong mid tier at
-  // medium effort (references/charters.md, Staffing and Escalation); which
-  // family drives is the campaign staffing table's choice, carried in by
-  // the wave input as the model id (the id names the family). The floor
-  // tier never drives, and text-only tiers never drive — a driver must see
-  // the product's surfaces.
-  model: "gpt-6.1-sol",
+  // The driver runs at medium effort by default (references/charters.md,
+  // Staffing and Escalation). The wave input names the campaign staffing
+  // table's driver model. The floor tier never drives, and text-only
+  // tiers never drive because the driver must see the product's surfaces.
   effort: "medium",
 };
 

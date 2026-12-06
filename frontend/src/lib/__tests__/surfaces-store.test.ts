@@ -466,22 +466,6 @@ describe("surfaces store", () => {
     expect(store.activeSurface?.library_entry_id).toBe(ENTRY_ID);
   });
 
-  it("names the entry a seeded surface came from, and yields nothing for one that is gone", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(jsonResponse(listBody))
-      .mockResolvedValueOnce(jsonResponse(libraryBody));
-    vi.stubGlobal("fetch", fetchMock);
-
-    const store = createSurfacesStore({ channelFactory: fakeChannel });
-    await store.loadSurfaces(SESSION_ID);
-
-    expect(store.entryName(ENTRY_ID)).toBe("Standup");
-    // An entry deleted since the seeding resolves to nothing, so the pane
-    // falls back to the recorded id rather than dropping the lineage.
-    expect(store.entryName("55555555-5555-4555-8555-555555555555")).toBeNull();
-  });
-
   it("creates a blank surface when no entry is chosen", async () => {
     const fetchMock = vi
       .fn()

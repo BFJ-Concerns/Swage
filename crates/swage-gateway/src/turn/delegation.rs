@@ -4,12 +4,12 @@ use super::{
     DispatchContextComposition, GatewayDispatcherRequest, NewAgentMessage, ResolvedToolRoot,
     ToolDispatcher, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
     WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
-    WORKER_PLACEMENT_CWD_METADATA_KEY, apply_agent_definition, apply_dispatch_bounds,
-    apply_dispatch_task_bounds, apply_workflow_call_tools, available_skills_for_agent,
-    build_agent_config_for_topic_workspace, build_approval_registrar, build_assembly_elements,
+    WORKER_PLACEMENT_CWD_METADATA_KEY, apply_dispatch_bounds, apply_dispatch_task_bounds,
+    apply_workflow_call_tools, available_skills_for_agent, build_agent_config_for_topic_workspace,
+    build_approval_registrar, build_assembly_elements,
     build_gateway_dispatcher_for_unattended_execution, build_session_environment,
     configuration_hierarchy, dispatch_bounds_for_turn, effective_tool_permissions_record,
-    execute_context_assembly, load_active_skills_for_agent, load_session_config,
+    execute_context_assembly, load_active_skills_for_agent, load_agent_config, load_session_config,
     load_trusted_workspace_policy, mpsc, operator_guidance_rules,
     resolve_authorised_worker_directory, resolve_requested_skills_for_agent, resolve_swage_root,
     select_context_assembly, shutdown_sandbox_guard, worker_placement_path,
@@ -464,7 +464,11 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             )
         };
         let output = assemble(&elements);
-        let (output, succession) = Box::pin(super::succession::apply_succession(
+        let super::succession::SuccessionOutcome {
+            output,
+            account: succession,
+            compaction_summariser,
+        } = Box::pin(super::succession::apply_succession(
             super::succession::SuccessionTurn {
                 state: &self.state,
                 graph: &active_graph,
@@ -477,6 +481,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 focus: None,
                 variables: &session_variables,
                 tokeniser: &tokeniser,
+                stop: Some(cancel_token),
             },
             elements,
             output,
@@ -515,6 +520,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             tool_dispatcher: dispatcher,
             messages: output.messages,
             report,
+            compaction_summariser,
             observe_end: (!end_hooks.is_empty()).then(|| {
                 Box::new(move |state| {
                     Box::pin(async move {
@@ -971,6 +977,24 @@ impl GatewayDelegationHandler {
     }
 }
 
+/// The effort a new delegated child starts at: the default effort of the
+/// model its configuration selects, resolved against what the provider that
+/// serves that model supports. Every entry point that starts a delegated
+/// child reads it here, so a conversation's delegation and one sent through
+/// the messages API run the same model at the same effort.
+pub(crate) fn default_delegated_effort(
+    resolved: &swage_config::ResolvedConfig,
+    provider: &dyn swage_provider::LlmProvider,
+) -> Option<swage_core::ResolvedEffort> {
+    let requested = resolved.models.default_model()?.default_effort?;
+    let capability = super::runtime_launch::effort_capability_for_model(
+        resolved,
+        &resolved.models.default,
+        Some(provider),
+    );
+    Some(swage_core::resolve_effort(requested, &capability))
+}
+
 pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
     Arc::new(move |session_id, preset, stop| {
         let state = state.clone();
@@ -1030,6 +1054,9 @@ impl DelegationHandler for GatewayDelegationHandler {
         let topic = self.state.topic_store.get(topic_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegation topic {topic_id} no longer exists"))
         })?;
+        crate::service::admit_named_agent(self.state.storage.as_ref(), target_agent_id, topic_id)
+            .await
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         let sender_filesystem_authority =
             self.filesystem_authority_for_turn(sender_turn_id).await?;
         let active_workspace_attachment_id =
@@ -1122,12 +1149,14 @@ impl DelegationHandler for GatewayDelegationHandler {
         let (target_resolved, browser) = {
             let _settings = self.state.config_updates.lock().await;
             let target_resolved =
-            load_session_config(&self.state, &topic.location(), target_agent_id).map_err(|error| {
-                AgentError::InvalidConfig(format!(
-                    "failed to load config for delegated agent '{target_agent_id}' in topic '{}': {error}",
-                    topic.slug
-                ))
-            })?;
+                load_agent_config(&self.state, &topic.location(), target_agent_id, topic_id)
+                    .await
+                    .map_err(|error| {
+                        AgentError::InvalidConfig(format!(
+                            "failed to load config for delegated agent '{target_agent_id}' in topic '{}': {error}",
+                            topic.slug
+                        ))
+                    })?;
             let browser = self
                 .state
                 .browser_runtime
@@ -1135,24 +1164,6 @@ impl DelegationHandler for GatewayDelegationHandler {
                 .await
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
             (target_resolved, browser)
-        };
-        let target_resolved = match crate::service::resolve_effective_agent_definition(
-            self.state.storage.as_ref(),
-            target_agent_id,
-            topic_id,
-        )
-        .await
-        {
-            Ok(Some(definition)) => apply_agent_definition(target_resolved, &definition.definition),
-            Ok(None) => target_resolved,
-            Err(error) => {
-                tracing::warn!(
-                    agent_id = target_agent_id,
-                    %error,
-                    "failed to resolve delegated agent definition; using file config alone"
-                );
-                target_resolved
-            }
         };
         let mut prompt_decision = None;
         let mut target_resolved = match task_definition.as_deref() {
@@ -1235,18 +1246,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let child_provider =
             crate::startup::selected_model_provider(&self.state, &target_resolved).await;
         if !retain_effort {
-            selection.effort = selection
-                .model
-                .as_ref()
-                .and_then(|model| model.default_effort)
-                .map(|requested| {
-                    let capability = super::runtime_launch::effort_capability_for_model(
-                        &target_resolved,
-                        &selection.model_key,
-                        Some(child_provider.as_ref()),
-                    );
-                    swage_core::resolve_effort(requested, &capability)
-                });
+            selection.effort = default_delegated_effort(&target_resolved, child_provider.as_ref());
         }
         resolve_requested_skills_for_agent(
             &topic.location(),

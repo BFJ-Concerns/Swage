@@ -7,6 +7,7 @@
 //! - `resolution`: which workflow a name or id means, authored or carried
 //!   by a skill.
 //! - `scripts`: the HTTP surface for a topic's saved scripts.
+//! - `staffing`: model choices captured in a new run's arguments.
 //! - `start`: creating a run, from HTTP or as a step of the turn.
 //! - `launcher`: a session's agent starting a run through its tool, and
 //!   waiting on it.
@@ -77,6 +78,7 @@ mod resumption;
 mod run_event;
 mod run_projection;
 mod scripts;
+mod staffing;
 mod start;
 mod wake_gate;
 mod worker_placement;
