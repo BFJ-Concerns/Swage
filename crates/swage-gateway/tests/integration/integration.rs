@@ -497,23 +497,24 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
         .unwrap()
         .turn_id
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The reply and the turn's settled state are separate writes, and the
+    // history below asserts both: wait for the turn to settle. The bound
+    // catches a hang, not a slow host.
+    let settled = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if client
-                .poll_turn(turn)
-                .await
-                .unwrap()
-                .assistant_response
-                .as_deref()
-                == Some("fixture reply")
+            let polled = client.poll_turn(turn).await.unwrap();
+            if !["pending", "processing", "awaiting_approval", "delegating"]
+                .contains(&polled.state.as_str())
             {
-                break;
+                break polled;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("fixture reply should be recorded");
+    .expect("the fixture turn should settle");
+    assert_eq!(settled.state, "completed", "{settled:?}");
+    assert_eq!(settled.assistant_response.as_deref(), Some("fixture reply"));
 
     let history = client
         .get_conversation(conversation.id)
