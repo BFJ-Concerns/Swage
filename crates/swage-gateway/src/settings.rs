@@ -3332,7 +3332,7 @@ mod tests {
 
         let mut runtime: swage_protocol::client::runtime_settings::RuntimeSettingsUpdate =
             serde_json::from_value(json!({
-                "memory": {"curator_idle_minutes": 25},
+                "memory": {"curator": true, "curator_idle_minutes": 25},
                 "context": {"assembly": "compact", "timeout": 10, "budget": 8192},
                 "hitl": {"timeout": 600, "timeout_policy": "interrupt", "site": {"timeout": 1, "timeout_policy": "reject"}}
             }))

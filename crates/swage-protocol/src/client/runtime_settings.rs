@@ -666,7 +666,7 @@ mod tests {
     fn collecting_runtime_sections_keeps_the_save_envelope_closed() {
         let mut body = json!({
             "providers": {}, "default_provider": "", "models": {}, "default_model": "",
-            "memory": { "curator_idle_minutes": 15 }
+            "memory": { "curator": true, "curator_idle_minutes": 15 }
         });
         let request: SaveSettingsRequest = serde_json::from_value(body.clone()).unwrap();
         assert_eq!(request.runtime.memory.unwrap().curator_idle_minutes, 15);
