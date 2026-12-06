@@ -989,6 +989,50 @@ JSON Schema contracts for the client, hosting, device and channel surfaces
 are in [`crates/swage-protocol/schema/`](../crates/swage-protocol/schema/).
 HTTP failures use the [wire error contract](#wire-error-contract).
 
+### Stream a conversation's events
+
+Get the conversation ID from `GET /api/conversations` or the response to
+`POST /api/conversations`. Open a WebSocket at
+`ws://<gateway>/api/conversations/<id>/ws` (use `wss://` over TLS). The
+gateway admits one socket per conversation. When pairing is required, send
+the gateway token in the upgrade's `Authorization: Bearer <token>` header
+and on the HTTP request. See [Access gate beyond loopback](#access-gate-beyond-loopback)
+for other token carriers.
+
+After the socket opens, send this JSON text frame to request all three
+optional channels.
+
+```json
+{"type":"subscribe","channels":["context","tools","retry"]}
+```
+
+- `context` adds context assembly reports, output schema retries and
+  available usage fields on `turn_complete`.
+- `tools` adds `tool_start` and `tool_end`.
+- `retry` adds provider retry progress.
+
+The subscription applies to this socket. Send it again on reconnect. The
+gateway sends no subscription acknowledgement. If your WebSocket library
+supports control frames, send a Ping after the subscription and wait for
+the matching Pong before submitting over HTTP. This ensures the gateway has
+processed the subscription.
+
+Keep reading the socket and send `POST /api/turns` with
+`Content-Type: application/json` and a body such as
+`{"conversation_id":"<id>","message":"Summarise this conversation."}`.
+The HTTP response is `202 Accepted`. On an idle conversation its
+`turn_id` identifies the new turn. If the response says `"status":"queued"`,
+the message will run later. Match `queued.id` against `queued_ids` in
+`queue_drained` to find that turn's ID.
+
+Each event is a JSON text frame with a `type` field. The socket delivers
+`token` frames as the reply streams and `turn_complete` with the turn ID
+when the reply is recorded, even without optional channels. Check
+`incomplete_reason` for an incomplete reply, and handle failure and
+cancellation events. For recorded state and results, poll
+`GET /api/turns/<turn_id>`. The socket delivers live events and may miss
+events sent while it is disconnected.
+
 ## Build and test commands
 
 See [Build and test commands](../docs/interfaces-and-tooling.md#build-and-test-commands)

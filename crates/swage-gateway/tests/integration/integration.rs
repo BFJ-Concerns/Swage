@@ -229,6 +229,110 @@ async fn ws_recv_until(stream: &mut WsStream, predicate: impl Fn(&Value) -> bool
 // Tests
 // ---------------------------------------------------------------------------
 
+/// An HTTP-started turn uses the live conversation stream, including the
+/// observability channels requested by the receiving socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_turn_streams_live_events_to_the_conversation_socket() {
+    use crate::support::{journey, live_http_json, ws_collect_through};
+
+    journey(async {
+        let (subscribed_tx, subscribed_rx) = tokio::sync::mpsc::channel(2);
+        let (baseline_tx, baseline_rx) = tokio::sync::mpsc::channel(2);
+        let provider = ChannelProvider::new("channel-model", vec![subscribed_rx, baseline_rx]);
+        let (_, addr, _) = start_test_server(provider).await;
+
+        for (subscribed, provider_tx) in [(true, subscribed_tx), (false, baseline_tx)] {
+            let (status, conversation) = live_http_json(
+                addr,
+                reqwest::Method::POST,
+                "/api/conversations",
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let id = conversation["id"].as_str().unwrap();
+            let (mut writer, mut reader) = connect_ws(addr, id).await;
+            if subscribed {
+                ws_send(
+                    &mut writer,
+                    json!({"type": "subscribe", "channels": ["context", "tools", "retry"]}),
+                )
+                .await;
+            }
+            // Subscription has no JSON acknowledgement. The Pong confirms the
+            // server has registered the listener and processed earlier frames.
+            let marker = b"ready".as_slice();
+            writer
+                .send(tungstenite::Message::Ping(marker.to_vec().into()))
+                .await
+                .unwrap();
+            loop {
+                if let tungstenite::Message::Pong(payload) =
+                    reader.next().await.expect("socket open").unwrap()
+                {
+                    assert_eq!(payload.as_ref(), marker);
+                    break;
+                }
+            }
+
+            let (status, submitted) = live_http_json(
+                addr,
+                reqwest::Method::POST,
+                "/api/turns",
+                Some(json!({"conversation_id": id, "message": "Test streaming"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(submitted["status"], "pending");
+            let turn_id = submitted["turn_id"].as_str().unwrap();
+
+            provider_tx
+                .send(StreamChunk::Delta {
+                    content: "live reply".into(),
+                })
+                .await
+                .unwrap();
+            // Observe the token while the provider's stream is still open.
+            let live = ws_collect_through(&mut reader, "token").await;
+            assert_eq!(live.last().unwrap()["content"], "live reply");
+            let context = live
+                .iter()
+                .find(|event| event["type"] == "context_assembled");
+            assert_eq!(
+                context.map(|event| event["turn_id"].as_str().unwrap()),
+                subscribed.then_some(turn_id)
+            );
+
+            provider_tx
+                .send(StreamChunk::Usage(swage_core::TokenUsage {
+                    input_tokens: 20,
+                    output_tokens: 4,
+                }))
+                .await
+                .unwrap();
+            provider_tx
+                .send(StreamChunk::Done {
+                    finish_reason: None,
+                })
+                .await
+                .unwrap();
+            drop(provider_tx);
+            let ended = ws_collect_through(&mut reader, "turn_complete").await;
+            let completion = ended.last().unwrap();
+            assert_eq!(completion["turn_id"], turn_id);
+            assert_eq!(
+                completion["input_tokens"].as_u64(),
+                subscribed.then_some(20)
+            );
+            assert_eq!(
+                completion["output_tokens"].as_u64(),
+                subscribed.then_some(4)
+            );
+        }
+    })
+    .await;
+}
+
 /// Full conversation lifecycle through HTTP and WebSocket.
 ///
 /// Journey: Conversational Assistance

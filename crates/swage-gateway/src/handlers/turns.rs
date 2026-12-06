@@ -207,8 +207,8 @@ pub async fn submit_turn(
     let turn_id = turn.id;
     let thread_id = thread.id;
 
-    // Spawn background turn processing — the REST client polls for result.
-    let bg_state = state.clone();
+    // Run in the background so the submitter can poll and live views can
+    // follow the turn without owning it.
     let input = crate::turn::TurnInput::with_attachments(req.message, req.attachments);
     let output_schema = req.output_schema;
     let compaction_focus = req.compaction_focus;
@@ -217,22 +217,16 @@ pub async fn submit_turn(
     tokio::spawn(async move {
         use crate::subscription::SubscriptionState;
         use std::sync::Arc;
-        use tokio::sync::{Mutex, mpsc};
+        use tokio::sync::Mutex;
 
-        // Create a dummy WebSocket sender — events are discarded but the
-        // turn processing infrastructure requires it.
-        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
-        let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
-
-        // Drain events in background so the channel never fills.
-        tokio::spawn(async move { while ws_rx.recv().await.is_some() {} });
-
+        let events = crate::turn_queue::deliver_turn_to_session(&state, session_id, turn_id).await;
+        let subscription = Arc::new(Mutex::new(SubscriptionState::for_session_relay()));
         let result = crate::turn::process_turn_with_existing_turn_and_focus_and_model(
-            &bg_state,
+            &state,
             session_id,
             Some(thread_id),
             input,
-            ws_tx,
+            events,
             subscription,
             output_schema,
             None,

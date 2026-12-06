@@ -984,6 +984,10 @@ describes a subset of the client API, including `GET /api/secrets`. See the
 hosting, device and channel contracts. HTTP failures follow the
 [API error contract](#api-error-contract).
 
+See [Stream a conversation's events](../agent-docs/interfaces-and-tooling.md#stream-a-conversations-events)
+for the WebSocket upgrade and subscription used by scripts. The gateway
+serves that reference at `GET /api/docs/interfaces-and-tooling`.
+
 ## Build and test commands
 
 From the repository root, run `just test` to check the Rust workspace, web
