@@ -94,6 +94,12 @@ pub struct GatewayToolContext {
     /// A context built around another call's context starts without one,
     /// so a wrapper never reports for the call it wraps.
     admission: Option<swage_tool::admission::Admission>,
+    /// Whether this context serves a call a host-side tool makes on the
+    /// session's behalf. Such a call's native file changes are checked
+    /// against the gateway's attachments where it executes, on the call as
+    /// the dispatcher's hook left it, since a sandbox receives only a wire
+    /// context. Not carried into a context built around this one.
+    on_session_behalf: bool,
 }
 
 impl GatewayToolContext {
@@ -119,7 +125,14 @@ impl GatewayToolContext {
             process_placement: None,
             plugin_completion_config: None,
             admission: None,
+            on_session_behalf: false,
         }
+    }
+
+    /// Mark this context as serving a call made on the session's behalf.
+    pub(crate) fn on_session_behalf(mut self) -> Self {
+        self.on_session_behalf = true;
+        self
     }
 
     /// Report what this context's call is handed to execution as into
@@ -479,6 +492,25 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 &device_ctx,
             )
             .await;
+        }
+
+        // A call made on the session's behalf may run in a sandbox, whose
+        // wire context carries no attachment authority, so its native file
+        // changes are checked here: after the hook and every gate, on the
+        // invocation about to run.
+        if ctx
+            .as_any()
+            .downcast_ref::<GatewayToolContext>()
+            .is_some_and(|caller| caller.on_session_behalf)
+        {
+            crate::tool::workspace::require_native_file_write_access(
+                tool_name,
+                &resolved_params,
+                &gateway_ctx,
+                false,
+            )
+            .await
+            .map_err(ToolError::before_execution)?;
         }
 
         if tool.requires_device_execution() {

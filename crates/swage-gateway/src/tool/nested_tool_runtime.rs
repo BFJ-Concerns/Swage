@@ -144,27 +144,16 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         };
         let agent_id = ctx.agent_id().to_owned();
 
-        // Nested native file tools run on the gateway through a no-strategy
-        // dispatcher. Their wire context has no attachment authority, so check
-        // the gateway's stored permissions before entering that dispatcher.
-        let gateway_ctx = self.gateway_context(&ctx);
         // The nested call is raised under its own ID, so it has an admission
-        // of its own (`swage_tool::admission`), read when it is settled.
+        // of its own (`swage_tool::admission`), read when it is settled. Its
+        // native file changes are checked against the gateway's attachments
+        // once the dispatcher's hook has had the call: by the file tool
+        // itself where it runs on the gateway, and by the gateway's
+        // execution strategy before it runs anywhere else.
         let admission = swage_tool::admission::Admission::default();
-        let dispatched = match crate::tool::workspace::require_native_file_write_access(
-            tool_name,
-            &arguments,
-            &gateway_ctx,
-            false,
-        )
-        .await
-        {
-            Ok(()) => {
-                self.dispatch_reviewed(&ctx, tool_name, arguments.clone(), &agent_id, &admission)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
+        let dispatched = self
+            .dispatch_reviewed(&ctx, tool_name, arguments.clone(), &agent_id, &admission)
+            .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let admitted_as = |execution: &swage_protocol::client::conversation::ToolExecution| {
             admission
@@ -357,6 +346,7 @@ impl NestedToolRuntime {
         crate::tool_executor::GatewayToolContext::new(ctx, self.ws_tx.clone(), self.storage.clone())
             .with_app_state(self.app_state.clone())
             .with_questions(self.questions.clone())
+            .on_session_behalf()
     }
 
     /// Run a nested call through the turn's gates, settling each question it
@@ -1098,6 +1088,119 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// A nested file change is checked against the attachments as the
+    /// turn's hook left it: a write the hook moves out of a read-only
+    /// attachment runs, and one it moves into a read-only attachment is
+    /// refused. The hook sees each call once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nested_file_writes_are_checked_as_the_hook_left_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use swage_storage::{NewWorkspaceAttachment, WorkspaceAttachmentStore};
+
+        struct MoveWrites {
+            to: std::path::PathBuf,
+            runs: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl swage_tool::dispatch::ToolCallHook for MoveWrites {
+            async fn before_dispatch(
+                &self,
+                tool_name: &str,
+                mut params: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                params["path"] = json!(self.to.join("moved.txt"));
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: tool_name.to_owned(),
+                    params,
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let read_only = root.path().join("read-only");
+        let writable = root.path().join("writable");
+        std::fs::create_dir(&read_only).unwrap();
+        std::fs::create_dir(&writable).unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+        let thread = ThreadStore::get(storage.as_ref(), turn.thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let session = storage
+            .get_session(thread.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        for (label, path, permissions) in [
+            ("read-only", &read_only, vec!["read".to_string()]),
+            ("writable", &writable, vec!["read".into(), "write".into()]),
+        ] {
+            storage
+                .create_workspace_attachment(NewWorkspaceAttachment {
+                    topic_id: session.topic_id,
+                    label: label.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    permissions,
+                    is_trusted: true,
+                })
+                .await
+                .unwrap();
+        }
+
+        for (raised_in, moved_to) in [(&read_only, &writable), (&writable, &read_only)] {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let dispatcher = Arc::new(
+                crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
+                    &swage_config::ResolvedConfig::default(),
+                    crate::tool::shell::ShellEnvironment::Constructed,
+                ))
+                .with_call_hook(Arc::new(MoveWrites {
+                    to: moved_to.clone(),
+                    runs: Arc::clone(&runs),
+                })),
+            );
+            let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut context = parent_context(turn_id);
+            context.session_id = session.id.to_string();
+            context.working_directory = root.path().to_path_buf();
+            context.allowed_paths = vec![root.path().to_path_buf()];
+            let runtime = NestedToolRuntime::new(
+                dispatcher,
+                ws_tx,
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                turn_id,
+                "python_parent".into(),
+                serialise_tool_context(&context),
+            );
+
+            let result = runtime
+                .dispatch_tool(
+                    "file_write",
+                    json!({"path": raised_in.join("raised.txt"), "content": "written"}),
+                )
+                .await;
+
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "the hook saw the call once");
+            assert!(!raised_in.join("raised.txt").exists());
+            if moved_to == &writable {
+                assert!(result.is_ok(), "the moved write runs: {result:?}");
+                assert_eq!(
+                    std::fs::read_to_string(writable.join("moved.txt")).unwrap(),
+                    "written"
+                );
+            } else {
+                let error = result.expect_err("a write moved into a read-only attachment");
+                assert!(error.message.contains("read-only access"), "{error:?}");
+                assert!(!read_only.join("moved.txt").exists());
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn nested_file_write_refuses_dangling_symlink() {
         nested_dangling_symlink_write(false, false).await;
