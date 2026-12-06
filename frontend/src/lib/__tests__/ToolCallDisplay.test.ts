@@ -243,6 +243,25 @@ describe("rejected approval state (status='rejected')", () => {
     const root = document.querySelector(".tool-call");
     expect(root?.classList.contains("error")).toBe(true);
     expect(root?.querySelector(".error-icon")?.textContent).toBe("✗");
+    expect(root?.querySelector('[role="status"]')?.textContent).toBe("Approval denied. The call did not run.");
+  });
+
+  it("uses a recorded refusal even when the result carries an uncertainty prefix", () => {
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: {
+        toolCall: makeErrorCall({
+          execution: { outcome: "refused", stage: "not_started", completion: "not_run" },
+          result: "The operation may have run; completion is unconfirmed. Blocked by a hook.",
+        }),
+        isLive: false,
+      },
+    });
+
+    const root = document.querySelector(".tool-call");
+    expect(root?.querySelector('[role="status"]')?.textContent).toBe("Call refused. It did not run.");
+    expect(root?.textContent).toContain("Blocked by a hook.");
+    expect(root?.textContent).not.toContain("The operation may have run");
   });
 });
 
@@ -488,7 +507,7 @@ describe("expired approval result", () => {
     });
     const root = document.querySelector(".tool-call");
     expect(root?.classList.contains("error")).toBe(true);
-    expect(root?.textContent).toContain("Approval expired. Retry the operation.");
+    expect(root?.textContent).toContain("Approval expired. The call did not run.");
     expect(root?.querySelector(".result-content")?.textContent).toBe("Tool call rejected: approval timed out");
   });
 });

@@ -96,6 +96,28 @@ impl ToolExecution {
     }
 }
 
+/// A tool call by its content: the tool named and the arguments given.
+///
+/// It carries no call ID. A call is identified by the ID the model raised it
+/// under, which stays the call's own through every rewrite and approval, so
+/// an invocation is always read beside the record or event holding that ID.
+///
+/// A carrier of a call — its stored record, its view, the event that ends it
+/// — holds one in a field named `admitted_as`: the invocation the dispatcher
+/// handed to execution in place of the raised call, where a hook replaced
+/// the call's tool or arguments and the replacement passed every gate. The
+/// field is absent where the call was handed over as raised and where
+/// nothing was handed over; [`ToolExecution`] says which, and how far the
+/// work got. The arguments are the ones the gates checked, before any secret
+/// they refer to is resolved, and a carrier masks and bounds them as it does
+/// the raised call's arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ToolInvocation {
+    pub tool: String,
+    #[ts(type = "unknown")]
+    pub arguments: Value,
+}
+
 /// Request body for the conversation and topic-session creation endpoints.
 ///
 /// Every field is optional and the body itself may be omitted: an absent
@@ -232,6 +254,9 @@ pub struct ConversationBranchListResponse {
 pub struct CreateConversationBranchRequest {
     pub thread_id: Uuid,
     pub from_message_id: Uuid,
+    /// End the copied history immediately before the anchor message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -249,6 +274,8 @@ pub struct ConversationThreadDetail {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ToolCallView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admitted_as: Option<ToolInvocation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub execution: Option<ToolExecution>,

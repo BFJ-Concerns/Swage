@@ -887,7 +887,7 @@ describe("threads and branches", () => {
 
     await store.branchFrom!("msg-1");
 
-    expect(api.createBranch).toHaveBeenCalledWith("conv-1", "root-1", "msg-1");
+    expect(api.createBranch).toHaveBeenCalledWith("conv-1", "root-1", "msg-1", false);
     expect(store.branches?.map((b) => b.child_thread_id)).toEqual(["branch-2"]);
     expect(store.activeThreadId).toBe("branch-2");
   });

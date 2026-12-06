@@ -30,10 +30,10 @@ use swage_provider::LlmProvider;
 use swage_storage::{
     SqliteStorage,
     model::{NewThread, NewTurn, TurnState},
-    store::{ProviderRoundStore, ThreadStore, TurnStore},
+    store::{ProviderRoundStore, SessionStore, ThreadStore, TurnStore},
 };
 
-use crate::support::start_live_server;
+use crate::support::{CapturingProvider, live_http_json, scratch_tempdir, start_live_server};
 
 // ---------------------------------------------------------------------------
 // Mock providers
@@ -228,6 +228,482 @@ async fn ws_recv_until(stream: &mut WsStream, predicate: impl Fn(&Value) -> bool
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_credential_matching_session_effort_keeps_later_turns_usable() {
+    let (provider, requests) = CapturingProvider::repeating(
+        "masking-fixture",
+        vec![
+            StreamChunk::Delta {
+                content: "fixture reply".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(swage_core::FinishReason::Stop),
+            },
+        ],
+    );
+    let (router, addr, storage) = start_test_server(provider).await;
+    let credential_dir = scratch_tempdir();
+    let credential_path = credential_dir.path().join("credential");
+    std::fs::write(&credential_path, "medium").unwrap();
+    let (status, credential) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        "/api/secrets",
+        Some(json!({
+            "name": "Fixture provider credential",
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": credential_path,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{credential}");
+    let (status, conversation) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        "/api/conversations",
+        Some(json!({"effort": "medium"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{conversation}");
+    let id = conversation["id"].as_str().unwrap();
+    let session = storage
+        .get_session(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.metadata.unwrap()["effort"], "medium");
+
+    let (mut writer, mut reader) = connect_ws(addr, id).await;
+    for content in ["first medium value", "second medium value"] {
+        ws_send(
+            &mut writer,
+            json!({"type": "send_message", "content": content}),
+        )
+        .await;
+        let terminal = ws_recv_until(&mut reader, |event| {
+            matches!(
+                event["type"].as_str(),
+                Some("turn_complete" | "turn_failed" | "error")
+            )
+        })
+        .await;
+        assert_eq!(terminal["type"], "turn_complete", "{terminal}");
+    }
+
+    let (status, history) = http(&router, "GET", &format!("/api/conversations/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let contents = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["content"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        contents,
+        [
+            "first [REDACTED_SECRET] value",
+            "fixture reply",
+            "second [REDACTED_SECRET] value",
+            "fixture reply"
+        ]
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in &*requests {
+        assert_eq!(
+            request.effort.as_ref().unwrap().requested,
+            swage_core::Effort::Medium
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_matching_failed_keeps_both_conversation_lists_readable() {
+    use swage_protocol::client::conversation::{
+        RecentSessionsResponse, RecentSessionsSource, TurnState,
+    };
+
+    let provider = MockProvider::new(vec![StreamChunk::Error {
+        message: "fixture provider rejected the request".into(),
+    }]);
+    let (_, addr, storage) = start_test_server(provider).await;
+    let credential_dir = scratch_tempdir();
+    let credential_path = credential_dir.path().join("credential");
+    std::fs::write(&credential_path, "failed").unwrap();
+    let (status, credential) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        "/api/secrets",
+        Some(json!({
+            "name": "Fixture provider credential",
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": credential_path,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{credential}");
+
+    let base = format!("http://{addr}");
+    let client = swage_client::http::GatewayClient::new(&base);
+    let (_, conversation) =
+        live_http_json(addr, reqwest::Method::POST, "/api/conversations", None).await;
+    let id = conversation["id"].as_str().unwrap();
+    let (mut writer, _reader) = connect_ws(addr, id).await;
+    ws_send(
+        &mut writer,
+        json!({"type": "send_message", "content": "One failed request"}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let activity = storage
+                .get_session_activity(id.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            if activity
+                .latest_turn
+                .is_some_and(|turn| turn.state == swage_storage::TurnState::Failed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("provider failure should reach the session record");
+
+    let conversations = client.list_conversations().await.unwrap();
+    assert_eq!(conversations.len(), 1);
+    let summary = &conversations[0];
+    assert_eq!(summary.latest_turn_state, Some(TurnState::Failed));
+    assert_eq!(
+        summary.opening_message.as_deref(),
+        Some("One [REDACTED_SECRET] request")
+    );
+    assert_eq!(summary.message_preview, summary.opening_message);
+
+    let response: RecentSessionsResponse = reqwest::get(format!("{base}/api/sessions"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response.entries.len(), 1);
+    let RecentSessionsSource::Conversation { session } = &response.entries[0].source else {
+        panic!("the recent list should contain the conversation");
+    };
+    assert_eq!(session.id, summary.id);
+    assert_eq!(session.latest_turn_state, Some(TurnState::Failed));
+    assert_eq!(session.message_preview, summary.message_preview);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collide() {
+    use swage_protocol::client::conversation::{
+        ConversationBranchResponse, ConversationThreadDetail, MessageOrigin, ToolExecution,
+        TurnState,
+    };
+
+    let (provider, _) = CapturingProvider::new(
+        "history-masking-fixture",
+        vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "history-echo".into(),
+                    name: "echo".into(),
+                    arguments: json!({"text": "only the user sees this"}),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "fixture reply".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(swage_core::FinishReason::Stop),
+                },
+            ],
+        ],
+    );
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![
+        Arc::new(EchoTool) as Arc<dyn swage_gateway::tool::Tool>
+    ]);
+    let (_, addr, _) = start_test_server_with_dispatcher(provider, dispatcher).await;
+    let base = format!("http://{addr}");
+    let client = swage_client::http::GatewayClient::new(&base);
+    let topic = client
+        .create_topic("A topic for the conversation")
+        .await
+        .unwrap();
+    let credential_dir = scratch_tempdir();
+    let year = chrono::Utc::now().format("%Y").to_string();
+    for value in [year.as_str(), "user", "completed", "succeeded", "success"] {
+        let path = credential_dir.path().join(value);
+        std::fs::write(&path, value).unwrap();
+        let (status, credential) = live_http_json(
+            addr,
+            reqwest::Method::POST,
+            "/api/secrets",
+            Some(json!({
+                "name": format!("Fixture credential {value}"),
+                "material_kind": "provider_key",
+                "owner_kind": "service",
+                "backend_kind": "file",
+                "scope_kind": "gateway",
+                "external_reference": path,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{credential}");
+    }
+
+    let conversation = client
+        .create_conversation()
+        .await
+        .expect("creation timestamps must decode");
+    let topic_response = reqwest::Client::new()
+        .post(format!("{base}/api/topics/{}/sessions", topic.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(topic_response.status(), StatusCode::CREATED);
+    let topic_conversation: swage_protocol::client::conversation::ConversationResponse =
+        topic_response
+            .json()
+            .await
+            .expect("topic session timestamps must decode");
+    assert_eq!(topic_conversation.topic_id, Some(topic.id));
+
+    let turn = client
+        .submit_turn(
+            conversation.id,
+            None,
+            &format!("hello user in {year}"),
+            None,
+        )
+        .await
+        .unwrap()
+        .turn_id
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client
+                .poll_turn(turn)
+                .await
+                .unwrap()
+                .assistant_response
+                .as_deref()
+                == Some("fixture reply")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fixture reply should be recorded");
+
+    let history = client
+        .get_conversation(conversation.id)
+        .await
+        .expect("history must decode");
+    assert_eq!(history.created_at, conversation.created_at);
+    let input = &history.messages[0];
+    assert_eq!(input.role, "user");
+    assert_eq!(input.origin, MessageOrigin::User);
+    assert_eq!(input.turn_state, Some(TurnState::Completed));
+    assert_eq!(
+        input.content,
+        "hello [REDACTED_SECRET] in [REDACTED_SECRET]"
+    );
+
+    let call = history
+        .messages
+        .iter()
+        .flat_map(|message| &message.tool_calls)
+        .next()
+        .expect("history should include the echo call");
+    assert_eq!(call.call_id, "history-echo");
+    assert_eq!(call.status.as_deref(), Some("success"));
+    assert_eq!(call.execution, Some(ToolExecution::succeeded()));
+    assert_eq!(
+        call.arguments["text"],
+        "only the [REDACTED_SECRET] sees this"
+    );
+    assert_eq!(
+        call.result.as_ref().unwrap()["output"],
+        "only the [REDACTED_SECRET] sees this"
+    );
+
+    let (status, branch) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        &format!("/api/conversations/{}/branches", conversation.id),
+        Some(json!({"thread_id": history.root_thread_id, "from_message_id": input.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{branch}");
+    let branch: ConversationBranchResponse = serde_json::from_value(branch).unwrap();
+    assert_eq!(
+        branch.branched_from_preview.as_deref(),
+        Some(input.content.as_str())
+    );
+    let branch_history: ConversationThreadDetail =
+        reqwest::get(format!("{base}/api/threads/{}", branch.child_thread_id))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(branch_history.messages[0].origin, MessageOrigin::User);
+    assert_eq!(branch_history.messages[0].content, input.content);
+}
+
+async fn register_fixture_credential(addr: SocketAddr, dir: &std::path::Path, value: &str) {
+    let path = dir.join(value);
+    std::fs::write(&path, value).unwrap();
+    let (status, credential) = live_http_json(
+        addr,
+        reqwest::Method::POST,
+        "/api/secrets",
+        Some(json!({
+            "name": format!("Fixture credential {value}"),
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": path,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{credential}");
+}
+
+/// The frame must decode through the Rust wire contract and carry the same
+/// completion tag the browser uses, even when its spelling is registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_matching_event_type_preserves_websocket_completion() {
+    use swage_protocol::client::websocket::ServerEvent;
+
+    let provider = MockProvider::new(vec![
+        StreamChunk::Delta {
+            content: "literal turn_".into(),
+        },
+        StreamChunk::Delta {
+            content: "complete came back".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(swage_core::FinishReason::Stop),
+        },
+    ]);
+    let (_, addr, _) = start_test_server(provider).await;
+    let credentials = scratch_tempdir();
+    register_fixture_credential(addr, credentials.path(), "turn_complete").await;
+    let client = swage_client::http::GatewayClient::new(&format!("http://{addr}"));
+    let conversation = client.create_conversation().await.unwrap();
+    let (mut writer, mut reader) = connect_ws(addr, &conversation.id.to_string()).await;
+    ws_send(
+        &mut writer,
+        json!({"type": "send_message", "content": "Run the fixture"}),
+    )
+    .await;
+
+    let (turn_id, streamed) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut streamed = String::new();
+        loop {
+            let frame = ws_recv(&mut reader).await;
+            let event: ServerEvent = serde_json::from_value(frame.clone())
+                .unwrap_or_else(|error| panic!("undecodable event {frame}: {error}"));
+            match event {
+                ServerEvent::Token { content } => streamed.push_str(&content),
+                ServerEvent::TurnComplete { turn_id, .. } => break (turn_id, streamed),
+                ServerEvent::Error { message, .. } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the completion event should arrive");
+    assert_eq!(streamed, "literal [REDACTED_SECRET] came back");
+    assert_eq!(client.poll_turn(turn_id).await.unwrap().state, "completed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_matching_turn_status_preserves_poll_and_list_responses() {
+    use swage_protocol::client::turn::TurnListResponse;
+
+    let provider = MockProvider::new(vec![
+        StreamChunk::Delta {
+            content: "literal completed".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(swage_core::FinishReason::Stop),
+        },
+    ]);
+    let (_, addr, _) = start_test_server(provider).await;
+    let credentials = scratch_tempdir();
+    for value in ["pending", "completed"] {
+        register_fixture_credential(addr, credentials.path(), value).await;
+    }
+    let base = format!("http://{addr}");
+    let client = swage_client::http::GatewayClient::new(&base);
+    let conversation = client.create_conversation().await.unwrap();
+    let submission = client
+        .submit_turn(conversation.id, None, "Run the fixture", None)
+        .await
+        .unwrap();
+    let turn_id = submission.turn_id.unwrap();
+
+    let poll = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let poll = client.poll_turn(turn_id).await.unwrap();
+            if poll.state == "completed" {
+                break poll;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn should reach completed");
+    assert_eq!(
+        poll.assistant_response.as_deref(),
+        Some("literal [REDACTED_SECRET]")
+    );
+
+    let listed: TurnListResponse = reqwest::get(format!(
+        "{base}/api/conversations/{}/turns?state=completed",
+        conversation.id,
+    ))
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(listed.turns.len(), 1);
+    assert_eq!(listed.turns[0].turn_id, turn_id);
+    assert_eq!(
+        (poll.state.as_str(), listed.turns[0].state.as_str()),
+        ("completed", "completed")
+    );
+    assert_eq!(listed.turns[0].assistant_response, poll.assistant_response);
+    assert_eq!(submission.status, "pending");
+}
 
 /// Full conversation lifecycle through HTTP and WebSocket.
 ///
@@ -447,6 +923,7 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
                     "success",
                     3,
                     false,
+                    None,
                     None,
                     None,
                 )

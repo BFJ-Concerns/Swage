@@ -811,14 +811,7 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
         .await
         .expect("session query")
         .expect("worker session");
-    assert_eq!(
-        worker_session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(crate::turn::DISPATCH_BOUND_METADATA_KEY))
-            .and_then(Value::as_array),
-        Some(&vec![Value::String("lead".into())]),
-    );
+    assert_eq!(worker_session.dispatch_bounds.agent_ids, ["lead"]);
     assert_eq!(
         worker_session
             .metadata

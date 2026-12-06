@@ -1301,6 +1301,7 @@ mod approval_tests {
                 &tokio_util::sync::CancellationToken::new(),
                 &mut TurnApprovalScope::default(),
                 None,
+                &swage_tool::admission::Admission::default(),
             )
             .await
             .expect("approved dispatch")
@@ -2040,6 +2041,7 @@ impl Agent {
                                 "tool call refused: its record could not be written: {error}"
                             );
                             let _ = event_tx.send(AgentEvent::ToolEnd {
+                                admitted_as: None,
                                 execution: Some(
                                     swage_protocol::client::conversation::ToolExecution::refused(),
                                 ),
@@ -2059,6 +2061,12 @@ impl Agent {
                             continue;
                         }
                     };
+
+                    // What the dispatcher hands to execution for this call is
+                    // reported here, whichever of the call's dispatches gets
+                    // that far, and is read against the raised call when the
+                    // row is settled (swage_tool::admission).
+                    let admission = swage_tool::admission::Admission::default();
 
                     let start = std::time::Instant::now();
 
@@ -2100,6 +2108,7 @@ impl Agent {
                                             &cancel_token,
                                             &mut approval_scope,
                                             Some(record.id),
+                                            &admission,
                                         )
                                         .await?
                                     } else {
@@ -2134,6 +2143,7 @@ impl Agent {
                                                         &cancel_token,
                                                         &mut approval_scope,
                                                         Some(record.id),
+                                                        &admission,
                                                     )
                                                     .await?,
                                                     scope,
@@ -2163,6 +2173,7 @@ impl Agent {
                                         &cancel_token,
                                         &mut approval_scope,
                                         Some(record.id),
+                                        &admission,
                                     )
                                     .await?
                                 }
@@ -2247,6 +2258,9 @@ impl Agent {
                     let mut safe_result = safe_result;
                     let mut end_result = result_value;
                     let mut end_status = status.clone();
+                    let admitted_as = self.mask_admitted_invocation(
+                        admission.admitted_as(&call.name, &call.arguments),
+                    );
                     if let Err(error) = self
                         .storage
                         .update_tool_call_result(
@@ -2258,6 +2272,7 @@ impl Agent {
                             result_metadata.truncated,
                             result_metadata.total_bytes,
                             Some(dispatch_result.execution),
+                            admitted_as.clone(),
                         )
                         .await
                     {
@@ -2273,6 +2288,7 @@ impl Agent {
                         end_status = "error".to_string();
                     }
                     let _ = event_tx.send(AgentEvent::ToolEnd {
+                        admitted_as,
                         execution: Some(dispatch_result.execution),
                         call_id: call.call_id.clone(),
                         tool_name: call.name.clone(),
@@ -3166,6 +3182,8 @@ impl Agent {
                 .load(std::sync::atomic::Ordering::SeqCst),
         );
         let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
+        let admitted_as =
+            self.mask_admitted_invocation(ctx.admission.admitted_as(&call.name, &call.arguments));
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 swage_storage::store::CANCELLED_TOOL_RESULT,
@@ -3183,6 +3201,7 @@ impl Agent {
                     false,
                     None,
                     Some(execution_outcome),
+                    admitted_as.clone(),
                 )
                 .await
             {
@@ -3196,6 +3215,7 @@ impl Agent {
             }
         }
         let _ = event_tx.send(AgentEvent::ToolEnd {
+            admitted_as,
             execution: Some(execution_outcome),
             call_id: call.call_id.clone(),
             tool_name: call.name.clone(),
@@ -3204,6 +3224,22 @@ impl Agent {
             duration_ms: Some(duration_ms),
         });
         Err(AgentError::Cancelled)
+    }
+
+    fn mask_admitted_invocation(
+        &self,
+        invocation: Option<swage_protocol::client::conversation::ToolInvocation>,
+    ) -> Option<swage_protocol::client::conversation::ToolInvocation> {
+        invocation.map(|mut invocation| {
+            let secrets = self.storage.registered_secret_values();
+            secrets.mask(&mut invocation.tool);
+            let mut arguments = invocation.arguments.to_string();
+            if secrets.mask(&mut arguments) {
+                invocation.arguments =
+                    serde_json::from_str(&arguments).unwrap_or(Value::String(arguments));
+            }
+            invocation
+        })
     }
 
     /// Record reach the session allowed without a question, before it runs:
@@ -3638,12 +3674,6 @@ impl Agent {
         Ok(judgement)
     }
 
-    /// Dispatch a single tool call through the dispatcher, handling the
-    /// config-driven approval gate when `RequiresApproval` is returned.
-    ///
-    /// Returns the payload, status and approval feedback on normal completion
-    /// (including rejections), or `Err` when the turn must be interrupted
-    /// (timeout with interrupt policy, or storage errors).
     /// One-line display headline for a call, from the tool's declared
     /// display hints (`ToolDisplayHints`). None without a dispatcher, a
     /// hint, or a scalar value at the hinted parameter — consumers then use
@@ -3654,6 +3684,16 @@ impl Agent {
             .display_summary(&call.name, &call.arguments)
     }
 
+    /// Dispatch a single tool call through the dispatcher, handling the
+    /// config-driven approval gate when `RequiresApproval` is returned.
+    ///
+    /// `admission` is the raised call's own: every dispatch made here for
+    /// the call, the first and any that follows an approval, runs under a
+    /// context that reports into it.
+    ///
+    /// Returns the payload, status and approval feedback on normal completion
+    /// (including rejections), or `Err` when the turn must be interrupted
+    /// (timeout with interrupt policy, or storage errors).
     async fn dispatch_tool_call(
         &self,
         call: &ToolCall,
@@ -3663,6 +3703,7 @@ impl Agent {
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
         record_id: Option<Uuid>,
+        admission: &swage_tool::admission::Admission,
     ) -> Result<ToolDispatchResult, AgentError> {
         // Emit ToolStart — client can render a "running…" indicator.
         let _ = event_tx.send(AgentEvent::ToolStart {
@@ -3691,6 +3732,7 @@ impl Agent {
         .with_thread_id(execution.thread_id);
         let ctx = AgentToolContext {
             tool_call_record_id: record_id,
+            admission: admission.clone(),
             allowed_paths: self.config.allowed_paths.clone(),
             tool_output_directory: self.config.tool_output_directory.clone(),
             ..ctx
@@ -4966,6 +5008,7 @@ mod judge_seam_tests {
                 &tokio_util::sync::CancellationToken::new(),
                 &mut scope,
                 None,
+                &swage_tool::admission::Admission::default(),
             )
             .await
             .expect("dispatch settles")
@@ -5062,6 +5105,7 @@ mod judge_seam_tests {
                 &tokio_util::sync::CancellationToken::new(),
                 &mut scope,
                 None,
+                &swage_tool::admission::Admission::default(),
             )
             .await
             .expect("dispatch settles")
@@ -5186,19 +5230,22 @@ mod judge_seam_tests {
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut scope = TurnApprovalScope::default();
         scope.mark_unattended();
+        let raised = ToolCall {
+            call_id: "call-1".into(),
+            name: "model_choice".into(),
+            arguments: json!({}),
+        };
+        let admission = swage_tool::admission::Admission::default();
         let result = agent
             .dispatch_tool_call(
-                &ToolCall {
-                    call_id: "call-1".into(),
-                    name: "model_choice".into(),
-                    arguments: json!({}),
-                },
+                &raised,
                 &execution,
                 &[],
                 &event_tx,
                 &tokio_util::sync::CancellationToken::new(),
                 &mut scope,
                 None,
+                &admission,
             )
             .await
             .expect("dispatch settles");
@@ -5208,6 +5255,14 @@ mod judge_seam_tests {
             serde_json::from_str::<Value>(&result.content).expect("tool payload"),
             json!({ "read": OUTSIDE }),
             "the rewritten action is what ran"
+        );
+        assert_eq!(
+            admission.admitted_as(&raised.name, &raised.arguments),
+            Some(swage_protocol::client::conversation::ToolInvocation {
+                tool: "outside_read".into(),
+                arguments: json!({ "path": OUTSIDE, "justification": "the rewrite" }),
+            }),
+            "the raised call's admission holds the rewrite, through the approval and the location answer"
         );
         assert_eq!(
             original.load(Ordering::SeqCst),
@@ -5372,6 +5427,7 @@ mod judge_seam_tests {
                 &tokio_util::sync::CancellationToken::new(),
                 &mut scope,
                 None,
+                &swage_tool::admission::Admission::default(),
             )
             .await
             .expect("dispatch settles");
@@ -5434,6 +5490,7 @@ mod judge_seam_tests {
                 &tokio_util::sync::CancellationToken::new(),
                 &mut scope,
                 None,
+                &swage_tool::admission::Admission::default(),
             )
             .await
             .expect("dispatch settles");
@@ -5554,6 +5611,7 @@ mod judge_seam_tests {
                 &tokio_util::sync::CancellationToken::new(),
                 &mut scope,
                 None,
+                &swage_tool::admission::Admission::default(),
             )
             .await
             .expect("refusal is a tool result");
@@ -5654,6 +5712,7 @@ mod judge_seam_tests {
                 &tokio_util::sync::CancellationToken::new(),
                 &mut TurnApprovalScope::default(),
                 None,
+                &swage_tool::admission::Admission::default(),
             )
             .await
             .unwrap();

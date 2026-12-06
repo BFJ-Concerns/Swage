@@ -89,6 +89,8 @@ CREATE TABLE sessions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     metadata_json TEXT,
+    dispatch_bounds_json TEXT NOT NULL DEFAULT '{}',
+    delegated_selection_json TEXT,
     active_workspace_attachment_id TEXT REFERENCES workspace_attachments(id) ON DELETE SET NULL,
     selected_model_id TEXT,
     origin_kind TEXT NOT NULL DEFAULT 'direct',
@@ -345,6 +347,8 @@ CREATE UNIQUE INDEX idx_messages_thread_position
         ON messages(thread_id, position);
 
 CREATE TABLE tool_calls (
+        admitted_tool TEXT,
+        admitted_arguments TEXT,
         execution TEXT,
         model_result TEXT,
         provider_round INTEGER NOT NULL DEFAULT 0,

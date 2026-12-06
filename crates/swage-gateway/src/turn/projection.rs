@@ -314,6 +314,7 @@ pub(super) async fn project_agent_events(
                 }
             }
             AgentEvent::ToolEnd {
+                admitted_as,
                 execution,
                 call_id,
                 tool_name,
@@ -322,6 +323,7 @@ pub(super) async fn project_agent_events(
                 duration_ms,
             } => {
                 let tool_end = ServerEvent::ToolEnd {
+                    admitted_as,
                     execution,
                     call_id,
                     tool: tool_name,

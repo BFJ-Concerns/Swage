@@ -42,9 +42,9 @@
 
   const hasNoConfiguredModels = $derived(modelCatalogueReady && modelOptions.length === 0);
   const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels);
-  const isStreamingHere = $derived(
-    store?.streamFor?.(sessionId).isStreaming ?? store?.isStreaming ?? false,
-  );
+  const stream = $derived(store?.streamFor?.(sessionId));
+  const isStreamingHere = $derived(stream?.isStreaming ?? store?.isStreaming ?? false);
+  const stopping = $derived(stream?.stopRequested ?? false);
 
   // Local draft content — cleared after every successful send.
   let content = $state("");
@@ -501,8 +501,8 @@
   </div>
 
   {#if isStreamingHere}
-    <button class="action stop" onclick={stop}>
-      Stop
+    <button class="action stop" onclick={stop} disabled={stopping}>
+      {stopping ? "Stopping…" : "Stop"}
     </button>
   {:else}
     <button

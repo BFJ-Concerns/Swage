@@ -112,8 +112,9 @@ impl ToolExecutionStrategy for DefaultExecutionStrategy {
 ///    with a descriptive `ExecutionFailed` error.
 /// 4. **Argument validation** — schema checks and the tool's I/O-free
 ///    preflight short-circuit before `execute()` is invoked.
-/// 5. **Execute** — the tool runs; wall-clock time is measured by the
-///    framework (not the tool itself).
+/// 5. **Execute** — the call's context is told what is being handed to
+///    execution (`crate::admission`), then the tool runs; wall-clock time is
+///    measured by the framework (not the tool itself).
 /// 6. **Leak detection** — the raw output is serialised to JSON, scanned,
 ///    and parsed back. If scanning breaks the JSON structure, the scanned
 ///    text is wrapped as a string value so output is never silently lost.
@@ -424,7 +425,8 @@ impl ToolDispatcher {
                     return Err(ToolError::ExecutionFailed {
                         name: tool_name.to_owned(),
                         message: format!("the call was vetoed by a hook: {reason}"),
-                    });
+                    }
+                    .before_execution());
                 }
             },
             None => (tool_name.to_owned(), params),
@@ -464,76 +466,8 @@ impl ToolDispatcher {
             }
         }
 
-        // Step 3: Rate limit check — checked and recorded atomically.
-        match self
-            .rate_limiter
-            .check(agent_id, tool_name, &self.rate_config)
-        {
-            RateLimitDecision::Allowed => {}
-            RateLimitDecision::Limited { retry_after } => {
-                // ToolError has no RateLimited variant by design: rate-limit
-                // rejections are transient, and agents back off from them the
-                // same way they do for any ExecutionFailed. A dedicated variant
-                // would expand every match site without changing caller
-                // behaviour. The retry interval is surfaced in the message
-                // string for human-readable diagnostics.
-                return Err(ToolError::ExecutionFailed {
-                    name: tool_name.to_owned(),
-                    message: format!(
-                        "rate limit exceeded; retry after {:.1}s",
-                        retry_after.as_secs_f64()
-                    ),
-                });
-            }
-        }
-
-        // Step 4: Schema validation — invalid params never reach execute().
-        let schema = tool.parameters();
-        validate_tool_schema(tool_name, &schema, &params)?;
-        tool.validate_call(&params)?;
-
-        // Step 5: Execute with wall-clock timing.
-        // If an execution strategy is set, delegate to it; otherwise call the
-        // tool directly (the default, backward-compatible path).
-        let start = Instant::now();
-        let raw_output = match &self.execution_strategy {
-            Some(strategy) => {
-                strategy
-                    .execute(tool.as_ref(), tool_name, &params, ctx)
-                    .await
-            }
-            None => {
-                ctx.mark_execution_started();
-                tool.execute(params, ctx).await
-            }
-        }
-        .map_err(ToolError::execution_uncertain)?;
-        let execution = tool.execution_outcome(&raw_output);
-        let duration = start.elapsed();
-
-        // Step 6: Leak detection — serialise, scan, parse back.
-        let raw_str = serde_json::to_string(&raw_output).unwrap_or_default();
-        let scanned_str = self.leak_detector.scan(&raw_str);
-        let result: Value = serde_json::from_str(&scanned_str).unwrap_or({
-            // Redaction altered the JSON structure (rare but possible if a
-            // credential spans a structural token). Preserve as a string
-            // rather than silently returning empty output.
-            Value::String(scanned_str)
-        });
-
-        // Step 7: Assemble ToolOutput.
-        Ok(ToolOutput {
-            execution,
-            result,
-            cost: None,
-            duration,
-            // Raw output preserved only in debug mode for post-hoc inspection.
-            raw: if self.debug_mode {
-                Some(raw_output)
-            } else {
-                None
-            },
-        })
+        self.run_reviewed(tool.as_ref(), params, ctx, agent_id)
+            .await
     }
 
     /// Execute a tool that has already been approved by a human reviewer.
@@ -560,37 +494,66 @@ impl ToolDispatcher {
             })?;
 
         // Step 2 (permission check) intentionally skipped — human approved.
+        self.run_reviewed(tool.as_ref(), params, ctx, agent_id)
+            .await
+    }
 
-        // Step 3: Rate limit check.
+    /// Steps 3 to 7 for a call whose review is done: the rate limit, argument
+    /// validation, execution, leak detection and output assembly. Every
+    /// dispatch that executes anything passes through here, so this is the
+    /// one place a call is reported to its context as admitted to execution
+    /// (`crate::admission`).
+    async fn run_reviewed(
+        &self,
+        tool: &dyn Tool,
+        params: Value,
+        ctx: &dyn ToolContext,
+        agent_id: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        let tool_name = tool.name();
+
+        // Step 3: Rate limit check — checked and recorded atomically.
         match self
             .rate_limiter
             .check(agent_id, tool_name, &self.rate_config)
         {
             RateLimitDecision::Allowed => {}
             RateLimitDecision::Limited { retry_after } => {
+                // ToolError has no RateLimited variant by design: rate-limit
+                // rejections are transient, and agents back off from them the
+                // same way they do for any ExecutionFailed. A dedicated variant
+                // would expand every match site without changing caller
+                // behaviour. The retry interval is surfaced in the message
+                // string for human-readable diagnostics.
                 return Err(ToolError::ExecutionFailed {
                     name: tool_name.to_owned(),
                     message: format!(
                         "rate limit exceeded; retry after {:.1}s",
                         retry_after.as_secs_f64()
                     ),
-                });
+                }
+                .before_execution());
             }
         }
 
-        // Step 4: Schema validation.
+        // Step 4: Schema validation — invalid params never reach execute().
         let schema = tool.parameters();
         validate_tool_schema(tool_name, &schema, &params)?;
         tool.validate_call(&params)?;
 
-        // Step 5: Execute with timing.
+        // The call has passed every gate. Its context hears what is being
+        // handed to execution before any of it runs, so a call cancelled or
+        // failed mid-flight still has the invocation on its record. These
+        // are the arguments the gates checked: a strategy resolves secrets
+        // in its own copy.
+        ctx.admitted_to_execution(tool_name, &params);
+
+        // Step 5: Execute with wall-clock timing.
+        // If an execution strategy is set, delegate to it; otherwise call the
+        // tool directly.
         let start = Instant::now();
         let raw_output = match &self.execution_strategy {
-            Some(strategy) => {
-                strategy
-                    .execute(tool.as_ref(), tool_name, &params, ctx)
-                    .await
-            }
+            Some(strategy) => strategy.execute(tool, tool_name, &params, ctx).await,
             None => {
                 ctx.mark_execution_started();
                 tool.execute(params, ctx).await
@@ -600,18 +563,23 @@ impl ToolDispatcher {
         let execution = tool.execution_outcome(&raw_output);
         let duration = start.elapsed();
 
-        // Step 6: Leak detection.
+        // Step 6: Leak detection — serialise, scan, parse back.
         let raw_str = serde_json::to_string(&raw_output).unwrap_or_default();
         let scanned_str = self.leak_detector.scan(&raw_str);
-        let result: Value =
-            serde_json::from_str(&scanned_str).unwrap_or(Value::String(scanned_str));
+        let result: Value = serde_json::from_str(&scanned_str).unwrap_or({
+            // Redaction altered the JSON structure (rare but possible if a
+            // credential spans a structural token). Preserve as a string
+            // rather than silently returning empty output.
+            Value::String(scanned_str)
+        });
 
-        // Step 7: Assemble output.
+        // Step 7: Assemble ToolOutput.
         Ok(ToolOutput {
             execution,
             result,
             cost: None,
             duration,
+            // Raw output preserved only in debug mode for post-hoc inspection.
             raw: if self.debug_mode {
                 Some(raw_output)
             } else {
@@ -1209,7 +1177,7 @@ mod tests {
     // -- Rate limit gate ------------------------------------------------------
 
     #[tokio::test]
-    async fn dispatch_rate_limited_returns_execution_failed() {
+    async fn dispatch_rate_limit_refuses_before_execution() {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(EchoTool)).unwrap();
 
@@ -1244,10 +1212,11 @@ mod tests {
             .await
             .expect_err("second call should be rate-limited");
 
-        assert!(
-            matches!(err, ToolError::ExecutionFailed { .. }),
-            "rate-limited call should map to ExecutionFailed, got: {err:?}"
+        assert_eq!(
+            err.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused(),
         );
+        assert!(err.is_retriable());
         assert!(
             err.to_string().contains("rate limit"),
             "error message should mention rate limit: {err}"
@@ -1427,6 +1396,10 @@ mod tests {
                     name: "hook_gated".into(),
                     params: json!({ "from": "hook" }),
                 },
+                "hook_to_plain" => CallHookDecision::Rewrite {
+                    name: "hook_plain".into(),
+                    params: json!({ "from": "hook" }),
+                },
                 _ => CallHookDecision::Continue(params),
             }
         }
@@ -1492,6 +1465,10 @@ mod tests {
             .await
             .expect_err("vetoed");
         assert!(vetoed.to_string().contains("not today"), "{vetoed}");
+        assert_eq!(
+            vetoed.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
         // A rewrite that reaches the approval gate is the call the gate
         // reports: the approval, and the approved dispatch, are of it.
         let gated = dispatcher
@@ -1505,6 +1482,155 @@ mod tests {
                     if name == "hook_gated" && *arguments == json!({ "from": "hook" })
             ),
             "{gated:?}"
+        );
+    }
+
+    /// The context of one raised call: it carries that call's admission and
+    /// hands the dispatcher's report to it.
+    struct RaisedCallContext {
+        base: MockToolContext,
+        admission: crate::admission::Admission,
+    }
+
+    impl RaisedCallContext {
+        fn raised_as(call_id: &str) -> Self {
+            let mut base = MockToolContext::new("agent", "session");
+            base.call_id = Some(call_id.into());
+            Self {
+                base,
+                admission: crate::admission::Admission::default(),
+            }
+        }
+    }
+
+    impl ToolContext for RaisedCallContext {
+        fn admitted_to_execution(&self, tool: &str, arguments: &Value) {
+            self.admission.admit(tool, arguments);
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn agent_id(&self) -> &str {
+            self.base.agent_id()
+        }
+        fn session_id(&self) -> &str {
+            self.base.session_id()
+        }
+        fn working_directory(&self) -> &std::path::Path {
+            self.base.working_directory()
+        }
+        fn allowed_paths(&self) -> &[std::path::PathBuf] {
+            self.base.allowed_paths()
+        }
+        fn user_info(&self) -> Option<&crate::context::UserInfo> {
+            self.base.user_info()
+        }
+        fn call_id(&self) -> Option<&str> {
+            self.base.call_id()
+        }
+    }
+
+    /// Each case is one raised call with its own context, settled the way a
+    /// caller settles it: by reading the admission against the call as
+    /// raised.
+    #[tokio::test]
+    async fn a_call_s_context_hears_what_was_handed_to_execution_and_nothing_a_gate_stopped() {
+        use swage_protocol::client::conversation::ToolInvocation;
+
+        let mut registry = crate::registry::ToolRegistry::new();
+        for name in [
+            "hook_plain",
+            "hook_to_plain",
+            "hook_rewritten",
+            "hook_denied",
+            "hook_vetoed",
+            "hook_to_gated",
+            "hook_gated",
+        ] {
+            registry.register(Arc::new(NamedTool(name))).unwrap();
+        }
+        let dispatcher = ToolDispatcher::new(
+            Arc::new(registry),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                deny: vec!["hook_denied".into()],
+                require_approval: vec![RequireApprovalEntry {
+                    tool_name: "hook_gated".into(),
+                    timeout_secs: None,
+                    timeout_policy: None,
+                }],
+                ..PermissionConfig::default()
+            },
+            Arc::new(RateLimiter::new()),
+            RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+        .with_call_hook(Arc::new(RoutingHook));
+        let raised = json!({});
+        let from_hook = |tool: &str| ToolInvocation {
+            tool: tool.into(),
+            arguments: json!({ "from": "hook" }),
+        };
+
+        // A call no hook touched is handed over as raised.
+        let ctx = RaisedCallContext::raised_as("call-plain");
+        dispatcher
+            .dispatch("hook_plain", raised.clone(), &ctx, "agent")
+            .await
+            .expect("an untouched call runs");
+        assert_eq!(
+            ctx.admission.admitted().map(|admitted| admitted.tool),
+            Some("hook_plain".into())
+        );
+        assert_eq!(ctx.admission.admitted_as("hook_plain", &raised), None);
+
+        // A rewrite that passes the gates is what the call was admitted as,
+        // under the ID the call was raised with.
+        let ctx = RaisedCallContext::raised_as("call-rewritten");
+        let ran = dispatcher
+            .dispatch("hook_to_plain", raised.clone(), &ctx, "agent")
+            .await
+            .expect("the rewrite names an allowed tool");
+        assert_eq!(ran.result, json!({ "ran": "hook_plain" }));
+        assert_eq!(
+            ctx.admission.admitted_as("hook_to_plain", &raised),
+            Some(from_hook("hook_plain"))
+        );
+        assert_eq!(ctx.call_id(), Some("call-rewritten"));
+
+        // A rewrite a gate refuses, and a call a hook vetoes, hand nothing
+        // over.
+        for refused in ["hook_rewritten", "hook_vetoed"] {
+            let ctx = RaisedCallContext::raised_as("call-refused");
+            dispatcher
+                .dispatch(refused, raised.clone(), &ctx, "agent")
+                .await
+                .expect_err("refused before execution");
+            assert_eq!(ctx.admission.admitted(), None, "{refused}");
+        }
+
+        // A rewrite paused for approval hands nothing over until the
+        // approved dispatch of the call the gate reported, which reports
+        // into the same admission.
+        let ctx = RaisedCallContext::raised_as("call-gated");
+        let ToolError::RequiresApproval {
+            name, arguments, ..
+        } = dispatcher
+            .dispatch("hook_to_gated", raised.clone(), &ctx, "agent")
+            .await
+            .expect_err("the rewrite names a gated tool")
+        else {
+            panic!("the gate pauses the rewrite");
+        };
+        assert_eq!(ctx.admission.admitted(), None);
+        dispatcher
+            .dispatch_approved(&name, arguments, &ctx, "agent")
+            .await
+            .expect("the approved call runs");
+        assert_eq!(
+            ctx.admission.admitted_as("hook_to_gated", &raised),
+            Some(from_hook("hook_gated"))
         );
     }
 
