@@ -62,6 +62,12 @@ pub trait ToolCallHook: Send + Sync {
 /// or other cross-cutting concerns without the ToolDispatcher knowing about them.
 #[async_trait]
 pub trait ToolExecutionStrategy: Send + Sync {
+    /// Refuse to start a call if the execution authority it relies on was
+    /// superseded while its caller was running.
+    fn check_admission(&self, _tool_name: &str) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     /// Execute the tool with the given parameters and context.
     async fn execute(
         &self,
@@ -405,6 +411,9 @@ impl ToolDispatcher {
         ctx: &dyn ToolContext,
         agent_id: &str,
     ) -> Result<ToolOutput, ToolError> {
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.check_admission(tool_name)?;
+        }
         // Step 0: The call hook sees the call before any gate. A rewrite is
         // the call the gates then check, as if the model had raised it; a
         // veto ends it here with the reason.
@@ -473,6 +482,9 @@ impl ToolDispatcher {
         ctx: &dyn ToolContext,
         agent_id: &str,
     ) -> Result<ToolOutput, ToolError> {
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.check_admission(tool_name)?;
+        }
         // Step 1: Registry lookup.
         let tool = self
             .registry

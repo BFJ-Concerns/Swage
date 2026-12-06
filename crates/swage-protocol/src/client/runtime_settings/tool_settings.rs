@@ -188,6 +188,16 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
             "definition-authoring",
             &["agent_definition", "task_definition"],
         ),
+        bundle(
+            "configuration",
+            &[
+                "agent_definition",
+                "model_provider",
+                "topic",
+                "security_settings",
+                "session_permission_preset",
+            ],
+        ),
         // Knowledge-base access at registry grain: reading the topic's
         // gathered evidence and writing captures into it are separate powers,
         // so gathering workers can hold write without every reader gaining it.

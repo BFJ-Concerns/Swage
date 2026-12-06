@@ -1,13 +1,12 @@
-//! The permission preset a session runs under, and the person's switch of it.
+//! The permission preset a session runs under.
 //!
-//! A session takes its scope's default — the topic's setting over the
-//! install's — when it is first resolved, and keeps that preset, or the one
-//! the person switched it to, whatever the default later becomes. Only the
-//! person switches it, through the conversation; a switch to unrestricted
-//! waits on a question the session owns, answered through the approvals
-//! surface like any other, whose don't-ask-again answer is remembered like
-//! any other. Every switch is recorded once in the audit trail, when it is
-//! made; a refusal is recorded by the question's own state change.
+//! A session takes its scope's default when its preset is first resolved.
+//! The person or a granted tool can switch it for that session. A person's
+//! switch to unrestricted waits on a session-owned question unless a
+//! remembered answer covers it. A tool switch uses the turn's admission.
+//! Applied switches are recorded with their caller and both preset values.
+
+use std::sync::Arc;
 
 use swage_config::QuestionTimers;
 use swage_core::GatewayError;
@@ -22,9 +21,10 @@ use swage_storage::model::{Session, SessionQuestionDecision, SessionQuestionResu
 use swage_storage::{ApprovalRequest, ApprovalState, NewApprovalRequest, Storage};
 use uuid::Uuid;
 
-use crate::config_change::{ConfigChange, record_config_change};
+use crate::config_change::{ConfigChange, ConfigChangeCaller, record_config_change};
 use crate::error::ApiError;
 use crate::question::{SessionAnswers, deadline, question_place};
+use crate::session_authority::Admission;
 use crate::state::AppState;
 
 /// Resolve the session's preset. When the snapshot has no preset, initialise
@@ -64,7 +64,7 @@ pub(crate) async fn session_preset(
     settle(state.storage.as_ref(), session, config.permission_preset).await
 }
 
-async fn read_session(state: &AppState, session_id: Uuid) -> Result<Session, ApiError> {
+pub(crate) async fn read_session(state: &AppState, session_id: Uuid) -> Result<Session, ApiError> {
     state
         .storage
         .get_session(session_id)
@@ -97,13 +97,36 @@ pub(crate) async fn switch(
     session_id: Uuid,
     request: SwitchPermissionPresetRequest,
 ) -> Result<PermissionPresetResponse, ApiError> {
-    let mut transition = state.session_authority.transition(session_id).await;
+    switch_from(state, session_id, request.preset, SwitchOrigin::Operator).await
+}
+
+pub(crate) enum SwitchOrigin<'a> {
+    Operator,
+    Tool {
+        caller: ConfigChangeCaller<'a>,
+        admission: &'a Arc<Admission>,
+    },
+}
+
+pub(crate) async fn switch_from(
+    state: &AppState,
+    session_id: Uuid,
+    next: PermissionPreset,
+    origin: SwitchOrigin<'_>,
+) -> Result<PermissionPresetResponse, ApiError> {
+    let mut transition = match &origin {
+        SwitchOrigin::Operator => state.session_authority.transition(session_id).await,
+        SwitchOrigin::Tool { admission, .. } => admission.transition().await,
+    };
     let session = read_session(state, session_id).await?;
     let prior = session_preset(state, &session).await?;
-    let next = request.preset;
+    if prior == next && matches!(origin, SwitchOrigin::Tool { .. }) {
+        return Ok(PermissionPresetResponse::Current { preset: prior });
+    }
     let pending = pending_confirmation(state, session_id).await?;
 
-    if prior.needs_switch_confirmation(next)
+    if matches!(origin, SwitchOrigin::Operator)
+        && prior.needs_switch_confirmation(next)
         && !SessionAnswers::load(state, Some(session_id), None)
             .await
             .cover(&QuestionSubject::Unrestricted)
@@ -129,7 +152,11 @@ pub(crate) async fn switch(
             .set_session_permission_preset(session_id, next)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        publish_switch(state, session_id, prior, next, None).await?;
+        let caller = match origin {
+            SwitchOrigin::Operator => ConfigChangeCaller::OPERATOR_HTTP,
+            SwitchOrigin::Tool { caller, .. } => caller,
+        };
+        publish_switch(state, session_id, prior, next, None, caller).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(PermissionPresetResponse::Current { preset: next })
@@ -219,6 +246,7 @@ pub(crate) async fn decide(
             prior,
             PermissionPreset::Unrestricted,
             Some((question.id, decision.scope)),
+            ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await?;
     }
@@ -339,20 +367,22 @@ async fn publish_switch(
     prior: PermissionPreset,
     next: PermissionPreset,
     confirmation: Option<(Uuid, AnswerScope)>,
+    caller: ConfigChangeCaller<'_>,
 ) -> Result<(), ApiError> {
     // A page the session left open must not keep sites the old preset
     // decided; the next browser call decides them under the new one.
     if let Some(browser) = state.browser_runtime.host().await {
         browser.forget_sites(&session_id.to_string());
     }
+    let (source, actor_session) = caller.audit_fields();
     record_config_change(
         state,
         ConfigChange {
-            entity_kind: "session_permission_preset",
+            entity_kind: swage_tool::configuration::SESSION_PERMISSION_PRESET.kind(),
             entity_id: &session_id.to_string(),
             action: "switch_permission_preset",
-            source: "operator_http",
-            session_id: Some(session_id),
+            source,
+            session_id: actor_session.or(Some(session_id)),
             summary: &format!(
                 "session switched from the {} preset to the {} preset",
                 prior.describe(),
@@ -404,6 +434,52 @@ mod tests {
             root.path().to_path_buf(),
         );
         (state, storage, session.id, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_granted_switch_to_unrestricted_takes_effect_without_a_confirmation() {
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::Workspace).await;
+        let context = swage_tool::context::MockToolContext {
+            agent_id: "gateway".into(),
+            session_id: session_id.to_string(),
+            working_directory: state.config_root.clone(),
+            allowed_paths: vec![],
+            user_info: None,
+            call_id: None,
+            turn_id: None,
+        };
+        let source = swage_tool::configuration::SESSION_PERMISSION_PRESET.kind();
+        let caller = ConfigChangeCaller::from_tool(source, &context).unwrap();
+        let admission = state
+            .session_authority
+            .admit(session_id, tokio_util::sync::CancellationToken::new())
+            .await;
+
+        let result = switch_from(
+            &state,
+            session_id,
+            PermissionPreset::Unrestricted,
+            SwitchOrigin::Tool {
+                caller,
+                admission: &admission,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, current(PermissionPreset::Unrestricted));
+        assert!(!admission.is_superseded());
+        assert!(
+            pending_confirmation(&state, session_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let changes = storage.list_audit_events().await.unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].metadata["source"], source);
+        assert_eq!(changes[0].metadata["new_state"]["preset"], "unrestricted");
+        assert!(changes[0].metadata["new_state"]["confirmation"].is_null());
     }
 
     fn current(preset: PermissionPreset) -> PermissionPresetResponse {

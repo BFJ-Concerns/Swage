@@ -65,9 +65,13 @@ pub async fn update_topic(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateTopicRequest>,
 ) -> Result<Json<TopicResponse>, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    let resp = svc.update_topic(id, req).await?;
+    let resp = crate::service::topic::update_topic(
+        &state,
+        id,
+        req,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+    )
+    .await?;
     Ok(Json(resp))
 }
 

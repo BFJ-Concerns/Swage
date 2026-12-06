@@ -31,14 +31,12 @@ impl OfferedTools {
     }
 }
 
-/// The grant for configuring installed plugin settings sections. Configuration
-/// records use the same name for the resource kind.
-pub const PLUGIN_SETTINGS: &str = "plugin_settings";
-
 /// Built-in tool names that cannot be overridden by user-registered tools.
 ///
 /// These names are reserved for Swage's built-in tool implementations.
 /// Attempting to register a custom tool under any of these names returns an error.
+/// The tool of each configuration resource is reserved by its registration
+/// ([`crate::configuration::RESOURCES`]) and is not repeated here.
 const PROTECTED_NAMES: &[&str] = &[
     "memory_read",
     "memory_write",
@@ -59,18 +57,24 @@ const PROTECTED_NAMES: &[&str] = &[
     "python_execute",
     "workspace",
     "delegate",
-    "schedule",
     "wake_me_later",
-    PLUGIN_SETTINGS,
-    "agent_definition",
-    "task_definition",
     "model_list",
 ];
+
+/// Every reserved name: the built-in tools above and each configuration
+/// resource's tool.
+fn protected_names() -> impl Iterator<Item = &'static str> {
+    PROTECTED_NAMES.iter().copied().chain(
+        crate::configuration::RESOURCES
+            .iter()
+            .map(|resource| resource.kind()),
+    )
+}
 
 /// Whether `name` is a built-in tool's: reserved on every host, whether or
 /// not that host registers the tool, so no other tool can take it.
 pub fn is_built_in_name(name: &str) -> bool {
-    PROTECTED_NAMES.contains(&name)
+    protected_names().any(|protected| protected == name)
 }
 
 /// Registry of tools available for dispatch.
@@ -92,7 +96,7 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
-            protected: PROTECTED_NAMES.iter().copied().collect(),
+            protected: protected_names().collect(),
         }
     }
 
@@ -406,7 +410,7 @@ mod tests {
     #[test]
     fn all_protected_names_reject_registration() {
         let mut registry = ToolRegistry::new();
-        for &name in PROTECTED_NAMES {
+        for name in protected_names() {
             let err = registry.register(arc(name)).unwrap_err();
             assert!(
                 matches!(err, ToolError::InvalidParameters { .. }),
@@ -489,7 +493,7 @@ mod tests {
         let registry = ToolRegistry::new();
         for name in registry.list() {
             assert!(
-                !PROTECTED_NAMES.contains(&name),
+                !is_built_in_name(name),
                 "protected name '{name}' should not appear in list()"
             );
         }

@@ -45,6 +45,7 @@ pub async fn save_install_security_settings(
             &state,
             swage_protocol::client::security_settings::SettingsScope::Install,
             request,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await?,
     ))
@@ -73,6 +74,7 @@ pub async fn save_topic_security_settings(
             &state,
             swage_protocol::client::security_settings::SettingsScope::Topic { topic_id },
             request,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await?,
     ))

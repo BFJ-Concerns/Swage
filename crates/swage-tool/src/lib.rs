@@ -9,6 +9,7 @@
 //! execute → leak detection → assemble ToolOutput.
 
 pub mod admission;
+pub mod configuration;
 pub mod context;
 pub mod delegate;
 pub mod dispatch;

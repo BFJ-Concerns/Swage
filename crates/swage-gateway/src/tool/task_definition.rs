@@ -9,7 +9,7 @@ use swage_core::{GatewayError, ToolError};
 use swage_tool::context::ToolContext;
 
 pub struct TaskDefinitionTool;
-const NAME: &str = "task_definition";
+const NAME: &str = swage_tool::configuration::TASK_DEFINITION.kind();
 fn state(ctx: &dyn ToolContext) -> Result<&AppState, ToolError> {
     super::require_gateway_state(
         ctx,
