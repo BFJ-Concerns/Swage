@@ -367,7 +367,6 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
     let long_history = "older conversation ".repeat(3_500);
     storage
         .append_message(AppendMessage {
-            client_id: None,
             thread_id: thread.id,
             attachments: vec![],
             turn_id: None,
