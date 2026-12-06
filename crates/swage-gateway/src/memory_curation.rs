@@ -757,8 +757,20 @@ pub async fn curate_due_sessions(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<usize, GatewayError> {
+    let due = sessions_due_for_curation(state, now).await?;
+    Ok(curate_sessions(state, due).await)
+}
+
+/// Pass over `due` in turn. The curator can be switched off or removed from
+/// the graph while a sweep runs, so each pass asks again before it starts:
+/// the pass already running finishes, and none after it begins.
+async fn curate_sessions(state: &AppState, due: Vec<Session>) -> usize {
     let mut passes = 0;
-    for session in sessions_due_for_curation(state, now).await? {
+    for session in due {
+        if !curator_runs_unasked(state) {
+            tracing::info!("memory curator switched off; the sweep stops");
+            break;
+        }
         match curate_attended_session(state, &session).await {
             Ok(Some(pass)) => {
                 passes += 1;
@@ -774,7 +786,7 @@ pub async fn curate_due_sessions(
             }
         }
     }
-    Ok(passes)
+    passes
 }
 
 pub fn spawn_curation_loop_until_cancelled(
@@ -1310,6 +1322,33 @@ mod tests {
         assert!(
             due(state.clone()).await.is_empty(),
             "removed from the graph"
+        );
+    }
+
+    /// A sweep that listed its conversations before the curator was switched
+    /// off starts no pass over them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweep_already_listed_stops_when_the_curator_is_switched_off() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(Vec::new(), root.path()).await;
+        attended_conversation(&storage, &[(Role::User, "hello")]).await;
+        attended_conversation(&storage, &[(Role::User, "again")]).await;
+        let later = Utc::now() + Duration::minutes(11);
+        let listed = sessions_due_for_curation(&state, later).await.unwrap();
+        assert_eq!(listed.len(), 2);
+
+        let mut config = state.active_config();
+        config.runtime.memory.curator = false;
+        *state.runtime_config.write().unwrap() = config;
+
+        assert_eq!(curate_sessions(&state, listed).await, 0);
+        assert!(
+            storage
+                .list_sessions_by_agent_id(MEMORY_CURATOR_AGENT_ID)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no curator session was opened"
         );
     }
 

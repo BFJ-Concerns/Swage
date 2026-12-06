@@ -1590,8 +1590,9 @@ The live path must use unique step IDs and include each required slot once.
 A named plugin must be serving and provide the slot. A named workflow must
 be saved in the general scope. Omitting `succession` removes that graph step.
 Omitting `curator` stops every curation pass nobody asked for, as switching
-the curator off in Settings does; an instruction from the Memory tab still
-runs.
+the curator off in Settings does. A sweep already under way finishes the
+pass it is running and starts no other. An instruction from the Memory tab
+still runs.
 
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its
@@ -1664,7 +1665,8 @@ Four other sites take added steps, each a plugin or a saved workflow:
 A slot's filler completes on the serving turn's own provider and model,
 including a delegated agent's, when its `swage.complete` names no model.
 A saved workflow's workers, in a step or in any run a conversation starts,
-run under that conversation's permission preset. A transform's host reads
+and in every workflow such a run composes, run under that conversation's
+permission preset. A transform's host reads
 no secrets, because what it returns goes on to a
 tool, a model or the next step. The `turn_graph_step` audit events
 identify the captured graph revision, turn, site, step, implementation,

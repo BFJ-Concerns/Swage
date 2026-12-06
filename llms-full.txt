@@ -2373,7 +2373,8 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
 
 - The live path requires `context_program`, `model_call`, `tool_dispatch`
   and `judge` once each. It may include `succession` and `curator` once. A graph without
-  `curator` runs no idle curation pass, as `memory.curator = false` does. All slots take built-in
+  `curator` runs no idle curation pass, as `memory.curator = false` does;
+  a sweep already under way starts no further pass. All slots take built-in
   fillers. Only `context_program` and `succession` take plugins, and only
   `succession` takes a saved general-scope workflow. A plugin must serve
   the named slot.
@@ -2408,8 +2409,8 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   received. A step's host reads
   no secrets. A slot filler's `swage.complete` with no model goes to the
   serving turn's model, a delegated agent's included. Workers of a
-  workflow run that a session starts run under that session's
-  permission preset.
+  workflow run that a session starts, and of the workflows it composes,
+  run under that session's permission preset.
 - A hook is `{point, plugin, mode}`. Points are `message_inbound`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.
