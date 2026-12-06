@@ -209,6 +209,7 @@ async fn boot_recovery_marks_lists_and_resumes_an_interrupted_knowledge_worker_o
     let root = scratch_tempdir();
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
+    crate::support::register_agent(storage.as_ref(), "researcher").await;
     let provider = Arc::new(InterruptedKnowledgeProvider {
         rounds: AtomicUsize::new(0),
     });

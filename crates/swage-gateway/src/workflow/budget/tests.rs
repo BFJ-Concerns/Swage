@@ -25,7 +25,7 @@ use super::{
 use crate::error::{Json, Path};
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
-use crate::workflow::agent_call::resolve_agent_budget_route;
+use crate::workflow::agent_call::resolve_agent_admission;
 use crate::workflow::command_loop::{
     PARK_TIMER_THRESHOLD_MS, run_host_commands, run_host_commands_with_budget,
 };
@@ -254,7 +254,7 @@ async fn configured_working_budget_admits_both_parallel_calls() {
         0,
     );
     let request = |prompt: &str| AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request(prompt.into())
     };
     let first_cancellation = CancellationToken::new();
@@ -336,7 +336,7 @@ async fn token_reservation_refuses_a_concurrent_call_at_admission() {
         rx,
     ));
     let request = AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request("hold capacity".into())
     };
     let first_cancellation = CancellationToken::new();
@@ -452,7 +452,7 @@ async fn token_reservation_settlement_releases_estimate_and_retains_actual_spend
         rx,
     ));
     let request = AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request("account usage".into())
     };
     let (first_reply, first_receive) = oneshot::channel();
@@ -518,7 +518,7 @@ async fn in_flight_working_reservations_do_not_consume_the_closing_partition() {
         2,
     );
     let request = |prompt: &str| AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request(prompt.into())
     };
     let first_cancellation = CancellationToken::new();
@@ -590,7 +590,7 @@ async fn replayed_in_flight_working_reservations_leave_the_closing_partition_ava
     let storage = Arc::clone(&scaffold.storage);
     let run_id = scaffold.run_id;
     let request = |prompt: &str| AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request(prompt.into())
     };
     for (seq, prompt) in [(0, "working one"), (1, "working two")] {
@@ -728,7 +728,7 @@ async fn replayed_started_calls_hold_token_reservations_until_settlement() {
         .await
         .expect("run");
     let request = AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request("resume work".into())
     };
     let request_json = serde_json::to_value(&request).expect("request");
@@ -837,7 +837,7 @@ async fn replay_latches_wind_down_only_after_a_started_working_call_settles() {
         .await
         .expect("run");
     let working_request = AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request("resume working call".into())
     };
     let working_json = serde_json::to_value(&working_request).expect("working request");
@@ -953,7 +953,7 @@ async fn replay_latches_wind_down_only_after_a_started_working_call_settles() {
         true
     );
     let closing_request = AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request("closing call".into())
     };
     let (closing_reply, closing_receive) = oneshot::channel();
@@ -1004,7 +1004,7 @@ async fn assert_replayed_wind_down_transition(completed_transition: bool) {
         .await
         .expect("run");
     let request = |prompt: &str| AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request(prompt.into())
     };
     let work_request = request("completed work");
@@ -1224,7 +1224,7 @@ async fn replayed_started_closing_call_keeps_its_reserved_partition() {
         .await
         .expect("run");
     let request = |prompt: &str| AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request(prompt.into())
     };
     let work_request = request("completed work");
@@ -1417,7 +1417,13 @@ async fn replayed_started_closing_call_keeps_its_reserved_partition() {
 async fn resumed_run_excludes_journalled_refusal_from_agent_call_count() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
-    let source = "try { await agent('must not execute', {agent:'default'}); } catch (_) {} return await agent('does execute', {agent:'default'});";
+    let source = "try {
+            await agent('must not execute', {agent: 'gateway', maxAttempts: 1});
+            throw new Error('the recorded refusal was lost');
+        } catch (error) {
+            if (error.name !== 'BudgetExceededError') throw error;
+        }
+        return await agent('does execute', {agent: 'gateway'});";
     let budget = WorkflowBudget {
         max_agent_calls: Some(1),
         per_route: Default::default(),
@@ -1435,27 +1441,9 @@ async fn resumed_run_excludes_journalled_refusal_from_agent_call_count() {
         .await
         .expect("run");
     let request = AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         ..swage_workflow::fixtures::agent_call_request("must not execute".into())
     };
-    let request_json = serde_json::to_value(&request).expect("request");
-    let refused = storage
-        .create_workflow_journal_intent(NewWorkflowJournalIntent {
-            run_id: run.id,
-            seq: 0,
-            kind: "agent_call".into(),
-            args_hash: journal_args_hash(&request_json),
-            request: request_json,
-            effect_kind: None,
-            idempotency_key: None,
-            target_kind: None,
-        })
-        .await
-        .expect("refused intent");
-    storage
-        .fail_workflow_journal_entry(refused.id, "BudgetExceededError: agent call limit reached")
-        .await
-        .expect("refuse call");
     storage
         .update_workflow_run_state(run.id, "interrupted", None, None, None)
         .await
@@ -1475,6 +1463,20 @@ async fn resumed_run_excludes_journalled_refusal_from_agent_call_count() {
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
+    super::record_agent_budget_refusal(
+        &state,
+        run.id,
+        0,
+        &request,
+        "BudgetExceededError: agent call limit reached",
+    )
+    .await
+    .expect("refuse call");
+    let refused = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal")
+        .remove(0);
     let _resumed = resume_run(State(state.clone()), Path(run.id))
         .await
         .expect("resume");
@@ -1518,8 +1520,8 @@ async fn inline_run_without_reserve_keeps_hard_ceiling_behaviour() {
         None,
     );
     let source = r#"
-        for (let i = 0; i < 3; i += 1) await agent(`work ${i}`, {agent: "default"});
-        try { await agent("past ceiling", {agent: "default"}); }
+        for (let i = 0; i < 3; i += 1) await agent(`work ${i}`, {agent: "gateway"});
+        try { await agent("past ceiling", {agent: "gateway"}); }
         catch (error) { return error.name; }
         return "unexpected";
     "#;
@@ -1586,11 +1588,11 @@ async fn budget_snapshot_funds_the_following_closing_segment_from_the_reserve() 
         None,
     );
     let source = r#"
-        await agent("work one", {agent: "default"});
-        await agent("work two", {agent: "default"});
+        await agent("work one", {agent: "gateway"});
+        await agent("work two", {agent: "gateway"});
         const beforeClosing = await budgetSnapshot();
         const closingReport = await agent("closing lead segment", {
-            agent: "default",
+            agent: "gateway",
             label: "lead segment 4",
         });
         const afterClosing = await budgetSnapshot();
@@ -1696,10 +1698,10 @@ async fn terminal_budget_is_read_back_and_replayed_without_recomputation() {
         None,
     );
     let source = r#"
-        await agent("working one", {agent: "default"});
-        await agent("working two", {agent: "default"});
-        try { await agent("cross working boundary", {agent: "default"}); } catch (_) {}
-        return await agent("closing report", {agent: "default"});
+        await agent("working one", {agent: "gateway"});
+        await agent("working two", {agent: "gateway"});
+        try { await agent("cross working boundary", {agent: "gateway"}); } catch (_) {}
+        return await agent("closing report", {agent: "gateway"});
     "#;
     let Json(started) = start_inline_run(
         State(state.clone()),
@@ -1893,15 +1895,15 @@ async fn attempt_five_snapshot_enters_wind_down_through_the_consumer_expression(
         None,
     );
     let source = r#"
-        await agent("working segment", {agent: "default"});
+        await agent("working segment", {agent: "gateway"});
         const snapshot = await budgetSnapshot();
         const closingAllowance = 5000;
         const windingDown =
             snapshot.remaining !== null && snapshot.remaining <= closingAllowance;
         if (!windingDown) throw new Error("consumer did not enter wind-down");
-        const closingReport = await agent("closing lead segment", {agent: "default"});
+        const closingReport = await agent("closing lead segment", {agent: "gateway"});
         let beyondClosing = null;
-        try { await agent("past closing partition", {agent: "default"}); }
+        try { await agent("past closing partition", {agent: "gateway"}); }
         catch (error) { beyondClosing = error.name; }
         return {
             stopped_reason: "wind-down",
@@ -1972,13 +1974,13 @@ async fn snapshot_led_closing_calls_remain_bounded_by_the_closing_partition() {
         None,
     );
     let source = r#"
-        await agent("work one", {agent: "default"});
-        await agent("work two", {agent: "default"});
-        await agent("work three", {agent: "default"});
+        await agent("work one", {agent: "gateway"});
+        await agent("work two", {agent: "gateway"});
+        await agent("work three", {agent: "gateway"});
         const snapshot = await budgetSnapshot();
-        const closingReport = await agent("closing lead segment", {agent: "default"});
+        const closingReport = await agent("closing lead segment", {agent: "gateway"});
         let beyondClosing = null;
-        try { await agent("past closing capacity", {agent: "default"}); }
+        try { await agent("past closing capacity", {agent: "gateway"}); }
         catch (error) { beyondClosing = error.name; }
         return {snapshot, closingReport, beyondClosing, finalSnapshot: await budgetSnapshot()};
     "#;
@@ -2051,7 +2053,7 @@ async fn saved_run_winds_down_into_reserve_and_replays_the_boundary() {
     );
     let source = r#"
         const burst = [0, 1, 2, 3].map((i) =>
-            agentStart(`work ${i}`, {agent: "default"})
+            agentStart(`work ${i}`, {agent: "gateway"})
         );
         const burstResults = await Promise.all(
             burst.map((handle) => handle.result.catch((error) => error.name))
@@ -2059,12 +2061,12 @@ async fn saved_run_winds_down_into_reserve_and_replays_the_boundary() {
         const signal = burstResults[3];
         const snapshot = await budgetSnapshot();
         const closing = [
-            await agent("closing one", {agent: "default"}),
-            await agent("closing two", {agent: "default"}),
-            await agent("closing three", {agent: "default"}),
+            await agent("closing one", {agent: "gateway"}),
+            await agent("closing two", {agent: "gateway"}),
+            await agent("closing three", {agent: "gateway"}),
         ];
         let ceiling = null;
-        try { await agent("past full ceiling", {agent: "default"}); }
+        try { await agent("past full ceiling", {agent: "gateway"}); }
         catch (error) { ceiling = error.name; }
         return {signal, snapshot, closing, ceiling};
     "#;
@@ -2185,12 +2187,12 @@ async fn failed_refusal_transition_only_latches_wind_down_through_a_later_snapsh
         None,
     );
     let source = r#"
-        await agent("work", {agent: "default"});
+        await agent("work", {agent: "gateway"});
         let refusal = null;
-        try { await agent("cross working boundary", {agent: "default"}); }
+        try { await agent("cross working boundary", {agent: "gateway"}); }
         catch (error) { refusal = error.message; }
         let retriedRefusal = null;
-        try { await agent("retry working boundary", {agent: "default"}); }
+        try { await agent("retry working boundary", {agent: "gateway"}); }
         catch (error) { retriedRefusal = error.message; }
         return {refusal, retriedRefusal, snapshot: await budgetSnapshot()};
     "#;
@@ -2279,9 +2281,9 @@ async fn failed_refusal_transition_completion_does_not_latch_on_replay() {
         None,
     );
     let source = r#"
-        await agent("work", {agent: "default"});
+        await agent("work", {agent: "gateway"});
         let refusal = null;
-        try { await agent("cross working boundary", {agent: "default"}); }
+        try { await agent("cross working boundary", {agent: "gateway"}); }
         catch (error) { refusal = error.message; }
         return {refusal, snapshot: await budgetSnapshot()};
     "#;
@@ -2408,11 +2410,11 @@ async fn snapshot_transition_completion_retries_before_latching_on_resume() {
         None,
     );
     let source = r#"
-        await agent("working segment", {agent: "default"});
+        await agent("working segment", {agent: "gateway"});
         const snapshot = await budgetSnapshot();
-        const closing = await agent("closing report", {agent: "default"});
+        const closing = await agent("closing report", {agent: "gateway"});
         let beyondClosing = null;
-        try { await agent("past closing partition", {agent: "default"}); }
+        try { await agent("past closing partition", {agent: "gateway"}); }
         catch (error) { beyondClosing = error.name; }
         return {snapshot, closing, beyondClosing};
     "#;
@@ -2776,9 +2778,16 @@ protocol = "openai"
     }))
     .expect("route budget");
     assert_eq!(
-        resolve_agent_budget_route(&state, topic.id, &route_test_request("topic default", None))
-            .await
-            .expect("resolve scoped route"),
+        resolve_agent_admission(
+            &state,
+            topic.id,
+            None,
+            &route_test_request("topic default", None),
+            None
+        )
+        .await
+        .expect("resolve scoped route")
+        .route,
         Some("topic-route".into())
     );
     let Json(started) = start_inline_run(
@@ -2786,7 +2795,7 @@ protocol = "openai"
         Path(topic.id),
         Json(StartInlineWorkflowRunRequest {
             source: r#"
-                try { await agent("topic default", { agent: "default" }); }
+                try { await agent("topic default", { agent: "gateway" }); }
                 catch (error) { return error.name; }
             "#
             .into(),
@@ -2825,7 +2834,7 @@ async fn resumed_route_keeps_its_recorded_closing_limit() {
         .await
         .expect("run");
     let request = |prompt: &str| AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         model: Some("alpha".into()),
         ..swage_workflow::fixtures::agent_call_request(prompt.into())
     };
@@ -3253,7 +3262,7 @@ async fn resumed_unconfigured_route_spend_uses_the_fallback_ledger() {
         .await
         .expect("run");
     let request = AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         model: Some("unconfigured".into()),
         ..swage_workflow::fixtures::agent_call_request("unconfigured route".into())
     };
@@ -3405,7 +3414,7 @@ fn route_test_config(model: &str, provider_id: &str) -> swage_config::ResolvedCo
 
 fn route_test_request(prompt: &str, model: Option<&str>) -> AgentCallRequest {
     AgentCallRequest {
-        agent: Some("default".into()),
+        agent: Some("gateway".into()),
         model: model.map(str::to_string),
         ..swage_workflow::fixtures::agent_call_request(prompt.into())
     }
@@ -3476,6 +3485,16 @@ async fn journal_routed_agent_call(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
+    assert_recovered_route("alpha-route", 4, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_reads_the_allowance_of_the_replacement_provider() {
+    assert_recovered_route("beta-route", 4, false).await;
+    assert_recovered_route("beta-route", 10, true).await;
+}
+
+async fn assert_recovered_route(serving_route: &str, limit: u64, dispatch: bool) {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let run_id = empty_journal_run(&storage, topic.id).await;
@@ -3487,13 +3506,13 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         run_id,
         1,
         &completed_request,
-        "alpha-route",
+        serving_route,
         Some(4),
     )
     .await;
     let budget: WorkflowBudget = serde_json::from_value(serde_json::json!({
         "max_concurrent_agent_calls": 2,
-        "per_route": {"alpha-route": {"max_total_tokens": 4}}
+        "per_route": {serving_route: {"max_total_tokens": limit}}
     }))
     .expect("budget");
     let replay = storage
@@ -3513,7 +3532,7 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
-        route_test_config("alpha", "alpha-route"),
+        route_test_config("alpha", serving_route),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -3530,7 +3549,7 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         replay,
         Arc::new(AtomicU32::new(2)),
         Arc::new(AtomicU64::new(0)),
-        accounting,
+        Arc::clone(&accounting),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -3545,10 +3564,7 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         reply,
     })
     .expect("resumed command");
-    receive
-        .await
-        .expect("resumed reply")
-        .expect("the already-admitted call re-executes");
+    let result = receive.await.expect("resumed reply");
     drop(tx);
     task.await.expect("host task");
 
@@ -3556,8 +3572,26 @@ async fn recovery_does_not_readmit_a_started_route_call_after_later_spend() {
         .list_workflow_journal(run_id)
         .await
         .expect("replayed journal");
-    assert_eq!(replayed[0].status, "completed");
-    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+    let mut accounting = accounting.lock().await;
+    if dispatch {
+        assert_eq!(
+            result.unwrap().provider_route.as_deref(),
+            Some(serving_route)
+        );
+        assert_eq!(accounting.ledger_mut(serving_route).spent, 5);
+        assert_eq!(replayed[0].status, "completed");
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "BudgetExceededError: token limit reached for provider 'beta-route'"
+        );
+        assert_eq!(replayed[0].status, "failed");
+        assert_eq!(accounting.ledger_mut(serving_route).spent, 4);
+    }
+    assert_eq!(
+        provider.requests.lock().expect("requests").len(),
+        usize::from(dispatch)
+    );
 }
 
 /// Emits a fixed usage reading for every call, so a test can spend a
@@ -3939,7 +3973,7 @@ async fn an_unknown_model_fails_as_its_own_error_on_a_spent_fallback_ledger() {
     task.await.expect("host task");
     assert!(
         storage
-            .list_sessions_by_agent_id("default")
+            .list_sessions_by_agent_id("gateway")
             .await
             .expect("worker sessions")
             .is_empty(),
@@ -3949,17 +3983,19 @@ async fn an_unknown_model_fails_as_its_own_error_on_a_spent_fallback_ledger() {
         provider.requests.lock().expect("requests").is_empty(),
         "model resolution must fail before a provider request"
     );
-    assert_eq!(
-        storage
-            .list_workflow_journal(run_id)
-            .await
-            .expect("journal")
-            .iter()
-            .filter(|entry| entry.kind == "agent_call")
-            .count(),
-        1,
-        "the unknown-model call must not create a journal entry"
-    );
+    let journal = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("journal");
+    let [completed, refused] = journal.as_slice() else {
+        panic!("expected the completed call and the model refusal");
+    };
+    assert_eq!(completed.status, "completed");
+    assert_eq!(refused.seq, 1);
+    assert!(crate::workflow::journal::is_agent_call_admission_refusal(
+        refused
+    ));
+    assert_eq!(refused.error_message.as_deref(), Some(error.as_str()));
 }
 
 /// Holds its first call open until released, so a test can settle a call
@@ -4145,10 +4181,10 @@ async fn unavailable_usage_closes_the_token_gate_and_marks_budget_readings_incom
         None,
     );
     let source = r#"
-        const first = await agent("provider omits usage", {agent: "default"});
+        const first = await agent("provider omits usage", {agent: "gateway"});
         let refusal = null;
         try {
-            await agent("must not bypass the token gate", {agent: "default"});
+            await agent("must not bypass the token gate", {agent: "gateway"});
         } catch (error) {
             refusal = String(error);
         }
@@ -4259,21 +4295,21 @@ async fn unavailable_usage_closes_only_its_configured_route() {
     );
     let source = r#"
         const unavailable = await agent("provider omits usage", {
-            agent: "default", model: "pinned", maxAttempts: 1
+            agent: "gateway", model: "pinned", maxAttempts: 1
         });
         let refusal = null;
         try {
             await agent("same route must close", {
-                agent: "default", model: "pinned", maxAttempts: 1
+                agent: "gateway", model: "pinned", maxAttempts: 1
             });
         } catch (error) {
             refusal = String(error);
         }
         const other = await agent("another configured route", {
-            agent: "default", model: "fallback", maxAttempts: 1
+            agent: "gateway", model: "fallback", maxAttempts: 1
         });
         const fallback = await agent("the fallback ledger", {
-            agent: "default", model: "plain", maxAttempts: 1
+            agent: "gateway", model: "plain", maxAttempts: 1
         });
         return {unavailable, refusal, other, fallback, snapshot: await budgetSnapshot()};
     "#;

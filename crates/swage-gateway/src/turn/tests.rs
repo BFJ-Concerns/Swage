@@ -3737,10 +3737,11 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Option<swage_storage::WorkflowRunRecord>, StorageError> {
         unimplemented!()
     }
-    async fn fail_workflow_journal_entry(
+    async fn fail_workflow_journal_entry_with_request(
         &self,
         _: Uuid,
         _: &str,
+        _: Option<serde_json::Value>,
     ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
         unimplemented!()
     }
@@ -13580,15 +13581,38 @@ async fn assert_delegation_fails_before_child_creation(
     expected_error: &str,
     assertion_message: &str,
 ) {
+    assert_delegation_to_fails_before_child_creation(
+        state,
+        "agent-b",
+        root_turn_id,
+        topic_id,
+        task_definition_id,
+        request_id,
+        expected_error,
+        assertion_message,
+    )
+    .await;
+}
+
+async fn assert_delegation_to_fails_before_child_creation(
+    state: &AppState,
+    target_agent_id: &str,
+    root_turn_id: Uuid,
+    topic_id: Uuid,
+    task_definition_id: Option<&str>,
+    request_id: &str,
+    expected_error: &str,
+    assertion_message: &str,
+) {
     let child_count_before_failure = state
         .storage
-        .list_sessions_by_agent_id("agent-b")
+        .list_sessions_by_agent_id(target_agent_id)
         .await
         .expect("list child sessions before delegation failure")
         .len();
     let error = match GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            target_agent_id,
             "This must not start",
             task_definition_id,
             None,
@@ -13616,7 +13640,7 @@ async fn assert_delegation_fails_before_child_creation(
     assert_eq!(
         state
             .storage
-            .list_sessions_by_agent_id("agent-b")
+            .list_sessions_by_agent_id(target_agent_id)
             .await
             .expect("list child sessions after delegation failure")
             .len(),
@@ -13632,6 +13656,21 @@ async fn assert_delegation_fails_before_child_creation(
 async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "agent-b".into(),
+            topic_id: Some(topic.id),
+            display_name: "Agent B".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("register the delegated target");
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -13708,6 +13747,73 @@ async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
     assert_eq!(failure.entity_kind, "turn");
     assert_eq!(failure.entity_id, sender_turn.id.to_string());
     assert_eq!(failure.metadata["agent_id"], "agent-b");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegation_admits_only_a_visible_selectable_target_before_reading_its_files() {
+    let root = SwageHomeGuard::new();
+    // A directory beside the agents that a traversing name would reach. Its
+    // configuration is unreadable, so reading it would fail as a config error
+    // rather than as admission.
+    let outside = root.path().join("general/outside");
+    std::fs::create_dir_all(&outside).expect("create outside directory");
+    std::fs::write(outside.join("config.toml"), "not valid toml =").expect("write outside config");
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create sender session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create sender thread");
+    let root_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("Delegate".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create sender turn");
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+
+    for (target, refusal) in [
+        (
+            crate::memory::MEMORY_CURATOR_AGENT_ID,
+            "platform's own agent",
+        ),
+        ("../outside", "is not an agent id"),
+        ("unregistered", "no agent definition named 'unregistered'"),
+    ] {
+        assert_delegation_to_fails_before_child_creation(
+            &state,
+            target,
+            root_turn.id,
+            topic.id,
+            None,
+            &format!("delegate-to-{target}"),
+            refusal,
+            "a refused target never gets a child session",
+        )
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -14668,6 +14774,7 @@ async fn delegated_snapshot_loss_records_degradation_and_double_failure_escalate
 async fn completed_detached_result_reaches_parent_next_turn() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -14902,6 +15009,7 @@ async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
         .expect("readable fixture");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -15896,6 +16004,8 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
     let fixture = tempfile::tempdir().expect("delegation fixture");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
     storage
         .upsert_task_definition(swage_storage::NewTaskDefinition {
             id: "delegation-only".into(),
@@ -16061,6 +16171,8 @@ async fn placed_delegate_keeps_exact_read_only_authority_when_delegating_again()
     std::fs::create_dir(&placed_workspace).expect("placed workspace");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
     let default_attachment = storage
         .create_workspace_attachment(NewWorkspaceAttachment {
             topic_id: topic.id,
@@ -16332,7 +16444,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         .join("worker-0");
     let wait_outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            "gateway",
             "Write only in an isolated worktree and wait",
             None,
             None,
@@ -16376,7 +16488,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     storage.require_result_working_directory();
     let outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            "gateway",
             "Write only in an isolated worktree",
             None,
             None,
@@ -16493,7 +16605,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     );
     let failed_outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            "gateway",
             "Fail after isolated worktree placement",
             None,
             None,
@@ -16581,6 +16693,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
     };
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -20551,6 +20664,7 @@ async fn delegated_child_names_parent_selected_non_default_workspace() {
     let root = tempfile::tempdir().expect("root");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("general scope");
+    register_test_agent(storage.as_ref(), "delegate").await;
     let other = root.path().join("other-workspace");
     let selected = root.path().join("selected-workspace");
     std::fs::create_dir_all(&other).expect("other workspace");
@@ -30397,4 +30511,28 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
             assert_eq!(fields[setting], expected, "{kind} {side}");
         }
     }
+}
+
+/// Register a global agent definition with nothing of its own, so a test can
+/// name `agent_id` as a delegation or workflow target: every caller-named
+/// agent must be a visible definition.
+pub(crate) async fn register_test_agent(
+    storage: &dyn swage_storage::store::Storage,
+    agent_id: &str,
+) {
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: agent_id.into(),
+            topic_id: None,
+            display_name: agent_id.into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("register the test agent's definition");
 }

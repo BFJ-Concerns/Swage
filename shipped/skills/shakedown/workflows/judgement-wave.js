@@ -1,5 +1,11 @@
 export const meta = {
   name: "shakedown-judgement-wave",
+  modelRoles: {
+    "workflow.judge.gpt.sweep": {"defaultModel": "openai:gpt-6.1-sol", "overrideFrom": "/sweep/model", "when": {"type": "object", "required": ["driverFamily"], "properties": {"driverFamily": {"const": "claude"}}}},
+    "workflow.judge.gpt.deep": {"defaultModel": "openai:gpt-6.1-sol", "overrideFrom": "/deep/model", "when": {"type": "object", "required": ["driverFamily", "sessions"], "properties": {"driverFamily": {"const": "claude"}, "sessions": {"type": "array", "contains": {"type": "object", "required": ["riskTier"], "properties": {"riskTier": {"const": "high"}}}}}}},
+    "workflow.judge.claude.sweep": {"defaultModel": "anthropic:claude-opus-5-5", "overrideFrom": "/sweep/model", "when": {"type": "object", "required": ["driverFamily"], "properties": {"driverFamily": {"const": "gpt"}}}},
+    "workflow.judge.claude.deep": {"defaultModel": "anthropic:claude-opus-5-5", "overrideFrom": "/deep/model", "when": {"type": "object", "required": ["driverFamily", "sessions"], "properties": {"driverFamily": {"const": "gpt"}, "sessions": {"type": "array", "contains": {"type": "object", "required": ["riskTier"], "properties": {"riskTier": {"const": "high"}}}}}}}
+  },
   description:
     "Fan judgement over imported session evidence: per session, a cross-family baseline sweep (readability screen, tiered transcription, charter check) and a taste-tier deep pass over flagged captures plus a pre-declared unflagged sample — concurrent where separately dispatched, collapsed into one combined judge for low-risk charters. Returns structured findings and coverage verdicts for the seat to file; rejections and escalations stay the seat's.",
 };
@@ -12,8 +18,6 @@ export const defaults = {
   // table's to name per wave — these are the sweep-tier floors.
   effort: "medium",
 };
-
-const JUDGE_MODEL_BY_DRIVER_FAMILY = { gpt: "claude-opus-5-5", claude: "gpt-6.1-sol" };
 
 // INPUT (workflow args):
 // {
@@ -62,7 +66,7 @@ const cfg = args || {};
 const driverFamily = cfg.driverFamily;
 if (driverFamily !== "gpt" && driverFamily !== "claude")
   throw new Error('judgement-wave needs driverFamily "gpt" or "claude"');
-const judgeModel = JUDGE_MODEL_BY_DRIVER_FAMILY[driverFamily];
+const judgeRole = driverFamily === "gpt" ? "workflow.judge.claude" : "workflow.judge.gpt";
 if (typeof cfg.findingsRef !== "string" || !cfg.findingsRef.trim())
   throw new Error("judgement-wave needs findingsRef — the severity and null-return vocabulary the judges grade against, inline");
 const sessions = Array.isArray(cfg.sessions) ? cfg.sessions : [];
@@ -84,7 +88,7 @@ for (const s of sessions) {
 }
 
 const judgeOpts = (s, staffing, leg) => ({
-  model: staffing && staffing.model ? staffing.model : judgeModel,
+  model: workerModel(`${judgeRole}.${leg === "deep" ? "deep" : "sweep"}`),
   ...(staffing && staffing.effort ? { effort: staffing.effort } : {}),
   cwd: s.evidenceDir,
   timeoutMs: Number.isInteger(s.timeoutMs) ? s.timeoutMs : 3600000,

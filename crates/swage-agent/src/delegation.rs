@@ -390,40 +390,23 @@ impl DelegationExecutor {
                 .record_turn_isolation(turn_id, isolation)
                 .await?;
         }
-        // The child's own thread records everything this turn was told, so a
-        // later delegation that returns to it rebuilds the original inherited
-        // background as well as both halves of every task exchange.
-        for message in &new_delegated_history {
-            if let Err(error) = self
-                .storage
-                .append_message(swage_storage::model::AppendMessage {
-                    client_id: None,
-                    thread_id: thread.id,
-                    attachments: Vec::new(),
-                    turn_id: Some(turn_id),
-                    role: message.role(),
-                    origin: swage_storage::MessageOrigin::Delegation,
-                    delivered: false,
-                    content: message.text_content(),
-                    agent_id: target_agent_id.clone(),
-                })
-                .await
-            {
-                if let Err(update_error) = self
-                    .storage
-                    .update_turn_state(turn_id, TurnState::Failed)
-                    .await
-                {
-                    return Err(AgentError::InvalidConfig(format!(
-                        "failed to record delegated context ({error}) and mark turn {turn_id} failed ({update_error})"
-                    )));
-                }
-                return Err(error.into());
-            }
-        }
-        // Register the cancellation token so handle_cancel can interrupt
-        // this delegation by message ID. The RAII guard ensures the entry is
-        // removed even if this future is dropped mid-execution.
+        // The child's address, for a caller that returns before the child
+        // settles (a detached delegation) or tracks it while it runs.
+        let started = DetachedDelegation {
+            delegate_message_id: delegate_msg.id,
+            child_session_id: session.id,
+            child_thread_id: thread.id,
+            child_turn_id: turn_id,
+            status: None,
+            status_as_of: None,
+            error_message: None,
+            target_agent_id: delegate_msg.recipient_agent_id.clone(),
+        };
+
+        // Register the cancellation token so handle_cancel can
+        // interrupt this delegation by message ID. The RAII guard
+        // ensures the entry is removed even if this future is dropped
+        // mid-execution.
         let delegation_id = delegate_msg.id;
         self.active_delegations
             .insert(
@@ -442,39 +425,45 @@ impl DelegationExecutor {
         };
 
         if let Some(started_tx) = started_tx {
-            let _ = started_tx.send(DetachedDelegation {
-                delegate_message_id: delegate_msg.id,
-                child_session_id: session.id,
-                child_thread_id: thread.id,
-                child_turn_id: turn_id,
-                status: None,
-                status_as_of: None,
-                error_message: None,
-                target_agent_id: delegate_msg.recipient_agent_id.clone(),
-            });
+            let _ = started_tx.send(started);
         }
 
-        let assembled = match self
-            .context_assembler
-            .assemble(
-                &session,
-                turn_id,
-                delegated_history,
-                &cancel_token,
-                admission.clone(),
-            )
-            .await
-        {
-            Ok(assembled) => assembled,
-            Err(error) => {
+        // Everything from here to the agent's own run can fail before the
+        // child does any work — its context, its assembly, an output schema
+        // that does not compile. Such a failure settles as a failed run does:
+        // the turn records why before it is marked failed and the sender gets
+        // that failure as its Result.
+        let message_lifetime_secs = target_config.message_lifetime_secs;
+        let prepared = async {
+            // The child's own thread records everything this turn was told, so
+            // a later delegation that returns to it rebuilds the original
+            // inherited background as well as both halves of every task
+            // exchange.
+            for message in &new_delegated_history {
                 self.storage
-                    .update_turn_state(turn_id, TurnState::Failed)
+                    .append_message(swage_storage::model::AppendMessage {
+                        client_id: None,
+                        thread_id: thread.id,
+                        attachments: Vec::new(),
+                        turn_id: Some(turn_id),
+                        role: message.role(),
+                        origin: swage_storage::MessageOrigin::Delegation,
+                        delivered: false,
+                        content: message.text_content(),
+                        agent_id: target_agent_id.clone(),
+                    })
                     .await?;
-                return Err(error);
             }
-        };
-
-        {
+            let assembled = self
+                .context_assembler
+                .assemble(
+                    &session,
+                    turn_id,
+                    delegated_history,
+                    &cancel_token,
+                    admission.clone(),
+                )
+                .await?;
             let report = assembled.report;
             if let Some(recorder) = &self.snapshot_recorder {
                 recorder.record(session.id, turn_id, &report).await?;
@@ -485,97 +474,107 @@ impl DelegationExecutor {
             {
                 tracing::warn!(%turn_id, %error, "failed to persist delegated context snapshot");
             }
-        }
-        let assembled_context = assembled.messages;
 
-        // 4. Build agent config with schema override.
-        let message_lifetime_secs = target_config.message_lifetime_secs;
-        let mut agent_config = target_config;
-        agent_config.output_schema = delegation_output.schema;
-        agent_config.max_output_retries = delegation_output.max_retries;
+            // 4. Build agent config with schema override.
+            let mut agent_config = target_config;
+            agent_config.output_schema = delegation_output.schema;
+            agent_config.max_output_retries = delegation_output.max_retries;
 
-        // 5. Construct and execute the target agent.
-        let mut builder = AgentBuilder::new()
-            .config(agent_config)
-            .provider(self.provider.clone())
-            .storage(self.storage.clone());
+            // 5. Construct the target agent. Nothing but the child's own agent
+            // settles its turn once it runs, so the agent records why the turn
+            // failed before marking it failed: the conversation and the
+            // detached start reply read it there.
+            let mut builder = AgentBuilder::new()
+                .config(agent_config)
+                .provider(self.provider.clone())
+                .storage(self.storage.clone())
+                .records_failure_explanation();
 
-        if let Some(dispatcher) = assembled.tool_dispatcher.or(target_tool_dispatcher) {
-            builder = builder.tool_dispatcher(dispatcher);
-        }
-        if let Some(ref registry) = self.hook_registry {
-            builder = builder.hook_registry(registry.clone());
-        }
-        if let Some(ref judge) = self.request_judge {
-            builder = builder.request_judge(judge.clone());
-        }
-        if let Some(ref detector) = self.leak_detector {
-            builder = builder.leak_detector(detector.clone());
-        }
-        if let Some(ref registrar) = self.approval_registrar {
-            builder = builder.approval_registrar(registrar.clone());
-        }
-        if let Some(ref delegation_handler) = self.delegation_handler {
-            builder = builder.delegation_handler(delegation_handler.clone());
-        }
+            if let Some(dispatcher) = assembled.tool_dispatcher.or(target_tool_dispatcher) {
+                builder = builder.tool_dispatcher(dispatcher);
+            }
+            if let Some(ref registry) = self.hook_registry {
+                builder = builder.hook_registry(registry.clone());
+            }
+            if let Some(ref judge) = self.request_judge {
+                builder = builder.request_judge(judge.clone());
+            }
+            if let Some(ref detector) = self.leak_detector {
+                builder = builder.leak_detector(detector.clone());
+            }
+            if let Some(ref registrar) = self.approval_registrar {
+                builder = builder.approval_registrar(registrar.clone());
+            }
+            if let Some(ref delegation_handler) = self.delegation_handler {
+                builder = builder.delegation_handler(delegation_handler.clone());
+            }
 
-        builder = builder.context_transfer_config(target_context_transfer_config);
+            builder = builder.context_transfer_config(target_context_transfer_config);
+            Ok::<_, AgentError>((builder.build()?, assembled.messages, assembled.observe_end))
+        }
+        .await;
 
-        let agent = match builder.build() {
-            Ok(agent) => agent,
+        let (result, observe_end) = match prepared {
+            Ok((agent, assembled_context, observe_end)) => {
+                let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+
+                let turn_request = TurnRequest {
+                    effort,
+                    execution: TurnExecutionContext {
+                        session_id: session.id,
+                        thread_id: thread.id,
+                        turn_id,
+                        topic_id: Some(topic_id),
+                    },
+                    user_message: task_description.to_string(),
+                    assembled_context,
+                    compaction_focus: None,
+                    parent_turn_id: sender_turn_id,
+                    existing_turn_id: Some(turn_id),
+                    cancellation_token: cancel_token.clone(),
+                };
+
+                // Execute using the child turn created before context assembly.
+                let result = agent.process_turn_streaming(turn_request, event_tx).await;
+
+                // Delegated events are not delivered to the parent's live
+                // stream, but their diagnostic audit data belongs in the
+                // child's local record.
+                while let Ok(event) = event_rx.try_recv() {
+                    if let Some(recorder) = &self.snapshot_recorder {
+                        // The child has already completed. Preserve that
+                        // result if an optional diagnostic write cannot be
+                        // recorded; the recorder itself is responsible for
+                        // recording any reconstruction gap.
+                        if let Err(error) = recorder.record_event(session.id, event).await {
+                            tracing::warn!(%turn_id, %error, "failed to persist delegated diagnostic event");
+                        }
+                    }
+                }
+                (result, observe_end)
+            }
             Err(error) => {
+                if let Err(record_error) = self
+                    .storage
+                    .record_turn_failure_message(turn_id, &error.to_string())
+                    .await
+                {
+                    tracing::warn!(%turn_id, %record_error, "failed to record the delegated turn's failure");
+                }
                 if let Err(update_error) = self
                     .storage
                     .update_turn_state(turn_id, TurnState::Failed)
                     .await
                 {
-                    tracing::warn!(
-                        %turn_id,
-                        %update_error,
-                        "failed to mark delegated turn failed after agent construction error"
-                    );
+                    return Err(AgentError::InvalidConfig(format!(
+                        "delegated child failed before it ran ({error}) and turn {turn_id} could not be marked failed ({update_error})"
+                    )));
                 }
-                return Err(error);
+                (Err(error), None)
             }
         };
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
 
-        let turn_request = TurnRequest {
-            effort,
-            execution: TurnExecutionContext {
-                session_id: session.id,
-                thread_id: thread.id,
-                turn_id,
-                topic_id: Some(topic_id),
-            },
-            user_message: task_description.to_string(),
-            assembled_context,
-            compaction_focus: None,
-            parent_turn_id: sender_turn_id,
-            existing_turn_id: Some(turn_id),
-            cancellation_token: cancel_token.clone(),
-        };
-
-        // Execute using the child turn created before context assembly.
-        let result = agent.process_turn_streaming(turn_request, event_tx).await;
-
-        // DelegationGuard handles deregistration on drop (including mid-
-        // execution cancellation). No explicit removal needed.
-
-        // Delegated events are not delivered to the parent's live stream, but
-        // their diagnostic audit data belongs in the child's local record.
-        while let Ok(event) = event_rx.try_recv() {
-            if let Some(recorder) = &self.snapshot_recorder {
-                // The child has already completed. Preserve that result if an
-                // optional diagnostic write cannot be recorded; the recorder
-                // itself is responsible for recording any reconstruction gap.
-                if let Err(error) = recorder.record_event(session.id, event).await {
-                    tracing::warn!(%turn_id, %error, "failed to persist delegated diagnostic event");
-                }
-            }
-        }
-
-        if let Some(observe_end) = assembled.observe_end {
+        if let Some(observe_end) = observe_end {
             match self.storage.get_turn(turn_id).await {
                 Ok(Some(turn)) => observe_end(turn.state).await,
                 Ok(None) => tracing::warn!(%turn_id, "delegated turn missing at its ending"),
@@ -875,7 +874,7 @@ mod tests {
         CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
         ToolCompletionResponse,
     };
-    use swage_storage::store::TopicStore;
+    use swage_storage::store::{AgentMessageStore, TopicStore};
     use swage_storage::{SessionStore, SqliteStorage, TurnStore};
 
     use super::*;
@@ -951,7 +950,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn agent_construction_failure_marks_precreated_child_turn_failed() {
+    async fn a_child_whose_agent_cannot_be_built_settles_as_a_failed_run() {
         let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
         let topic = storage.general_scope().await.expect("default topic");
         let storage_trait: Arc<dyn Storage> = storage.clone();
@@ -987,8 +986,9 @@ mod tests {
             snapshot_recorder: None,
         };
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
 
-        let error = executor
+        let result = executor
             .execute_delegation(
                 &delegate_message,
                 None,
@@ -999,16 +999,29 @@ mod tests {
                 None,
                 serde_json::json!({"dispatch_bound_agent_id": "agent-a"}),
                 tokio_util::sync::CancellationToken::new(),
-                None,
+                Some(started_tx),
                 None,
                 None,
                 None,
             )
             .await
-            .expect_err("invalid output schema should reject agent construction");
-        assert!(
-            matches!(error, AgentError::InvalidConfig(_)),
-            "unexpected construction error: {error}"
+            .expect("a child that cannot be built still answers with its Result");
+        let error = result.payload["error"]
+            .as_str()
+            .expect("the Result carries the construction failure")
+            .to_owned();
+        assert!(error.contains("output schema"), "{error}");
+        let started = started_rx
+            .await
+            .expect("the caller learns the failed child's address");
+        assert_eq!(
+            storage
+                .get_agent_message(delegate_message.id)
+                .await
+                .expect("read delegate")
+                .expect("delegate exists")
+                .status,
+            swage_core::MessageStatus::Failed
         );
 
         let sessions = storage
@@ -1034,7 +1047,116 @@ mod tests {
             .await
             .expect("list child turns");
         assert_eq!(turns.len(), 1, "expected one child turn");
+        assert_eq!(turns[0].id, started.child_turn_id);
         assert_eq!(turns[0].state, TurnState::Failed);
+        assert_eq!(turns[0].failure_message.as_deref(), Some(error.as_str()));
+    }
+
+    struct FailingStreamProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingStreamProvider {
+        fn model_id(&self) -> &str {
+            "failing-stream"
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("delegated turns stream")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("delegated turns stream")
+        }
+
+        fn stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            Box::pin(stream::iter([StreamChunk::Error {
+                message: "the provider answered HTTP 500".into(),
+            }]))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_child_keeps_why_on_its_turn() {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
+        let topic = storage.general_scope().await.expect("default topic");
+        let storage_trait: Arc<dyn Storage> = storage.clone();
+        let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
+        let delegate_message = router
+            .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "agent-a".into(),
+                recipient_agent_id: "agent-b".into(),
+                kind: MessageKind::Delegate,
+                correlation_id: None,
+                payload: serde_json::json!({ "task": "Do the work" }),
+            })
+            .await
+            .expect("create delegate message");
+        let executor = DelegationExecutor {
+            admission: None,
+            execution_isolation: None,
+            storage: storage_trait,
+            provider: Arc::new(FailingStreamProvider),
+            hook_registry: None,
+            leak_detector: None,
+            approval_registrar: None,
+            request_judge: None,
+            delegation_handler: None,
+            router,
+            active_delegations: ActiveDelegations::new(),
+            context_assembler: Arc::new(PassthroughAssembler),
+            snapshot_recorder: None,
+        };
+        let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
+
+        let result = executor
+            .execute_delegation(
+                &delegate_message,
+                None,
+                None,
+                topic.id,
+                config,
+                swage_config::ContextTransferConfig::default(),
+                None,
+                serde_json::json!({"dispatch_bound_agent_id": "agent-a"}),
+                tokio_util::sync::CancellationToken::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a failed child still answers with its Result");
+        let error = result.payload["error"]
+            .as_str()
+            .expect("the Result carries the failure")
+            .to_owned();
+
+        let sessions = storage
+            .list_sessions_by_agent_id("agent-b")
+            .await
+            .expect("list child sessions");
+        let threads = storage
+            .list_by_session(sessions[0].id)
+            .await
+            .expect("list child threads");
+        let turns = storage
+            .list_turns_by_thread(threads[0].id)
+            .await
+            .expect("list child turns");
+        assert_eq!(turns[0].state, TurnState::Failed);
+        assert_eq!(turns[0].failure_message.as_deref(), Some(error.as_str()));
+        assert!(error.contains("the provider answered HTTP 500"), "{error}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1080,7 +1202,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
         };
-        let error = executor
+        let result = executor
             .execute_delegation(
                 &delegate_message,
                 None,
@@ -1097,11 +1219,13 @@ mod tests {
                 None,
             )
             .await
-            .expect_err("an unrecorded delegated task must not execute");
+            .expect("an unrecorded delegated task answers with its failure");
+        let error = result.payload["error"]
+            .as_str()
+            .expect("the Result carries the failure");
         assert!(
-            error
-                .to_string()
-                .contains("injected delegated task write failure")
+            error.contains("injected delegated task write failure"),
+            "{error}"
         );
         let session = storage
             .list_sessions_by_agent_id("agent-b")

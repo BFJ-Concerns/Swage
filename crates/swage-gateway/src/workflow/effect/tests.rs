@@ -20,7 +20,10 @@ use crate::workflow::command_loop::{PARK_TIMER_THRESHOLD_MS, run_host_commands};
 use crate::workflow::host::HostCommand;
 use crate::workflow::resumption::resume_run;
 use crate::workflow::start::{source_hash, start_saved_run};
-use crate::workflow::test_support::wait_for_terminal;
+use crate::workflow::test_support::{
+    answer_open_hold, wait_for_active_workflow_run_release, wait_for_open_hold, wait_for_run_state,
+    wait_for_terminal,
+};
 use crate::workflow_delivery::DeliveryCapability;
 
 struct RecordingDeliveryCapability {
@@ -64,6 +67,7 @@ impl DeliveryCapability for CancellingDeliveryCapability {
         &self,
         _key: Uuid,
         _payload: &EffectPayload,
+        _effect_seq: u64,
     ) -> Result<Option<EffectReceipt>, String> {
         unreachable!("idempotency-key effects do not probe")
     }
@@ -91,6 +95,7 @@ impl DeliveryCapability for FailingDeliveryCapability {
         &self,
         _key: Uuid,
         _payload: &EffectPayload,
+        _effect_seq: u64,
     ) -> Result<Option<EffectReceipt>, String> {
         Err(self.error.into())
     }
@@ -125,6 +130,7 @@ impl DeliveryCapability for RecordingDeliveryCapability {
         &self,
         _key: Uuid,
         _payload: &EffectPayload,
+        _effect_seq: u64,
     ) -> Result<Option<EffectReceipt>, String> {
         self.probes.fetch_add(1, Ordering::SeqCst);
         Ok(self.probe_result.clone())
@@ -501,4 +507,88 @@ async fn resume_substitutes_completed_delivery_without_posting_again() {
         .expect("resume");
     wait_for_terminal(&state, started.id).await;
     assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+}
+
+/// A delivery after a resume takes the next place among the run's
+/// deliveries: the replayed ones are counted once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_after_a_resume_takes_the_next_sequence() {
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let receiver = axum::Router::new().route(
+        "/post",
+        axum::routing::post({
+            let deliveries = Arc::clone(&deliveries);
+            move || {
+                let deliveries = Arc::clone(&deliveries);
+                async move {
+                    deliveries.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, receiver).await.expect("receiver");
+    });
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let (script, _) = storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "deliver-around-a-hold".into(),
+            description: String::new(),
+            source: r#"
+                const first = await deliver({ content: "one" });
+                await hold({ content: "Go on?", verdicts: ["ship", "hold"] });
+                const second = await deliver({ content: "two" });
+                return [first.effect_seq, second.effect_seq];
+            "#
+            .into(),
+            delivery_grant: Some(
+                serde_json::json!([{"kind":"webhook","url":format!("http://{address}/post")}]),
+            ),
+            captured_sources_grant: false,
+            authoring_session_id: None,
+        })
+        .await
+        .expect("script");
+    let Json(started) = start_saved_run(
+        State(state.clone()),
+        Path(script.id),
+        Json(StartWorkflowRunRequest {
+            args: serde_json::Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_run_state(&storage, started.id, "parked").await;
+    wait_for_active_workflow_run_release(&state, started.id).await;
+    let hold_id = wait_for_open_hold(&storage, started.id).await;
+
+    // Answering the hold resumes the run from its journal.
+    answer_open_hold(&state, hold_id).await;
+    wait_for_terminal(&state, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    assert_eq!(run.final_output, Some(serde_json::json!([0, 1])));
+    assert_eq!(deliveries.load(Ordering::SeqCst), 2);
 }

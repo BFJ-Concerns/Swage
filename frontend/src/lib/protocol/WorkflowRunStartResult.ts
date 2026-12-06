@@ -2,6 +2,7 @@
 import type { WorkflowBudget } from "./WorkflowBudget";
 import type { WorkflowRunHandover } from "./WorkflowRunHandover";
 import type { WorkflowRunInterruption } from "./WorkflowRunInterruption";
+import type { WorkflowRunModelBindings } from "./WorkflowRunModelBindings";
 import type { WorkflowRunState } from "./WorkflowRunState";
 import type { WorkflowRunTerminalAccount } from "./WorkflowRunTerminalAccount";
 
@@ -13,6 +14,12 @@ export type WorkflowRunStartResult = {
  * Gateway-relative address, resolved against the origin the reader uses.
  */
 view_url: string, status_as_of: string, workers_dispatched?: number | null,
+/**
+ * The skill that carries this workflow, activated in the conversation
+ * that started it. Absent when no skill carries the workflow or the
+ * skill was already active.
+ */
+activated_skill?: string | null,
 /**
  * The conversation whose turn launched this run, when there is one.
  */
@@ -32,7 +39,7 @@ source?: string | null,
 /**
  * SHA-256 of the exact source executed by this run.
  */
-source_hash: string, state: WorkflowRunState, args: unknown, budget: WorkflowBudget, final_output?: unknown, handover?: WorkflowRunHandover | null,
+source_hash: string, state: WorkflowRunState, args: unknown, models: WorkflowRunModelBindings, budget: WorkflowBudget, final_output?: unknown, handover?: WorkflowRunHandover | null,
 /**
  * The run's terminal account: how it ended and where its workers stood.
  * Absent only while the run is still going.
