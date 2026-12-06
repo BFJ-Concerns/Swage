@@ -1148,7 +1148,10 @@ mod tests {
             "{:?}",
             revision.failure
         );
-        assert!(due(state.clone()).await.is_empty(), "removed from the graph");
+        assert!(
+            due(state.clone()).await.is_empty(),
+            "removed from the graph"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
