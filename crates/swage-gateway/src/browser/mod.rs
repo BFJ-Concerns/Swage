@@ -22,9 +22,10 @@ use chromiumoxide::cdp::browser_protocol::dom::{
     BackendNodeId, DescribeNodeParams, GetDocumentParams, QuerySelectorParams, ResolveNodeParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, NavigateParams,
+    CaptureScreenshotFormat, CaptureScreenshotParams, GetFrameTreeParams, NavigateParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams};
+use chromiumoxide::error::CdpError;
 use chromiumoxide::{Browser, Page};
 use futures::StreamExt;
 use reqwest::Url;
@@ -47,6 +48,8 @@ use session_pages::SessionPages;
 
 const DEFAULT_PROFILE: &str = "default";
 const LOAD_SETTLE: Duration = Duration::from_secs(1);
+/// How long a navigation let go on after a late site approval has to load.
+const APPROVED_NAVIGATION_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// The one Chromium is the install's, shared by every session's pages.
 const INSTALL_SCOPE: &str = "install";
 
@@ -144,6 +147,10 @@ impl Drop for SiteHold {
 struct SiteGate {
     configured: Vec<String>,
     stopped: Option<StoppedNavigation>,
+    /// While an action runs, child-frame document requests meet the same
+    /// site checks as top-level ones, so a form posting into a frame cannot
+    /// reach a site the session has not allowed.
+    acting: bool,
     held: usize,
     released: u64,
 }
@@ -158,9 +165,9 @@ struct StoppedNavigation {
 }
 
 impl StoppedNavigation {
-    fn into_error(self) -> ToolError {
+    fn into_error(self, tool: &str) -> ToolError {
         ToolError::ExecutionFailed {
-            name: "browser_navigate".to_string(),
+            name: tool.to_string(),
             message: self.refusal.unwrap_or_else(|| {
                 format!(
                     "the page went on to {}, which this session has not allowed",
@@ -171,7 +178,17 @@ impl StoppedNavigation {
     }
 }
 
-/// The task holding a page's top-level requests, ended with its page.
+/// Keeps child-frame document requests under the site checks until the
+/// action finishes or is cancelled.
+struct ActingOnPage(Arc<std::sync::Mutex<SiteGate>>);
+
+impl Drop for ActingOnPage {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).acting = false;
+    }
+}
+
+/// The task holding a page's document requests, ended with its page.
 struct SiteWatch(JoinHandle<()>);
 
 impl Drop for SiteWatch {
@@ -454,10 +471,15 @@ impl BrowserHost {
 }
 
 impl BrowserTurn {
-    /// Run a non-navigation action on the session's existing page.
+    /// Run a non-navigation action on the session's existing page. The
+    /// page's current document meets the site policy in force first, so a
+    /// site forgotten or a policy tightened since it loaded is decided again
+    /// before anything reads or acts on it.
     async fn with_existing_page<R>(
         &self,
         sites: SiteDecisions,
+        tool: &str,
+        kind: BrowserActionKind,
         action: impl AsyncFnOnce(&mut PageSession) -> Result<R, ToolError>,
     ) -> Result<Option<R>, ToolError> {
         let reservation = self
@@ -475,6 +497,22 @@ impl BrowserTurn {
                 Some(page) => {
                     self.refresh_site_settings(page);
                     let _hold = self.install_site_decisions(sites);
+                    let url = current_url(&page.page).await?;
+                    let hop = Hop {
+                        gate: Arc::clone(&page.sites),
+                        session_id: self.session_id.clone(),
+                        authorities: Arc::clone(&self.host.sites),
+                    };
+                    if let Some(stopped) = hop.decide(&url).await {
+                        page.refs.clear();
+                        return Err(stopped.into_error(tool));
+                    }
+                    let _acting = matches!(kind, BrowserActionKind::Action).then(|| {
+                        let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                        gate.stopped = None;
+                        gate.acting = true;
+                        ActingOnPage(Arc::clone(&page.sites))
+                    });
                     action(page).await.map(Some)
                 }
                 None => Ok(None),
@@ -514,6 +552,12 @@ impl BrowserTurn {
                 };
                 self.refresh_site_settings(page);
                 let _hold = self.install_site_decisions(sites);
+                let previous_loader = page
+                    .page
+                    .execute(GetFrameTreeParams::default())
+                    .await
+                    .ok()
+                    .map(|tree| tree.result.frame_tree.frame.loader_id);
                 let released = {
                     let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
                     gate.stopped = None;
@@ -525,6 +569,21 @@ impl BrowserTurn {
                     .await
                     .map(drop);
                 page.settle().await;
+                let approved = {
+                    let gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                    gate.stopped.is_none() && gate.released > released
+                };
+                // A navigation held on a person's answer can outlast
+                // Chromium's own deadline. Once approved it goes on, and the
+                // timeout is recovered only when a new document has loaded.
+                let recovered = matches!(went, Err(CdpError::Timeout))
+                    && approved
+                    && match &previous_loader {
+                        Some(previous_loader) => {
+                            page.wait_for_approved_document(previous_loader).await
+                        }
+                        None => false,
+                    };
                 let stopped = page
                     .sites
                     .lock()
@@ -533,11 +592,9 @@ impl BrowserTurn {
                     .take();
                 if let Some(stopped) = stopped {
                     page.refs.clear();
-                    return Err(stopped.into_error());
+                    return Err(stopped.into_error("browser_navigate"));
                 }
-                // A navigation that waited on a person can outlast the command's
-                // own wait; once let go on, it loads regardless.
-                if page.released_since(released) == 0 {
+                if !recovered {
                     went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
                 }
                 page.refs.clear();
@@ -549,9 +606,19 @@ impl BrowserTurn {
     }
 
     pub async fn snapshot(&self) -> Result<BrowserObservation, ToolError> {
-        self.with_existing_page(SiteDecisions::Keep, async |page| {
-            self.observe_locked(page, BrowserActionKind::Read).await
-        })
+        self.snapshot_with_sites(SiteDecisions::Keep).await
+    }
+
+    pub(crate) async fn snapshot_with_sites(
+        &self,
+        sites: SiteDecisions,
+    ) -> Result<BrowserObservation, ToolError> {
+        self.with_existing_page(
+            sites,
+            "browser_snapshot",
+            BrowserActionKind::Read,
+            async |page| self.observe_locked(page, BrowserActionKind::Read).await,
+        )
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
             name: "browser_snapshot".to_string(),
@@ -571,7 +638,7 @@ impl BrowserTurn {
         reference: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page( sites, async |page| {
+        self.with_existing_page(sites, "browser_click", BrowserActionKind::Action, async |page| {
             self.act_on_ref(page, reference, "browser_click", false, |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
@@ -611,7 +678,7 @@ impl BrowserTurn {
         submit: bool,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page( sites, async |page| {
+        self.with_existing_page(sites, "browser_type", BrowserActionKind::Action, async |page| {
             let quoted_text = serde_json::to_string(text).expect("text serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
@@ -681,7 +748,7 @@ impl BrowserTurn {
         value: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page( sites, async |page| {
+        self.with_existing_page(sites, "browser_select", BrowserActionKind::Action, async |page| {
             let quoted_value = serde_json::to_string(value).expect("value serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
@@ -744,7 +811,7 @@ impl BrowserTurn {
         reference: Option<&str>,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page( sites, async |page| {
+        self.with_existing_page(sites, "browser_scroll", BrowserActionKind::Action, async |page| {
             let url_before = current_url(&page.page).await.ok();
             let target = if let Some(reference) = reference {
                 let entry =
@@ -790,7 +857,7 @@ impl BrowserTurn {
                 None
             };
             page.settle().await;
-            let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+            let observation = self.observe_action(page, "browser_scroll").await?;
             let audit = BrowserActionAudit {
                 url_before: url_before.clone(),
                 url_after: observation.url.clone(),
@@ -816,7 +883,7 @@ impl BrowserTurn {
         if tool_name == "browser_type" {
             return Ok(None);
         }
-        self.with_existing_page(SiteDecisions::Keep, async |page| {
+        self.with_existing_page(SiteDecisions::Keep, tool_name, BrowserActionKind::Read, async |page| {
             page.page
                 .screenshot(
                     CaptureScreenshotParams::builder()
@@ -865,7 +932,7 @@ impl BrowserTurn {
                 page.mask_ref_target(&target).await;
             }
             page.settle().await;
-            let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+            let observation = self.observe_action(page, tool_name).await?;
             let audit = BrowserActionAudit {
                 url_before: url_before.clone(),
                 url_after: observation.url.clone(),
@@ -876,18 +943,25 @@ impl BrowserTurn {
             return Ok((observation, audit));
         }
         let object_id = resolve_object(&page.page, target.backend_node_id, tool_name).await?;
-        page.page
+        let called = page
+            .page
             .execute(build_call(object_id))
             .await
             .map_err(browser_error(
                 tool_name,
                 "that element is no longer on the page — call browser_snapshot for the current state",
             ))?;
+        if let Some(exception) = called.result.exception_details {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message: format!("the page could not complete the action: {}", exception.text),
+            });
+        }
         if mask_target_after_action {
             page.mask_ref_target(&target).await;
         }
         page.settle().await;
-        let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+        let observation = self.observe_action(page, tool_name).await?;
         let audit = BrowserActionAudit {
             url_before: url_before.clone(),
             url_after: observation.url.clone(),
@@ -928,7 +1002,7 @@ impl BrowserTurn {
             page.mask_ref_target(&target).await;
         }
         page.settle().await;
-        let observation = self.observe_locked(page, BrowserActionKind::Action).await?;
+        let observation = self.observe_action(page, tool_name).await?;
         let audit = BrowserActionAudit {
             url_before: url_before.clone(),
             url_after: observation.url.clone(),
@@ -937,6 +1011,26 @@ impl BrowserTurn {
             navigated: url_before.as_deref() != Some(observation.url.as_str()),
         };
         Ok(Some((observation, audit)))
+    }
+
+    /// The page after an action, or the refusal of a document request the
+    /// action started, so a blocked submission is reported as failed.
+    async fn observe_action(
+        &self,
+        page: &mut PageSession,
+        tool: &str,
+    ) -> Result<BrowserObservation, ToolError> {
+        let stopped = page
+            .sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped
+            .take();
+        if let Some(stopped) = stopped {
+            page.refs.clear();
+            return Err(stopped.into_error(tool));
+        }
+        self.observe_locked(page, BrowserActionKind::Action).await
     }
 
     async fn observe_locked(
@@ -1128,7 +1222,8 @@ async fn watch_sites(
             // Each request is decided on its own, so one waiting on a person
             // holds back no other.
             tokio::spawn(async move {
-                let stopped = if top_level {
+                let acting = hop.gate.lock().unwrap_or_else(|e| e.into_inner()).acting;
+                let stopped = if top_level || acting {
                     hop.decide(&event.request.url).await
                 } else {
                     None
@@ -1162,7 +1257,7 @@ async fn watch_sites(
     })))
 }
 
-/// What a page's navigation watch decides each top-level request by.
+/// The policy for a page's document requests and its current document.
 struct Hop {
     gate: Arc<std::sync::Mutex<SiteGate>>,
     session_id: String,
@@ -1179,7 +1274,7 @@ enum HopAuthority {
 }
 
 impl Hop {
-    /// Whether a top-level request to `url` may go on: `None` where it may,
+    /// Whether access to `url` may go on: `None` where it may,
     /// the stopped navigation where it may not.
     async fn decide(&self, url: &str) -> Option<StoppedNavigation> {
         let parsed = Url::parse(url).ok()?;
@@ -1303,14 +1398,50 @@ impl PageSession {
         })
     }
 
-    /// How many held navigations have gone on since the gate stood at
-    /// `since`.
-    fn released_since(&self, since: u64) -> u64 {
-        self.sites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .released
-            - since
+    /// Whether a new main document, loaded in full, replaced the one with
+    /// `previous_loader` within the load timeout; false where a site was
+    /// refused meanwhile or Chromium shows an error page.
+    async fn wait_for_approved_document(
+        &self,
+        previous_loader: &chromiumoxide::cdp::browser_protocol::network::LoaderId,
+    ) -> bool {
+        tokio::time::timeout(APPROVED_NAVIGATION_LOAD_TIMEOUT, async {
+            loop {
+                if self
+                    .sites
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stopped
+                    .is_some()
+                {
+                    return Ok::<_, CdpError>(false);
+                }
+                let frame = self
+                    .page
+                    .execute(GetFrameTreeParams::default())
+                    .await?
+                    .result
+                    .frame_tree
+                    .frame;
+                if frame.loader_id != *previous_loader {
+                    if frame.unreachable_url.is_some() || frame.url.starts_with("chrome-error:") {
+                        return Ok(false);
+                    }
+                    if self
+                        .page
+                        .evaluate("document.readyState")
+                        .await?
+                        .into_value::<String>()?
+                        == "complete"
+                    {
+                        return Ok(true);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .is_ok_and(|result| result.unwrap_or(false))
     }
 
     /// Wait for the page after an action: the usual settle, and longer
