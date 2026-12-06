@@ -55,11 +55,58 @@ pub(super) fn source_hash(source: &str) -> String {
         .collect()
 }
 
-/// Run the saved workflow named `name` in the general scope with `args` and
-/// wait for its result: a turn-graph step filled by a workflow. The run is
+/// The authority a run dispatched for `session` holds: every bound on the
+/// session, then the session's own agent and task, its workflow-call tool
+/// list and its worker placement. Each worker turn re-resolves the entire
+/// lineage before intersecting grants. A run for no session holds none.
+#[derive(Default)]
+pub(super) struct SessionRunBounds {
+    pub agent_ids: Vec<String>,
+    pub task_definition_ids: Vec<String>,
+    pub workflow_call_tools: Option<Vec<String>>,
+    pub worker_placement: Option<WorkflowRunWorkerPlacement>,
+}
+
+impl SessionRunBounds {
+    pub(super) async fn of(
+        state: &AppState,
+        session: &swage_storage::Session,
+    ) -> Result<Self, String> {
+        let metadata = session.metadata.as_ref();
+        let mut agent_ids =
+            crate::turn::dispatch_bound_agent_ids(metadata).map_err(|error| error.to_string())?;
+        agent_ids.push(session.agent_id.clone());
+        let mut task_definition_ids = crate::turn::dispatch_bound_task_definition_ids(metadata)
+            .map_err(|error| error.to_string())?;
+        if let Some(task_definition_id) = metadata
+            .and_then(|metadata| metadata.get("task_definition"))
+            .and_then(Value::as_str)
+        {
+            task_definition_ids.push(task_definition_id.to_string());
+        }
+        let workflow_call_tools =
+            crate::turn::workflow_call_tools(metadata).map_err(|error| error.to_string())?;
+        let worker_placement = crate::turn::reauthorise_session_worker_placement(state, session)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(super::worker_placement::store_worker_placement);
+        Ok(Self {
+            agent_ids,
+            task_definition_ids,
+            workflow_call_tools,
+            worker_placement,
+        })
+    }
+}
+
+/// Run the saved workflow named `name`, found in the general scope, with
+/// `args` and wait for its result: a turn-graph step filled by a workflow. The run is
 /// an ordinary run — recorded, budgeted, inspectable — whose return value
 /// is the step's output; a run that does not complete within `wait`, or
-/// ends any other way, is the step's failure.
+/// ends any other way, is the step's failure. A run for a session holds no
+/// more authority than a run that session dispatched, and a step abandoned
+/// before its run ends — the turn stopped — cancels the run. A run for a
+/// session runs in that session's topic.
 pub(crate) async fn run_saved_workflow_for_slot(
     state: AppState,
     name: &str,
@@ -85,27 +132,34 @@ pub(crate) async fn run_saved_workflow_for_slot(
     let workflow = resolve_workflow_by_id(&state, script.id, None)
         .await?
         .ok_or_else(|| format!("workflow '{name}' could not be resolved"))?;
-    let catalogue_scope = match catalogue_topic_id {
-        Some(topic_id) => Some(WorkflowCatalogueScope {
-            topic_id,
-            agent_id: match session_id {
-                Some(id) => Some(
-                    state
-                        .storage
-                        .get_session(id)
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .ok_or_else(|| format!("calling session {id} no longer exists"))?
-                        .agent_id,
-                ),
-                None => None,
-            },
-        }),
+    // A run for a session runs in that session's topic, so its workers and
+    // the bounds they inherit resolve against the same topic-specific
+    // definitions that govern the serving turn.
+    let session = match session_id {
+        Some(id) => Some(
+            state
+                .storage
+                .get_session(id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("calling session {id} no longer exists"))?,
+        ),
         None => None,
+    };
+    let catalogue_scope = catalogue_topic_id.map(|topic_id| WorkflowCatalogueScope {
+        topic_id,
+        agent_id: session.as_ref().map(|session| session.agent_id.clone()),
+    });
+    let (topic_id, bounds) = match session {
+        Some(session) => (
+            session.topic_id,
+            SessionRunBounds::of(&state, &session).await?,
+        ),
+        None => (workflow.topic_id, SessionRunBounds::default()),
     };
     let run = start_run(
         state.clone(),
-        workflow.topic_id,
+        topic_id,
         session_id,
         workflow.script_version_id,
         workflow.inline_identity(),
@@ -116,10 +170,10 @@ pub(crate) async fn run_saved_workflow_for_slot(
         WorkflowBudget::default(),
         workflow.delivery_grant.clone(),
         workflow.carrying_skill.clone(),
-        Vec::new(),
-        Vec::new(),
-        None,
-        None,
+        bounds.agent_ids,
+        bounds.task_definition_ids,
+        bounds.workflow_call_tools,
+        bounds.worker_placement,
         Some(WorkflowRunModels {
             catalogue_scope,
             inherited: inherited_model,
@@ -128,6 +182,14 @@ pub(crate) async fn run_saved_workflow_for_slot(
     )
     .await
     .map_err(|error| error.to_string())?;
+    // Until the run ends, the step owns it: a step that stops waiting —
+    // timed out, or its turn stopped — cancels it, so it neither holds a run
+    // slot nor delivers to no one later.
+    let mut owned = OwnedRun {
+        state: state.clone(),
+        run_id: Some(run.id),
+        session_id,
+    };
     let started = std::time::Instant::now();
     loop {
         let record = state
@@ -138,8 +200,12 @@ pub(crate) async fn run_saved_workflow_for_slot(
             .ok_or_else(|| format!("run {} vanished", run.id))?;
         match record.state.as_str() {
             "running" | "parked" => {}
-            "completed" => return Ok(record.final_output.unwrap_or(Value::Null)),
+            "completed" => {
+                owned.run_id = None;
+                return Ok(record.final_output.unwrap_or(Value::Null));
+            }
             other => {
+                owned.run_id = None;
                 return Err(format!(
                     "workflow '{name}' ended {other}: {}",
                     record.error_message.unwrap_or_default()
@@ -147,17 +213,6 @@ pub(crate) async fn run_saved_workflow_for_slot(
             }
         }
         if started.elapsed() >= wait {
-            // The step has failed; the run does not outlive it — cancelled
-            // so it neither holds a run slot nor delivers to no one later.
-            if let Some(token) = state
-                .active_workflow_runs
-                .lock()
-                .await
-                .get(&run.id)
-                .cloned()
-            {
-                token.cancel();
-            }
             return Err(format!(
                 "workflow '{name}' did not complete within {}s; the run {} is cancelled",
                 wait.as_secs(),
@@ -165,6 +220,36 @@ pub(crate) async fn run_saved_workflow_for_slot(
             ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A slot's run that has not ended, cancelled when the step lets go of it,
+/// whether its engine is running or it is parked awaiting a wake.
+struct OwnedRun {
+    state: AppState,
+    run_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+}
+
+impl Drop for OwnedRun {
+    fn drop(&mut self) {
+        let Some(run_id) = self.run_id else {
+            return;
+        };
+        let state = self.state.clone();
+        let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {
+            source: "turn graph step ended".into(),
+            session_id: self.session_id,
+            actor: None,
+            requested_at: chrono::Utc::now(),
+        };
+        tokio::spawn(async move {
+            if let Err(error) =
+                super::cancellation::cancel_workflow_run(&state, run_id, cancellation).await
+            {
+                tracing::warn!(%run_id, error = error.message(), "could not cancel an abandoned graph step's run");
+            }
+        });
     }
 }
 

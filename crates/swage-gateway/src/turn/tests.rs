@@ -16540,41 +16540,30 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         owner_id.to_string()
     );
 
-    let mut result_messages = Vec::new();
-    for _ in 0..20 {
-        result_messages = storage
-            .list_by_correlation(detached.delegate_message_id)
-            .await
-            .expect("list delegated result messages");
-        if !storage.list_approvals().await.unwrap().is_empty()
-            || result_messages
-                .iter()
-                .any(|message| message.kind == swage_core::MessageKind::Result)
-        {
-            let result = result_messages
-                .iter()
-                .find(|message| message.kind == swage_core::MessageKind::Result)
-                .expect("the first observable detached result");
-            assert_eq!(
-                result.payload["working_directory"],
-                worktree.to_string_lossy().as_ref(),
-                "a parent waking on the first durable result must receive its placement"
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let result = storage
+                .list_by_correlation(detached.delegate_message_id)
+                .await
+                .expect("list delegated result messages")
+                .into_iter()
+                .find(|message| message.kind == swage_core::MessageKind::Result);
+            assert!(
+                storage.list_approvals().await.unwrap().is_empty(),
+                "the detached delegated turn must use its enforced grant without parking"
             );
-            break;
+            if let Some(result) = result {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    })
+    .await
+    .expect("the detached delegate should publish its terminal result");
     assert!(
-        storage.list_approvals().await.unwrap().is_empty(),
-        "the detached delegated turn must use its enforced grant without parking"
+        result.payload.get("error").is_none(),
+        "the detached delegate should succeed: {result:?}"
     );
-    let result = result_messages
-        .iter()
-        .find(|message| {
-            message.kind == swage_core::MessageKind::Result
-                && message.payload.get("error").is_none()
-        })
-        .expect("the detached delegate should record a successful terminal result");
     assert!(
         !storage.result_was_created_without_working_directory(),
         "a detached Result must carry placement in its initial durable payload"
@@ -16582,14 +16571,15 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     assert_eq!(
         result.payload["working_directory"],
         worktree.to_string_lossy().as_ref(),
-        "the durable completion reports the real provisioned directory"
+        "a parent waking on the first durable result must receive its placement"
     );
-    for _ in 0..20 {
-        if !state.worktree_host.list_owner(owner_id).await.is_empty() && worktree.exists() {
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while state.worktree_host.list_owner(owner_id).await.is_empty() || !worktree.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    })
+    .await
+    .expect("the named detached child should keep its worktree");
     assert_eq!(
         state.worktree_host.list_owner(owner_id).await.len(),
         1,
@@ -16637,27 +16627,26 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         .expect("failing delegate resolved placement")
         .to_string();
 
-    let mut failed_results = Vec::new();
-    for _ in 0..20 {
-        failed_results = storage
-            .list_by_correlation(failed_detached.delegate_message_id)
-            .await
-            .expect("list failing delegated result messages");
-        if failed_results
-            .iter()
-            .any(|message| message.kind == swage_core::MessageKind::Result)
-        {
-            break;
+    let failed_result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(result) = storage
+                .list_by_correlation(failed_detached.delegate_message_id)
+                .await
+                .expect("list failing delegated result messages")
+                .into_iter()
+                .find(|message| message.kind == swage_core::MessageKind::Result)
+            {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let failed_result = failed_results
-        .iter()
-        .find(|message| {
-            message.kind == swage_core::MessageKind::Result
-                && message.payload.get("error").is_some()
-        })
-        .expect("the detached delegate should record a failed terminal result");
+    })
+    .await
+    .expect("the failing detached delegate should publish its terminal result");
+    assert!(
+        failed_result.payload.get("error").is_some(),
+        "the detached delegate should fail: {failed_result:?}"
+    );
     assert_eq!(
         failed_result.payload["working_directory"], failed_worktree,
         "the first durable failure reports the real provisioned directory"

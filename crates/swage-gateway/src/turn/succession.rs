@@ -6,10 +6,13 @@
 //! (`swage_context::succession`). Assembly runs again over the successor's
 //! elements — the same named or built-in assembly as the first pass — so the
 //! report shows the successor exactly as the model received it, with the
-//! pass's record under `compaction_applied`. When the pass cannot run, the
-//! turn proceeds on the first assembly and the agent runtime's own compactor
-//! takes over as it always did; the report carries the failed attempt beside
-//! whatever that compactor then records.
+//! pass's record under `compaction_applied`. When the pass cannot run, or
+//! its successor is still over the threshold, the agent runtime's compactor
+//! reduces the context the model receives; the report carries a failed
+//! attempt beside whatever that compactor then records. While the captured
+//! revision carries the succession step, the compactor's summary is written
+//! through that step too, recorded under the same revision
+//! (`SuccessionOutcome::compaction_summariser`).
 //!
 //! A session that keeps hitting walls succeeds too, whatever its size: the
 //! agent's own recorded failures across the thread's recent turns
@@ -90,7 +93,7 @@ pub(super) struct SuccessionSite<'a> {
     pub diagnosis_models: Result<DiagnosisModels, String>,
     /// What fills the succession slot under the active turn-graph revision.
     pub summariser: Summariser,
-    graph_visit: Option<graph::SummaryVisit<'a>>,
+    graph_visit: Option<&'a graph::SummaryVisit>,
     /// The branches shadowing the succession step this turn: each runs the
     /// same request beside the live one and is recorded, never served.
     pub shadows: Vec<Shadow>,
@@ -146,6 +149,14 @@ pub(crate) struct ShadowOutcome {
 }
 
 impl Summariser {
+    /// A plugin summariser serving `turn` as its step: see
+    /// [`crate::plugin::slot::PluginSlot::serve_turn`].
+    pub(super) fn serve_turn(&mut self, turn: &crate::plugin::slot::ServingTurn) {
+        if let Self::Plugin(slot) = self {
+            slot.serve_turn(turn);
+        }
+    }
+
     pub(super) fn use_provider(
         &mut self,
         state: &AppState,
@@ -192,11 +203,11 @@ impl Summariser {
                 session_id,
             } => {
                 let mut input = succession::summary_request_record(&completion);
-                input
-                    .as_object_mut()
-                    .expect("summary request is an object")
-                    .retain(|name, _| matches!(name.as_str(), "messages" | "model"));
-                input["model"] = serde_json::json!(model_key);
+                let fields = input.as_object_mut().expect("summary request is an object");
+                fields.retain(|name, _| name == "messages");
+                // The run's agents inherit the session's catalogue entry, the
+                // key the workflow engine resolves, not the provider-facing id.
+                fields.insert("model".into(), serde_json::json!(model_key));
                 let output =
                     run_summary_workflow(state, name, input, *session_id, *topic_id, model_key)
                         .await?;
@@ -239,7 +250,7 @@ fn summary_text(value: serde_json::Value) -> Result<String, SuccessionError> {
 }
 
 mod graph;
-pub(super) use graph::{SuccessionTurn, apply_succession};
+pub(super) use graph::{SuccessionOutcome, SuccessionTurn, apply_succession};
 
 /// The source of the instruction a conversation summary is written under.
 #[async_trait::async_trait]
@@ -534,7 +545,7 @@ pub(super) async fn succeed_over_threshold(
             succession::succeed_with(
                 request(),
                 instructions,
-                |completion| visit.run(&site.summariser, completion, &mut calls),
+                |completion| visit.run(completion, &mut calls),
                 site.tokeniser,
             )
             .await

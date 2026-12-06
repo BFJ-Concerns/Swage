@@ -25,6 +25,7 @@ pub struct AgentBuilder {
     request_judge: Option<crate::judge::SharedRequestJudge>,
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
+    compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
     records_failure_explanation: bool,
 }
 
@@ -41,6 +42,7 @@ impl AgentBuilder {
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: None,
+            compaction_summariser: None,
             records_failure_explanation: false,
         }
     }
@@ -105,6 +107,16 @@ impl AgentBuilder {
         self
     }
 
+    /// What writes the summary when the turn's context is compacted, in
+    /// place of the turn's provider.
+    pub fn compaction_summariser(
+        mut self,
+        summariser: Arc<dyn crate::compaction::CompactionSummariser>,
+    ) -> Self {
+        self.compaction_summariser = Some(summariser);
+        self
+    }
+
     /// Have the agent record why its turn failed before marking it failed.
     /// For a turn nothing else settles, such as a delegated child's.
     pub fn records_failure_explanation(mut self) -> Self {
@@ -138,6 +150,7 @@ impl AgentBuilder {
             request_judge: self.request_judge,
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
+            compaction_summariser: self.compaction_summariser,
             records_failure_explanation: self.records_failure_explanation,
         })
     }

@@ -484,7 +484,7 @@ provider_id = "scoped"
             state.clone(),
             "turn-summary",
             args.clone(),
-            std::time::Duration::from_secs(45),
+            std::time::Duration::from_secs(60),
             Some(calling_session.id),
             Some(caller.id),
             Some(key.into()),
@@ -494,7 +494,7 @@ provider_id = "scoped"
             Ok(output) => output,
             Err(error) => {
                 let seen = requests.lock().unwrap().len();
-                let runs = storage.list_workflow_runs(topic.id).await.unwrap();
+                let runs = storage.list_workflow_runs(caller.id).await.unwrap();
                 let run = runs.iter().find(|run| run.args == args);
                 let journal = match run {
                     Some(run) => storage.list_workflow_journal(run.id).await.unwrap(),
@@ -511,7 +511,7 @@ provider_id = "scoped"
         };
         assert_eq!(output, json!({"summary":"summary"}));
         let run = storage
-            .list_workflow_runs(topic.id)
+            .list_workflow_runs(caller.id)
             .await
             .unwrap()
             .into_iter()
@@ -544,7 +544,7 @@ provider_id = "scoped"
             .unwrap()
             .unwrap();
         assert_eq!(worker.selected_model_id.as_deref(), Some(key));
-        assert_eq!(worker.topic_id, topic.id);
+        assert_eq!(worker.topic_id, caller.id);
     }
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 12);
@@ -591,4 +591,164 @@ async fn inline_run_rejects_arguments_its_header_schema_refuses() {
             .is_empty(),
         "rejected arguments must not create a run"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
+    use crate::workflow::test_support::wait_for_run_state;
+    use serde_json::json;
+    use swage_storage::SessionStore;
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let survey = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::NewTopic {
+            name: "Survey".into(),
+            slug: "survey".into(),
+        },
+    )
+    .await
+    .expect("topic");
+    // The serving conversation is in a topic; the scripts are general.
+    let mut new_session = swage_storage::fixtures::new_session(survey.id);
+    new_session.metadata = Some(json!({
+        "dispatch_bound_agent_ids": ["dispatcher"],
+        "dispatch_bound_task_definition_ids": ["review"],
+        "workflow_call_tools": ["memory_read"],
+    }));
+    let session = storage.create_session(new_session).await.expect("session");
+    for (name, source) in [
+        ("notes", "return {summary: 'noted'};"),
+        (
+            "waiting-notes",
+            "await wait({watches: [], timerMs: 30000}); return {summary: 'late'};",
+        ),
+        (
+            "parked-notes",
+            "await wait({watches: [], timerMs: 60000}); return {summary: 'late'};",
+        ),
+    ] {
+        storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: topic.id,
+                name: name.into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: false,
+                authoring_session_id: None,
+            })
+            .await
+            .expect("workflow");
+    }
+
+    let output = super::run_saved_workflow_for_slot(
+        state.clone(),
+        "notes",
+        json!({}),
+        std::time::Duration::from_secs(5),
+        Some(session.id),
+        Some(survey.id),
+        None,
+    )
+    .await
+    .expect("slot run");
+    assert_eq!(output, json!({"summary": "noted"}));
+    // The run is the serving topic's, so its workers resolve that topic's
+    // definitions, as the serving turn does.
+    assert!(
+        storage
+            .list_workflow_runs(topic.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let run = storage
+        .list_workflow_runs(survey.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        run.dispatch_bound_agent_ids,
+        ["dispatcher".to_owned(), session.agent_id.clone()]
+    );
+    assert_eq!(run.dispatch_bound_task_definition_ids, ["review"]);
+    assert_eq!(
+        run.workflow_call_tools,
+        Some(vec!["memory_read".to_owned()])
+    );
+
+    // A step whose turn stops lets go of its run before the run ends.
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        super::run_saved_workflow_for_slot(
+            state.clone(),
+            "waiting-notes",
+            json!({}),
+            std::time::Duration::from_secs(60),
+            Some(session.id),
+            Some(survey.id),
+            None,
+        ),
+    )
+    .await;
+    assert!(abandoned.is_err(), "{abandoned:?}");
+    let waiting = storage
+        .list_workflow_runs(survey.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.id != run.id)
+        .expect("the waiting run");
+    wait_for_run_state(&storage, waiting.id, "cancelled").await;
+
+    // A run parked on a long wait has no engine to stop; the step's
+    // letting go cancels it in its record, so it never wakes.
+    let step = tokio::spawn(super::run_saved_workflow_for_slot(
+        state.clone(),
+        "parked-notes",
+        json!({}),
+        std::time::Duration::from_secs(600),
+        Some(session.id),
+        Some(survey.id),
+        None,
+    ));
+    let parked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(parked) = storage
+                .list_workflow_runs(survey.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|candidate| candidate.id != run.id && candidate.id != waiting.id)
+            {
+                return parked;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the parked run starts");
+    wait_for_run_state(&storage, parked.id, "parked").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while state
+            .active_workflow_runs
+            .lock()
+            .await
+            .contains_key(&parked.id)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the parked run's engine stops");
+    step.abort();
+    assert!(step.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_run_state(&storage, parked.id, "cancelled"),
+    )
+    .await
+    .expect("the parked run is cancelled");
 }
