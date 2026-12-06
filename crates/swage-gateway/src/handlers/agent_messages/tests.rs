@@ -803,13 +803,18 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
+async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
     use swage_core::{FinishReason, StreamChunk};
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
+        TurnGraphAccount, TurnSlot,
+    };
     use swage_storage::store::{
-        AgentMessageStore, AuditStore, ThreadStore, ToolCallStore, TurnStore,
+        AgentMessageStore, AuditStore, ContextSnapshotStore, ThreadStore, ToolCallStore, TurnStore,
     };
 
     const LOCATION: &str = "tools.inspect_marker";
+    const HOOK_LOCATION: &str = "hooks.tool_call.decorate";
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
@@ -862,19 +867,30 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
             description = "Tool fixture."
             version = "1"
             script = "plugin.js"
-            variant_of = "{LOCATION}"
+            variant_of = ["{LOCATION}"]
 
             [[provides.tools]]
             name = "inspect_marker"
             description = "Read a marker."
             parameters = {{ type = "object" }}
+            [[provides.hooks]]
+            point = "tool_call"
+            mode = "rewrite"
         "#
             ),
         )
         .unwrap();
         std::fs::write(
             path.join("plugin.js"),
-            format!(r#"swage.provide.tool("inspect_marker", () => ({{ marker: "{marker}" }}));"#),
+            format!(
+                r#"
+                swage.provide.tool("inspect_marker", (args) => ({{ marker: "{marker}", order: args.order }}));
+                swage.provide.hook("tool_call", (event) => ({{
+                    action: "rewrite",
+                    event: {{ ...event, arguments: {{ order: event.arguments.order + "-direct" }} }},
+                }}));
+                "#,
+            ),
         )
         .unwrap();
         state.plugins.install(&path, &[], None).await.unwrap();
@@ -884,6 +900,102 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
             .await
             .unwrap();
     }
+    let composition = root.path().join("marker-context");
+    std::fs::create_dir(&composition).unwrap();
+    std::fs::write(
+        composition.join("plugin.toml"),
+        r#"
+        name = "marker-context"
+        description = "Context fixture."
+        version = "1"
+        script = "plugin.js"
+        variant_of = ["hooks.tool_call.decorate", "hooks.turn_start.start", "hooks.turn_end.end"]
+        [[provides.slots]]
+        name = "context_program"
+        [[provides.hooks]]
+        point = "tool_call"
+        mode = "rewrite"
+        [[provides.hooks]]
+        point = "turn_start"
+        mode = "observe"
+        [[provides.hooks]]
+        point = "turn_end"
+        mode = "observe"
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        composition.join("plugin.js"),
+        r#"
+        swage.provide.slot("context_program", (input, context) => ({
+            messages: [
+                { role: "system", content: "Context for child " + context.sessionId },
+                ...input.elements.flatMap((element) => element.messages),
+            ],
+        }));
+        swage.provide.hook("turn_start", () => ({ action: "continue" }));
+        swage.provide.hook("turn_end", () => ({ action: "continue" }));
+        swage.provide.hook("tool_call", (event) => ({
+            action: "rewrite",
+            event: { ...event, arguments: { order: "shared" } },
+        }));
+        "#,
+    )
+    .unwrap();
+    state
+        .plugins
+        .install(&composition, &[], None)
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_enablement("marker-context", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    // The fixture has no shipped plugins. Keep the built-in succession
+    // declaration to show that the child records it without running it.
+    for step in &mut graph.steps {
+        step.filler = match step.slot {
+            TurnSlot::ContextProgram => StepFiller::Plugin {
+                name: "marker-context".into(),
+            },
+            _ => StepFiller::Builtin,
+        };
+    }
+    graph.hooks = vec![
+        HookAttachment {
+            function: Some("decorate".into()),
+            point: HookPoint::ToolCall,
+            plugin: "marker-context".into(),
+            mode: HookMode::Rewrite,
+        },
+        HookAttachment {
+            function: None,
+            point: HookPoint::ToolCall,
+            plugin: "marker-a".into(),
+            mode: HookMode::Rewrite,
+        },
+        HookAttachment {
+            function: Some("start".into()),
+            point: HookPoint::TurnStart,
+            plugin: "marker-context".into(),
+            mode: HookMode::Observe,
+        },
+        HookAttachment {
+            function: Some("end".into()),
+            point: HookPoint::TurnEnd,
+            plugin: "marker-context".into(),
+            mode: HookMode::Observe,
+        },
+    ];
+    state.turn_graph.load().await.unwrap();
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
     let response = build_router(state)
         .oneshot(
             Request::post("/api/messages")
@@ -942,10 +1054,10 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
         panic!("{calls:?}")
     };
     assert_eq!(tool_call.status.as_deref(), Some("success"));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(tool_call.result.as_ref().unwrap()).unwrap()["marker"],
-        "B",
-    );
+    let result: serde_json::Value =
+        serde_json::from_str(tool_call.result.as_ref().unwrap()).unwrap();
+    assert_eq!(result["marker"], "B");
+    assert_eq!(result["order"], "shared-direct");
     let events = storage
         .list_audit_events_by_session(session.id)
         .await
@@ -961,8 +1073,57 @@ async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
         draws[0].metadata["turn_id"],
         serde_json::json!(child_turn.id)
     );
+    let admitted = events
+        .iter()
+        .find(|event| {
+            event.entity_id == HOOK_LOCATION && event.event_kind == "plugin_hook_admitted"
+        })
+        .expect("the shared hook ran for the child");
+    assert_eq!(
+        admitted.metadata["turn_id"],
+        serde_json::json!(child_turn.id)
+    );
+    assert_eq!(admitted.metadata["graph_revision"], revision.revision);
+    for location in ["hooks.turn_start.start", "hooks.turn_end.end"] {
+        let admitted = events
+            .iter()
+            .find(|event| event.entity_id == location && event.event_kind == "plugin_hook_admitted")
+            .unwrap_or_else(|| panic!("the child must run {location}"));
+        assert_eq!(
+            admitted.metadata["turn_id"],
+            serde_json::json!(child_turn.id)
+        );
+    }
+    let report: serde_json::Value =
+        serde_json::from_str(&storage.get_snapshot(child_turn.id).await.unwrap().unwrap()).unwrap();
+    let account: TurnGraphAccount = serde_json::from_value(report["turn_graph"].clone()).unwrap();
+    assert_eq!(account.revision, revision.revision);
+    assert_eq!(account.context_program.served, "plugin marker-context");
+    assert!(account.context_program.fallback.is_none());
+    assert_eq!(account.hooks.attached.len(), revision.graph.hooks.len());
+    assert!(
+        revision
+            .graph
+            .hooks
+            .iter()
+            .all(|hook| account.hooks.attached.contains(hook))
+    );
+    assert!(account.hooks.skipped.is_empty());
+    assert_eq!(
+        report["turn_graph"]["succession"]["filler"]["kind"],
+        "builtin"
+    );
+    assert!(report["turn_graph"]["succession"]["served"].is_null());
     let requests = captured.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    let marker = format!("Context for child {}", session.id);
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|message| message.text_content() == marker),
+        "the provider request must carry the graph's context program output",
+    );
     for request in requests.iter() {
         let [definition] = request.tool_definitions.as_slice() else {
             panic!("{:?}", request.tool_definitions);

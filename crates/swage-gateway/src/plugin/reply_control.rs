@@ -307,7 +307,7 @@ async fn invoke_control(
     let action = Arc::new(ReplyAction::new(
         state
             .plugin_invocations
-            .begin(&plugin, Some(session.id))
+            .begin(&plugin, target.revision, Some(session.id))
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
         &target.declaration.label,
@@ -328,6 +328,7 @@ async fn invoke_control(
             name: target.declaration.name.clone(),
             turn_id: None,
             parent_call_id: None,
+            default_model: None,
         },
         state: state.clone(),
         session: session.clone(),
@@ -494,6 +495,8 @@ async fn session_config(
     let (config, _) = crate::turn::resolve_turn_admission_config(state, &topic.location(), session)
         .await
         .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+    let config =
+        crate::turn::effective_session_config(config, session.selected_model_id.as_deref());
     Ok((topic, config))
 }
 
@@ -562,7 +565,7 @@ struct SessionTools {
 }
 
 /// The host a reply control's handler runs under: the reply session's
-/// tools, built on the first call, the gateway's model under the plugin's
+/// tools, built on the first call, the session's model under the plugin's
 /// grant, and the log.
 struct ReplyControlHost {
     calls_tools: bool,
@@ -722,14 +725,18 @@ impl PluginHost for ReplyControlHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        super::completion::complete(
+        super::completion::complete_for_conversation(
             &self.state,
+            &self.scope.config,
             &self.action.lifetime,
             &self.completion_caller,
-            self.state.active_provider(),
             request,
         )
         .await
+    }
+
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        super::secrets::read_secret(&self.state.storage, &self.action.lifetime, name).await
     }
 
     fn log(&self, message: &str) {
@@ -741,6 +748,10 @@ impl PluginHost for ReplyControlHost {
     }
 }
 
+#[cfg(test)]
+mod completion_tests;
+#[cfg(test)]
+mod secret_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
@@ -1062,7 +1073,7 @@ mod tests {
                 version = "1"
                 description = "Reply control fixture."
                 script = "plugin.js"
-                variant_of = "reply_controls.clip"
+                variant_of = ["reply_controls.clip"]
                 [[provides.reply_controls]]
                 name = "clip"
                 label = "{label}"

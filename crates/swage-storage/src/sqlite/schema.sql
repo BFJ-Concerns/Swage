@@ -1419,6 +1419,17 @@ CREATE TABLE plugin_enablement (
     PRIMARY KEY (plugin_name, scope)
 );
 
+-- A row is the live grant. Its creation, replacement or removal shares a
+-- transaction with the audit event recording the old and new held-secret IDs.
+CREATE TABLE plugin_secret_grants (
+    plugin_name   TEXT    NOT NULL,
+    revision      INTEGER NOT NULL,
+    declared_name TEXT    NOT NULL,
+    secret_id     TEXT    NOT NULL REFERENCES secrets(id),
+    PRIMARY KEY (plugin_name, revision, declared_name),
+    FOREIGN KEY (plugin_name, revision) REFERENCES plugin_revisions(plugin_name, revision)
+);
+
 CREATE TABLE plugin_settings (
     plugin_name    TEXT    NOT NULL,
     section        TEXT    NOT NULL,
