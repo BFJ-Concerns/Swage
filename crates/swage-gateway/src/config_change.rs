@@ -57,7 +57,9 @@ impl<'a> ConfigChangeCaller<'a> {
 
 /// One configuration change, ready to record.
 ///
-/// `entity_kind`/`entity_id` name the resource at registry grain;
+/// `entity_kind`/`entity_id` name the resource at registry grain — for a
+/// domain an agent configures through a granted tool, the kind registered in
+/// `swage_tool::configuration`, which is also that tool's name;
 /// `action` is the operation performed (`create_schedule`,
 /// `upsert_agent_definition`, …); `source` names the surface the change
 /// came from (a tool name, `operator_http`) and `session_id` ties it to

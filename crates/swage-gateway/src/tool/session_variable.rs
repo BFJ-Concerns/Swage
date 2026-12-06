@@ -8,7 +8,7 @@ use swage_tool::context::ToolContext;
 use crate::state::AppState;
 use crate::tool::Tool;
 
-const TOOL: &str = "session_values";
+const TOOL: &str = swage_tool::configuration::SESSION_VALUES.kind();
 
 pub struct SessionVariableTool;
 

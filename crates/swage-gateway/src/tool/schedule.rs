@@ -115,7 +115,7 @@ fn parse_delay(tool: &str, text: &str) -> Result<Duration, ToolError> {
 
 pub struct ScheduleTool;
 
-const SCHEDULE_TOOL: &str = "schedule";
+const SCHEDULE_TOOL: &str = swage_tool::configuration::SCHEDULE.kind();
 
 fn delivery_target_schema() -> Value {
     json!({

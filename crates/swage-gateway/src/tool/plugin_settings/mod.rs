@@ -7,12 +7,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSectionValues};
-use swage_tool::{context::ToolContext, registry::PLUGIN_SETTINGS};
+use swage_tool::{configuration, context::ToolContext};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::plugin::{PluginService, PluginServiceError};
 
 pub struct PluginSettingsTool;
+
+const PLUGIN_SETTINGS: &str = configuration::PLUGIN_SETTINGS.kind();
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]

@@ -22,7 +22,7 @@ use crate::tool::Tool;
 
 pub struct AgentDefinitionTool;
 
-pub const NAME: &str = "agent_definition";
+pub const NAME: &str = swage_tool::configuration::AGENT_DEFINITION.kind();
 const ACTIONS: &[&str] = &["create", "update", "delete", "list"];
 const SCOPES: &[&str] = &["global", "topic"];
 /// The surface named in each recorded change.

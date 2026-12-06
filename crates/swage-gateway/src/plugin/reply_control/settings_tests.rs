@@ -7,7 +7,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
     use swage_tool::context::MockToolContext;
-    use swage_tool::registry::PLUGIN_SETTINGS;
+    const PLUGIN_SETTINGS: &str = swage_tool::configuration::PLUGIN_SETTINGS.kind();
     use tower::ServiceExt;
 
     let fixture =
