@@ -483,7 +483,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             },
         )
         .await
-        .with_after_steps(
+        .serving(
             &self.state,
             &active_graph,
             &crate::turn_graph::steps::StepTurn {

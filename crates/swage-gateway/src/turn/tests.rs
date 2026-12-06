@@ -30448,3 +30448,148 @@ async fn a_step_after_context_assembly_edits_what_the_model_call_receives() {
     assert_eq!(steps[0].metadata["revision"], revision.revision);
     assert_eq!(steps[0].metadata["outcome"], "completed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_program_plugin_completes_on_the_turns_own_model() {
+    use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
+    let (default_url, default_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let (scoped_url, scoped_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let session_id = session.id;
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .set_session_selected_model(session_id, Some("scoped".into()))
+        .await
+        .unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.models.default = "install".into();
+    for (key, model, base_url) in [
+        ("install", "install-model", default_url),
+        ("scoped", "scoped-model", scoped_url),
+    ] {
+        config.providers.entries.insert(
+            key.into(),
+            swage_config::ProviderEndpointConfig {
+                base_url: Some(base_url),
+                ..Default::default()
+            },
+        );
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: key.into(),
+                model_id: model.into(),
+                ..Default::default()
+            },
+        );
+    }
+    let storage_for_provider: Arc<dyn swage_storage::store::Storage> = storage.clone();
+    let secrets = crate::secret::SecretManager::new(storage_for_provider.clone());
+    let runtime = crate::startup::create_provider(&config, &secrets, &storage_for_provider).await;
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        runtime,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().join("home"),
+    );
+    let package = root.path().join("probing-context");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        r#"
+        name = "probing-context"
+        version = "1"
+        description = "Makes a completion while composing context."
+        script = "plugin.js"
+        grants = ["model"]
+        [[provides.slots]]
+        name = "context_program"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("plugin.js"),
+        r#"
+        swage.provide.slot("context_program", async (input) => {
+            await swage.complete({ messages: [{ role: "user", content: "composer probe" }] })
+                .catch(() => {});
+            return { messages: input.elements.flatMap((element) => element.messages) };
+        });
+    "#,
+    )
+    .unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("probing-context", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = match step.slot {
+            TurnSlot::ContextProgram => StepFiller::Plugin {
+                name: "probing-context".into(),
+            },
+            _ => StepFiller::Builtin,
+        };
+    }
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("conversation request"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let contents = |requests: &std::sync::Mutex<Vec<serde_json::Value>>| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| (body["model"].clone(), body["messages"].to_string()))
+            .collect::<Vec<_>>()
+    };
+    let default = contents(&default_requests);
+    let scoped = contents(&scoped_requests);
+    assert!(
+        default
+            .iter()
+            .all(|(_, messages)| !messages.contains("composer probe")),
+        "the composer's completion left the turn's model: {default:?}"
+    );
+    assert!(
+        scoped.iter().any(|(model, messages)| model == "scoped-model"
+            && messages.contains("composer probe")),
+        "{scoped:?}"
+    );
+}

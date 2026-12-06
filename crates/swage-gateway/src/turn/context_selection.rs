@@ -107,14 +107,21 @@ impl<'a> ContextProgram<'a> {
 }
 
 impl ContextProgram<'_> {
-    /// Run `graph`'s steps after context assembly on every assembly this
-    /// program makes for `turn`, the first and each successor's.
-    pub(super) fn with_after_steps(
+    /// Bind this program to `turn`: its plugin completes on the turn's own
+    /// provider and model, a delegated agent's included, under the turn's
+    /// Stop; and `graph`'s steps after context assembly run on every
+    /// assembly it makes, the first and each successor's.
+    pub(super) fn serving(
         mut self,
         state: &AppState,
         graph: &Arc<ActiveGraph>,
         turn: &StepTurn<'_>,
     ) -> Self {
+        let runner = StepRunner::for_turn(state, TurnSlot::ContextProgram.as_str(), turn);
+        if let Some(slot) = &mut self.plugin {
+            slot.use_provider(state, turn.provider);
+            slot.serve_turn(&runner.serving);
+        }
         if graph
             .graph
             .steps_at(TurnSlot::ContextProgram, StepPosition::After)
@@ -123,7 +130,7 @@ impl ContextProgram<'_> {
         {
             self.after_steps = Some(AfterSteps {
                 graph: Arc::clone(graph),
-                runner: StepRunner::for_turn(state, TurnSlot::ContextProgram.as_str(), turn),
+                runner,
             });
         }
         self

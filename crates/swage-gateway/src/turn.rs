@@ -1072,7 +1072,7 @@ async fn coordinate_turn(
         },
     )
     .await
-    .with_after_steps(
+    .serving(
         state,
         &active_graph,
         &crate::turn_graph::steps::StepTurn {
