@@ -2391,13 +2391,21 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     failed step leaves the result unchanged.
   - `context_program`, after: receives `{messages}` and returns the
     messages the model call is sent. A failed step leaves them unchanged.
+  - `model_call`, before: receives each round's `ModelRequest`
+    `{messages}` and returns the messages the round sends. Each message
+    returns in the shape given or as `{role, content}` text, never a tool
+    result as text. At least one message is required, and every tool round
+    must be whole. Later rounds build on the returned messages; the stored
+    record is unchanged. It runs every round, after the `context_program`
+    after steps. On Codex it runs once per turn, over the context the thread
+    is handed. A failed or refused step leaves the messages unchanged.
   - `model_call`, after: receives each round's `ModelReply`
     `{text, tool_calls, finish_reason}` and returns the reply the turn
     keeps and the calls that run, under the session's grants and
     approvals. Call IDs must be non-empty and unique, and
     `finish_reason` must not change. The round's text is held until the
     steps return. On Codex the reply carries no calls in or out. A failed
-    or refused step leaves the reply unchanged. No before steps.
+    or refused step leaves the reply unchanged.
   - `curator`, before: receives `CuratorInput` `{brief}` and returns the
     brief. A failed step fails the pass.
   - `curator`, after: receives `CuratorOutput`

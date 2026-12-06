@@ -158,8 +158,9 @@ pub struct CodexTurnRequest {
     pub dispatcher: Arc<ToolDispatcher>,
     pub event_tx: mpsc::UnboundedSender<AgentEvent>,
     pub cancellation: CancellationToken,
-    /// The steps served after each completed round. While any are served the
-    /// round's text is held until they return.
+    /// The steps served around the model call: before it once, over the
+    /// context the thread is handed, and after each completed round, whose
+    /// text is held while any step is served there.
     pub model_call_steps: Option<Arc<dyn ModelCallSteps>>,
 }
 
@@ -280,9 +281,27 @@ async fn run_turn_inner(
         turn_id: request.turn_id,
     });
 
+    let holds_round_text = request
+        .model_call_steps
+        .as_ref()
+        .is_some_and(|steps| steps.serves_after());
     let tools = dynamic_tools(&request.dispatcher, &request.permissions);
     let tools_json = serde_json::to_string(&tools).unwrap_or_default();
-    let developer_instructions = render_context(&request.assembled_context);
+    // Codex is handed the turn's context once, when its thread starts or
+    // resumes, and makes its own rounds inside it: the steps before the
+    // model call see that context once, as round 1.
+    let context = match request.model_call_steps.as_ref() {
+        Some(steps) => tokio::select! {
+            biased;
+            () = request.cancellation.cancelled() => {
+                settle_cancelled_turn(&state, &request).await?;
+                return Err(AgentError::Cancelled);
+            }
+            context = steps.before(1, request.assembled_context.clone()) => context,
+        },
+        None => request.assembled_context.clone(),
+    };
+    let developer_instructions = render_context(&context);
     let stored_thread_id = state.storage.get_codex_thread_id(request.thread_id).await?;
     let stored_tools_json = state
         .storage
@@ -527,7 +546,7 @@ async fn run_turn_inner(
                         "item/agentMessage/delta" => {
                             if let Some(delta) = incoming.params.get("delta").and_then(Value::as_str) {
                                 response_text.push_str(delta);
-                                if request.model_call_steps.is_none() {
+                                if !holds_round_text {
                                     let _ = request.event_tx.send(AgentEvent::Token { content: delta.to_string() });
                                 }
                             }
@@ -549,7 +568,7 @@ async fn run_turn_inner(
                                 && let Some(text) = item.get("text").and_then(Value::as_str)
                             {
                                 response_text = text.to_string();
-                                if request.model_call_steps.is_none() {
+                                if !holds_round_text {
                                     let _ = request.event_tx.send(AgentEvent::Token { content: text.to_string() });
                                 }
                             }
@@ -615,7 +634,11 @@ async fn run_turn_inner(
             }
         }
 
-        if let Some(steps) = request.model_call_steps.as_ref() {
+        if let Some(steps) = request
+            .model_call_steps
+            .as_ref()
+            .filter(|steps| steps.serves_after())
+        {
             // The round's calls ran inside it, so the reply reaches the steps
             // closed; Codex's own thread keeps the model's words.
             let reply = ModelReply {
@@ -1390,6 +1413,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ModelCallSteps for RewriteReply {
+        async fn before(&self, _round: usize, messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+            messages
+        }
+
+        fn serves_after(&self) -> bool {
+            true
+        }
+
         async fn after(&self, round: usize, reply: ModelReply, calls: ReplyCalls) -> ModelReply {
             self.seen
                 .lock()
@@ -1400,6 +1431,90 @@ mod tests {
                 ..reply
             }
         }
+    }
+
+    /// Adds a note to the context and records each round it saw; serves
+    /// nothing after the call.
+    struct NoteContext {
+        rounds: std::sync::Mutex<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelCallSteps for NoteContext {
+        async fn before(&self, round: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+            self.rounds.lock().unwrap().push(round);
+            messages.push(ChatMessage::new(Role::System, "Keep to the brief."));
+            messages
+        }
+
+        fn serves_after(&self) -> bool {
+            false
+        }
+
+        async fn after(&self, _round: usize, reply: ModelReply, _calls: ReplyCalls) -> ModelReply {
+            unreachable!("no step is served after the call: {reply:?}")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_before_the_model_call_edits_the_context_a_codex_thread_is_handed() {
+        let mut turn =
+            vec![json!({"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}})];
+        turn.extend(successful_turn_notifications());
+        let scenario = json!({"keepOpen":true,"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {"receive":{"method":"turn/start"},"send":turn}
+        ]});
+        let steps = Arc::new(NoteContext {
+            rounds: std::sync::Mutex::new(Vec::new()),
+        });
+        let (result, _, _, events) = run_scripted_turn_inner(
+            scenario,
+            ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
+            permissions(&[], &[]),
+            None,
+            false,
+            AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
+            CancellationToken::new(),
+            Some(steps.clone() as Arc<dyn ModelCallSteps>),
+        )
+        .await;
+        assert_eq!(result.expect("the turn completes").response, "done");
+
+        assert_eq!(*steps.rounds.lock().unwrap(), [1], "one visit, as round 1");
+        let start = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ProviderRequestPrepared { request, .. }
+                    if request["method"] == "thread/start" =>
+                {
+                    Some(request.clone())
+                }
+                _ => None,
+            })
+            .expect("the thread/start request");
+        assert!(
+            start["params"]["developerInstructions"]
+                .as_str()
+                .unwrap()
+                .contains("Keep to the brief."),
+            "{start}"
+        );
+        let tokens: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Token { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tokens,
+            ["done"],
+            "nothing is held without a step after the call"
+        );
     }
 
     #[tokio::test]

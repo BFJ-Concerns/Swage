@@ -30559,6 +30559,164 @@ async fn a_step_after_the_model_call_edits_the_reply_the_turn_keeps() {
     assert_eq!(steps[0].metadata["input"]["text"], "answer");
 }
 
+/// A step before the model call edits the messages each round sends, and
+/// its visit records the messages it was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_the_model_call_edits_what_each_round_sends() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured_requests) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "echo-1".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({"text": "echoed"}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ],
+        provider_witness_chunks(),
+    ]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("request-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"request-steps\"\nversion = \"1\"\ndescription = \"Reminds the model of the brief.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"remind\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("remind", ({ messages }) => ({
+            messages: [...messages, { role: "user", content: "keep to the brief" }]
+        }));"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("request-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "remind".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "request-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Each round, the one after the tool round included, sends the
+    // messages the step returned.
+    let requests = captured_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let last = request.messages.last().expect("a message");
+        assert_eq!(last.role(), swage_core::Role::User);
+        assert_eq!(last.text_content(), "keep to the brief");
+    }
+    assert!(
+        serde_json::to_string(&requests[1].messages)
+            .unwrap()
+            .contains("echoed"),
+        "the second round carries the tool result"
+    );
+    let thread = storage.list_by_session(session.id).await.unwrap()[0].clone();
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].assistant_response.as_deref(), Some("answer"));
+    let steps: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(steps.len(), 2, "one visit a round: {steps:?}");
+    for step in &steps {
+        assert_eq!(step.metadata["site"], "model_call");
+        assert_eq!(step.metadata["revision"], revision.revision);
+        assert_eq!(step.metadata["outcome"], "completed");
+    }
+    // The record keeps the messages each visit was given: the first
+    // before any reminder, the second with the tool result in it.
+    let given: Vec<_> = steps
+        .iter()
+        .map(|step| serde_json::to_string(&step.metadata["input"]["messages"]).unwrap())
+        .collect();
+    assert_eq!(
+        given
+            .iter()
+            .filter(|messages| messages.contains("echoed"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        given
+            .iter()
+            .filter(|messages| !messages.contains("keep to the brief"))
+            .count(),
+        1
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_program_plugin_completes_on_the_turns_own_model() {
     use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};

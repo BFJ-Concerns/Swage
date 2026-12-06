@@ -593,16 +593,16 @@ fn takes(slot: TurnSlot, filler: &StepFiller) -> bool {
 }
 
 /// Whether the kernel's point for `slot` runs added steps at `position`:
-/// around the succession body, the curation pass and a tool call's
-/// dispatch, after context assembly, where the messages the model call
-/// receives are final, and after the model call, over its reply. Before
-/// assembly the kernel has only the turn's elements, and before the model
-/// call only a per-round request; no step contract describes either.
+/// around the succession body, the curation pass, a tool call's dispatch
+/// and the model call (before it over each round's messages, after it over
+/// its reply), and after context assembly. Before assembly the kernel has
+/// only the turn's elements, and no step contract describes them.
 fn takes_added_step(slot: TurnSlot, position: StepPosition) -> bool {
     match (slot, position) {
         (_, StepPosition::Body) => false,
         (TurnSlot::Succession | TurnSlot::ToolDispatch | TurnSlot::Curator, _) => true,
-        (TurnSlot::ContextProgram | TurnSlot::ModelCall, StepPosition::After) => true,
+        (TurnSlot::ModelCall, _) => true,
+        (TurnSlot::ContextProgram, StepPosition::After) => true,
         _ => false,
     }
 }
@@ -959,34 +959,38 @@ mod tests {
         );
     }
 
-    /// The model call takes steps after it and none before: the context
-    /// program's after steps already sit at that point.
+    /// The model call takes steps on either side of it; context assembly
+    /// takes none before it, where the kernel has only the turn's elements.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_step_is_added_after_the_model_call_and_never_before_it() {
+    async fn a_step_is_added_either_side_of_the_model_call_and_never_before_assembly() {
         let dir = tempfile::tempdir().unwrap();
         let (graph, _, plugins) = service(dir.path()).await;
         write_plugin(
             &dir.path().join("reply"),
             "reply",
-            "[[provides.slots]]\nname = \"edit_reply\"",
-            r#"swage.provide.slot("edit_reply", (reply) => reply);"#,
+            "[[provides.slots]]\nname = \"edit\"",
+            r#"swage.provide.slot("edit", (value) => value);"#,
         );
         plugins
             .install(&dir.path().join("reply"), &[], None)
             .await
             .unwrap();
-        let with_step = |position| {
+        let with_step = |slot: TurnSlot, position| {
             let mut proposed = TurnGraph::shipped();
             let body = proposed
                 .steps
                 .iter()
-                .position(|step| step.slot == TurnSlot::ModelCall)
+                .position(|step| step.slot == slot)
                 .unwrap();
             proposed.steps.insert(
-                body + 1,
+                if position == StepPosition::Before {
+                    body
+                } else {
+                    body + 1
+                },
                 TurnStep {
-                    id: "edit_reply".into(),
-                    slot: TurnSlot::ModelCall,
+                    id: "edit".into(),
+                    slot,
                     position,
                     filler: StepFiller::Plugin {
                         name: "reply".into(),
@@ -995,8 +999,22 @@ mod tests {
             );
             proposed
         };
+        for position in [StepPosition::Before, StepPosition::After] {
+            let accepted = graph
+                .propose(with_step(TurnSlot::ModelCall, position), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                accepted.activation,
+                RevisionActivation::Active,
+                "{accepted:?}"
+            );
+        }
         let refused = graph
-            .propose(with_step(StepPosition::Before), None)
+            .propose(
+                with_step(TurnSlot::ContextProgram, StepPosition::Before),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(refused.activation, RevisionActivation::Failed);
@@ -1005,17 +1023,8 @@ mod tests {
                 .failure
                 .as_deref()
                 .unwrap()
-                .contains("no added-step handler before 'model_call'"),
+                .contains("no added-step handler before 'context_program'"),
             "{refused:?}"
-        );
-        let accepted = graph
-            .propose(with_step(StepPosition::After), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            accepted.activation,
-            RevisionActivation::Active,
-            "{accepted:?}"
         );
     }
 

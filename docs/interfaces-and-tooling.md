@@ -1640,7 +1640,23 @@ Four other sites take added steps, each a plugin or a saved workflow:
   context-program slot's message rules. A step that fails, or returns
   messages a provider would refuse, leaves the assembled messages in place.
   The context program has no before steps.
-- **After `model_call`.** An after step receives each round's reply as a
+- **Before and after `model_call`.** A before step receives the messages
+  each round is about to send as a `ModelRequest` (`{ messages }`) and
+  returns the messages the round sends. A message comes back in the shape
+  it was given, edited or not, or as text the step wrote
+  (`{ role, content }`, never a tool result). The returned messages need
+  at least one message and every tool round whole. The turn goes on from
+  them, so an edit made on one round stays made on the next, which also
+  carries that round's reply and tool results. The model, its limits and
+  the tools offered stay the turn's, and the stored calls, results and
+  reply are unchanged. A before step runs on every round, the first
+  included, after the steps after `context_program`. On the Codex runtime
+  it runs once a turn, over the context the thread is handed, because
+  Codex makes its own rounds inside the thread. A before step that fails,
+  or returns messages that break these rules, leaves the messages as it
+  received them.
+
+  An after step receives each round's reply as a
   `ModelReply` (`{ text, tool_calls, finish_reason }`) and returns the reply
   the turn goes on with: the text the person sees and the record keeps, and
   the calls that run, each under the session's grants and approvals as if
@@ -1650,9 +1666,8 @@ Four other sites take added steps, each a plugin or a saved workflow:
   held back until they return. On the Codex runtime the calls run inside
   the round, so the reply arrives and returns with none, and Codex's own
   thread keeps the model's words. A step that fails, or returns a reply
-  that breaks these rules, leaves the reply as it received it. The model
-  call has no before steps: the steps after `context_program` already
-  receive what it is sent.
+  that breaks these rules, leaves the reply as it received it. A round's
+  text is held back only when a step is served after the model call.
 - **Before and after `curator`.** A before step receives a pass's brief
   as `CuratorInput` (`{ brief }`) and returns the brief the curator reads.
   If it fails, the pass fails and the conversation stays unread for the
