@@ -1304,8 +1304,21 @@ graph under its `context` grant, and `succession-summariser`, which fills
 the succession step: it sends the step's request to the model under its
 `model` grant and answers the model's summary.
 
-A plugin that declares `variant_of = "slot.<slot>"` is a candidate for that
-step wherever it is enabled: at the step, the gateway draws between the
+A package lists its shared functions in the top-level `variant_of` array.
+This manifest fragment makes the package a candidate for both slots. A
+session can select it for either slot independently.
+
+```toml
+variant_of = ["slot.context_program", "slot.succession"]
+
+[[provides.slots]]
+name = "context_program"
+
+[[provides.slots]]
+name = "succession"
+```
+
+At each step where the plugin is enabled, the gateway draws between the
 revision's named filler and the candidates through the experimentation
 seam at location `slot.<slot>`, so a topic's `config.toml` can pin an
 installed variant over the shipped part —
@@ -1340,6 +1353,33 @@ swage.provide.tool("echo", async (params, context) => {
   return { echoed: params.text };
 });
 ```
+
+#### Declared secrets
+
+Declare each secret the isolate needs by its local name in `plugin.toml`.
+
+```toml
+[[secrets]]
+name = "catalogue_key"
+description = "Credential for the catalogue service."
+```
+
+Under Settings → Plugins → Secrets, select an active held secret and grant
+it to the declaration. The picker offers global secrets and secrets scoped
+to that plugin. Register the material through the [secret manager](#secret-manager-and-backends)
+before granting it. Ordinary plugin settings are for configuration values.
+
+A handler reads the credential as text with `await swage.readSecret("catalogue_key")`.
+The grant applies to the serving revision only, so an upgrade needs a new
+grant. Use **Revoke** to remove access for the declaration. The audit trail
+names the grant and each delivery by secret ID. The credential stays in the
+invocation that received it. Logs, results and errors mask the value.
+Run any host tool, completion or context calls before reading the secret.
+After a successful read, the invocation can still read other declared
+secrets and log messages. A tool-call hook that reads a secret leaves the
+original call in place if it attempts a rewrite. A provider reply that
+reads a secret can return text and reasoning. A tool call in that reply
+fails the translation.
 
 #### Model provider adapters
 
@@ -1548,7 +1588,8 @@ be saved in the general scope. Omitting `succession` removes that graph step.
   declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
 - Branches must have unique IDs. Each branch points to the live succession
   step and contains exactly one succession step that follows the same
-  filler rules. Its step ID must be unique across the graph.
+  filler rules. Its step ID must be unique across the graph. A succession
+  body with before or after steps cannot have a shadow.
 
 **Settings → Turn graph** shows the active revision and revision history.
 The API offers these operations:
@@ -1560,6 +1601,19 @@ The API offers these operations:
 | `POST /api/turn-graph/revisions` | Propose a revision. A valid revision becomes active. A failed proposal is recorded with its reason. |
 | `GET /api/turn-graph/diff/{from}/{to}` | Compare revisions, including step and hook order. |
 | `POST /api/turn-graph/revisions/{n}/activate` | Revalidate a recorded revision before making it active. A refusal creates a failed revision and leaves the current revision active. |
+
+Around the succession body, a revision may declare steps with
+`position: "before"` or `position: "after"`. Each side runs in declaration
+order. A plugin declares and registers the added step under its graph step
+ID. A saved workflow receives the same input as a plugin at that position.
+Before steps receive a `PluginCompletionRequest` and return that shape with
+updated messages. The selected model and generation limits must match the
+request. After steps receive and return `SuccessionSummary` (`{ summary }`).
+An invalid or failed transform stops the pass and leaves the ordinary
+runtime compaction fallback available. The `turn_graph_step` audit events
+identify the captured graph revision, turn, step, implementation and
+outcome and result. Ordinary and delegated turns use this contract when their
+history is eligible for succession.
 
 A plugin filling a slot runs in its isolate with the `model` grant's
 `swage.complete({ messages, model?, max_tokens?, temperature? })` answered

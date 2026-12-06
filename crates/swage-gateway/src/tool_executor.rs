@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use swage_config::ResolvedConfig;
 use swage_core::{SandboxError, ToolError};
 use swage_sandbox::Sandbox;
 use swage_storage::store::Storage;
@@ -86,6 +87,7 @@ pub struct GatewayToolContext {
     /// plugin's brokered process): the sandbox its commands run in, or
     /// none where the turn runs without one.
     process_placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
+    plugin_completion_config: Option<Arc<ResolvedConfig>>,
 }
 
 impl GatewayToolContext {
@@ -109,6 +111,7 @@ impl GatewayToolContext {
             app_state: None,
             session_dispatcher: None,
             process_placement: None,
+            plugin_completion_config: None,
         }
     }
 
@@ -189,6 +192,10 @@ impl GatewayToolContext {
     /// whose build supplied one.
     pub fn session_dispatcher(&self) -> Option<&Arc<ToolDispatcher>> {
         self.session_dispatcher.as_ref()
+    }
+
+    pub(crate) fn plugin_completion_config(&self) -> Option<&Arc<ResolvedConfig>> {
+        self.plugin_completion_config.as_ref()
     }
 
     pub fn ws_tx(&self) -> &mpsc::UnboundedSender<ServerEvent> {
@@ -330,6 +337,7 @@ pub struct GatewayExecutionStrategy {
     /// The policy the dispatcher this strategy serves decides its calls
     /// under, handed to each call's context.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    plugin_completion_config: Option<Arc<ResolvedConfig>>,
 }
 
 impl GatewayExecutionStrategy {
@@ -352,6 +360,7 @@ impl GatewayExecutionStrategy {
             session_dispatcher: None,
             process_placement: None,
             call_policy: None,
+            plugin_completion_config: None,
         }
     }
 
@@ -367,6 +376,13 @@ impl GatewayExecutionStrategy {
         placement: Arc<crate::plugin::process::ProcessPlacement>,
     ) -> Self {
         self.process_placement = Some(placement);
+        self
+    }
+
+    /// The configuration selected for this execution, including any turn
+    /// model override, supplies the default for a plugin's completion.
+    pub(crate) fn with_plugin_completion_config(mut self, config: Arc<ResolvedConfig>) -> Self {
+        self.plugin_completion_config = Some(config);
         self
     }
 
@@ -410,6 +426,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
         gateway_ctx.python_execution = self.python_execution.clone();
+        gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
 
         if let Some(device) = self
             .device

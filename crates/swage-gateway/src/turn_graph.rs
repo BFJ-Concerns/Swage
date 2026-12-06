@@ -13,11 +13,13 @@
 //! each point; enforcement — grants, approvals, the audit at the effect
 //! boundary — never depends on a revision.
 
+pub mod execution;
+
 use std::sync::{Arc, RwLock};
 
 use swage_core::StorageError;
 use swage_protocol::client::turn_graph::{
-    HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnGraphDiff,
+    HookMode, HookPoint, RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnGraphDiff,
     TurnGraphResponse, TurnGraphRevision, TurnSlot, TurnStep,
 };
 use swage_storage::model::{NewAuditEvent, NewTurnGraphRevision, TurnGraphRevisionRecord};
@@ -315,7 +317,7 @@ impl TurnGraphService {
             if !ids.insert(step.id.as_str()) {
                 return Err(format!("step id '{}' is used twice", step.id));
             }
-            if !slots.insert(step.slot) {
+            if step.position == StepPosition::Body && !slots.insert(step.slot) {
                 return Err(format!(
                     "slot '{}' appears twice on the live path",
                     step.slot.as_str()
@@ -330,6 +332,29 @@ impl TurnGraphService {
             return Err(format!(
                 "slot '{}' is not on the live path, and the kernel runs no turn without it; only the succession step can be removed",
                 missing.as_str()
+            ));
+        }
+        let kernel_order = TurnSlot::ALL
+            .into_iter()
+            .filter(|slot| slots.contains(slot));
+        // The declaration must read in the order in which kernel visits run.
+        // Every added step needs a body at its site, including optional sites.
+        let ordered = kernel_order.clone().flat_map(|slot| {
+            [
+                StepPosition::Before,
+                StepPosition::Body,
+                StepPosition::After,
+            ]
+            .into_iter()
+            .flat_map(move |position| graph.steps_at(slot, position))
+        });
+        if ordered.ne(&graph.steps) {
+            let order = kernel_order
+                .map(TurnSlot::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "live steps must follow the kernel's order: {order}"
             ));
         }
         let mut attachments = std::collections::HashSet::new();
@@ -352,8 +377,7 @@ impl TurnGraphService {
                     hook.point.as_str(),
                 ));
             }
-            if hook.function.is_some()
-                && matches!(hook.point, HookPoint::TurnStart | HookPoint::TurnEnd)
+            if matches!(hook.point, HookPoint::TurnStart | HookPoint::TurnEnd)
                 && hook.mode != HookMode::Observe
             {
                 return Err(format!(
@@ -392,12 +416,22 @@ impl TurnGraphService {
                     branch.id, branch.from
                 ));
             };
-            if !shadowed(from.slot) {
+            if from.position != StepPosition::Body || !shadowed(from.slot) {
                 return Err(format!(
                     "branch '{}' runs from '{}', and the kernel runs no shadow of slot '{}'",
                     branch.id,
                     branch.from,
                     from.slot.as_str()
+                ));
+            }
+            if graph
+                .steps
+                .iter()
+                .any(|step| step.slot == from.slot && step.position != StepPosition::Body)
+            {
+                return Err(format!(
+                    "branch '{}' cannot shadow '{}' while it has before or after steps",
+                    branch.id, branch.from
                 ));
             }
             let Some(step) = branch.steps.first().filter(|_| branch.steps.len() == 1) else {
@@ -406,6 +440,12 @@ impl TurnGraphService {
                     branch.id, branch.from
                 ));
             };
+            if step.position != StepPosition::Body {
+                return Err(format!(
+                    "branch '{}' can shadow only the body of its live step",
+                    branch.id
+                ));
+            }
             if step.slot != from.slot {
                 return Err(format!(
                     "branch '{}' shadows '{}' with a step of slot '{}', not '{}'",
@@ -426,6 +466,21 @@ impl TurnGraphService {
     /// Whether `step`'s filler can serve: the kind its slot's kernel point
     /// takes, and the plugin or workflow it names installed now.
     async fn validate_filler(&self, step: &TurnStep) -> Result<(), String> {
+        if step.position != StepPosition::Body {
+            if step.slot != TurnSlot::Succession {
+                return Err(format!(
+                    "step '{}': the kernel has no added-step handler at '{}'",
+                    step.id,
+                    step.slot.as_str()
+                ));
+            }
+            if matches!(step.filler, StepFiller::Builtin) {
+                return Err(format!(
+                    "step '{}': an added succession step takes a plugin or a saved workflow",
+                    step.id
+                ));
+            }
+        }
         if !takes(step.slot, &step.filler) {
             return Err(format!(
                 "step '{}': slot '{}' takes {} — the kernel's point there runs no {} filler",
@@ -438,12 +493,12 @@ impl TurnGraphService {
         match &step.filler {
             StepFiller::Builtin => Ok(()),
             StepFiller::Plugin { name } => {
-                if !self.plugins.provides_slot(name, step.slot.as_str()) {
+                if !self.plugins.provides_slot(name, step.function_name()) {
                     return Err(format!(
                         "step '{}': plugin '{}' is not installed and serving with slot '{}'",
                         step.id,
                         name,
-                        step.slot.as_str()
+                        step.function_name()
                     ));
                 }
                 Ok(())
@@ -588,11 +643,6 @@ fn mode_name(mode: HookMode) -> &'static str {
     }
 }
 
-/// The slot names the gateway has, as a plugin's manifest names them.
-pub fn known_slot(name: &str) -> bool {
-    TurnSlot::ALL.iter().any(|slot| slot.as_str() == name)
-}
-
 /// The hook points the gateway has, as a plugin's manifest names them.
 pub fn known_hook_point(name: &str) -> bool {
     [
@@ -661,6 +711,7 @@ mod tests {
     fn step(id: &str, slot: TurnSlot, filler: StepFiller) -> TurnStep {
         TurnStep {
             id: id.into(),
+            position: StepPosition::Body,
             slot,
             filler,
         }
@@ -765,6 +816,84 @@ mod tests {
         empty.steps.clear();
         let refused = graph.propose(empty, None).await.unwrap();
         assert!(refused.failure.as_deref().unwrap().contains("no steps"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reordered_live_steps_cannot_replace_the_active_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let (graph, _, _) = service(dir.path()).await;
+        let original = graph.active();
+        let mut reordered = original.graph.clone();
+        reordered.steps.swap(0, 1);
+
+        let refused = graph.propose(reordered.clone(), None).await.unwrap();
+        assert_eq!(refused.activation, RevisionActivation::Failed);
+        assert_eq!(refused.graph, reordered);
+        assert!(refused.failure.as_deref().unwrap().contains("order"));
+        let reactivated = graph.activate(refused.revision, None).await.unwrap();
+        assert_eq!(reactivated.activation, RevisionActivation::Failed);
+        assert_eq!(graph.list().unwrap().active, original.revision);
+        assert_eq!(graph.active().graph, original.graph);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_turn_boundary_hooks_can_only_be_attached_as_observers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (graph, _, plugins) = service(dir.path()).await;
+        let package = dir.path().join("boundary");
+        write_plugin(
+            &package,
+            "boundary",
+            r#"
+            [[provides.hooks]]
+            point = "turn_start"
+            mode = "veto"
+            [[provides.hooks]]
+            point = "turn_end"
+            mode = "veto"
+            "#,
+            r#"
+            swage.provide.hook("turn_start", () => ({ action: "continue" }));
+            swage.provide.hook("turn_end", () => ({ action: "continue" }));
+            "#,
+        );
+        plugins.install(&package, &[], None).await.unwrap();
+
+        let mut observed = graph.active().graph.clone();
+        observed.hooks = [HookPoint::TurnStart, HookPoint::TurnEnd]
+            .map(|point| HookAttachment {
+                function: None,
+                point,
+                plugin: "boundary".into(),
+                mode: HookMode::Observe,
+            })
+            .to_vec();
+        let serving = graph.propose(observed.clone(), None).await.unwrap();
+        assert_eq!(
+            serving.activation,
+            RevisionActivation::Active,
+            "{serving:?}"
+        );
+
+        for (index, hook) in observed.hooks.iter().enumerate() {
+            let point = hook.point.as_str();
+            for mode in [HookMode::Rewrite, HookMode::Veto] {
+                let mut invalid = observed.clone();
+                invalid.hooks[index].mode = mode;
+                let refused = graph.propose(invalid, None).await.unwrap();
+                assert_eq!(
+                    refused.activation,
+                    RevisionActivation::Failed,
+                    "{refused:?}"
+                );
+                let reason = refused.failure.as_deref().unwrap();
+                assert!(
+                    reason.contains(point) && reason.contains("observe"),
+                    "{reason}"
+                );
+                assert_eq!(graph.active().revision, serving.revision);
+            }
+        }
     }
 
     /// The succession step can be left off the live path; a step the

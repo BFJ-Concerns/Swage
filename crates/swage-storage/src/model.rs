@@ -1919,6 +1919,26 @@ pub struct PluginEnablementRecord {
     pub changed_at: DateTime<Utc>,
 }
 
+/// The declared name that may hold a grant on one installed revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSecretDeclaration {
+    pub plugin_name: String,
+    pub revision: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSecretGrant {
+    pub declaration: PluginSecretDeclaration,
+    pub secret_id: Uuid,
+}
+
+pub enum PluginSecretGrantChange {
+    Applied,
+    StaleRevision,
+    UnavailableSecret,
+}
+
 /// The values a person saved for one of a plugin's settings sections, and
 /// the plugin revision whose declaration they were checked against. The
 /// values are the section's fields by name, kept as the JSON object the

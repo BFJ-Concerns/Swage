@@ -24,7 +24,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::{CompletionRequest, ProviderError};
-use swage_plugin::{PluginError, PluginRuntime, ProviderDeclaration};
+use swage_plugin::{PluginError, PluginHost, PluginRuntime, ProviderDeclaration};
 use swage_protocol::client::settings::DiscoveredModel;
 use swage_protocol::plugin::provider::ProviderReply;
 use swage_provider::{EndpointRound, EndpointTranslator};
@@ -33,6 +33,8 @@ use swage_storage::store::Storage;
 use super::{
     Execution, PluginService,
     function::{Function, FunctionKind},
+    invocation::PluginInvocations,
+    secrets::SecretOnlyHost,
 };
 use swage_config::model::ExperimentationConfig;
 
@@ -86,6 +88,10 @@ impl AdapterRef {
 struct ServingAdapter {
     storage: Arc<dyn Storage>,
     owner: String,
+    revision: u32,
+    session_id: Option<uuid::Uuid>,
+    invocations: PluginInvocations,
+    declares_secrets: bool,
     declaration: ProviderDeclaration,
     runtime: Arc<PluginRuntime>,
     label: String,
@@ -96,6 +102,7 @@ impl AdapterRef {
         &self,
         plugins: &PluginService,
         storage: Arc<dyn Storage>,
+        invocations: &PluginInvocations,
         config: &ExperimentationConfig,
         topic_config: Option<&TopicExperimentation>,
         attribution: Option<swage_provider::attribution::CompletionAttribution>,
@@ -141,7 +148,7 @@ impl AdapterRef {
             .await
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
-        let (runtime, declaration) = binding
+        let (runtime, declaration, declares_secrets) = binding
             .resolve(plugins, |function, manifest, execution| {
                 let Execution::Isolate(runtime) = execution else {
                     return None;
@@ -151,7 +158,11 @@ impl AdapterRef {
                     .providers
                     .iter()
                     .find(|declaration| declaration.name == function.name)?;
-                Some((Arc::clone(runtime), declaration.clone()))
+                Some((
+                    Arc::clone(runtime),
+                    declaration.clone(),
+                    !manifest.secrets.is_empty(),
+                ))
             })
             .ok_or_else(unavailable)?;
 
@@ -169,6 +180,10 @@ impl AdapterRef {
         Ok(ServingAdapter {
             storage,
             owner: binding.owner,
+            revision: binding.revision,
+            session_id: attribution.map(|scope| scope.session_id),
+            invocations: invocations.clone(),
+            declares_secrets,
             declaration,
             runtime,
             label: self.label.clone(),
@@ -182,6 +197,7 @@ pub(crate) struct PluginEndpointTranslator {
     adapter: AdapterRef,
     experimentation: ExperimentationConfig,
     topic_config: Option<TopicExperimentation>,
+    invocations: PluginInvocations,
 }
 
 struct TopicExperimentation {
@@ -237,6 +253,7 @@ impl PluginEndpointTranslator {
             adapter,
             experimentation: config.experimentation.clone(),
             topic_config,
+            invocations: state.plugin_invocations.clone(),
         }
     }
 }
@@ -270,6 +287,7 @@ impl EndpointTranslator for PluginEndpointTranslator {
             .resolve(
                 &self.plugins,
                 Arc::clone(&self.storage),
+                &self.invocations,
                 &self.experimentation,
                 self.topic_config.as_ref(),
                 swage_provider::attribution::current_attribution(),
@@ -280,6 +298,20 @@ impl EndpointTranslator for PluginEndpointTranslator {
 }
 
 impl ServingAdapter {
+    fn host(&self) -> Result<Option<Arc<dyn PluginHost>>, ProviderError> {
+        if !self.declares_secrets {
+            return Ok(None);
+        }
+        let lifetime = self
+            .invocations
+            .begin(&self.owner, self.revision, self.session_id)
+            .map_err(|error| ProviderError::ProviderAnomaly(error.message))?;
+        Ok(Some(Arc::new(SecretOnlyHost {
+            storage: self.storage.clone(),
+            lifetime,
+        })))
+    }
+
     async fn failed(&self, step: &str, error: PluginError) -> ProviderError {
         if let PluginError::Terminated(termination) = &error {
             super::record_termination(
@@ -311,7 +343,7 @@ impl EndpointRound for ServingAdapter {
     ) -> Result<Value, ProviderError> {
         match self
             .runtime
-            .provider_request(&self.declaration.name, default_model, request)
+            .provider_request(&self.declaration.name, default_model, request, self.host()?)
             .await
         {
             Ok(body) => Ok(body),
@@ -322,7 +354,7 @@ impl EndpointRound for ServingAdapter {
     async fn read_reply(&self, answer: &Value) -> Result<ProviderReply, ProviderError> {
         match self
             .runtime
-            .provider_reply(&self.declaration.name, answer)
+            .provider_reply(&self.declaration.name, answer, self.host()?)
             .await
         {
             Ok(reply) => Ok(reply),
@@ -335,15 +367,21 @@ impl EndpointRound for ServingAdapter {
 /// the declared listing route under `base_url`, with the provider's
 /// credential where it has one, and hand the document to the isolate.
 pub async fn discover_models(
-    plugins: &PluginService,
-    storage: Arc<dyn Storage>,
+    state: &crate::state::AppState,
     adapter: &AdapterRef,
     experimentation: &ExperimentationConfig,
     base_url: &str,
     api_key: Option<&str>,
 ) -> Result<Vec<DiscoveredModel>, ProviderError> {
     let serving = adapter
-        .resolve(plugins, storage, experimentation, None, None)
+        .resolve(
+            &state.plugins,
+            state.storage.clone(),
+            &state.plugin_invocations,
+            experimentation,
+            None,
+            None,
+        )
         .await?;
     let url = format!(
         "{}/{}",
@@ -372,7 +410,7 @@ pub async fn discover_models(
     })?;
     match serving
         .runtime
-        .provider_models(&serving.declaration.name, &listing)
+        .provider_models(&serving.declaration.name, &listing, serving.host()?)
         .await
     {
         Ok(models) => Ok(models),

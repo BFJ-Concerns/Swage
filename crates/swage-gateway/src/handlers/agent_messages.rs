@@ -282,7 +282,7 @@ async fn execute_external_delegate_message(
         admission: Some(crate::turn::admit_delegation(state.clone())),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
-        provider: state.active_provider(),
+        provider: crate::startup::selected_model_provider(&state, &target_resolved).await,
         hook_registry: state.hook_registry.clone(),
         leak_detector: None,
         approval_registrar: Some(crate::turn::build_approval_registrar(
@@ -314,27 +314,30 @@ async fn execute_external_delegate_message(
         )),
     };
 
-    let result = executor
-        .execute_delegation(
-            &delegate_msg,
-            sender_turn_id,
-            None,
-            topic_id,
-            target_agent_config,
-            target_context_transfer_config,
-            None,
-            serde_json::json!({}),
-            swage_storage::SessionRuntime {
-                dispatch_bounds: bounds,
-                ..Default::default()
-            },
-            tokio_util::sync::CancellationToken::new(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let execution = executor.execute_delegation(
+        &delegate_msg,
+        sender_turn_id,
+        None,
+        topic_id,
+        target_agent_config,
+        target_context_transfer_config,
+        None,
+        serde_json::json!({}),
+        swage_storage::SessionRuntime {
+            dispatch_bounds: bounds,
+            ..Default::default()
+        },
+        cancel.clone(),
+        Some(started_tx),
+        None,
+        None,
+        None,
+    );
+    let result =
+        crate::turn::track_delegated_session(&state, cancel, started_rx, None, Box::pin(execution))
+            .await;
 
     crate::turn::shutdown_sandbox_guard(
         &dispatcher_build.sandbox_guard,
