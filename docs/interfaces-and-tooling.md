@@ -1620,10 +1620,31 @@ Before steps receive a `PluginCompletionRequest` and return that shape with
 updated messages. The selected model and generation limits must match the
 request. After steps receive and return `SuccessionSummary` (`{ summary }`).
 An invalid or failed transform stops the pass and leaves the ordinary
-runtime compaction fallback available. The `turn_graph_step` audit events
-identify the captured graph revision, turn, step, implementation and
-outcome and result. Ordinary and delegated turns use this contract when their
-history is eligible for succession.
+runtime compaction fallback available.
+
+Two other sites take added steps, each a plugin or a saved workflow:
+
+- **Before and after `tool_dispatch`.** A before step receives the model's
+  call as a `ToolCall` (`{ call_id, name, arguments }`) and returns the call
+  to make, after any `tool_call` hooks. The dispatcher's permission,
+  approval and argument checks then apply to the returned call as if the
+  model had raised it. A before step that fails refuses the call, and the
+  model reads why. An after step receives the result of a tool that ran
+  as a `ToolResult` (`{ call_id, content, is_error }`) and returns the
+  content the model reads. A step may not change `call_id` or `is_error`.
+  An after step that fails leaves the result as the tool returned it.
+- **After `context_program`.** An after step receives the assembled
+  messages as a `ContextProgramOutput` (`{ messages }`) and returns the
+  messages the model call is sent. The returned messages follow the
+  context-program slot's message rules. A step that fails, or returns
+  messages a provider would refuse, leaves the assembled messages in place.
+  The context program has no before steps.
+
+A transform's host reads no secrets, because what it returns goes on to a
+tool, a model or the next step. The `turn_graph_step` audit events
+identify the captured graph revision, turn, site, step, implementation,
+outcome and result for every site. Ordinary and delegated turns use these
+steps; succession steps run only when the turn's history is eligible.
 
 A plugin filling a slot runs in its isolate with the `model` grant's
 `swage.complete({ messages, model?, max_tokens?, temperature? })` answered

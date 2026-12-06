@@ -1127,6 +1127,23 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   fillers. Only `context_program` and `succession` take plugins, and only
   `succession` takes a saved general-scope workflow. A plugin must serve
   the named slot.
+- A step may carry `position: "before"` or `"after"` around a slot's body,
+  filled by a plugin (registering the step's ID with
+  `swage.provide.slot`) or a saved workflow. Sites that take added steps:
+  - `succession`, before and after.
+  - `tool_dispatch`, before: receives `ToolCall` `{call_id, name, arguments}`
+    and returns the call to make. The session's permission and approval
+    checks apply to the returned call. A failed step refuses the call.
+  - `tool_dispatch`, after: receives `ToolResult`
+    `{call_id, content, is_error}` for a tool that ran and returns the
+    content the model reads. `call_id` and `is_error` must not change. A
+    failed step leaves the result unchanged.
+  - `context_program`, after: receives `{messages}` and returns the
+    messages the model call is sent. A failed step leaves them unchanged.
+
+  Each visit is recorded as a `turn_graph_step` audit event with the
+  revision, `site`, step, implementation and outcome. A step's host reads
+  no secrets.
 - A hook is `{point, plugin, mode}`. Points are `message_inbound`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.

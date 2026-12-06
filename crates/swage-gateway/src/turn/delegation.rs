@@ -335,8 +335,22 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         let dispatcher = match &self.delegated_tools {
             Some(tools) => {
                 let hooks = account(hooks_at(HookPoint::ToolCall).await);
-                let call_hook =
-                    super::dispatcher::call_hook_for(&self.state, hooks, Some(session.id));
+                let call_hook = super::dispatcher::call_hook_for(
+                    &self.state,
+                    hooks,
+                    Some(session.id),
+                    &active_graph,
+                    Some(&crate::turn_graph::steps::StepTurn {
+                        config: &self.config,
+                        context: &slot_context,
+                        topic_id: session.topic_id,
+                        session_id: session.id,
+                        turn_id,
+                        graph_revision: active_graph.revision,
+                        provider: &provider,
+                        stop: Some(cancel_token),
+                    }),
+                );
                 Some(
                     tools
                         .bind(session, turn_id, call_hook)
@@ -468,7 +482,21 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 turn_id: Some(turn_id),
             },
         )
-        .await;
+        .await
+        .with_after_steps(
+            &self.state,
+            &active_graph,
+            &crate::turn_graph::steps::StepTurn {
+                config: &self.config,
+                context: &slot_context,
+                topic_id: self.topic.id,
+                session_id: session.id,
+                turn_id,
+                graph_revision: active_graph.revision,
+                provider: &provider,
+                stop: Some(cancel_token),
+            },
+        );
         let output = context_program.assemble(&elements).await;
         let super::succession::SuccessionOutcome {
             output,

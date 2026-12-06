@@ -30334,3 +30334,117 @@ pub(crate) async fn register_test_agent(
         .await
         .expect("register the test agent's definition");
 }
+
+/// A step after context assembly hands the model call the messages it
+/// returns, and the visit is recorded under the captured revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_after_context_assembly_edits_what_the_model_call_receives() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured_requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("context-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"context-steps\"\nversion = \"1\"\ndescription = \"Adds a note before the model call.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"add_note\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("add_note", ({ messages }) => ({
+            messages: [...messages, { role: "user", content: "note added after assembly" }]
+        }));"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("context-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ContextProgram)
+        .unwrap();
+    graph.steps.insert(
+        body + 1,
+        TurnStep {
+            id: "add_note".into(),
+            slot: TurnSlot::ContextProgram,
+            position: StepPosition::After,
+            filler: StepFiller::Plugin {
+                name: "context-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let requests = captured_requests.lock().unwrap().clone();
+    let last = requests[0].messages.last().expect("a message");
+    assert_eq!(last.role(), swage_core::Role::User);
+    assert!(
+        serde_json::to_string(last)
+            .unwrap()
+            .contains("note added after assembly"),
+        "{last:?}"
+    );
+    let steps: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].metadata["site"], "context_program");
+    assert_eq!(steps[0].metadata["revision"], revision.revision);
+    assert_eq!(steps[0].metadata["outcome"], "completed");
+}

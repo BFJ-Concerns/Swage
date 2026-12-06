@@ -14,6 +14,8 @@
 //! boundary — never depends on a revision.
 
 pub mod execution;
+pub(crate) mod steps;
+pub(crate) mod tool_dispatch;
 
 use std::sync::{Arc, RwLock};
 
@@ -467,21 +469,24 @@ impl TurnGraphService {
     /// takes, and the plugin or workflow it names installed now.
     async fn validate_filler(&self, step: &TurnStep) -> Result<(), String> {
         if step.position != StepPosition::Body {
-            if step.slot != TurnSlot::Succession {
+            if !takes_added_step(step.slot, step.position) {
                 return Err(format!(
-                    "step '{}': the kernel has no added-step handler at '{}'",
+                    "step '{}': the kernel has no added-step handler {} '{}'",
                     step.id,
+                    match step.position {
+                        StepPosition::Before => "before",
+                        _ => "after",
+                    },
                     step.slot.as_str()
                 ));
             }
             if matches!(step.filler, StepFiller::Builtin) {
                 return Err(format!(
-                    "step '{}': an added succession step takes a plugin or a saved workflow",
+                    "step '{}': an added step takes a plugin or a saved workflow",
                     step.id
                 ));
             }
-        }
-        if !takes(step.slot, &step.filler) {
+        } else if !takes(step.slot, &step.filler) {
             return Err(format!(
                 "step '{}': slot '{}' takes {} — the kernel's point there runs no {} filler",
                 step.id,
@@ -584,6 +589,20 @@ fn takes(slot: TurnSlot, filler: &StepFiller) -> bool {
                 StepFiller::Plugin { .. } | StepFiller::Workflow { .. }
             )
     )
+}
+
+/// Whether the kernel's point for `slot` runs added steps at `position`:
+/// around the succession body, before and after a tool call's dispatch, and
+/// after context assembly, where the messages the model call receives are
+/// final. Before assembly the kernel has only the turn's elements, which
+/// no step contract describes yet.
+fn takes_added_step(slot: TurnSlot, position: StepPosition) -> bool {
+    match (slot, position) {
+        (_, StepPosition::Body) => false,
+        (TurnSlot::Succession | TurnSlot::ToolDispatch, _) => true,
+        (TurnSlot::ContextProgram, StepPosition::After) => true,
+        _ => false,
+    }
 }
 
 /// Whether a revision may leave `slot` off the live path: a turn without

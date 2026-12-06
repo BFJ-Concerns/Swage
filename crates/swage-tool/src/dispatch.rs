@@ -53,6 +53,18 @@ pub trait ToolCallHook: Send + Sync {
         params: Value,
         ctx: &dyn ToolContext,
     ) -> CallHookDecision;
+
+    /// Sees what a tool that ran returned, after leak detection, and answers
+    /// the output the caller receives. A call refused before its tool ran
+    /// never reaches this. The default hands the output on unchanged.
+    async fn after_dispatch(
+        &self,
+        _tool_name: &str,
+        output: ToolOutput,
+        _ctx: &dyn ToolContext,
+    ) -> ToolOutput {
+        output
+    }
 }
 
 /// Abstracts the tool execution step (step 6 in the dispatch pipeline).
@@ -513,7 +525,7 @@ impl ToolDispatcher {
         });
 
         // Step 7: Assemble ToolOutput.
-        Ok(ToolOutput {
+        let output = ToolOutput {
             execution,
             result,
             cost: None,
@@ -524,7 +536,21 @@ impl ToolDispatcher {
             } else {
                 None
             },
-        })
+        };
+        Ok(self.after_run(tool_name, output, ctx).await)
+    }
+
+    /// Step 8: the call hook sees the output of a tool that ran.
+    async fn after_run(
+        &self,
+        tool_name: &str,
+        output: ToolOutput,
+        ctx: &dyn ToolContext,
+    ) -> ToolOutput {
+        match &self.call_hook {
+            Some(hook) => hook.after_dispatch(tool_name, output, ctx).await,
+            None => output,
+        }
     }
 
     /// Execute a tool that has already been approved by a human reviewer.
@@ -595,7 +621,7 @@ impl ToolDispatcher {
             serde_json::from_str(&scanned_str).unwrap_or(Value::String(scanned_str));
 
         // Step 7: Assemble output.
-        Ok(ToolOutput {
+        let output = ToolOutput {
             execution,
             result,
             cost: None,
@@ -605,7 +631,8 @@ impl ToolDispatcher {
             } else {
                 None
             },
-        })
+        };
+        Ok(self.after_run(tool_name, output, ctx).await)
     }
 }
 
@@ -1494,6 +1521,68 @@ mod tests {
             ),
             "{gated:?}"
         );
+    }
+
+    /// A hook that tags what a tool returned.
+    struct TaggingHook;
+
+    #[async_trait]
+    impl ToolCallHook for TaggingHook {
+        async fn before_dispatch(
+            &self,
+            _: &str,
+            params: Value,
+            _: &dyn ToolContext,
+        ) -> CallHookDecision {
+            CallHookDecision::Continue(params)
+        }
+
+        async fn after_dispatch(
+            &self,
+            tool_name: &str,
+            mut output: crate::output::ToolOutput,
+            _: &dyn ToolContext,
+        ) -> crate::output::ToolOutput {
+            output.result = json!({ "seen_after": tool_name, "was": output.result });
+            output
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_hook_sees_the_output_of_a_tool_that_ran_on_both_dispatch_routes() {
+        let mut registry = crate::registry::ToolRegistry::new();
+        registry.register(Arc::new(NamedTool("ran"))).unwrap();
+        registry.register(Arc::new(NamedTool("refused"))).unwrap();
+        let permissions = PermissionConfig {
+            allow: vec!["*".into()],
+            deny: vec!["refused".into()],
+            ..PermissionConfig::default()
+        };
+        let dispatcher = ToolDispatcher::new(
+            Arc::new(registry),
+            permissions,
+            Arc::new(RateLimiter::new()),
+            RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+        .with_call_hook(Arc::new(TaggingHook));
+        let ctx = MockToolContext::new("agent", "session");
+        let expected = json!({ "seen_after": "ran", "was": { "ran": "ran" } });
+        let output = dispatcher
+            .dispatch("ran", json!({}), &ctx, "agent")
+            .await
+            .unwrap();
+        assert_eq!(output.result, expected);
+        let approved = dispatcher
+            .dispatch_approved("ran", json!({}), &ctx, "agent")
+            .await
+            .unwrap();
+        assert_eq!(approved.result, expected);
+        dispatcher
+            .dispatch("refused", json!({}), &ctx, "agent")
+            .await
+            .expect_err("a refused call never reaches the hook's after step");
     }
 
     struct NamedTool(&'static str);

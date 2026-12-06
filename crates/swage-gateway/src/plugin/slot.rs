@@ -122,10 +122,10 @@ impl PluginHost for CompletionRecorder {
 /// A rewrite is passed to another implementation or to the turn's model.
 /// Limit its host to the effects that cannot release a credential into
 /// that rewritten payload.
-struct SummaryTransformHost(Arc<dyn PluginHost>);
+struct StepTransformHost(Arc<dyn PluginHost>);
 
 #[async_trait]
-impl PluginHost for SummaryTransformHost {
+impl PluginHost for StepTransformHost {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
         self.0.call_tool(name, arguments).await
     }
@@ -435,9 +435,30 @@ impl PluginSlot {
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<Value, SuccessionError> {
-        let host = Arc::new(SummaryTransformHost(self.summary_host(function)?));
+        let host = Arc::new(StepTransformHost(self.summary_host(function)?));
         self.invoke_summary_step(function, input, model, calls, host)
             .await
+    }
+
+    /// An added step's transform at a site other than succession: the
+    /// plugin's `function` over `input`, under a host that reads no secrets,
+    /// since what it returns goes on to a tool, a model or the next step.
+    pub(crate) async fn transform(&self, function: &str, input: &Value) -> Result<Value, String> {
+        let host = self
+            .invocation_host("slot", function)
+            .map_err(|error| format!("{}: {error}", self.plugin))?;
+        self.runtime
+            .invoke_slot(
+                function,
+                input,
+                &self.context,
+                Arc::new(StepTransformHost(host)) as Arc<dyn PluginHost>,
+            )
+            .await
+            .map_err(|error| {
+                self.note_failure(function, &error);
+                format!("{}: {error}", self.plugin)
+            })
     }
 
     fn summary_host(&self, function: &str) -> Result<Arc<dyn PluginHost>, SuccessionError> {
@@ -792,7 +813,7 @@ fn contains_run(messages: &[Value], run: &[Value]) -> bool {
 
 /// A message of a plugin's composition: one of the conversation's own
 /// handed back whole, or a fresh text message under a conversational role.
-pub(super) fn composed_message(message: &Value) -> Result<ChatMessage, String> {
+pub(crate) fn composed_message(message: &Value) -> Result<ChatMessage, String> {
     if let Ok(whole) = serde_json::from_value::<ChatMessage>(message.clone()) {
         return Ok(whole);
     }

@@ -12,11 +12,18 @@ use super::{
 };
 
 use crate::plugin::slot::{PluginSlot, slot_for_plugin, slot_variant};
+use crate::turn_graph::ActiveGraph;
+use crate::turn_graph::execution::StepInvocation;
+use crate::turn_graph::steps::{StepRunner, StepTurn};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use swage_config::ResolvedConfig;
 use swage_context::report::AssemblyOutput;
+use swage_context::tokeniser::Tokeniser;
 use swage_plugin::runtime::InvocationContext;
-use swage_protocol::client::turn_graph::{ContextProgramAccount, StepFiller, TurnSlot};
+use swage_protocol::client::turn_graph::{
+    ContextProgramAccount, StepFiller, StepPosition, TurnSlot,
+};
 use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
 
 /// Settings for both the initial assembly and each assembly of a successor.
@@ -44,7 +51,15 @@ pub(super) struct ContextProgram<'a> {
     plugin: Option<PluginSlot>,
     selection_fallback: Option<String>,
     attribution: CompletionAttribution,
+    after_steps: Option<AfterSteps>,
     pub(super) account: ContextProgramAccount,
+}
+
+/// The captured revision's steps after context assembly: the last hands
+/// on the messages the model call receives.
+struct AfterSteps {
+    graph: Arc<ActiveGraph>,
+    runner: StepRunner,
 }
 
 impl<'a> ContextProgram<'a> {
@@ -81,6 +96,7 @@ impl<'a> ContextProgram<'a> {
             plugin,
             selection_fallback,
             attribution,
+            after_steps: None,
             account: ContextProgramAccount {
                 filler,
                 served: "builtin".into(),
@@ -90,9 +106,106 @@ impl<'a> ContextProgram<'a> {
     }
 }
 
+impl ContextProgram<'_> {
+    /// Run `graph`'s steps after context assembly on every assembly this
+    /// program makes for `turn`, the first and each successor's.
+    pub(super) fn with_after_steps(
+        mut self,
+        state: &AppState,
+        graph: &Arc<ActiveGraph>,
+        turn: &StepTurn<'_>,
+    ) -> Self {
+        if graph
+            .graph
+            .steps_at(TurnSlot::ContextProgram, StepPosition::After)
+            .next()
+            .is_some()
+        {
+            self.after_steps = Some(AfterSteps {
+                graph: Arc::clone(graph),
+                runner: StepRunner::for_turn(state, TurnSlot::ContextProgram.as_str(), turn),
+            });
+        }
+        self
+    }
+
+    /// Each after step receives the assembled messages as a
+    /// `ContextProgramOutput` and returns the messages to send. A step that
+    /// fails, or answers messages a provider would refuse, leaves the
+    /// messages as they were; the record says why.
+    async fn run_after_steps(&self, mut output: AssemblyOutput) -> AssemblyOutput {
+        let Some(after) = &self.after_steps else {
+            return output;
+        };
+        for step in after
+            .graph
+            .graph
+            .steps_at(TurnSlot::ContextProgram, StepPosition::After)
+        {
+            let input = serde_json::to_value(swage_protocol::plugin::ContextProgramOutput {
+                messages: output
+                    .messages
+                    .iter()
+                    .map(|message| serde_json::to_value(message).expect("message"))
+                    .collect(),
+                report: None,
+            })
+            .expect("context output");
+            let call = StepInvocation {
+                graph_revision: after.graph.revision,
+                step,
+            };
+            let edited = after
+                .runner
+                .transform(call, input, |value| {
+                    let composed: swage_protocol::plugin::ContextProgramOutput =
+                        serde_json::from_value(value).map_err(|error| error.to_string())?;
+                    let messages = composed
+                        .messages
+                        .iter()
+                        .enumerate()
+                        .map(|(index, message)| {
+                            crate::plugin::slot::composed_message(message)
+                                .map_err(|reason| format!("message {index} {reason}"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if messages.is_empty() {
+                        return Err("the step returned no messages".into());
+                    }
+                    if let Some(incomplete) = swage_core::incomplete_tool_round(&messages) {
+                        return Err(format!(
+                            "a provider would refuse the messages: {incomplete}"
+                        ));
+                    }
+                    Ok(messages)
+                })
+                .await;
+            match edited {
+                Ok(messages) => output.messages = messages,
+                Err(error) => {
+                    tracing::warn!(%error, "a step after context assembly failed; its input is sent");
+                }
+            }
+        }
+        let report = &mut output.report;
+        report.total_tokens = self.settings.tokeniser.count_messages(&output.messages);
+        report.budget_remaining = report
+            .budget
+            .map(|budget| budget as isize - report.total_tokens as isize);
+        output
+    }
+}
+
 #[async_trait::async_trait]
 impl TurnAssembler for ContextProgram<'_> {
     async fn assemble(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput {
+        let output = self.assemble_body(elements).await;
+        self.run_after_steps(output).await
+    }
+}
+
+impl ContextProgram<'_> {
+    async fn assemble_body(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput {
         let settings = &self.settings;
         let kernel = || settings.assemble_builtin(elements);
         self.account.served = "builtin".into();

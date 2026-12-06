@@ -604,7 +604,22 @@ async fn coordinate_turn(
     let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
     let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
-    let call_hook = dispatcher::call_hook_for(state, call_hooks, Some(session_id));
+    let call_hook = dispatcher::call_hook_for(
+        state,
+        call_hooks,
+        Some(session_id),
+        &active_graph,
+        Some(&crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            graph_revision: active_graph.revision,
+            provider: &hook_provider,
+            stop: Some(&cancel_token),
+        }),
+    );
 
     // Step 6: Canonicalise inbound content before persisting any thread message.
     // Input a drained queue recorded for this turn waits for this admission:
@@ -1056,7 +1071,21 @@ async fn coordinate_turn(
             turn_id: Some(prepared_turn_id),
         },
     )
-    .await;
+    .await
+    .with_after_steps(
+        state,
+        &active_graph,
+        &crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            graph_revision: active_graph.revision,
+            provider: &hook_provider,
+            stop: Some(&cancel_token),
+        },
+    );
     let output = context_program.assemble(&elements).await;
     let succession::SuccessionOutcome {
         output,
