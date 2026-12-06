@@ -43,6 +43,7 @@ fn typescript_bindings_are_regenerated() {
     swage_protocol::provider::ToolResult::export_all(&cfg).expect("export tool dispatch output");
     SuccessionSummary::export_all(&cfg).expect("export succession summary");
     plugin::isolate::ModelReply::export_all(&cfg).expect("export model reply");
+    plugin::isolate::ModelRequest::export_all(&cfg).expect("export model request");
     plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");

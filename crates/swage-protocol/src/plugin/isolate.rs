@@ -77,6 +77,47 @@ pub struct PluginCompletionReply {
     pub provider_stop_reason: Option<String>,
 }
 
+/// One message of a context a step hands on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(
+    untagged,
+    expecting = "a message in the conversation's own shape, or text as { role, content }"
+)]
+pub enum StepMessage {
+    /// A message in the conversation's own shape: one the step received,
+    /// handed back as it came or changed within that shape, such as a tool
+    /// result with its text shortened. A message that carries a tool call
+    /// or a tool result always takes this shape.
+    Whole(crate::provider::message::ProviderMessage),
+    /// Text the step wrote, under the role `system`, `user` or `assistant`.
+    /// The host makes it a message of the conversation, and a later step
+    /// receives it whole.
+    Text {
+        role: crate::provider::message::Role,
+        content: String,
+    },
+}
+
+/// The messages one round of a turn is about to send the model: what a step
+/// before the model call receives, and what it returns for the round to
+/// send.
+///
+/// The turn goes on from the messages returned: the next round is sent them
+/// again, followed by this round's reply and the results of its tool calls.
+/// What the turn stores is not the step's to change: its tool calls, their
+/// results and its reply are kept as they happened, and later turns are
+/// assembled from that record. The model, its limits and the tools it is
+/// offered are the turn's own and are not passed. A step that fails leaves
+/// the messages as it received them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRequest {
+    /// In the order they are sent, and never empty. A tool call and its
+    /// result stay together: a call returned has its result after it, and a
+    /// result returned has its call before it.
+    pub messages: Vec<StepMessage>,
+}
+
 /// The model's reply for one round of a turn, whole: what a step after the
 /// model call receives, and what it returns for the turn to go on with.
 ///
@@ -139,6 +180,8 @@ pub struct PluginIsolateSurface {
     read_secret_reply: String,
     completion_request: PluginCompletionRequest,
     completion_reply: PluginCompletionReply,
+    /// Passed to and returned by each step before the model call.
+    model_call_input: ModelRequest,
     /// Passed to and returned by each step after the model call.
     model_call_output: ModelReply,
     succession_summary: SuccessionSummary,
