@@ -671,14 +671,14 @@ async fn credential_matching_turn_status_preserves_poll_and_list_responses() {
     let poll = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let poll = client.poll_turn(turn_id).await.unwrap();
-            if poll.assistant_response.is_some() {
+            if poll.state == "completed" {
                 break poll;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the reply should be recorded");
+    .expect("the turn should reach completed");
     assert_eq!(
         poll.assistant_response.as_deref(),
         Some("literal [REDACTED_SECRET]")
