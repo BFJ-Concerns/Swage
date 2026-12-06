@@ -882,8 +882,8 @@ mod tests {
     }
 
     /// A folder attached to the session's topic after the turn fixed its
-    /// roots is the turn's to read at its next call, and one whose trust is
-    /// revoked meanwhile is not.
+    /// roots is the turn's to read at its next call. A location the person
+    /// allowed that is also an untrusted attachment's folder stays allowed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_tool_follows_the_attachments_as_they_stand_at_each_call() {
         use swage_storage::store::TopicStore;
@@ -938,14 +938,18 @@ mod tests {
             .set_workspace_trust(attachment.id, false)
             .await
             .unwrap();
-        ctx.allowed_paths = vec![folder.clone()];
         assert!(
             matches!(
                 read(&ctx).await,
                 Err(ToolError::RequiresLocationApproval { .. })
             ),
-            "a revoked folder is no longer the turn's to read"
+            "an untrusted folder is not added"
         );
+        ctx.allowed_paths = vec![folder.clone()];
+        let output = read(&ctx)
+            .await
+            .expect("the person's answer for the folder still holds");
+        assert_eq!(output["output"], "attached mid-turn");
     }
 
     #[tokio::test]

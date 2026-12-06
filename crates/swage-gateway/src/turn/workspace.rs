@@ -105,13 +105,14 @@ pub(crate) async fn load_trusted_workspace_policy(
     TrustedWorkspacePolicy::from_attachments(attachments, active_workspace_attachment_id)
 }
 
-/// Bring the roots a file tool resolves paths within up to the session's
-/// attachments as they stand now, so a folder attached or trusted while a
-/// turn runs is the turn's to work in at its next call, and one whose trust
-/// is revoked is no longer. Roots that are not attachments of the session's
-/// topic — its scratch, its remembered locations — are kept as the turn
-/// set them. A placed worker's directory is its whole authority, so its
-/// roots are left alone, as they are where the attachments cannot be read.
+/// Add to the roots a file tool resolves paths within every folder the
+/// session's topic has attached and trusted by now, so a folder attached or
+/// trusted while a turn runs is the turn's to work in at its next call.
+/// Nothing is removed: a root can equal an attachment's path and still be
+/// the person's own location answer, which revoking the attachment's trust
+/// does not withdraw. A placed worker's directory is its whole authority,
+/// so its roots are left alone, as they are where the attachments cannot be
+/// read.
 pub(crate) async fn refresh_attachment_roots(
     storage: &Arc<dyn swage_storage::store::Storage>,
     session_id: &str,
@@ -141,12 +142,6 @@ pub(crate) async fn refresh_attachment_roots(
     };
     let granted =
         |grant: &TrustedWorkspacePath| grant.is_trusted && (grant.can_read || grant.can_write);
-    allowed_paths.retain(|path| {
-        attachments
-            .iter()
-            .filter(|access| access.grant.path == *path)
-            .all(|access| granted(&access.grant))
-    });
     for access in attachments.iter().filter(|access| granted(&access.grant)) {
         if !allowed_paths.contains(&access.grant.path) {
             allowed_paths.push(access.grant.path.clone());
