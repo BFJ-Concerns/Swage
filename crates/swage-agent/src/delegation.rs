@@ -1126,7 +1126,14 @@ mod tests {
                 config,
                 swage_config::ContextTransferConfig::default(),
                 None,
-                serde_json::json!({"dispatch_bound_agent_id": "agent-a"}),
+                serde_json::json!({}),
+                swage_storage::SessionRuntime {
+                    dispatch_bounds: swage_storage::SessionDispatchBounds {
+                        agent_ids: vec!["agent-a".into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
                 tokio_util::sync::CancellationToken::new(),
                 None,
                 None,
