@@ -633,6 +633,7 @@ export function createStreamingStore(
           const refused = code === "provider_refused";
           const toolCalls = get(stream.activeToolCallsStore);
           const settleCalls = interrupted || refused || code === "agent_error";
+          const failedSend = !interrupted && !refused && stream.pendingRequest && !stream.pendingRequest.queued;
           if (interrupted && !get(stream.streamedContentStore) && options?.conversationStore?.settleUnansweredRequest) {
             options.conversationStore.settleUnansweredRequest(
               { turn_state: "interrupted", tool_calls: toolCalls, thread_id: stream.threadId }, ownerId,
@@ -641,7 +642,7 @@ export function createStreamingStore(
             settleResponse(
               ownerId, stream, interrupted ? "interrupted" : refused ? "refused" : "failed",
               stream.runningTurnId ?? undefined, settleCalls ? toolCalls : undefined,
-              code === "agent_error" || code === "not_connected" ? message : undefined,
+              failedSend || code === "agent_error" || code === "not_connected" ? message : undefined,
             );
           }
           stream.turnErrorStore.set({ code, message });

@@ -133,6 +133,8 @@
     sessionModel && modelOptions.includes(sessionModel) ? sessionModel : defaultModelId,
   );
 
+  let composer: MessageInput | undefined = $state();
+
   function abandonBranch(): void {
     conversationStore.abandonActiveBranch?.().catch((error: unknown) => {
       console.error("Failed to abandon branch:", error);
@@ -193,7 +195,7 @@
     </div>
   {/if}
   {#if activeConversation}<ConnectionIndicator store={connectionStore} {onRetry} />{/if}
-  <MessageDisplay store={conversationStore} {streamingStore} {displayPreferences} {onNavigate} />
+  <MessageDisplay store={conversationStore} {streamingStore} {displayPreferences} {onNavigate} sendRequest={(content, attachments) => composer?.sendRequest(content, attachments)} />
   <!-- Keep the composer, and any waiting question above it, visible while the transcript scrolls. -->
   <div class="composer-slot">
     <!-- A waiting question is answerable on every branch, an abandoned one
@@ -207,7 +209,7 @@
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
     {:else}
-      <MessageInput store={streamingStore} {modelOptions} {modelCatalogueReady} {topicConfigurationError} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
+      <MessageInput bind:this={composer} store={streamingStore} {modelOptions} {modelCatalogueReady} {topicConfigurationError} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>

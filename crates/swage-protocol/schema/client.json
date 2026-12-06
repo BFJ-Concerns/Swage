@@ -3703,6 +3703,13 @@
         "role": {
           "type": "string"
         },
+        "submitted_content": {
+          "description": "Text to resubmit when repeating a person-authored input whose\nrecorded content was rewritten on admission.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "thread_id": {
           "format": "uuid",
           "type": "string"

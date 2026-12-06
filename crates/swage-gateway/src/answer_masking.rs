@@ -91,6 +91,7 @@ fn mask_messages(messages: &mut [MessageView], secrets: &[String]) {
 
 fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_record_text(&mut message.content, secrets);
+    mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);
     swage_storage::mask_message_attachments(&mut message.attachments, secrets);
     for call in &mut message.tool_calls {

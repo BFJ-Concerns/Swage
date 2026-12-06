@@ -354,7 +354,7 @@
     refreshActiveConversation: (shouldInstall) =>
       conversationStore.refreshActiveConversation(shouldInstall),
     selectThread: (threadId) => conversationStore.selectThread!(threadId),
-    branchFrom: (messageId, before) => conversationStore.branchFrom!(messageId, before),
+    branchFrom: (messageId, before, signal) => conversationStore.branchFrom!(messageId, before, signal),
     abandonActiveBranch: () => conversationStore.abandonActiveBranch!(),
   };
 

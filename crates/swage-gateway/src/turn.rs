@@ -624,10 +624,17 @@ async fn coordinate_turn(
     let mut admitted = Vec::with_capacity(awaiting_admission.len());
     let mut refused = Vec::new();
     let mut modified_by_hooks = Vec::new();
+    let mut submitted_inputs = Vec::new();
     for message in &awaiting_admission {
         match admit_queued_message(state, &config, session_id, &inbound_plugin_hooks, message).await
         {
             Ok(result) => {
+                if message.origin == swage_storage::MessageOrigin::User {
+                    submitted_inputs.push(
+                        (message.content != result.canonical_content)
+                            .then(|| message.content.clone()),
+                    );
+                }
                 modified_by_hooks.extend(result.modified_by_hooks);
                 admitted.push((message.id, result.canonical_content));
             }
@@ -735,6 +742,10 @@ async fn coordinate_turn(
     .await;
 
     if !before_inbound.modified_by_hooks.is_empty() {
+        if awaiting_admission.is_empty() && origin == swage_storage::MessageOrigin::User {
+            submitted_inputs
+                .push((content != before_inbound.canonical_content).then(|| content.clone()));
+        }
         record_failed_turn_on_error(
             state,
             session_id,
@@ -746,6 +757,7 @@ async fn coordinate_turn(
                     &InboundAudit {
                         canonical_input: before_inbound.canonical_content.clone(),
                         modified_by_hooks: before_inbound.modified_by_hooks.clone(),
+                        submitted_inputs,
                     },
                 )
                 .await

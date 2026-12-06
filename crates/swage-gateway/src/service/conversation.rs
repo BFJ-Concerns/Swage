@@ -46,6 +46,7 @@ pub(crate) fn message_view(
         role: message.role.to_string(),
         origin: message.origin,
         content: message.content,
+        submitted_content: None,
         attachments: crate::turn::message_attachments(&message.attachments)?,
         timestamp: message.created_at,
         turn_state,
@@ -91,6 +92,7 @@ struct TurnAccounts {
     state: HashMap<Uuid, TurnState>,
     tool_calls: HashMap<Uuid, Vec<ToolCallView>>,
     failure_message: HashMap<Uuid, String>,
+    submitted_content: HashMap<Uuid, String>,
     /// Each turn's last message: it carries the failure explanation and,
     /// for a turn that ended without a reply, the tool calls an assistant
     /// message would otherwise carry — so the account is not lost with the
@@ -107,6 +109,7 @@ impl TurnAccounts {
         messages: &[swage_storage::model::Message],
     ) -> Result<Self, GatewayError> {
         let mut accounts = Self::default();
+        let mut submitted_inputs = HashMap::new();
         for turn in turns {
             let turn_id = turn.id;
             let records = storage.list_tool_calls_by_turn(turn_id).await?;
@@ -117,6 +120,9 @@ impl TurnAccounts {
             if let Some(message) = turn.failure_message {
                 accounts.failure_message.insert(turn_id, message);
             }
+            if let Some(audit) = turn.inbound_audit {
+                submitted_inputs.insert(turn_id, audit.submitted_inputs.into_iter());
+            }
             accounts.state.insert(turn_id, turn.state);
         }
         for message in messages {
@@ -124,6 +130,15 @@ impl TurnAccounts {
                 continue;
             };
             accounts.last_message.insert(turn_id, message.id);
+            if message.role == Role::User
+                && message.origin == swage_storage::MessageOrigin::User
+                && let Some(text) = submitted_inputs
+                    .get_mut(&turn_id)
+                    .and_then(|inputs| inputs.next())
+                    .flatten()
+            {
+                accounts.submitted_content.insert(message.id, text);
+            }
             if message.role == Role::Assistant {
                 accounts.replied.insert(turn_id);
             }
@@ -149,6 +164,7 @@ impl TurnAccounts {
             .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
         let mut view = message_view(message, turn_state, tool_calls)?;
         view.failure_message = failure_message;
+        view.submitted_content = self.submitted_content.get(&view.id).cloned();
         Ok(view)
     }
 }

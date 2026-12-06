@@ -1312,30 +1312,34 @@ describe("branching from a message", () => {
     await vi.waitFor(() => expect(startTurn).toHaveBeenCalledWith(
       "Revised question", undefined, undefined, undefined, original.attachments,
     ));
-    expect(branchFrom).toHaveBeenCalledWith("original", true);
+    expect(branchFrom).toHaveBeenCalledWith("original", true, expect.any(AbortSignal));
     expect(original.content).toBe("First draft");
   });
 
   it("asks again from the first input of a streamed reply's turn before its row is fetched", async () => {
     const first: MessageView = {
-      id: "input-a", role: "user", content: "First",
+      id: "input-a", role: "user", content: "First rewritten", submitted_content: "First",
       timestamp: "2026-03-20T10:00:00Z", turn_id: "turn",
     };
     const second: MessageView = {
-      ...first, id: "input-b", content: "Second", timestamp: "2026-03-20T10:00:01Z",
+      id: "input-b", role: "user", content: "Second",
+      timestamp: "2026-03-20T10:00:01Z", turn_id: "turn",
     };
+    const earlierReply = { ...makeAssistantMessage("Partial answer", undefined, undefined, "completed", "turn"), id: "partial" };
     const reply = makeAssistantMessage("Original answer", undefined, undefined, "completed", "turn");
     const branchFrom = vi.fn(async () => "retry");
     const startTurn = vi.fn();
     component = mount(MessageDisplay, {
       target: document.body,
       props: {
-        store: { ...makeConversationStore([first, second, reply], branchFrom), activeThreadId: "retry" },
+        store: { ...makeConversationStore([first, second, earlierReply, reply], branchFrom), activeThreadId: "retry" },
         streamingStore: { ...makeStreamingStore(), startTurn },
       },
     });
 
-    [...document.querySelectorAll("button")].find((button) => button.textContent === "Ask again")!.click();
+    const actions = [...document.querySelectorAll("button")].filter((button) => button.textContent === "Ask again");
+    expect(actions).toHaveLength(1);
+    actions[0].click();
 
     await vi.waitFor(() => expect(startTurn).toHaveBeenCalledWith("First\n\nSecond"));
     expect(branchFrom).toHaveBeenCalledWith("input-a", true);
