@@ -455,6 +455,47 @@ impl ToolDispatcher {
             }
         }
 
+        self.run_reviewed(tool.as_ref(), params, ctx, agent_id)
+            .await
+    }
+
+    /// Execute a tool that has already been approved by a human reviewer.
+    ///
+    /// Identical to [`dispatch`] but skips step 2 (permission check). The
+    /// agent loop calls this after receiving an `Approved` decision for a
+    /// tool that returned `ToolError::RequiresApproval` from `dispatch`.
+    pub async fn dispatch_approved(
+        &self,
+        tool_name: &str,
+        params: Value,
+        ctx: &dyn ToolContext,
+        agent_id: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        // Step 1: Registry lookup.
+        let tool = self
+            .registry
+            .get(tool_name)
+            .ok_or_else(|| ToolError::NotFound {
+                name: tool_name.to_owned(),
+            })?;
+
+        // Step 2 (permission check) intentionally skipped — human approved.
+        self.run_reviewed(tool.as_ref(), params, ctx, agent_id)
+            .await
+    }
+
+    /// Steps 3 to 7 for a call whose review is done: the rate limit, argument
+    /// validation, execution, leak detection and output assembly. Every
+    /// dispatch that executes anything passes through here.
+    async fn run_reviewed(
+        &self,
+        tool: &dyn Tool,
+        params: Value,
+        ctx: &dyn ToolContext,
+        agent_id: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        let tool_name = tool.name();
+
         // Step 3: Rate limit check — checked and recorded atomically.
         match self
             .rate_limiter
@@ -485,14 +526,10 @@ impl ToolDispatcher {
 
         // Step 5: Execute with wall-clock timing.
         // If an execution strategy is set, delegate to it; otherwise call the
-        // tool directly (the default, backward-compatible path).
+        // tool directly.
         let start = Instant::now();
         let raw_output = match &self.execution_strategy {
-            Some(strategy) => {
-                strategy
-                    .execute(tool.as_ref(), tool_name, &params, ctx)
-                    .await
-            }
+            Some(strategy) => strategy.execute(tool, tool_name, &params, ctx).await,
             None => {
                 ctx.mark_execution_started();
                 tool.execute(params, ctx).await
@@ -519,87 +556,6 @@ impl ToolDispatcher {
             cost: None,
             duration,
             // Raw output preserved only in debug mode for post-hoc inspection.
-            raw: if self.debug_mode {
-                Some(raw_output)
-            } else {
-                None
-            },
-        })
-    }
-
-    /// Execute a tool that has already been approved by a human reviewer.
-    ///
-    /// Identical to [`dispatch`] but skips step 2 (permission check). The
-    /// agent loop calls this after receiving an `Approved` decision for a
-    /// tool that returned `ToolError::RequiresApproval` from `dispatch`.
-    pub async fn dispatch_approved(
-        &self,
-        tool_name: &str,
-        params: Value,
-        ctx: &dyn ToolContext,
-        agent_id: &str,
-    ) -> Result<ToolOutput, ToolError> {
-        // Step 1: Registry lookup.
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ToolError::NotFound {
-                name: tool_name.to_owned(),
-            })?;
-
-        // Step 2 (permission check) intentionally skipped — human approved.
-
-        // Step 3: Rate limit check.
-        match self
-            .rate_limiter
-            .check(agent_id, tool_name, &self.rate_config)
-        {
-            RateLimitDecision::Allowed => {}
-            RateLimitDecision::Limited { retry_after } => {
-                return Err(ToolError::ExecutionFailed {
-                    name: tool_name.to_owned(),
-                    message: format!(
-                        "rate limit exceeded; retry after {:.1}s",
-                        retry_after.as_secs_f64()
-                    ),
-                });
-            }
-        }
-
-        // Step 4: Schema validation.
-        let schema = tool.parameters();
-        validate_tool_schema(tool_name, &schema, &params)?;
-        tool.validate_call(&params)?;
-
-        // Step 5: Execute with timing.
-        let start = Instant::now();
-        let raw_output = match &self.execution_strategy {
-            Some(strategy) => {
-                strategy
-                    .execute(tool.as_ref(), tool_name, &params, ctx)
-                    .await
-            }
-            None => {
-                ctx.mark_execution_started();
-                tool.execute(params, ctx).await
-            }
-        }
-        .map_err(ToolError::execution_uncertain)?;
-        let execution = tool.execution_outcome(&raw_output);
-        let duration = start.elapsed();
-
-        // Step 6: Leak detection.
-        let raw_str = serde_json::to_string(&raw_output).unwrap_or_default();
-        let scanned_str = self.leak_detector.scan(&raw_str);
-        let result: Value =
-            serde_json::from_str(&scanned_str).unwrap_or(Value::String(scanned_str));
-
-        // Step 7: Assemble output.
-        Ok(ToolOutput {
-            execution,
-            result,
-            cost: None,
-            duration,
             raw: if self.debug_mode {
                 Some(raw_output)
             } else {
