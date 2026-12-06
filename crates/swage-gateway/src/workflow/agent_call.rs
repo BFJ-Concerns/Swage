@@ -188,6 +188,7 @@ async fn execute_workflow_agent_turn(
     composition: crate::turn::DispatchContextComposition,
     journal_entry_id: Uuid,
     requested_model: Option<String>,
+    admitted_workflow_model: crate::turn::WorkflowTurnModel,
     reuse_persisted_input: bool,
     cause: WorkflowAttemptCause,
 ) -> Result<WorkflowTurnAttempt, WorkflowHostError> {
@@ -222,6 +223,7 @@ async fn execute_workflow_agent_turn(
         composition,
         Some(journal_entry_id),
         requested_model,
+        Some(Box::new(admitted_workflow_model)),
         Some(provider_failure.clone()),
         Some(run_id),
         reuse_persisted_input,
@@ -345,6 +347,8 @@ pub(super) async fn run_ephemeral_agent_call(
         resolved_working_directory,
         cancellation,
         None,
+        None,
+        None,
     )
     .await
 }
@@ -361,6 +365,8 @@ async fn run_ephemeral_agent_call_with_admission(
     resolved_working_directory: Option<ResolvedWorkerPlacement>,
     cancellation: CancellationToken,
     route_admission: Option<&RouteAdmission>,
+    admission: Option<AgentCallAdmission>,
+    captured_model: Option<&str>,
 ) -> Result<AgentCallResult, WorkflowHostError> {
     if request.session.is_some()
         && let Some(task) = request.task.as_deref()
@@ -370,15 +376,32 @@ async fn run_ephemeral_agent_call_with_admission(
         )
         .into());
     }
-    let call_config = resolve_agent_call_config(state, topic_id, &request)
-        .await
-        .map_err(|error| format!("AgentCallError: {error}"))?;
-    let inherited_workflow_call_tools = state
+    let run_models_and_tools = state
         .storage
         .get_workflow_run(run_id)
         .await
-        .map_err(|error| error.to_string())?
-        .and_then(|run| run.workflow_call_tools);
+        .map_err(|error| error.to_string())?;
+    let (inherited_workflow_call_tools, run_models) = run_models_and_tools
+        .map(|run| (run.workflow_call_tools, run.models))
+        .unwrap_or_default();
+    let inherited_model = run_models.inherited;
+    let AgentCallAdmission {
+        config: call_config,
+        primary_model,
+        continuation_selected_model,
+        ..
+    } = match admission {
+        Some(admitted) => admitted,
+        None => resolve_agent_admission(
+            state,
+            topic_id,
+            run_models.catalogue_scope.as_ref(),
+            &request,
+            captured_model,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    };
     let effective_call_tools = match (
         inherited_workflow_call_tools.as_ref(),
         request.tools.as_ref(),
@@ -394,26 +417,10 @@ async fn run_ephemeral_agent_call_with_admission(
         (None, Some(requested)) => Some(requested.clone()),
         (None, None) => None,
     };
-    if let Some(model) = request.model.as_deref()
-        && let Err(error) = crate::turn::resolve_requested_turn_model(&call_config, model)
-        && !declared_fallback_can_serve(&call_config, &request)
-    {
-        // The model the call names is not in the catalogue and no declared
-        // fallback can serve it. The call fails here, before a worker is
-        // created, as its own catalogue error — never as an allowance
-        // refusal raised by whichever ledger it would have drawn on.
-        return Err(WorkflowHostError::Message(format!(
-            "AgentCallError: {error}"
-        )));
-    }
-    // A named model the catalogue lacks reaches here only when its declared
-    // fallback will serve the call, and `call_config` then names neither.
-    if let Some(floor) = request.min_effort
-        && request.model.as_deref().is_none_or(|model| {
-            crate::turn::resolve_requested_turn_model(&call_config, model).is_ok()
-        })
-    {
-        refuse_below_effort_floor(state, &call_config, &request, floor).await?;
+    if request.worker.is_some() && (request.model.is_none() || primary_model.is_some()) {
+        check_agent_effort_floor(state, &call_config, &request)
+            .await
+            .map_err(|error| error.to_string())?;
     }
     // This identity deliberately cannot name an agent definition: definition
     // ids exclude underscores. Bare workflow workers therefore receive the
@@ -424,8 +431,8 @@ async fn run_ephemeral_agent_call_with_admission(
         // created. The token must name one of the run's own journalled
         // workers — an id from anywhere else (another run, an interactive
         // session) is refused, so a script can never walk into a session
-        // its run does not own. The session's dispatch bound rides its
-        // metadata and is re-read by the turn path, so grants are
+        // its run does not own. Turn admission reads the session's dispatch
+        // bounds again, so grants are
         // re-derived at this start like any other.
         Some(session_ref) => {
             if let Some(task) = request.task.as_deref() {
@@ -434,13 +441,7 @@ async fn run_ephemeral_agent_call_with_admission(
                     .get_session(session_ref.session_id)
                     .await
                     .map_err(|error| error.to_string())?
-                    .and_then(|session| session.metadata)
-                    .and_then(|metadata| {
-                        metadata
-                            .get("task_definition")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    });
+                    .and_then(|session| session.dispatch_bounds.task_definition_id);
                 if request.worker.is_none() || persisted_task.as_deref() != Some(task) {
                     return Err(format!(
                         "AgentCallError: task {task:?} cannot be selected on a continued session; select it when creating the worker"
@@ -538,26 +539,11 @@ async fn run_ephemeral_agent_call_with_admission(
                 )
                 .map_err(|error| format!("AgentCallError: {error}"))?;
             }
-            if request.tools.is_some() {
-                let persisted_tools = session
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| {
-                        metadata.get(crate::turn::WORKFLOW_CALL_TOOLS_METADATA_KEY)
-                    })
-                    .map(|tools| serde_json::from_value::<Vec<String>>(tools.clone()))
-                    .transpose()
-                    .map_err(|error| {
-                        format!(
-                            "AgentCallError: continued session has invalid call-scoped tools: {error}"
-                        )
-                    })?;
-                if persisted_tools != effective_call_tools {
-                    return Err(
-                        "AgentCallError: tools cannot be changed on a continued session; select them when creating the worker"
-                            .into(),
-                    );
-                }
+            if request.tools.is_some() && session.dispatch_bounds.tools != effective_call_tools {
+                return Err(
+                    "AgentCallError: tools cannot be changed on a continued session; select them when creating the worker"
+                        .into(),
+                );
             }
             let thread = ThreadStore::get(state.storage.as_ref(), session_ref.thread_id)
                 .await
@@ -576,12 +562,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 .agent
                 .clone()
                 .unwrap_or_else(|| BARE_WORKFLOW_AGENT_ID.to_string());
-            let mut metadata = crate::turn::dispatch_bound_metadata(dispatch_bound_agent_ids)
-                .unwrap_or_else(|| serde_json::json!({}));
-            crate::turn::add_dispatch_bound_task_definition_ids(
-                &mut metadata,
-                dispatch_bound_task_definition_ids,
-            );
+            let mut metadata = serde_json::json!({});
             // The journal entry id survives an interrupted call's re-run
             // (replay reuses the started entry), so the worker's idempotent
             // writes — knowledge captures — dedup against the first attempt.
@@ -604,13 +585,9 @@ async fn run_ephemeral_agent_call_with_admission(
                 crate::service::resolve_task_definition(state.storage.as_ref(), task)
                     .await
                     .map_err(|error| error.to_string())?;
-                metadata["task_definition"] = Value::String(task.clone());
             }
             if let Some(effort) = request.effort {
                 metadata["effort"] = serde_json::json!(effort);
-            }
-            if let Some(tools) = effective_call_tools.as_ref() {
-                metadata[crate::turn::WORKFLOW_CALL_TOOLS_METADATA_KEY] = serde_json::json!(tools);
             }
             if let Some(skills) = request.skills.as_ref() {
                 let topic = state
@@ -630,16 +607,26 @@ async fn run_ephemeral_agent_call_with_admission(
             }
             let session = state
                 .storage
-                .create_session(NewSession {
-                    topic_id,
-                    agent_id: agent_id.clone(),
-                    origin: swage_storage::SessionOrigin::WorkflowWorker { run_id },
-                    metadata: Some(metadata),
-                    active_workspace_attachment_id: None,
-                })
+                .create_session_with_dispatch_bounds(
+                    NewSession {
+                        topic_id,
+                        agent_id: agent_id.clone(),
+                        origin: swage_storage::SessionOrigin::WorkflowWorker { run_id },
+                        metadata: Some(metadata),
+                        active_workspace_attachment_id: None,
+                    },
+                    swage_storage::SessionDispatchBounds {
+                        agent_ids: dispatch_bound_agent_ids.to_vec(),
+                        task_definition_ids: dispatch_bound_task_definition_ids.to_vec(),
+                        task_definition_id: request.task.clone(),
+                        tools: effective_call_tools.clone(),
+                    },
+                )
                 .await
                 .map_err(|error| error.to_string())?;
-            if let Some(model) = request.model.as_deref() {
+            if let Some(model) = primary_model.as_deref().filter(|model| {
+                request.model.is_some() || inherited_model.as_deref() == Some(*model)
+            }) {
                 state
                     .storage
                     .set_session_selected_model(session.id, Some(model.to_string()))
@@ -702,6 +689,20 @@ async fn run_ephemeral_agent_call_with_admission(
         skills: persisted_skills.or_else(|| request.skills.clone()),
     };
     let cause = attempt_cause_for(state.storage.as_ref(), run_id, journal_entry_id).await?;
+    let source = if request.model.is_some() && request.session.is_none() {
+        "request"
+    } else if request.session.is_none() && inherited_model.is_some() {
+        "workflow_inherited"
+    } else if continuation_selected_model {
+        "conversation"
+    } else {
+        "configured_default"
+    };
+    let admitted_model = crate::turn::WorkflowTurnModel {
+        catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
+        key: primary_model,
+        source,
+    };
     let primary = execute_workflow_agent_turn(
         state,
         run_id,
@@ -716,6 +717,7 @@ async fn run_ephemeral_agent_call_with_admission(
         composition.clone(),
         journal_entry_id,
         request.model.clone(),
+        admitted_model,
         false,
         cause,
     )
@@ -793,7 +795,7 @@ async fn run_ephemeral_agent_call_with_admission(
             else {
                 return Err(error.into());
             };
-            crate::turn::resolve_requested_turn_model(&call_config, &fallback_model)
+            let fallback_key = crate::turn::resolve_requested_turn_model(&call_config, &fallback_model)
                 .map_err(|fallback_error| {
                     format!(
                         "AgentCallError: selected model failed before output ({error}); declared fallback {fallback_model:?} is unavailable: {fallback_error}"
@@ -803,7 +805,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 && let Some(route) = swage_config::resolve_provider_route(
                     &call_config.models,
                     &call_config.providers,
-                    Some(&fallback_model),
+                    Some(&fallback_key),
                 )
             {
                 admission.admit(route.provider_id).await?;
@@ -824,7 +826,12 @@ async fn run_ephemeral_agent_call_with_admission(
                 cancellation,
                 composition,
                 journal_entry_id,
-                Some(fallback_model.clone()),
+                Some(fallback_key.clone()),
+                crate::turn::WorkflowTurnModel {
+                    catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
+                    key: Some(fallback_key.clone()),
+                    source: "request",
+                },
                 reuse_persisted_input,
                 WorkflowAttemptCause::ProviderFallback {
                     primary_failure: error.clone(),
@@ -839,7 +846,7 @@ async fn run_ephemeral_agent_call_with_admission(
             if request.session.is_none() {
                 state
                     .storage
-                    .set_session_selected_model(session_id, Some(fallback_model.clone()))
+                    .set_session_selected_model(session_id, Some(fallback_key))
                     .await
                     .map_err(|error| error.to_string())?;
             }
@@ -951,54 +958,128 @@ async fn run_ephemeral_agent_call_with_admission(
 /// resolves here, as does any provider the budget does not split out.
 const FALLBACK_PROVIDER_ROUTE: &str = "default";
 
-/// Resolve the allowance route before admission and carry its provider id to
-/// settlement. A continued worker inherits its session's selected model.
-pub(super) async fn resolve_agent_budget_route(
+#[derive(Debug, thiserror::Error)]
+pub(super) enum AgentCallRouteError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("AgentCallError: {0}")]
+    Configuration(String),
+}
+
+impl From<GatewayError> for AgentCallRouteError {
+    fn from(error: GatewayError) -> Self {
+        match error {
+            GatewayError::ValidationError(_) => Self::Refused(format!("AgentCallError: {error}")),
+            _ => Self::Configuration(error.to_string()),
+        }
+    }
+}
+
+impl From<String> for AgentCallRouteError {
+    fn from(message: String) -> Self {
+        Self::Configuration(message)
+    }
+}
+
+/// The catalogue selection and allowance for one dispatch attempt.
+pub(super) struct AgentCallAdmission {
+    config: Box<swage_config::ResolvedConfig>,
+    pub(super) primary_model: Option<String>,
+    pub(super) route: Option<String>,
+    continuation_selected_model: bool,
+}
+
+pub(super) async fn resolve_agent_admission(
     state: &AppState,
     topic_id: Uuid,
+    catalogue_scope: Option<&swage_storage::WorkflowCatalogueScope>,
     request: &AgentCallRequest,
-) -> Result<Option<String>, String> {
-    let config = resolve_agent_call_config(state, topic_id, request).await?;
-    if let Some(route) = swage_config::resolve_provider_route(
-        &config.models,
-        &config.providers,
-        request.model.as_deref(),
-    ) {
-        return Ok(Some(route.provider_id.to_string()));
-    }
-    if request.model.is_some() {
-        // An unavailable model can still be served by a declared fallback, and
-        // the allowance drawn on is then the fallback's own route. With no
-        // fallback to serve it the call fails as its catalogue error before a
-        // worker exists: it draws on nothing, so it has no route and no
-        // ceiling may refuse it.
-        if let Some(route) = declared_fallback_model(request)
-            .and_then(|fallback| {
-                swage_config::resolve_provider_route(
-                    &config.models,
-                    &config.providers,
-                    Some(fallback),
-                )
-            })
-            .map(|route| route.provider_id.to_string())
-        {
-            return Ok(Some(route));
+    pinned_model: Option<&str>,
+) -> Result<AgentCallAdmission, AgentCallRouteError> {
+    let (mut config, selected_model) =
+        resolve_agent_call_config(state, topic_id, catalogue_scope, request).await?;
+    let explicit = pinned_model.or(request.model.as_deref());
+    let primary = if let Some(key) = pinned_model {
+        if !config.models.entries.contains_key(key) {
+            return Err(AgentCallRouteError::Refused(format!(
+                "AgentCallError: captured workflow model '{key}' is no longer configured"
+            )));
         }
-        return crate::turn::resolve_requested_turn_model(
-            &config,
-            request.model.as_deref().expect("checked above"),
-        )
-        .map(|_| None)
-        .map_err(|error| error.to_string());
+        Ok(Some(key.to_owned()))
+    } else {
+        explicit
+            .map(|model| crate::turn::resolve_requested_turn_model(&config, model))
+            .transpose()
+    };
+    let (choice, primary_model) = match primary {
+        Ok(key) => {
+            config = crate::turn::effective_session_config(config, key.as_deref());
+            if request.worker.is_none() {
+                check_agent_effort_floor(state, &config, request).await?;
+            }
+            let key = key.or_else(|| {
+                config
+                    .models
+                    .default_model()
+                    .map(|_| config.models.default.clone())
+            });
+            (key.clone(), key)
+        }
+        Err(error) => {
+            let Some(fallback) = declared_fallback_model(request)
+                .filter(|_| pinned_model.is_none())
+                .and_then(|model| crate::turn::resolve_requested_turn_model(&config, model).ok())
+            else {
+                return Err(AgentCallRouteError::from(error));
+            };
+            (Some(fallback), None)
+        }
+    };
+    let route =
+        swage_config::resolve_provider_route(&config.models, &config.providers, choice.as_deref())
+            .map(|route| route.provider_id.to_owned())
+            .or_else(|| {
+                explicit
+                    .is_none()
+                    .then(|| FALLBACK_PROVIDER_ROUTE.to_owned())
+            });
+    let continuation_selected_model = request.session.is_some()
+        && selected_model.as_deref().is_some_and(|model| {
+            crate::turn::resolve_model_catalogue_entry(&config.models, model).is_some()
+        });
+    Ok(AgentCallAdmission {
+        config: Box::new(config),
+        primary_model,
+        route,
+        continuation_selected_model,
+    })
+}
+
+/// The agent a new workflow worker runs as. A script that names one names
+/// an agent as any caller does, admitted before its files are read; one that
+/// names none runs the workflow's own bare worker.
+pub(super) async fn admitted_call_agent(
+    state: &AppState,
+    topic_id: Uuid,
+    agent: Option<&str>,
+) -> Result<String, AgentCallRouteError> {
+    match agent {
+        Some(agent) => {
+            crate::service::admit_named_agent(state.storage.as_ref(), agent, topic_id)
+                .await
+                .map_err(AgentCallRouteError::from)?;
+            Ok(agent.to_owned())
+        }
+        None => Ok(BARE_WORKFLOW_AGENT_ID.to_owned()),
     }
-    Ok(Some(FALLBACK_PROVIDER_ROUTE.into()))
 }
 
 async fn resolve_agent_call_config(
     state: &AppState,
     topic_id: Uuid,
+    catalogue_scope: Option<&swage_storage::WorkflowCatalogueScope>,
     request: &AgentCallRequest,
-) -> Result<swage_config::ResolvedConfig, String> {
+) -> Result<(swage_config::ResolvedConfig, Option<String>), AgentCallRouteError> {
     let (agent_id, selected_model, task_id) = match request.session.as_ref() {
         Some(session_ref) => {
             let session = state
@@ -1007,20 +1088,15 @@ async fn resolve_agent_call_config(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("session {} no longer exists", session_ref.session_id))?;
-            let task_id = session
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("task_definition"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            (session.agent_id, session.selected_model_id, task_id)
+            (
+                session.agent_id,
+                session.selected_model_id,
+                session.dispatch_bounds.task_definition_id,
+            )
         }
         None => (
-            request
-                .agent
-                .clone()
-                .unwrap_or_else(|| BARE_WORKFLOW_AGENT_ID.to_string()),
-            request.model.clone(),
+            admitted_call_agent(state, topic_id, request.agent.as_deref()).await?,
+            None,
             request.task.clone(),
         ),
     };
@@ -1030,54 +1106,34 @@ async fn resolve_agent_call_config(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config = crate::turn::load_session_config(state, &topic.location(), &agent_id)
+    let mut config = crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id)
+        .await
         .map_err(|error| error.to_string())?;
-    match crate::service::resolve_effective_agent_definition(
-        state.storage.as_ref(),
-        &agent_id,
-        topic_id,
-    )
-    .await
-    {
-        Ok(Some(definition)) => {
-            config = crate::turn::apply_agent_definition(config, &definition.definition);
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(
-                %agent_id,
-                %error,
-                "failed to resolve the workflow agent definition for budget admission; using file config alone"
-            );
-        }
+    if let Some(scope) = catalogue_scope {
+        let scoped = super::staffing::scoped_catalogue_config(state, scope)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        crate::turn::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
     }
     if let Some(task_id) = task_id {
-        let definition = crate::service::resolve_task_definition(state.storage.as_ref(), &task_id)
-            .await
-            .map_err(|error| error.to_string())?;
+        let definition =
+            crate::service::resolve_task_definition(state.storage.as_ref(), &task_id).await?;
         config = crate::turn::apply_task_definition(config, &definition)
             .map_err(|error| error.to_string())?;
     }
-    Ok(crate::turn::effective_session_config(
-        config,
-        selected_model.as_deref(),
-    ))
+    let config = crate::turn::effective_session_config(config, selected_model.as_deref());
+    Ok((config, selected_model))
 }
 
-/// Refuse a call that declares the least effort it accepts (`minEffort`)
-/// where the model it would run on would serve it below that: its effort
-/// clamped to a lower level the model does support, no effort set for it at
-/// all, or a model that takes no effort control. The refusal is the call's
-/// own failure, raised before a worker exists and journalled with the call.
-///
-/// `config` is the call's resolved configuration, its default model the one
-/// the call would run on.
-async fn refuse_below_effort_floor(
+/// Check whether the resolved model can serve the call's minimum effort.
+async fn check_agent_effort_floor(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
     request: &AgentCallRequest,
-    floor: swage_core::Effort,
-) -> Result<(), WorkflowHostError> {
+) -> Result<(), AgentCallRouteError> {
+    let Some(floor) = request.min_effort else {
+        return Ok(());
+    };
     let continued_session_metadata = match request.session.as_ref() {
         Some(session_ref) => state
             .storage
@@ -1093,7 +1149,7 @@ async fn refuse_below_effort_floor(
         None,
         config,
     )
-    .map_err(|error| format!("AgentCallError: {error}"))?;
+    .map_err(AgentCallRouteError::from)?;
     // The catalogue id, as a script names the model.
     let model = &config.models.default;
     let shortfall = match requested {
@@ -1116,7 +1172,7 @@ async fn refuse_below_effort_floor(
     };
     match shortfall {
         None => Ok(()),
-        Some(shortfall) => Err(WorkflowHostError::Message(format!(
+        Some(shortfall) => Err(AgentCallRouteError::Refused(format!(
             "EffortFloorError: the call accepts no effort below {floor} (minEffort), but {shortfall}"
         ))),
     }
@@ -1132,14 +1188,6 @@ fn declared_fallback_model(request: &AgentCallRequest) -> Option<&str> {
         .flatten()
 }
 
-fn declared_fallback_can_serve(
-    config: &swage_config::ResolvedConfig,
-    request: &AgentCallRequest,
-) -> bool {
-    declared_fallback_model(request)
-        .is_some_and(|fallback| crate::turn::resolve_requested_turn_model(config, fallback).is_ok())
-}
-
 pub(super) async fn complete_agent_entry(
     state: &AppState,
     run_id: Uuid,
@@ -1151,6 +1199,8 @@ pub(super) async fn complete_agent_entry(
     resolved_working_directory: Option<ResolvedWorkerPlacement>,
     cancellation: CancellationToken,
     route_admission: &RouteAdmission,
+    admission: Option<AgentCallAdmission>,
+    captured_model: Option<&str>,
 ) -> Result<AgentCallResult, WorkflowHostError> {
     state.active_workflow_workers.lock().await.insert(
         entry_id,
@@ -1176,6 +1226,8 @@ pub(super) async fn complete_agent_entry(
         resolved_working_directory,
         cancellation,
         Some(route_admission),
+        admission,
+        captured_model,
     )
     .await
     {

@@ -16,7 +16,7 @@ use swage_core::{
     ChatMessage, CompletionRequest, ContentPart, Role, UnusableSummary,
     transcript_for_model_context,
 };
-use swage_protocol::client::context::CompactionRecord;
+use swage_protocol::client::context::{CompactionRecord, SuccessionCall};
 use swage_provider::LlmProvider;
 use swage_storage::Storage;
 
@@ -33,6 +33,29 @@ use crate::error::AgentError;
 /// Sixteen bytes per message leaves room for roles and provider framing while
 /// keeping clearly small contexts off the counting endpoint.
 const PER_MESSAGE_TOKEN_OVERHEAD_BYTES: u64 = 16;
+
+/// What writes the summary the first tier stands in for older messages, when
+/// the embedder serves summaries through its own step rather than the
+/// runtime's provider call. It answers the request the runtime would have
+/// sent, as the turn's summaries are answered, and returns every model call
+/// it made so the compaction record carries them.
+#[async_trait::async_trait]
+pub trait CompactionSummariser: Send + Sync {
+    async fn summarise(&self, request: CompletionRequest) -> SummaryAnswer;
+}
+
+impl std::fmt::Debug for dyn CompactionSummariser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompactionSummariser")
+    }
+}
+
+/// A summariser's answer: the summary, or why none could stand in for the
+/// messages, and the model calls made either way.
+pub struct SummaryAnswer {
+    pub summary: Result<String, String>,
+    pub calls: Vec<SuccessionCall>,
+}
 
 /// Result of checking a prompt against its compaction threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +117,8 @@ pub async fn exceeds_threshold_with_model(
 ///
 /// Set `threshold_known_exceeded` when the caller has just established that
 /// the prompt exceeds its native tokenizer threshold. This preserves that
-/// breach if a later count is transiently unavailable.
+/// breach if a later count is transiently unavailable. `summariser`, when
+/// given, writes the first tier's summary in place of `provider`.
 pub async fn compact_with_model(
     messages: Vec<ChatMessage>,
     threshold: &CompactionThreshold,
@@ -104,6 +128,7 @@ pub async fn compact_with_model(
     focus: Option<&str>,
     model: Option<&str>,
     threshold_known_exceeded: bool,
+    summariser: Option<&dyn CompactionSummariser>,
 ) -> Result<(Vec<ChatMessage>, Option<CompactionRecord>), AgentError> {
     let mut native_breach = threshold_known_exceeded;
     if !native_breach {
@@ -124,7 +149,8 @@ pub async fn compact_with_model(
         messages,
         removed: mut messages_removed,
         failure_reason,
-    } = try_summarise(messages, provider, focus, model).await;
+        calls,
+    } = try_summarise(messages, provider, summariser, focus, model).await;
     let failure_reason = failure_reason.as_deref();
     let evaluation =
         exceeds_threshold_with_model(&messages, threshold, provider, model, native_breach).await;
@@ -140,6 +166,7 @@ pub async fn compact_with_model(
                 tokens_after,
                 focus,
                 failure_reason,
+                calls,
             )),
         ));
     }
@@ -162,6 +189,7 @@ pub async fn compact_with_model(
                 tokens_after,
                 focus,
                 failure_reason,
+                calls,
             )),
         ));
     }
@@ -184,6 +212,7 @@ pub async fn compact_with_model(
                 tokens_after,
                 focus,
                 failure_reason,
+                calls,
             )),
         ));
     }
@@ -288,13 +317,15 @@ than 300 words; a conversation that settled little needs fewer.";
 /// summarised. The summary stands after the system messages that preceded
 /// the cut, where the messages it replaces stood.
 ///
-/// A provider failure, or a reply that cannot stand in for the messages,
-/// returns the original list and zero removals so tier 2 can continue
-/// without attributing a list change that did not happen, with the reason
-/// the summary was not used for the compaction record.
+/// The request goes to `summariser` when the embedder supplies one, and
+/// otherwise to `provider`. A failure, or a reply that cannot stand in for
+/// the messages, returns the original list and zero removals so tier 2 can
+/// continue without attributing a list change that did not happen, with the
+/// reason the summary was not used for the compaction record.
 async fn try_summarise(
     messages: Vec<ChatMessage>,
     provider: &dyn LlmProvider,
+    summariser: Option<&dyn CompactionSummariser>,
     focus: Option<&str>,
     model: Option<&str>,
 ) -> SummaryOutcome {
@@ -351,21 +382,27 @@ async fn try_summarise(
         tool_definitions: vec![],
     };
 
-    let response = match provider.complete(summarise_request).await {
-        Ok(response) => response,
-        Err(error) => {
-            return SummaryOutcome::unchanged(
-                messages,
-                Some(format!("the summary could not be written: {error}")),
-            );
+    let (written, calls) = match summariser {
+        Some(summariser) => {
+            let answer = summariser.summarise(summarise_request).await;
+            (answer.summary, answer.calls)
+        }
+        None => (
+            provider_summary(provider, summarise_request).await,
+            Vec::new(),
+        ),
+    };
+    let text = match written {
+        Ok(text) => text,
+        Err(reason) => {
+            let mut outcome = SummaryOutcome::unchanged(messages, Some(reason));
+            outcome.calls = calls;
+            return outcome;
         }
     };
-    if let Some(unusable) = UnusableSummary::of(&response.finish_reason, &response.content) {
-        return SummaryOutcome::unchanged(messages, Some(unusable.to_string()));
-    }
     let summary = ChatMessage::new(
         Role::System,
-        format!("Summary of earlier conversation: {}", response.content),
+        format!("Summary of earlier conversation: {text}"),
     );
     let mut compacted = standing;
     compacted.push(summary);
@@ -374,16 +411,34 @@ async fn try_summarise(
         messages: compacted,
         removed: summarised.len(),
         failure_reason: None,
+        calls,
     }
 }
 
+/// The runtime's own summary: the request on the turn's provider, its reply
+/// refused when it cannot stand in for the messages.
+async fn provider_summary(
+    provider: &dyn LlmProvider,
+    request: CompletionRequest,
+) -> Result<String, String> {
+    let response = provider
+        .complete(request)
+        .await
+        .map_err(|error| format!("the summary could not be written: {error}"))?;
+    if let Some(unusable) = UnusableSummary::of(&response.finish_reason, &response.content) {
+        return Err(unusable.to_string());
+    }
+    Ok(response.content)
+}
+
 /// What the summarising tier left: the message list, how many source
-/// messages it replaced, and why it replaced none when it tried and could
-/// not.
+/// messages it replaced, why it replaced none when it tried and could not,
+/// and the model calls an embedder's summariser made.
 struct SummaryOutcome {
     messages: Vec<ChatMessage>,
     removed: usize,
     failure_reason: Option<String>,
+    calls: Vec<SuccessionCall>,
 }
 
 impl SummaryOutcome {
@@ -392,6 +447,7 @@ impl SummaryOutcome {
             messages,
             removed: 0,
             failure_reason,
+            calls: Vec::new(),
         }
     }
 }
@@ -416,6 +472,7 @@ fn compaction_record(
     tokens_after: usize,
     focus: Option<&str>,
     failure_reason: Option<&str>,
+    calls: Vec<SuccessionCall>,
 ) -> CompactionRecord {
     CompactionRecord {
         element: "agent_history".to_string(),
@@ -429,7 +486,7 @@ fn compaction_record(
         failure_reason: failure_reason.map(str::to_owned),
         focus: focus.map(str::to_owned),
         diagnosis: None,
-        calls: Vec::new(),
+        calls,
     }
 }
 
@@ -1167,6 +1224,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1174,7 +1232,7 @@ mod tests {
                     ("runtime", compacted),
                     (
                         "summary",
-                        try_summarise(messages.clone(), provider.as_ref(), None, None)
+                        try_summarise(messages.clone(), provider.as_ref(), None, None, None)
                             .await
                             .messages,
                     ),
@@ -1240,12 +1298,114 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .expect("compact should succeed when below threshold");
 
         assert_eq!(result.0.len(), original_count);
         assert!(result.1.is_none());
+    }
+
+    /// Answers with a fixed result, keeping each request, and reports one
+    /// model call either way.
+    struct StepSummariser {
+        summary: Result<String, String>,
+        requests: Mutex<Vec<CompletionRequest>>,
+    }
+
+    #[async_trait]
+    impl CompactionSummariser for StepSummariser {
+        async fn summarise(&self, request: CompletionRequest) -> SummaryAnswer {
+            self.requests.lock().expect("request lock").push(request);
+            SummaryAnswer {
+                summary: self.summary.clone(),
+                calls: vec![SuccessionCall {
+                    stage: swage_protocol::client::context::SuccessionStage::Summary,
+                    model: "step-model".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost: None,
+                    report: None,
+                    failure_reason: None,
+                    request: None,
+                    response: None,
+                    provider_stop_reason: None,
+                }],
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embedders_summariser_writes_the_summary_in_place_of_the_provider() {
+        let messages = vec![
+            text_msg(Role::User, "message one"),
+            text_msg(Role::Assistant, "message two"),
+            text_msg(Role::User, "message three"),
+            text_msg(Role::Assistant, "message four"),
+        ];
+        let provider = SummaryProvider::new("the provider's summary");
+        let written = StepSummariser {
+            summary: Ok("the step's summary".into()),
+            requests: Mutex::new(Vec::new()),
+        };
+        let (result, record) = compact_with_model(
+            messages.clone(),
+            &CompactionThreshold::MessageCount(3),
+            provider.as_ref(),
+            stub_storage().as_ref(),
+            Uuid::new_v4(),
+            None,
+            None,
+            false,
+            Some(&written),
+        )
+        .await
+        .expect("compact should succeed");
+        assert!(provider.requests.lock().expect("request lock").is_empty());
+        let instruction =
+            written.requests.lock().expect("request lock")[0].messages[0].text_content();
+        assert!(instruction.starts_with(SUMMARY_INSTRUCTIONS));
+        assert_eq!(
+            result[0].text_content(),
+            "Summary of earlier conversation: the step's summary"
+        );
+        let record = record.expect("compaction record");
+        assert_eq!(record.actual_strategy, "summarisation");
+        assert_eq!(record.calls.len(), 1);
+        assert_eq!(record.calls[0].model, "step-model");
+
+        // A summary the step could not write leaves the later tiers to
+        // reduce the context, with its reason and calls on the record.
+        let refused = StepSummariser {
+            summary: Err("the step returned no summary".into()),
+            requests: Mutex::new(Vec::new()),
+        };
+        let (result, record) = compact_with_model(
+            messages,
+            &CompactionThreshold::MessageCount(3),
+            provider.as_ref(),
+            stub_storage().as_ref(),
+            Uuid::new_v4(),
+            None,
+            None,
+            false,
+            Some(&refused),
+        )
+        .await
+        .expect("compact should succeed");
+        assert!(
+            result
+                .iter()
+                .all(|message| !message.text_content().starts_with("Summary"))
+        );
+        let record = record.expect("compaction record");
+        assert_eq!(record.actual_strategy, "truncation");
+        assert_eq!(
+            record.failure_reason.as_deref(),
+            Some("the step returned no summary")
+        );
+        assert_eq!(record.calls.len(), 1);
     }
 
     #[tokio::test]
@@ -1269,6 +1429,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .expect("compact should succeed");
@@ -1323,6 +1484,7 @@ mod tests {
             Some("Preserve dates and named decisions"),
             None,
             false,
+            None,
         )
         .await
         .expect("focused compaction should succeed");
@@ -1390,6 +1552,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
             .await
             .expect("compact should succeed via truncation fallback");
@@ -1434,6 +1597,7 @@ mod tests {
             None,
             Some("selected-model"),
             false,
+            None,
         )
         .await
         .expect("compact should succeed");
@@ -1486,6 +1650,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .expect("compact should succeed via truncation fallback");
@@ -1540,6 +1705,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .await
         .expect_err("a failed native recount cannot clear the known breach");
@@ -1566,6 +1732,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .expect_err("a native breach established during compaction must remain latched");
@@ -1593,6 +1760,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .await
         .expect("a text-only compacted prompt below the byte bound must not require recounting");
@@ -1626,6 +1794,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .expect("the estimate fallback must remain available without a native breach");
@@ -1660,6 +1829,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await;
 

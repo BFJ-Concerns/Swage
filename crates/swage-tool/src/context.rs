@@ -40,12 +40,25 @@ pub trait ToolContext: Send + Sync {
         None
     }
 
+    /// The dispatcher's report that this context's call has passed every
+    /// gate and is being handed to execution as `tool` with `arguments` —
+    /// the call as raised, or the one a hook left in its place. A context
+    /// serving a raised call passes the report to that call's
+    /// [`Admission`](crate::admission::Admission), whose module says who
+    /// reads it and where it is recorded. A context that wraps another for a
+    /// nested call does not forward the report: the nested call is not the
+    /// call the wrapped context serves.
+    fn admitted_to_execution(&self, _tool: &str, _arguments: &serde_json::Value) {}
+
+    /// The execution strategy's report that the admitted call's work is
+    /// starting, from which a call cancelled mid-flight is settled as
+    /// started or not.
+    fn mark_execution_started(&self) {}
+
     /// The turn_id for the currently executing turn.
     ///
     /// Available when the dispatcher is invoked from within an agent turn.
     /// Used by tools that need to persist auxiliary records against the turn.
-    fn mark_execution_started(&self) {}
-
     fn turn_id(&self) -> Option<uuid::Uuid> {
         None
     }

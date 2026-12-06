@@ -23,13 +23,13 @@ use crate::model::{
     PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
     PluginSettingsRecord, ProviderRoundRecord, QueuedInputAdmission, QueuedMessageRefusal,
     RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session,
-    SessionActivity, SessionListing, SessionVariable, SourceCapture, SourceObservation,
-    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
-    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
-    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
-    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
-    WorkspaceAttachment,
+    SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable,
+    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
+    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
+    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
+    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
+    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -117,7 +117,31 @@ pub trait WorkspaceAttachmentStore: Send + Sync {
 
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    async fn create_session(&self, session: NewSession) -> Result<Session, StorageError>;
+    async fn create_session(&self, session: NewSession) -> Result<Session, StorageError> {
+        self.create_session_with_runtime(session, SessionRuntime::default())
+            .await
+    }
+
+    async fn create_session_with_dispatch_bounds(
+        &self,
+        session: NewSession,
+        dispatch_bounds: SessionDispatchBounds,
+    ) -> Result<Session, StorageError> {
+        self.create_session_with_runtime(
+            session,
+            SessionRuntime {
+                dispatch_bounds,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn create_session_with_runtime(
+        &self,
+        session: NewSession,
+        runtime: SessionRuntime,
+    ) -> Result<Session, StorageError>;
     async fn get_session(&self, id: Uuid) -> Result<Option<Session>, StorageError>;
     /// List sessions in the topic ordered by updated_at DESC.
     async fn list_by_topic(&self, topic_id: Uuid) -> Result<Vec<Session>, StorageError>;
@@ -827,6 +851,7 @@ pub trait ToolCallStore: Send + Sync {
     /// model-facing text the caller computed (leak-scanned and compacted),
     /// which history replays to the provider. `id` identifies the exact row
     /// returned by `create_tool_call`, even if a provider reuses a call ID.
+    /// `admitted_as` records a replacement handed to execution under that ID.
     #[allow(clippy::too_many_arguments)]
     async fn update_tool_call_result(
         &self,
@@ -838,6 +863,7 @@ pub trait ToolCallStore: Send + Sync {
         truncated: bool,
         total_bytes: Option<i64>,
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError>;
 
     /// Fetch all tool calls for a turn, ordered by position ascending.
@@ -886,6 +912,7 @@ pub trait ToolCallStore: Send + Sync {
                 false,
                 None,
                 execution,
+                record.admitted_as,
             )
             .await?;
             settled += 1;
@@ -998,6 +1025,7 @@ pub trait ThreadStore: Send + Sync {
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
+        before: bool,
     ) -> Result<ThreadBranch, StorageError>;
 
     /// List branch lineage rows for a session ordered by creation time.
@@ -1699,6 +1727,16 @@ pub trait WorkflowStore: Send + Sync {
         &self,
         id: Uuid,
         error_message: &str,
+    ) -> Result<WorkflowJournalRecord, StorageError> {
+        self.fail_workflow_journal_entry_with_request(id, error_message, None)
+            .await
+    }
+    /// Settles the failure and any request annotations in the same write.
+    async fn fail_workflow_journal_entry_with_request(
+        &self,
+        id: Uuid,
+        error_message: &str,
+        request: Option<serde_json::Value>,
     ) -> Result<WorkflowJournalRecord, StorageError>;
     async fn record_workflow_call_dispatch(
         &self,
@@ -2070,7 +2108,11 @@ mod tests {
 
     #[async_trait]
     impl SessionStore for StubStorage {
-        async fn create_session(&self, _: NewSession) -> Result<Session, StorageError> {
+        async fn create_session_with_runtime(
+            &self,
+            _: NewSession,
+            _: SessionRuntime,
+        ) -> Result<Session, StorageError> {
             unimplemented!()
         }
         async fn get_session(&self, _: Uuid) -> Result<Option<Session>, StorageError> {
@@ -3148,7 +3190,12 @@ mod tests {
         async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn create_branch(&self, _: Uuid, _: Uuid) -> Result<ThreadBranch, StorageError> {
+        async fn create_branch(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: bool,
+        ) -> Result<ThreadBranch, StorageError> {
             unimplemented!()
         }
         async fn list_branches_by_session(
@@ -3187,6 +3234,7 @@ mod tests {
             _truncated: bool,
             _total_bytes: Option<i64>,
             _execution: Option<swage_protocol::client::conversation::ToolExecution>,
+            _admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
@@ -3764,10 +3812,11 @@ mod tests {
         ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }
-        async fn fail_workflow_journal_entry(
+        async fn fail_workflow_journal_entry_with_request(
             &self,
             _: Uuid,
             _: &str,
+            _: Option<serde_json::Value>,
         ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }

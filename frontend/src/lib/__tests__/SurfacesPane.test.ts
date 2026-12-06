@@ -71,7 +71,6 @@ function fakeStore(initial: SurfaceResponse) {
     createSurface: vi.fn(async () => null),
     refreshLibrary: vi.fn(async () => {}),
     saveToLibrary: vi.fn(async () => {}),
-    entryName: vi.fn(() => null),
     writeModule: vi.fn(async (): Promise<SurfaceModuleView | null> => null),
     deleteModule: vi.fn(async () => {}),
     moveModule: vi.fn(async () => {}),

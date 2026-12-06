@@ -6,14 +6,22 @@
 // before it is allowed to shed. Returns a cut/keep list; a feature sheds only
 // on a positive find AND a cross-family confirm.
 
+export const meta = {
+  modelRoles: {
+    "workflow.grounding.finder.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.grounding.finder.claude": {"defaultModel": "anthropic:claude-sonnet-5-5"},
+    "workflow.grounding.verifier.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+  },
+};
+
 // Worker policy — declared once per family; every agent() call spreads its
 // family's pins, and call sites override only where a stage's residue earns
 // more, with a comment naming it. The default posture is the find stage:
 // retrieval-shaped code-reading at the resting level. Pin model and effort
 // together on every call: an unpinned call has no model to ride.
 const FAMILY = {
-  gpt: { model: "gpt-6.1-sol", effort: "medium" },
-  claude: { model: "claude-sonnet-5-5", effort: "medium" },
+  gpt: () => ({ model: workerModel("workflow.grounding.finder.gpt"), effort: "medium" }),
+  claude: () => ({ model: workerModel("workflow.grounding.finder.claude"), effort: "medium" }),
 };
 
 // This is shedding's beat 2 (see references/shedding-workflow.md).
@@ -75,8 +83,8 @@ const opposite = (family) => (family === "gpt" ? "claude" : "gpt");
 // contract — the named residue that earns the step up from the declared
 // family pins.
 const VERIFY_OPTS = {
-  gpt: { effort: "high" },
-  claude: { model: "claude-opus-5-5", effort: "high" },
+  gpt: () => ({ ...FAMILY.gpt(), effort: "high" }),
+  claude: () => ({ model: workerModel("workflow.grounding.verifier.claude"), effort: "high" }),
 };
 
 // Keep reply schemas an object with additionalProperties:false and every
@@ -197,7 +205,7 @@ const results = await pipeline(
     const finder = finderFamily(item.i);
     dispatching(`find:${finder}:${item.i}`, "re-briefed", "each candidate is found blind by one family; a finder sharing another candidate's context would read the code with expectations");
     return agent(findPrompt(item), {
-      ...FAMILY[finder],
+      ...FAMILY[finder](),
       cwd: repo,
       schema: findingSchema,
       label: `find:${finder}:${item.i}`,
@@ -232,8 +240,7 @@ const results = await pipeline(
     const verifier = opposite(prev.finder);
     dispatching(`verify:${verifier}:${item.i}`, "re-briefed", "the verifier is the opposite family by design and reads the code itself: a finder continuing into its own verification would confirm its own call");
     return agent(verifyPrompt(item, finding), {
-      ...FAMILY[verifier],
-      ...VERIFY_OPTS[verifier],
+      ...VERIFY_OPTS[verifier](),
       cwd: repo,
       schema: verifySchema,
       label: `verify:${verifier}:${item.i}`,

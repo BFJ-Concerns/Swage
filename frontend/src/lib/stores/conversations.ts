@@ -131,8 +131,8 @@ export interface ConversationStore {
   readonly branches?: ConversationBranch[];
   /** Show `threadId`'s messages, or the root thread's for null. */
   selectThread?(threadId: string | null): Promise<void>;
-  /** Branch the active thread at `messageId` and move onto the branch. */
-  branchFrom?(messageId: string): Promise<void>;
+  /** Branch at the anchor and return the child ID once it is in view. */
+  branchFrom?(messageId: string, before?: boolean): Promise<string | null>;
   /** Set the active branch aside and return to the root thread. */
   abandonActiveBranch?(): Promise<void>;
 }
@@ -213,14 +213,14 @@ export function createConversationStore(): ConversationStore & {
   // Show one thread's messages inside the active conversation. The root is
   // re-read whole (its view is the conversation's); a branch replaces only
   // the message list, so the conversation's identity and scope stay put.
-  async function showThread(threadId: string | null): Promise<void> {
+  async function showThread(threadId: string | null, shouldInstall = () => true): Promise<void> {
     const activeConversation = get(activeConversationStore);
     if (!activeConversation) return;
     if (threadId === null) {
       const root = await api.getConversation(activeConversation.id);
       // The person may have moved to another conversation while the read
       // was in flight; a snapshot of the one they left is not installed.
-      if (get(activeConversationStore)?.id !== activeConversation.id) return;
+      if (get(activeConversationStore)?.id !== activeConversation.id || !shouldInstall()) return;
       rememberRoot(root);
       activeConversationStore.set(root);
       activeThreadIdStore.set(null);
@@ -229,7 +229,7 @@ export function createConversationStore(): ConversationStore & {
     }
     const thread = await api.getThread(threadId);
     const current = get(activeConversationStore);
-    if (current?.id !== activeConversation.id) return;
+    if (current?.id !== activeConversation.id || !shouldInstall()) return;
     activeConversationStore.set({ ...current, messages: thread.messages });
     activeThreadIdStore.set(threadId);
     markIncomplete(conversationViewKey(activeConversation.id, threadId), false);
@@ -796,19 +796,25 @@ export function createConversationStore(): ConversationStore & {
       await showThread(threadId);
     },
 
-    async branchFrom(messageId) {
+    async branchFrom(messageId, before = false) {
       const activeConversation = get(activeConversationStore);
-      if (!activeConversation) return;
-      const parentThreadId = get(activeThreadIdStore) ?? activeConversation.root_thread_id;
-      if (parentThreadId === undefined) {
-        // A locally built detail that has not been fetched yet has no root
-        // thread to branch; reading the conversation settles it.
-        await loadConversationDetail(activeConversation.id);
-        return this.branchFrom!(messageId);
-      }
-      const branch = await api.createBranch(activeConversation.id, parentThreadId, messageId);
+      if (!activeConversation) return null;
+      const { id, root_thread_id } = activeConversation;
+      const selectedThread = get(activeThreadIdStore);
+      const request = selectionRequest;
+      const sameConversation = () =>
+        request === selectionRequest && get(activeConversationStore)?.id === id;
+      const sameView = () => sameConversation() && get(activeThreadIdStore) === selectedThread;
+      const parentThreadId = selectedThread ?? root_thread_id ?? (await api.getConversation(id)).root_thread_id;
+      if (!sameView() || !parentThreadId) return null;
+      const branch = await api.createBranch(id, parentThreadId, messageId, before);
+      if (!sameConversation()) return null;
       branchesStore.update((branches) => [...branches, branch]);
-      await showThread(branch.child_thread_id);
+      if (!sameView()) return null;
+      await showThread(branch.child_thread_id, sameView);
+      return sameConversation() && get(activeThreadIdStore) === branch.child_thread_id
+        ? branch.child_thread_id
+        : null;
     },
 
     async abandonActiveBranch() {

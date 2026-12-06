@@ -138,6 +138,7 @@ fn server_event_tool_start_includes_parent_call_id_when_some() {
 #[test]
 fn server_event_tool_end_serialises() {
     let event = ServerEvent::ToolEnd {
+        admitted_as: None,
         execution: None,
         call_id: "toolu_01abc".to_string(),
         tool: "shell".to_string(),
@@ -162,6 +163,7 @@ fn server_event_tool_end_serialises() {
 #[test]
 fn server_event_tool_end_omits_parent_call_id_when_none() {
     let event = ServerEvent::ToolEnd {
+        admitted_as: None,
         execution: None,
         call_id: "toolu_native".to_string(),
         tool: "shell".to_string(),
@@ -182,6 +184,7 @@ fn server_event_tool_end_omits_parent_call_id_when_none() {
 #[test]
 fn server_event_tool_end_includes_parent_call_id_when_some() {
     let event = ServerEvent::ToolEnd {
+        admitted_as: None,
         execution: None,
         call_id: "sub_01".to_string(),
         tool: "shell".to_string(),
@@ -199,6 +202,7 @@ fn server_event_tool_end_includes_parent_call_id_when_some() {
 #[test]
 fn server_event_tool_end_serialises_without_total_bytes() {
     let event = ServerEvent::ToolEnd {
+        admitted_as: None,
         execution: None,
         call_id: "toolu_02".to_string(),
         tool: "file_read".to_string(),
@@ -219,6 +223,7 @@ fn server_event_tool_end_serialises_without_total_bytes() {
 #[test]
 fn server_event_tool_end_truncated() {
     let event = ServerEvent::ToolEnd {
+        admitted_as: None,
         execution: None,
         call_id: "toolu_03".to_string(),
         tool: "shell".to_string(),

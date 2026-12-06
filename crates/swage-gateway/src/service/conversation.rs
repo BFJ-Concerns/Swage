@@ -404,23 +404,8 @@ impl ConversationService {
                 "agent_id must not be empty".to_string(),
             ));
         }
-        match crate::service::resolve_effective_agent_definition(
-            self.storage.as_ref(),
-            &agent_id,
-            topic_id,
-        )
-        .await?
-        {
-            None => Err(GatewayError::ValidationError(format!(
-                "no agent definition named '{agent_id}' is visible to this topic"
-            ))),
-            Some(definition) if !definition.selectable => {
-                Err(GatewayError::ValidationError(format!(
-                    "'{agent_id}' is the platform's own agent and cannot be chosen for a session"
-                )))
-            }
-            Some(_) => Ok(agent_id),
-        }
+        crate::service::admit_named_agent(self.storage.as_ref(), &agent_id, topic_id).await?;
+        Ok(agent_id)
     }
 
     /// List the conversations of the general scope, newest visible activity first.
@@ -709,7 +694,11 @@ impl ConversationService {
 
         let branch = self
             .storage
-            .create_branch(req.thread_id, req.from_message_id)
+            .create_branch(
+                req.thread_id,
+                req.from_message_id,
+                req.before.unwrap_or(false),
+            )
             .await?;
 
         // The lineage is audit-trail material: a reader reconstructs where a
@@ -731,6 +720,7 @@ impl ConversationService {
                     "child_thread_id": branch.child_thread_id,
                     "parent_thread_id": branch.parent_thread_id,
                     "branched_from_message_id": branch.branched_from_message_id,
+                    "before": req.before.unwrap_or(false),
                 }),
             })
             .await?;
@@ -943,6 +933,7 @@ fn tool_call_record_to_view(record: swage_storage::model::ToolCallRecord) -> Too
         .map(|text| serde_json::from_str(&text).unwrap_or(JsonValue::String(text)));
 
     ToolCallView {
+        admitted_as: record.admitted_as,
         execution: record.execution,
         call_id: record.call_id,
         tool: record.tool,
@@ -1098,6 +1089,7 @@ mod branch_tests {
                 CreateConversationBranchRequest {
                     thread_id: root.root_thread_id,
                     from_message_id: first,
+                    before: None,
                 },
             )
             .await
@@ -1171,6 +1163,7 @@ mod branch_tests {
                 CreateConversationBranchRequest {
                     thread_id: root.root_thread_id,
                     from_message_id: first,
+                    before: None,
                 },
             )
             .await

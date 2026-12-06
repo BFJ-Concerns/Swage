@@ -7,6 +7,7 @@ import type { QueuedMessageView } from "./QueuedMessageView";
 import type { ReplyActionRef } from "./ReplyActionRef";
 import type { SchemaValidationError } from "./SchemaValidationError";
 import type { ToolExecution } from "./ToolExecution";
+import type { ToolInvocation } from "./ToolInvocation";
 import type { WorkflowEntryEvent } from "./WorkflowEntryEvent";
 import type { WorkflowRunCompletedEvent } from "./WorkflowRunCompletedEvent";
 import type { WorkflowRunStartedEvent } from "./WorkflowRunStartedEvent";
@@ -26,7 +27,7 @@ parent_call_id?: string | null,
  * One-line headline for the call, from the tool's declared display
  * hints. Omitted when the tool declares none.
  */
-summary?: string | null, } | { "type": "tool_end", execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
+summary?: string | null, } | { "type": "tool_end", admitted_as?: ToolInvocation | null, execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
 /**
  * "success" or "error".
  */

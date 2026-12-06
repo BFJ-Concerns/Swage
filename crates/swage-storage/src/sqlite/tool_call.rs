@@ -18,15 +18,28 @@ use crate::store::ToolCallStore;
 /// Map a row from `SELECT id, turn_id, agent_id, call_id, tool, arguments,
 /// result, model_result, status, duration_ms, truncated,
 /// total_bytes, provider_round, position, created_at, parent_call_id,
-/// display_summary`.
+/// display_summary, execution, admitted_tool, admitted_arguments`.
 fn row_to_tool_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolCallRecord> {
     let id: String = row.get(0)?;
     let turn_id: String = row.get(1)?;
     let created: String = row.get(14)?;
 
+    let admitted_tool: Option<String> = row.get(18)?;
+    let admitted_arguments: Option<String> = row.get(19)?;
+    let admitted_as = admitted_tool
+        .zip(admitted_arguments)
+        .map(
+            |(tool, arguments)| swage_protocol::client::conversation::ToolInvocation {
+                tool,
+                arguments: serde_json::from_str(&arguments)
+                    .unwrap_or(serde_json::Value::String(arguments)),
+            },
+        );
+
     // SQLite stores booleans as integers; map 0/1 back to bool.
     let truncated_int: i64 = row.get(10)?;
     Ok(ToolCallRecord {
+        admitted_as,
         id: parse_uuid(&id)?,
         turn_id: parse_uuid(&turn_id)?,
         agent_id: row.get(2)?,
@@ -122,6 +135,7 @@ impl ToolCallStore for SqliteStorage {
             )?;
 
             Ok(ToolCallRecord {
+                admitted_as: None,
                 execution: tool_call.execution,
                 id,
                 turn_id: tool_call.turn_id,
@@ -151,7 +165,7 @@ impl ToolCallStore for SqliteStorage {
                 "SELECT id, turn_id, agent_id, call_id, tool, arguments,
                         result, model_result, status, duration_ms, truncated, total_bytes,
                         provider_round, position, created_at, parent_call_id,
-                        display_summary, execution
+                        display_summary, execution, admitted_tool, admitted_arguments
                  FROM tool_calls WHERE id = ?1",
                 params![id.to_string()],
                 row_to_tool_call,
@@ -172,7 +186,7 @@ impl ToolCallStore for SqliteStorage {
                 "SELECT id, turn_id, agent_id, call_id, tool, arguments,
                         result, model_result, status, duration_ms, truncated, total_bytes,
                         provider_round, position, created_at, parent_call_id,
-                        display_summary, execution
+                        display_summary, execution, admitted_tool, admitted_arguments
                  FROM tool_calls WHERE turn_id = ?1 AND call_id = ?2",
                 params![turn_id.to_string(), call_id],
                 row_to_tool_call,
@@ -192,19 +206,25 @@ impl ToolCallStore for SqliteStorage {
         truncated: bool,
         total_bytes: Option<i64>,
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError> {
         let id = id.to_string();
         let mut result = result.to_owned();
         let mut model_result = model_result.to_owned();
         self.mask(&mut result);
         self.mask(&mut model_result);
+        let (mut admitted_tool, mut admitted_arguments) = admitted_as
+            .map(|call| (Some(call.tool), Some(call.arguments.to_string())))
+            .unwrap_or_default();
+        self.mask_option(&mut admitted_tool);
+        self.mask_option(&mut admitted_arguments);
         let status = status.to_owned();
 
         self.with_conn(move |conn| {
             let updated = conn.execute(
                 "UPDATE tool_calls
                  SET result=?1, model_result=?2, status=?3, duration_ms=?4, truncated=?5,
-                     total_bytes=?6, execution=?8
+                     total_bytes=?6, execution=?8, admitted_tool=?9, admitted_arguments=?10
                  WHERE id=?7",
                 params![
                     &result,
@@ -220,6 +240,8 @@ impl ToolCallStore for SqliteStorage {
                         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(
                             error
                         )))?,
+                    &admitted_tool,
+                    &admitted_arguments,
                 ],
             )?;
             if updated != 1 {
@@ -239,7 +261,7 @@ impl ToolCallStore for SqliteStorage {
                 "SELECT id, turn_id, agent_id, call_id, tool, arguments,
                         result, model_result, status, duration_ms, truncated, total_bytes,
                         provider_round, position, created_at,
-                        parent_call_id, display_summary, execution
+                        parent_call_id, display_summary, execution, admitted_tool, admitted_arguments
                  FROM tool_calls
                  WHERE turn_id = ?1
                  ORDER BY provider_round ASC, position ASC",
@@ -407,6 +429,7 @@ mod tests {
                 false,
                 Some(22),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -445,7 +468,9 @@ mod tests {
             .await
             .unwrap();
         storage
-            .update_tool_call_result(first.id, "first", "first", "success", 1, false, None, None)
+            .update_tool_call_result(
+                first.id, "first", "first", "success", 1, false, None, None, None,
+            )
             .await
             .unwrap();
         let mut later = new_call(turn_id, "reused", 0);
@@ -453,7 +478,7 @@ mod tests {
         let second = storage.create_tool_call(later).await.unwrap();
         storage
             .update_tool_call_result(
-                second.id, "second", "second", "success", 2, false, None, None,
+                second.id, "second", "second", "success", 2, false, None, None, None,
             )
             .await
             .unwrap();
@@ -482,6 +507,7 @@ mod tests {
                 10,
                 true,
                 Some(50_000),
+                None,
                 None,
             )
             .await
@@ -695,6 +721,7 @@ mod tests {
                 false,
                 Some(20),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -734,6 +761,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn admitted_arguments_are_masked_and_the_raised_call_stays_available() {
+        use swage_protocol::client::conversation::{ToolExecution, ToolInvocation};
+
+        let (storage, turn_id) = make_turn().await;
+        let raised = storage
+            .create_tool_call(new_call(turn_id, "rewritten", 0))
+            .await
+            .unwrap();
+        storage
+            .secret_values
+            .replace(vec!["test-admission-secret".into()]);
+        storage
+            .update_tool_call_result(
+                raised.id,
+                "done",
+                "done",
+                "success",
+                1,
+                false,
+                None,
+                Some(ToolExecution::succeeded()),
+                Some(ToolInvocation {
+                    tool: "replacement".into(),
+                    arguments: serde_json::json!({"path": "test-admission-secret"}),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let saved = storage.get_tool_call(raised.id).await.unwrap().unwrap();
+        assert_eq!(saved.tool, raised.tool);
+        assert_eq!(saved.arguments, raised.arguments);
+        assert_eq!(
+            saved.admitted_as,
+            Some(ToolInvocation {
+                tool: "replacement".into(),
+                arguments: serde_json::json!({"path": swage_core::secret_masking::REDACTED_SECRET}),
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn settling_a_call_records_one_tool_call_event_attributed_to_its_session() {
         let (storage, turn_id) = make_turn().await;
         let record = storage
@@ -753,6 +822,7 @@ mod tests {
                 "success",
                 12,
                 false,
+                None,
                 None,
                 None,
             )
@@ -780,12 +850,14 @@ mod tests {
         // Settling the same row again with the same status is not a second
         // event; a changed status is.
         storage
-            .update_tool_call_result(record.id, "{}", "{}", "success", 13, false, None, None)
+            .update_tool_call_result(
+                record.id, "{}", "{}", "success", 13, false, None, None, None,
+            )
             .await
             .unwrap();
         assert_eq!(tool_call_events(&storage).await.len(), 1);
         storage
-            .update_tool_call_result(record.id, "{}", "{}", "error", 14, false, None, None)
+            .update_tool_call_result(record.id, "{}", "{}", "error", 14, false, None, None, None)
             .await
             .unwrap();
         assert_eq!(tool_call_events(&storage).await.len(), 2);

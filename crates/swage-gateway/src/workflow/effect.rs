@@ -79,7 +79,7 @@ impl EffectRecoveryHost for GatewayEffectRecoveryHost {
 
     async fn probe(&self, key: Uuid, _request: &Value) -> Result<Option<Value>, String> {
         self.capability
-            .probe(key, &self.payload)
+            .probe(key, &self.payload, self.effect_seq)
             .await
             .and_then(|receipt| {
                 receipt

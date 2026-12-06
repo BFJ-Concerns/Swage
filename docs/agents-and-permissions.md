@@ -233,6 +233,12 @@ definitions alongside global ones. In either case, a definition in the
 selected scope hides a global definition with the same id.
 The `agent_id` field when creating a conversation selects
 the default or a visible authored definition; other choices are refused.
+The same rule governs every other place a caller names an agent to run: a
+delegation from a conversation, a delegate message sent to
+`POST /api/messages`, and a workflow's `agent()` call or held worker that
+names an agent. A name that is not an agent id, not visible in the scope, or
+the memory curator is refused before the agent's files are read. A workflow
+call that names no agent runs the workflow's own bare worker.
 
 ## Operator guidance (`AGENTS.md`)
 

@@ -8,6 +8,17 @@
 // gates: a missing leg is reported as a gap, never absorbed into a
 // clean-looking result.
 
+export const meta = {
+  modelRoles: {
+    "workflow.commitment-audit.miner.gpt": {"defaultModel": "openai:gpt-6-luna"},
+    "workflow.commitment-audit.miner.claude": {"defaultModel": "anthropic:claude-sonnet-5-5"},
+    "workflow.commitment-audit.diff.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.commitment-audit.diff.claude": {"defaultModel": "anthropic:claude-sonnet-5-5"},
+    "workflow.commitment-audit.hollow.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
+    "workflow.commitment-audit.hollow.claude": {"defaultModel": "anthropic:claude-opus-5-5"}
+  },
+};
+
 // Worker policy — declared once per family; every agent() call spreads its
 // family's pins, and stages override only where their residue earns more,
 // with a comment naming it. The default posture is the mining stage:
@@ -16,8 +27,8 @@
 // floor — the brief decides the path. Pin model and effort together on every
 // call: an unpinned call has no model to ride.
 const FAMILY = {
-  gpt: { model: "gpt-6-luna", effort: "low" },
-  claude: { model: "claude-sonnet-5-5", effort: "low" },
+  gpt: () => ({ model: workerModel("workflow.commitment-audit.miner.gpt"), effort: "low" }),
+  claude: () => ({ model: workerModel("workflow.commitment-audit.miner.claude"), effort: "low" }),
 };
 
 // Run this before the sign-off read of any round that worked product intent
@@ -91,12 +102,12 @@ const hollowScope = hollowIds
 // adversarial judgement whose miss signs a vacuous contract — the named
 // residue that earns the flagship/opus step.
 const DIFF_OPTS = {
-  gpt: { model: "gpt-6.1-sol", effort: "medium" },
-  claude: { model: "claude-sonnet-5-5", effort: "medium" },
+  gpt: () => ({ model: workerModel("workflow.commitment-audit.diff.gpt"), effort: "medium" }),
+  claude: () => ({ model: workerModel("workflow.commitment-audit.diff.claude"), effort: "medium" }),
 };
 const HOLLOW_OPTS = {
-  gpt: { model: "gpt-6.1-sol", effort: "medium" },
-  claude: { model: "claude-opus-5-5", effort: "medium" },
+  gpt: () => ({ model: workerModel("workflow.commitment-audit.hollow.gpt"), effort: "medium" }),
+  claude: () => ({ model: workerModel("workflow.commitment-audit.hollow.claude"), effort: "medium" }),
 };
 
 // Keep reply schemas an object with additionalProperties:false and every
@@ -313,7 +324,7 @@ const runMineLegs = (legs, retry) =>
         ? "a zero-want read is presumed a mining failure, so the retry is a fresh read of the transcript rather than a continuation that would re-affirm the empty result"
         : "each transcript is read independently by both families; a miner sharing another's context would inherit the drops the other family's read makes");
       return agent(minePrompt(leg.path), {
-        ...FAMILY[leg.family],
+        ...FAMILY[leg.family](),
         schema: mineSchema,
         label: `mine:${leg.family}`,
       }).then((r) => ({ ...leg, result: r }));
@@ -391,8 +402,7 @@ if (minedWants.length === 0) {
     ["gpt", "claude"].map((family) => () => {
       dispatching(`diff:${family}`, "re-briefed", "the differ sees only the two bare lists by design: a miner continuing into the diff would carry the reasoning that rationalises a mismatch");
       return agent(diffPrompt(minedWants, commitments), {
-        ...FAMILY[family],
-        ...DIFF_OPTS[family],
+        ...DIFF_OPTS[family](),
         schema: diffSchema,
         label: `diff:${family}`,
       }).then((r) => ({ family, result: r }));
@@ -439,8 +449,7 @@ const hollowResults = await parallel(
   hollowLegs.map((leg) => () => {
     dispatching(`hollow:${leg.family}:${leg.line.id}`, "re-briefed", "each line is judged fresh by both families against the whole register; the hollow test runs on a stronger tier than the mining, so no miner could continue into it");
     return agent(hollowPrompt(leg.line, commitments), {
-      ...FAMILY[leg.family],
-      ...HOLLOW_OPTS[leg.family],
+      ...HOLLOW_OPTS[leg.family](),
       schema: hollowSchema,
       label: `hollow:${leg.family}:${leg.line.id}`,
     }).then((r) => ({ ...leg, verdict: r }));

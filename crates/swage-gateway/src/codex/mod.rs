@@ -891,6 +891,7 @@ async fn handle_tool_call(
         })
         .await;
     let _ = request.event_tx.send(AgentEvent::ToolEnd {
+        admitted_as: None,
         execution: Some(execution),
         call_id,
         tool_name: tool,

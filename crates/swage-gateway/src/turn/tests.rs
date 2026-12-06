@@ -2391,6 +2391,7 @@ async fn continuity_degradation_successor_keeps_established_facts_beside_the_dia
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3758,10 +3759,11 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Option<swage_storage::WorkflowRunRecord>, StorageError> {
         unimplemented!()
     }
-    async fn fail_workflow_journal_entry(
+    async fn fail_workflow_journal_entry_with_request(
         &self,
         _: Uuid,
         _: &str,
+        _: Option<serde_json::Value>,
     ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
         unimplemented!()
     }
@@ -4344,12 +4346,18 @@ impl TopicStore for MockStorage {
 
 #[async_trait]
 impl SessionStore for MockStorage {
-    async fn create_session(&self, session: NewSession) -> Result<Session, StorageError> {
+    async fn create_session_with_runtime(
+        &self,
+        session: NewSession,
+        runtime: swage_storage::SessionRuntime,
+    ) -> Result<Session, StorageError> {
         let s = Session {
             id: Uuid::new_v4(),
             topic_id: session.topic_id,
             agent_id: session.agent_id,
             origin: session.origin,
+            dispatch_bounds: runtime.dispatch_bounds,
+            delegated_selection: runtime.delegated_selection,
             archived_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -5785,6 +5793,7 @@ impl ThreadStore for MockStorage {
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
+        before: bool,
     ) -> Result<swage_storage::ThreadBranch, StorageError> {
         let mut db = self.db.lock().await;
         let parent =
@@ -5827,7 +5836,9 @@ impl ThreadStore for MockStorage {
             .messages
             .iter()
             .filter(|message| {
-                message.thread_id == parent_thread_id && message.position <= source_position
+                message.thread_id == parent_thread_id
+                    && (message.position < source_position
+                        || (!before && message.position == source_position))
             })
             .cloned()
             .collect();
@@ -6596,6 +6607,7 @@ impl ToolCallStore for MockStorage {
             ));
         }
         let record = ToolCallRecord {
+            admitted_as: None,
             execution: tool_call.execution,
             id: Uuid::new_v4(),
             turn_id: tool_call.turn_id,
@@ -6647,6 +6659,7 @@ impl ToolCallStore for MockStorage {
         truncated: bool,
         total_bytes: Option<i64>,
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError> {
         if self.fail_tool_call_settlement.load(Ordering::SeqCst) {
             return Err(StorageError::QueryFailed(
@@ -6662,6 +6675,7 @@ impl ToolCallStore for MockStorage {
             tc.truncated = truncated;
             tc.total_bytes = total_bytes;
             tc.execution = execution;
+            tc.admitted_as = admitted_as;
         }
         Ok(())
     }
@@ -9654,12 +9668,17 @@ async fn read_failed_reply(
             _ => {}
         }
     }
-    let crate::error::Json(conversation) = crate::handlers::conversations::get_conversation(
+    let response = crate::handlers::conversations::get_conversation(
         axum::extract::State(state.clone()),
         crate::error::Path(session_id),
     )
     .await
     .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let conversation: swage_protocol::client::conversation::ConversationDetail =
+        serde_json::from_slice(&body).unwrap();
     let mut replies = conversation
         .messages
         .into_iter()
@@ -12685,7 +12704,7 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         .expect("create parent tool call");
 
     let branch = storage
-        .create_branch(parent_thread.id, assistant_message.id)
+        .create_branch(parent_thread.id, assistant_message.id, false)
         .await
         .expect("create branch");
     let child_turn = storage
@@ -12939,6 +12958,7 @@ fn compact_tool_replay_messages_includes_nested_compact_rows() {
     let top_level_call_id = "python_parent".to_string();
     let records = vec![
         ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id: Uuid::new_v4(),
             turn_id,
@@ -12962,6 +12982,7 @@ fn compact_tool_replay_messages_includes_nested_compact_rows() {
             display_summary: None,
         },
         ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id: Uuid::new_v4(),
             turn_id,
@@ -13030,6 +13051,7 @@ fn compact_tool_replay_messages_includes_nested_compact_rows() {
 
 fn complete_replay_record(call_id: &str) -> ToolCallRecord {
     ToolCallRecord {
+        admitted_as: None,
         execution: None,
         id: Uuid::new_v4(),
         turn_id: Uuid::new_v4(),
@@ -13601,15 +13623,38 @@ async fn assert_delegation_fails_before_child_creation(
     expected_error: &str,
     assertion_message: &str,
 ) {
+    assert_delegation_to_fails_before_child_creation(
+        state,
+        "agent-b",
+        root_turn_id,
+        topic_id,
+        task_definition_id,
+        request_id,
+        expected_error,
+        assertion_message,
+    )
+    .await;
+}
+
+async fn assert_delegation_to_fails_before_child_creation(
+    state: &AppState,
+    target_agent_id: &str,
+    root_turn_id: Uuid,
+    topic_id: Uuid,
+    task_definition_id: Option<&str>,
+    request_id: &str,
+    expected_error: &str,
+    assertion_message: &str,
+) {
     let child_count_before_failure = state
         .storage
-        .list_sessions_by_agent_id("agent-b")
+        .list_sessions_by_agent_id(target_agent_id)
         .await
         .expect("list child sessions before delegation failure")
         .len();
     let error = match GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            target_agent_id,
             "This must not start",
             task_definition_id,
             None,
@@ -13637,7 +13682,7 @@ async fn assert_delegation_fails_before_child_creation(
     assert_eq!(
         state
             .storage
-            .list_sessions_by_agent_id("agent-b")
+            .list_sessions_by_agent_id(target_agent_id)
             .await
             .expect("list child sessions after delegation failure")
             .len(),
@@ -13653,6 +13698,21 @@ async fn assert_delegation_fails_before_child_creation(
 async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "agent-b".into(),
+            topic_id: Some(topic.id),
+            display_name: "Agent B".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("register the delegated target");
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -13732,14 +13792,81 @@ async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn delegation_admits_only_a_visible_selectable_target_before_reading_its_files() {
+    let root = SwageHomeGuard::new();
+    // A directory beside the agents that a traversing name would reach. Its
+    // configuration is unreadable, so reading it would fail as a config error
+    // rather than as admission.
+    let outside = root.path().join("general/outside");
+    std::fs::create_dir_all(&outside).expect("create outside directory");
+    std::fs::write(outside.join("config.toml"), "not valid toml =").expect("write outside config");
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create sender session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create sender thread");
+    let root_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("Delegate".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create sender turn");
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+
+    for (target, refusal) in [
+        (
+            crate::memory::MEMORY_CURATOR_AGENT_ID,
+            "platform's own agent",
+        ),
+        ("../outside", "is not an agent id"),
+        ("unregistered", "no agent definition named 'unregistered'"),
+    ] {
+        assert_delegation_to_fails_before_child_creation(
+            &state,
+            target,
+            root_turn.id,
+            topic.id,
+            None,
+            &format!("delegate-to-{target}"),
+            refusal,
+            "a refused target never gets a child session",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
     let session = storage
-        .create_session(NewSession {
-            metadata: dispatch_bound_metadata(&["upstream".to_string()]),
-            ..new_session(topic.id)
-        })
+        .create_session_with_dispatch_bounds(
+            new_session(topic.id),
+            swage_storage::SessionDispatchBounds::default().for_child("upstream"),
+        )
         .await
         .expect("create session");
     let session_id = session.id;
@@ -14063,23 +14190,15 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .expect("list child sessions");
     assert_eq!(child_sessions.len(), 1, "expected one child session");
     assert_eq!(
-        child_sessions[0]
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(crate::turn::DISPATCH_BOUND_METADATA_KEY))
-            .and_then(serde_json::Value::as_array),
-        Some(&vec![
-            serde_json::Value::String("upstream".into()),
-            serde_json::Value::String("gateway".into()),
-        ]),
+        child_sessions[0].dispatch_bounds.agent_ids,
+        ["upstream", "gateway"],
         "delegated child should persist its complete dispatch-bound lineage"
     );
     assert_eq!(
         child_sessions[0]
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("task_definition"))
-            .and_then(serde_json::Value::as_str),
+            .dispatch_bounds
+            .task_definition_id
+            .as_deref(),
         Some("strict-review"),
         "delegated child should persist its task definition for later turns"
     );
@@ -14689,6 +14808,7 @@ async fn delegated_snapshot_loss_records_degradation_and_double_failure_escalate
 async fn completed_detached_result_reaches_parent_next_turn() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -14921,6 +15041,7 @@ async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
         .expect("readable fixture");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -15652,13 +15773,16 @@ async fn workflow_call_tool_bound_survives_delegation_and_child_continuation() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
     let session = storage
-        .create_session(NewSession {
-            agent_id: "agent-a".into(),
-            metadata: Some(serde_json::json!({
-                WORKFLOW_CALL_TOOLS_METADATA_KEY: ["delegate"],
-            })),
-            ..new_session(topic.id)
-        })
+        .create_session_with_dispatch_bounds(
+            NewSession {
+                agent_id: "agent-a".into(),
+                ..new_session(topic.id)
+            },
+            swage_storage::SessionDispatchBounds {
+                tools: Some(vec!["delegate".into()]),
+                ..Default::default()
+            },
+        )
         .await
         .expect("create workflow worker session");
     let root_thread = ThreadStore::create(
@@ -15760,11 +15884,8 @@ async fn workflow_call_tool_bound_survives_delegation_and_child_continuation() {
         .next()
         .expect("delegated child session");
     assert_eq!(
-        child_session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(WORKFLOW_CALL_TOOLS_METADATA_KEY)),
-        Some(&serde_json::json!(["delegate"])),
+        child_session.dispatch_bounds.tools,
+        Some(vec!["delegate".into()]),
         "the delegated session must persist its caller's workflow tool bound"
     );
 
@@ -15915,6 +16036,8 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
     let fixture = tempfile::tempdir().expect("delegation fixture");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
     storage
         .upsert_task_definition(swage_storage::NewTaskDefinition {
             id: "delegation-only".into(),
@@ -15928,6 +16051,12 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
         })
         .await
         .expect("store task permission overlay");
+    swage_storage::store::SecretStore::registered_secret_values(storage.as_ref()).replace(vec![
+        "dispatch_bound_agent_ids".into(),
+        "dispatch_bound_task_definition_ids".into(),
+        "gateway".into(),
+        "delegation-only".into(),
+    ]);
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -16040,12 +16169,12 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
         .next()
         .expect("nested child session");
     assert_eq!(
-        nested_session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(DISPATCH_BOUND_TASK_METADATA_KEY))
-            .and_then(serde_json::Value::as_array),
-        Some(&vec![serde_json::Value::String("delegation-only".into())]),
+        nested_session.dispatch_bounds.agent_ids,
+        ["gateway", "agent-b"]
+    );
+    assert_eq!(
+        nested_session.dispatch_bounds.task_definition_ids,
+        ["delegation-only"],
         "the sender's task overlay must become a durable descendant bound"
     );
     let nested_thread = storage
@@ -16080,6 +16209,8 @@ async fn placed_delegate_keeps_exact_read_only_authority_when_delegating_again()
     std::fs::create_dir(&placed_workspace).expect("placed workspace");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
     let default_attachment = storage
         .create_workspace_attachment(NewWorkspaceAttachment {
             topic_id: topic.id,
@@ -16351,7 +16482,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         .join("worker-0");
     let wait_outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            "gateway",
             "Write only in an isolated worktree and wait",
             None,
             None,
@@ -16395,7 +16526,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     storage.require_result_working_directory();
     let outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            "gateway",
             "Write only in an isolated worktree",
             None,
             None,
@@ -16447,42 +16578,30 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         owner_id.to_string()
     );
 
-    // The detached child records its result, or parks on an approval it
-    // must not need, on its own task: wait for whichever comes first.
-    let result_messages = observe_until(async || {
-        let messages = storage
-            .list_by_correlation(detached.delegate_message_id)
-            .await
-            .expect("list delegated result messages");
-        (!storage.list_approvals().await.unwrap().is_empty()
-            || messages
-                .iter()
-                .any(|message| message.kind == swage_core::MessageKind::Result))
-        .then_some(messages)
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let result = storage
+                .list_by_correlation(detached.delegate_message_id)
+                .await
+                .expect("list delegated result messages")
+                .into_iter()
+                .find(|message| message.kind == swage_core::MessageKind::Result);
+            assert!(
+                storage.list_approvals().await.unwrap().is_empty(),
+                "the detached delegated turn must use its enforced grant without parking"
+            );
+            if let Some(result) = result {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     })
     .await
-    .unwrap_or_default();
-    if let Some(first) = result_messages
-        .iter()
-        .find(|message| message.kind == swage_core::MessageKind::Result)
-    {
-        assert_eq!(
-            first.payload["working_directory"],
-            worktree.to_string_lossy().as_ref(),
-            "a parent waking on the first durable result must receive its placement"
-        );
-    }
+    .expect("the detached delegate should publish its terminal result");
     assert!(
-        storage.list_approvals().await.unwrap().is_empty(),
-        "the detached delegated turn must use its enforced grant without parking"
+        result.payload.get("error").is_none(),
+        "the detached delegate should succeed: {result:?}"
     );
-    let result = result_messages
-        .iter()
-        .find(|message| {
-            message.kind == swage_core::MessageKind::Result
-                && message.payload.get("error").is_none()
-        })
-        .expect("the detached delegate should record a successful terminal result");
     assert!(
         !storage.result_was_created_without_working_directory(),
         "a detached Result must carry placement in its initial durable payload"
@@ -16490,13 +16609,15 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     assert_eq!(
         result.payload["working_directory"],
         worktree.to_string_lossy().as_ref(),
-        "the durable completion reports the real provisioned directory"
+        "a parent waking on the first durable result must receive its placement"
     );
-    observe_until(async || {
-        (!state.worktree_host.list_owner(owner_id).await.is_empty() && worktree.exists())
-            .then_some(())
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while state.worktree_host.list_owner(owner_id).await.is_empty() || !worktree.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     })
-    .await;
+    .await
+    .expect("the named detached child should keep its worktree");
     assert_eq!(
         state.worktree_host.list_owner(owner_id).await.len(),
         1,
@@ -16512,7 +16633,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     );
     let failed_outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            "gateway",
             "Fail after isolated worktree placement",
             None,
             None,
@@ -16544,25 +16665,26 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         .expect("failing delegate resolved placement")
         .to_string();
 
-    let failed_results = observe_until(async || {
-        let messages = storage
-            .list_by_correlation(failed_detached.delegate_message_id)
-            .await
-            .expect("list failing delegated result messages");
-        messages
-            .iter()
-            .any(|message| message.kind == swage_core::MessageKind::Result)
-            .then_some(messages)
+    let failed_result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(result) = storage
+                .list_by_correlation(failed_detached.delegate_message_id)
+                .await
+                .expect("list failing delegated result messages")
+                .into_iter()
+                .find(|message| message.kind == swage_core::MessageKind::Result)
+            {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     })
     .await
-    .unwrap_or_default();
-    let failed_result = failed_results
-        .iter()
-        .find(|message| {
-            message.kind == swage_core::MessageKind::Result
-                && message.payload.get("error").is_some()
-        })
-        .expect("the detached delegate should record a failed terminal result");
+    .expect("the failing detached delegate should publish its terminal result");
+    assert!(
+        failed_result.payload.get("error").is_some(),
+        "the detached delegate should fail: {failed_result:?}"
+    );
     assert_eq!(
         failed_result.payload["working_directory"], failed_worktree,
         "the first durable failure reports the real provisioned directory"
@@ -16598,6 +16720,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
     };
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -18076,9 +18199,16 @@ async fn session_prompt_variants_are_recorded_at_the_start_of_the_first_turn() {
         })
         .await
         .unwrap();
-    let mut request = new_session(topic.id);
-    request.metadata = Some(serde_json::json!({"task_definition": "session-task"}));
-    let session = storage.create_session(request).await.unwrap();
+    let session = storage
+        .create_session_with_dispatch_bounds(
+            new_session(topic.id),
+            swage_storage::SessionDispatchBounds {
+                task_definition_id: Some("session-task".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     ThreadStore::create(
         storage.as_ref(),
         NewThread {
@@ -20568,6 +20698,7 @@ async fn delegated_child_names_parent_selected_non_default_workspace() {
     let root = tempfile::tempdir().expect("root");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("general scope");
+    register_test_agent(storage.as_ref(), "delegate").await;
     let other = root.path().join("other-workspace");
     let selected = root.path().join("selected-workspace");
     std::fs::create_dir_all(&other).expect("other workspace");
@@ -24016,6 +24147,7 @@ async fn an_interrupted_turns_tool_round_is_settled_at_recovery_and_replayed() {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -26058,12 +26190,12 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
         crate::error::Path(reply.turn_id.unwrap()),
     )
     .await
-    .unwrap()
-    .0;
-    assert_eq!(
-        serde_json::to_value(poll).unwrap()["failure_message"],
-        reason
-    );
+    .unwrap();
+    let body = axum::body::to_bytes(poll.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let poll: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(poll["failure_message"], reason);
 }
 
 /// The client that sent a refused request learns what it became — the message
@@ -26604,12 +26736,12 @@ async fn settlement_integrity_failure_keeps_the_live_cause_on_readback() {
         crate::error::Path(turn.id),
     )
     .await
-    .unwrap()
-    .0;
-    assert_eq!(
-        serde_json::to_value(poll).unwrap()["failure_message"],
-        *reason
-    );
+    .unwrap();
+    let body = axum::body::to_bytes(poll.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let poll: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(poll["failure_message"], *reason);
     let history = crate::service::ConversationService::new(
         Arc::clone(&state.storage),
         Arc::clone(&state.topic_store),
@@ -27190,7 +27322,7 @@ fn delegation_answer() -> Vec<StreamChunk> {
     ]
 }
 
-async fn continue_child_after_selection_change(invalid_pin: bool) {
+async fn continue_child_after_selection_change(invalid_pin: bool, registered: Option<&str>) {
     let _home = SwageHomeGuard::isolate();
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
@@ -27236,6 +27368,25 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         config,
     )
     .await;
+    if let Some(value) = registered {
+        let path = state.config_root.join("fixture-credential");
+        std::fs::write(&path, value).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "Fixture provider credential",
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": path,
+        }))
+        .unwrap();
+        crate::handlers::secrets::create_secret(
+            axum::extract::State(state.clone()),
+            crate::error::Json(request),
+        )
+        .await
+        .unwrap();
+    }
     storage
         .upsert_task_definition(swage_storage::NewTaskDefinition {
             id: "retained".into(),
@@ -27370,7 +27521,13 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
             );
         }
         let children = storage.list_sessions_by_agent_id("a").await.unwrap();
-        assert!(children.iter().any(|child| child.metadata.as_ref().unwrap()["delegated_child_selection"]["model"]["provider_id"] == "second"));
+        assert!(
+            children
+                .iter()
+                .filter_map(|child| child.delegated_selection.as_ref())
+                .filter_map(|selection| selection.model.as_ref())
+                .any(|model| model.provider_id == "second")
+        );
     }
     let child = storage
         .list_sessions_by_agent_id("a")
@@ -27378,23 +27535,28 @@ async fn continue_child_after_selection_change(invalid_pin: bool) {
         .unwrap()
         .into_iter()
         .find(|child| {
-            child.metadata.as_ref().unwrap()["delegated_child_selection"]["model_id"] == "original"
+            child
+                .delegated_selection
+                .as_ref()
+                .is_some_and(|selection| selection.model_id == "original")
         })
         .unwrap();
-    assert_eq!(
-        child.metadata.as_ref().unwrap()["delegated_child_selection"]["model"]["provider_id"],
-        "test"
-    );
+    let selection = child.delegated_selection.as_ref().unwrap();
+    let model = selection.model.as_ref().unwrap();
+    assert_eq!(model.provider_id, "test");
+    assert_eq!(model.default_effort, Some(swage_core::Effort::Low));
     let turns = storage.list_by_session(child.id).await.unwrap();
     let turns = storage.list_turns_by_thread(turns[0].id).await.unwrap();
     assert_eq!(turns.len(), 2);
     for turn in turns {
+        assert_eq!(turn.state, TurnState::Completed);
         let snapshot: serde_json::Value =
             serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
         assert_eq!(
             snapshot["selection"]["model_id"], "original",
             "the actual child snapshot carries its fixed selection"
         );
+        assert_eq!(snapshot["selection"]["model"]["default_effort"], "low");
         assert_eq!(snapshot["selection"]["effort"]["requested"], "low");
     }
 }
@@ -27494,12 +27656,17 @@ async fn a_continued_named_child_runs_under_its_own_sessions_preset() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_child_retains_model_and_effort_after_configuration_changes() {
-    continue_child_after_selection_change(false).await;
+    continue_child_after_selection_change(false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_child_continues_under_an_invalid_new_prompt_pin() {
-    continue_child_after_selection_change(true).await;
+    continue_child_after_selection_change(true, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_matching_child_effort_preserves_creation_and_continuation() {
+    continue_child_after_selection_change(false, Some("low")).await;
 }
 
 async fn exercise_delegation_bound(
@@ -27763,7 +27930,6 @@ async fn delegated_child_effort_uses_selected_provider() {
         .unwrap()
         .pop()
         .unwrap_or_else(|| panic!("child did not start: {:?}", result.err()));
-    let metadata = child.metadata.unwrap();
     let expected = swage_core::resolve_effort(
         swage_core::Effort::High,
         &swage_provider::openai::OpenAiProvider::from_config(
@@ -27773,8 +27939,8 @@ async fn delegated_child_effort_uses_selected_provider() {
         .unwrap(),
     );
     assert_eq!(
-        metadata["delegated_child_selection"]["effort"],
-        serde_json::to_value(expected).unwrap(),
+        child.delegated_selection.unwrap().effort,
+        Some(expected),
         "retained effort must use the selected child provider adapter"
     );
     let bodies = bodies.lock().unwrap();
@@ -30212,4 +30378,28 @@ mod reference_materials {
         );
         assert!(without.iter().all(|element| element.name() != "materials"));
     }
+}
+
+/// Register a global agent definition with nothing of its own, so a test can
+/// name `agent_id` as a delegation or workflow target: every caller-named
+/// agent must be a visible definition.
+pub(crate) async fn register_test_agent(
+    storage: &dyn swage_storage::store::Storage,
+    agent_id: &str,
+) {
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: agent_id.into(),
+            topic_id: None,
+            display_name: agent_id.into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("register the test agent's definition");
 }

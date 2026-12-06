@@ -4,6 +4,7 @@ mod engine;
 mod host;
 mod host_calls;
 mod model;
+mod model_role;
 mod recovery;
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -22,6 +23,7 @@ pub use host::{
     WorkflowHostError, WorktreeCompletion,
 };
 pub use model::EffectKind;
+pub use model_role::ModelRole;
 pub use recovery::{EffectRecoveryHost, recover_started_effect};
 
 /// The engine identity recorded on durable workflow runs.

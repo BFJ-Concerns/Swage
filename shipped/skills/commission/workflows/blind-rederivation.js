@@ -7,6 +7,33 @@
 // the blind result converges with it (validation) and diverges from it (the
 // findings).
 
+export const meta = {
+  // The comparison role patterns match a character that survives JavaScript trim().
+  modelRoles: {
+    "workflow.blind-rederivation.comparison.gpt": {
+      "defaultModel": "openai:gpt-6.1-sol",
+      "when": {
+        "type": "object",
+        "required": ["existing"],
+        "properties": {
+          "existing": { "type": "string", "pattern": "[^\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]" }
+        }
+      }
+    },
+    "workflow.blind-rederivation.comparison.claude": {
+      "defaultModel": "anthropic:claude-opus-5-5",
+      "when": {
+        "type": "object",
+        "required": ["existing"],
+        "properties": {
+          "existing": { "type": "string", "pattern": "[^\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]" }
+        }
+      }
+    },
+    "workflow.blind-rederivation.designer.claude": {"defaultModel": "anthropic:claude-fable-5-1"}
+  },
+};
+
 // Worker policy — declared once per family; every agent() call spreads its
 // family's pins, and call sites override only where a stage's residue earns
 // more, with a comment naming it. The resting posture is the comparison
@@ -15,8 +42,8 @@
 // references/model-selection.md). Pin model and effort together on every
 // call: an unpinned call has no model to ride.
 const FAMILY = {
-  gpt: { model: "gpt-6.1-sol", effort: "medium" },
-  claude: { model: "claude-opus-5-5", effort: "high" },
+  gpt: () => ({ model: workerModel("workflow.blind-rederivation.comparison.gpt"), effort: "medium" }),
+  claude: () => ({ model: workerModel("workflow.blind-rederivation.comparison.claude"), effort: "high" }),
 };
 
 // THE BLINDNESS IS ISOLATION BY CONSTRUCTION, NOT INSTRUCTION.
@@ -275,7 +302,7 @@ for (const chunk of chunks) {
     : "the first designer opens blind by construction in the empty run directory");
   const result = await agent(designPrompt(chunk, designs), {
     // Top Claude tier: leverage prices the top tier for whole-design drafting.
-    model: "claude-fable-5-1",
+    model: workerModel("workflow.blind-rederivation.designer.claude"),
     effort: "high",
     cwd: runDir,
     schema: designSchema,
@@ -299,7 +326,7 @@ if (existing) {
       ["gpt", "claude"].map((family) => () => {
         dispatching(`compare:${family}`, "re-briefed", "the comparison is a fresh cross-family read of two finished texts; a designer comparing its own document would defend it");
         return agent(comparisonPrompt(designs), {
-          ...FAMILY[family],
+          ...FAMILY[family](),
           cwd: runDir,
           schema: comparisonSchema,
           label: `compare:${family}`,
