@@ -368,9 +368,10 @@ fn config_with_approval(tool_name: &str, timeout_secs: u64, policy: &str) -> Res
     use swage_config::model::RequireApprovalEntry;
     use swage_core::ApprovalTimeoutPolicy;
 
-    let mut config = ResolvedConfig::default();
-    config.runtime.tools.permissions.require_approval =
-        vec![RequireApprovalEntry::Simple(tool_name.to_string())];
+    let mut config =
+        crate::support::sandboxed_config_with_approvals(vec![RequireApprovalEntry::Simple(
+            tool_name.to_string(),
+        )]);
     config.runtime.hitl.timeout = Some(timeout_secs);
     config.runtime.hitl.timeout_policy = policy
         .parse::<ApprovalTimeoutPolicy>()
@@ -800,8 +801,8 @@ async fn session_location_approval_authorises_only_the_granting_sessions_delegat
         ],
     )
     .await;
-    allow_tools_everywhere(&storage, &["delegate"]).await;
     crate::support::register_agent(storage.as_ref(), "agent-b").await;
+    allow_tools_everywhere(&storage, &["delegate"]).await;
 
     let (status, granting_conversation) = http(&router, "POST", "/api/conversations").await;
     assert_eq!(status, StatusCode::CREATED);

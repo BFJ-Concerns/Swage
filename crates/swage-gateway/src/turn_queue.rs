@@ -387,9 +387,7 @@ async fn drain_claimed(
             Some(thread_id),
             input,
             events_tx,
-            Arc::new(Mutex::new(SubscriptionState::new(
-                state.active_config().runtime.observability.force_on,
-            ))),
+            Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
             None,
             None,
             None,
@@ -904,43 +902,6 @@ mod tests {
         assert!(drain_queue(&state, session_id).await.unwrap().is_none());
     }
 
-    struct ControlledProvider {
-        first: std::sync::Mutex<Option<mpsc::Receiver<StreamChunk>>>,
-        later: crate::turn::tests::MockProvider,
-    }
-
-    #[async_trait::async_trait]
-    impl swage_provider::LlmProvider for ControlledProvider {
-        fn model_id(&self) -> &str {
-            "mock-model"
-        }
-        async fn complete(
-            &self,
-            request: swage_core::CompletionRequest,
-        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
-            self.later.complete(request).await
-        }
-        async fn complete_with_tools(
-            &self,
-            request: swage_core::ToolCompletionRequest,
-        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
-            self.later.complete_with_tools(request).await
-        }
-        fn stream(
-            &self,
-            request: swage_core::CompletionRequest,
-        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
-            match self.first.lock().unwrap().take() {
-                Some(receiver) => {
-                    Box::pin(futures::stream::unfold(receiver, |mut receiver| async {
-                        receiver.recv().await.map(|chunk| (chunk, receiver))
-                    }))
-                }
-                None => self.later.stream(request),
-            }
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_consecutive_drain_waits_for_the_previous_turns_session_delivery() {
         let root = tempfile::tempdir().unwrap();
@@ -954,10 +915,15 @@ mod tests {
             .await
             .unwrap();
         let (chunks, receiver) = mpsc::channel(10);
-        *state.runtime_provider.write().unwrap() = Arc::new(ControlledProvider {
-            first: std::sync::Mutex::new(Some(receiver)),
-            later: crate::turn::tests::MockProvider::new(reply("second reply")),
-        });
+        let (later_chunks, later_receiver) = mpsc::channel(2);
+        for chunk in reply("second reply") {
+            later_chunks.try_send(chunk).unwrap();
+        }
+        drop(later_chunks);
+        *state.runtime_provider.write().unwrap() = Arc::new(crate::fixtures::ChannelProvider::new(
+            "mock-model",
+            vec![receiver, later_receiver],
+        ));
         let mut broadcasts = state.broadcast.subscribe();
         let (listener, mut events) = mpsc::unbounded_channel();
         state.listen_to_session(session_id, listener).await;

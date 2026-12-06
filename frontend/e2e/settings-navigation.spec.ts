@@ -61,7 +61,7 @@ const saveJourneys = [
   { name: "stay", departure: "stay" },
   { name: "close", departure: "close" },
   { name: "back", departure: "back" },
-  { name: "retry-first", departure: "close", failAttempt: 1 },
+  { name: "recover-first", departure: "close", failAttempt: 1 },
   { name: "retry-follow-up", departure: "close", failAttempt: 2 },
 ] as const;
 
@@ -70,7 +70,7 @@ for (const journey of saveJourneys) {
     const firstModel = `first-judge-${journey.name}`;
     const latestModel = `latest-judge-${journey.name}`;
     const failAttempt = "failAttempt" in journey ? journey.failAttempt : undefined;
-    if (failAttempt === 1) await page.setViewportSize({ width: 800, height: 650 });
+    if (failAttempt === 2) await page.setViewportSize({ width: 800, height: 650 });
     const firstReached = Promise.withResolvers<void>();
     const releaseFirst = Promise.withResolvers<void>();
     const submitted: string[] = [];
@@ -120,30 +120,31 @@ for (const journey of saveJourneys) {
       }
 
       expect(submitted).toEqual([firstModel]);
-      let retry: Locator | undefined;
-      if (failAttempt) {
+      const alert = page.getByRole("alert").filter({ hasText: "Settings temporarily unavailable." });
+      const retry = alert.getByRole("button", { name: "Retry", exact: true });
+      if (failAttempt === 2) {
         releaseFirst.resolve();
-        const alert = page.getByRole("alert").filter({ hasText: "Settings temporarily unavailable." });
         await expect(alert).toContainText("Settings changes could not be saved.");
-        await expect(alert.getByRole("button", { name: "Retry", exact: true })).toBeInViewport({ ratio: 1 });
-        expect(submitted).toEqual(failAttempt === 1 ? [firstModel] : [firstModel, latestModel]);
-        if (failAttempt === 2) {
-          await page.getByRole("button", { name: "Settings", exact: true }).click();
-          await automationTab.click();
-          await expect(judge).toHaveValue(latestModel);
-        }
-        retry = alert.getByRole("button", { name: "Retry", exact: true });
+        await expect(retry).toBeInViewport({ ratio: 1 });
+        expect(submitted).toEqual([firstModel, latestModel]);
+
+        await page.getByRole("button", { name: "Settings", exact: true }).click();
+        await automationTab.click();
+        await expect(judge).toHaveValue(latestModel);
       }
+
       const latestSaved = page.waitForResponse((response) => {
         const request = response.request();
         return response.ok() && new URL(response.url()).pathname === "/api/settings" && request.method() === "PUT"
           && (request.postDataJSON() as SaveSettingsRequest).judge?.model === latestModel;
       });
-      if (retry) await retry.click();
+      if (failAttempt === 2) await retry.click();
       else releaseFirst.resolve();
       await latestSaved;
+      await expect(alert).toHaveCount(0);
       expect(submitted).toEqual(failAttempt === 2 ? [firstModel, latestModel, latestModel] : [firstModel, latestModel]);
       const persisted = await page.request.get("/api/settings");
+      expect(persisted.ok()).toBe(true);
       expect(((await persisted.json()) as SettingsResponse).judge.model).toBe(latestModel);
     } finally {
       releaseFirst.resolve();

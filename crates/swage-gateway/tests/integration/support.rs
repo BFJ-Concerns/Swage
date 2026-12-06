@@ -8,6 +8,7 @@ use axum::{Router, http::StatusCode};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures::StreamExt;
 use serde_json::Value;
+use swage_config::{ResolvedConfig, model::RequireApprovalEntry};
 use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
@@ -43,6 +44,31 @@ pub fn scratch_tempdir() -> tempfile::TempDir {
                 std::path::Path::new(&parent).display()
             )
         })
+}
+
+/// Choose the execution posture explicitly for tests of unrelated behaviour.
+pub fn sandboxed_config_with_approvals(
+    require_approval: Vec<RequireApprovalEntry>,
+) -> ResolvedConfig {
+    let mut config = ResolvedConfig {
+        dangerously_skip_permissions: false,
+        ..Default::default()
+    };
+    config.sandbox.enabled = true;
+    config.sandbox.allow_degraded_execution = false;
+    config.runtime.tools.permissions.require_approval = require_approval;
+    config
+}
+
+pub fn text_round(text: &str) -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::Delta {
+            content: text.into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]
 }
 
 /// A streaming provider that records every request and serves scripted rounds.
@@ -246,14 +272,40 @@ where
     events
 }
 
-/// Await the terminal event; the enclosing journey owns the hang guard.
+/// Await the terminal event under the journey's hang guard.
 pub async fn ws_collect_through(stream: &mut WsStream, terminal_event: &str) -> Vec<Value> {
-    let mut events = Vec::new();
-    receive_through(stream, terminal_event, &mut events, |stream| {
-        Box::pin(ws_recv_lenient(stream))
-    })
+    let mut pending = PendingWebSocketEvents {
+        terminal_event,
+        events: Some(Vec::new()),
+    };
+    receive_through(
+        stream,
+        terminal_event,
+        pending.events.as_mut().expect("pending WebSocket events"),
+        |stream| Box::pin(ws_recv_lenient(stream)),
+    )
     .await;
-    events
+    pending.events.take().expect("collected WebSocket events")
+}
+
+struct PendingWebSocketEvents<'a> {
+    terminal_event: &'a str,
+    events: Option<Vec<Value>>,
+}
+
+impl Drop for PendingWebSocketEvents<'_> {
+    fn drop(&mut self) {
+        // The journey timeout drops the pending future before it can return.
+        // A receive panic already includes these events in its own diagnostic.
+        if let Some(events) = &self.events
+            && !std::thread::panicking()
+        {
+            eprintln!(
+                "WebSocket collection interrupted before {}: {events:#?}",
+                self.terminal_event,
+            );
+        }
+    }
 }
 
 async fn receive_through<F>(

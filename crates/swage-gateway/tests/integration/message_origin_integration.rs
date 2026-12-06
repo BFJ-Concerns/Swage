@@ -28,18 +28,10 @@ use swage_storage::model::NewAgentMessage;
 use swage_storage::store::{SessionStore, Storage, ThreadStore};
 use swage_storage::{MessageStore, SqliteStorage, TopicStore};
 
-use crate::support::{CapturingProvider, start_live_server};
-
-fn text_round(text: &str) -> Vec<StreamChunk> {
-    vec![
-        StreamChunk::Delta {
-            content: text.into(),
-        },
-        StreamChunk::Done {
-            finish_reason: None,
-        },
-    ]
-}
+use crate::support::{
+    CapturingProvider, sandboxed_config_with_approvals, start_live_server, text_round,
+    ws_collect_until,
+};
 
 fn live_state(storage: &Arc<SqliteStorage>, rounds: Vec<Vec<StreamChunk>>) -> AppState {
     let (provider, _requests) = CapturingProvider::new("origin-model", rounds);
@@ -47,7 +39,7 @@ fn live_state(storage: &Arc<SqliteStorage>, rounds: Vec<Vec<StreamChunk>>) -> Ap
         storage.clone() as Arc<dyn Storage>,
         storage.clone(),
         Arc::new(provider),
-        swage_config::ResolvedConfig::default(),
+        sandboxed_config_with_approvals(vec![]),
         ToolDispatcher::allow_all(vec![]),
         None,
     )
@@ -235,19 +227,7 @@ async fn a_delegated_completion_notice_is_the_delegations_and_only_typed_prompts
     ))
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(message) = stream.next().await {
-            if let tungstenite::Message::Text(text) = message.unwrap() {
-                let event: Value = serde_json::from_str(&text).unwrap();
-                if event["type"] == "turn_complete" {
-                    return;
-                }
-            }
-        }
-        panic!("conversation stream closed before the turn completed")
-    })
-    .await
-    .expect("parent turn completes");
+    ws_collect_until(&mut stream, "turn_complete", Duration::from_secs(10)).await;
 
     let messages = conversation_messages(&client, address, session_id).await;
     let notice = projected(&messages, "Delegated agent researcher completed:");

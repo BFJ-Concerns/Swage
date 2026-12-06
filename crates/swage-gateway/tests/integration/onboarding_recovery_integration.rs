@@ -2,7 +2,6 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,11 +9,9 @@ use axum::Router;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use swage_core::{
-    CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
-    ToolCompletionResponse, ToolError,
-};
+use swage_core::{StreamChunk, ToolError};
 use swage_device::DeviceConnection;
+use swage_gateway::fixtures::ChannelProvider;
 use swage_gateway::{secret::CreateSecretRequest, server::build_router, state::AppState};
 use swage_provider::LlmProvider;
 use swage_storage::{
@@ -26,55 +23,6 @@ use swage_tool::tool::Tool;
 use tokio_util::sync::CancellationToken;
 
 use crate::support::{ProcessEnvGuard, start_live_server};
-
-struct ChannelProvider {
-    receivers:
-        std::sync::Mutex<std::collections::VecDeque<tokio::sync::mpsc::Receiver<StreamChunk>>>,
-}
-
-impl ChannelProvider {
-    fn new(receivers: Vec<tokio::sync::mpsc::Receiver<StreamChunk>>) -> Self {
-        Self {
-            receivers: std::sync::Mutex::new(receivers.into()),
-        }
-    }
-}
-
-#[async_trait]
-impl LlmProvider for ChannelProvider {
-    fn model_id(&self) -> &str {
-        "onboarding-recovery-test"
-    }
-
-    async fn complete(
-        &self,
-        _request: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
-        unreachable!("streaming only")
-    }
-
-    async fn complete_with_tools(
-        &self,
-        _request: ToolCompletionRequest,
-    ) -> Result<ToolCompletionResponse, ProviderError> {
-        unreachable!("streaming only")
-    }
-
-    fn stream(
-        &self,
-        _request: CompletionRequest,
-    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
-        let rx = self
-            .receivers
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("missing configured provider round");
-        Box::pin(futures::stream::unfold(rx, |mut rx| async {
-            rx.recv().await.map(|chunk| (chunk, rx))
-        }))
-    }
-}
 
 struct DeviceIdentityTool {
     marker: &'static str,
@@ -176,7 +124,7 @@ async fn get_json(addr: SocketAddr, path: &str) -> (StatusCode, Value) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_exports_are_listed_and_downloadable() {
-    let provider = ChannelProvider::new(vec![]);
+    let provider = ChannelProvider::new("onboarding-recovery-test", vec![]);
     let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![]);
     let (addr, _state) = start_test_server(None, provider, dispatcher).await;
 
@@ -209,7 +157,7 @@ async fn channel_onboarding_pairs_device_and_delivers_first_message() {
     let _guard = with_secret_env();
     let workspace = tempfile::TempDir::new().unwrap();
     let (channel_tx, channel_rx) = tokio::sync::mpsc::channel(10);
-    let provider = ChannelProvider::new(vec![channel_rx]);
+    let provider = ChannelProvider::new("onboarding-recovery-test", vec![channel_rx]);
     let dispatcher =
         swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(DeviceIdentityTool {
             marker: "gateway-unused",
@@ -297,7 +245,7 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
     let origin_db = origin_dir.path().join("origin.db");
     let destination_db = destination_dir.path().join("destination.db");
 
-    let origin_provider = ChannelProvider::new(vec![]);
+    let origin_provider = ChannelProvider::new("onboarding-recovery-test", vec![]);
     let origin_dispatcher =
         swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(DeviceIdentityTool {
             marker: "gateway-unused",
@@ -384,7 +332,7 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
         "the general scope is absent from the exported policy: {exported_general}"
     );
 
-    let destination_provider = ChannelProvider::new(vec![]);
+    let destination_provider = ChannelProvider::new("onboarding-recovery-test", vec![]);
     let destination_dispatcher =
         swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(DeviceIdentityTool {
             marker: "gateway-unused",
@@ -445,7 +393,7 @@ async fn recovery_bundle_restores_service_after_installation_move() {
     let origin_db = origin_dir.path().join("origin.db");
     let destination_db = destination_dir.path().join("destination.db");
 
-    let origin_provider = ChannelProvider::new(vec![]);
+    let origin_provider = ChannelProvider::new("onboarding-recovery-test", vec![]);
     let origin_dispatcher =
         swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(DeviceIdentityTool {
             marker: "gateway-unused",
@@ -487,7 +435,7 @@ async fn recovery_bundle_restores_service_after_installation_move() {
     let (_, export_body) = get_json(origin_addr, "/api/recovery/export").await;
 
     let (channel_tx, channel_rx) = tokio::sync::mpsc::channel(10);
-    let destination_provider = ChannelProvider::new(vec![channel_rx]);
+    let destination_provider = ChannelProvider::new("onboarding-recovery-test", vec![channel_rx]);
     let destination_dispatcher =
         swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(DeviceIdentityTool {
             marker: "gateway-unused",
