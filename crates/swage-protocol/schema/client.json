@@ -10034,6 +10034,17 @@
     },
     "TurnContextResponse": {
       "properties": {
+        "execution_isolation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnIsolationView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the turn's commands ran sandboxed, as the turn recorded when\nits tools were set up; absent until then."
+        },
         "report": {
           "$ref": "#/$defs/AssemblyReport"
         },
