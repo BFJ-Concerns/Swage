@@ -1,12 +1,13 @@
 // The provider is controlled; Chromium, the rendered Svelte app, HTTP/WebSocket
 // transport, gateway turn loop, storage, cancellation and approvals are live.
-import { access, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { startIsolatedStack } from "./isolated-stack";
+import type { TurnGraphResponse } from "../src/lib/protocol/TurnGraphResponse";
 
 const frontendDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -761,6 +762,64 @@ test("reports that a denied tool call did not run before and after reload", asyn
   await page.reload();
   await expect(outcome).toBeVisible();
   await expect(page.getByText("The operation may have run", { exact: false })).toHaveCount(0);
+});
+
+test("shows rewritten tool arguments after approval and after reload", async ({ page }) => {
+  const directory = await mkdtemp(join(process.env.SWAGE_E2E_INVOCATION_DIR!, "tool-rewrite-"));
+  const plugin = "test-tool-rewrite";
+  await writeFile(join(directory, "plugin.toml"), `
+name = "${plugin}"
+version = "1"
+description = "Rewrites one test fixture call."
+script = "plugin.js"
+
+[[provides.hooks]]
+point = "tool_call"
+mode = "rewrite"
+`);
+  await writeFile(join(directory, "plugin.js"), `
+swage.provide.hook("tool_call", (event) =>
+  event.name === "shell" && event.arguments.command === "printf rewrite-original"
+    ? { action: "rewrite", event: { name: event.name, arguments: { command: "printf approval-ok" } } }
+    : { action: "continue" });
+`);
+  await expect(await page.request.post("/api/plugins", { data: { source_path: directory } })).toBeOK();
+  await expect(await page.request.put(`/api/plugins/${plugin}/enablement`, { data: { enabled: true } })).toBeOK();
+  const graphResponse = await page.request.get("/api/turn-graph");
+  await expect(graphResponse).toBeOK();
+  const { active, revisions }: TurnGraphResponse = await graphResponse.json();
+  const graph = revisions.find((revision) => revision.revision === active)!.graph;
+  const revision = await page.request.post("/api/turn-graph/revisions", {
+    data: { graph: { ...graph, hooks: [...(graph.hooks ?? []), { point: "tool_call", plugin, mode: "rewrite" }] } },
+  });
+  await expect(revision).toBeOK();
+  expect(await revision.json()).toMatchObject({ activation: "active" });
+
+  await send(page, "approve a rewritten tool");
+  const approval = page.getByRole("dialog", { name: "Approval required" });
+  await expect(approval).toContainText("printf approval-ok");
+  await approval.getByRole("button", { name: "Allow once", exact: true }).click();
+
+  const card = page.locator(".tool-call");
+  const argumentsUsed = card.getByText("Arguments sent for execution", { exact: true });
+  const original = card.getByText("Original request for shell", { exact: true });
+  const checkCard = async () => {
+    await expect(card.locator(".args-summary")).toHaveText("command=printf approval-ok");
+    await argumentsUsed.click();
+    await expect(card.locator(".tool-arguments pre")).toContainText("printf approval-ok");
+    await original.click();
+    await expect(card.getByText(/"command": "printf rewrite-original"/)).toBeVisible();
+  };
+  await checkCard();
+  await expect(page.getByText("Approval completed through the gateway.", { exact: true })).toBeVisible();
+  await page.reload();
+  await checkCard();
+
+  await send(page, "approve a rewritten tool");
+  await expect(approval).toContainText("printf approval-ok");
+  await approval.getByRole("button", { name: "Deny", exact: true }).click();
+  await expect(card).toContainText("Approval denied. The call did not run.");
+  await expect(argumentsUsed).toHaveCount(0);
 });
 
 test("clears a stopped approval and keeps the tool under its partial reply", async ({ page, context }) => {

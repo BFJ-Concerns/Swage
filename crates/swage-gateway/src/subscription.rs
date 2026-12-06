@@ -502,6 +502,7 @@ mod tests {
     fn tool_end_gated_without_tools_subscription() {
         let state = unsubscribed();
         let event = ServerEvent::ToolEnd {
+            admitted_as: None,
             execution: None,
             call_id: "c1".to_string(),
             tool: "shell".to_string(),
@@ -519,6 +520,7 @@ mod tests {
     fn tool_end_delivered_with_tools_subscription() {
         let state = subscribed_to(&["tools"]);
         let event = ServerEvent::ToolEnd {
+            admitted_as: None,
             execution: None,
             call_id: "c1".to_string(),
             tool: "shell".to_string(),

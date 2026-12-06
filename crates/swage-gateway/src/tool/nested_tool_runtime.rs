@@ -119,6 +119,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                 // constitutive write (record_durability.rs, class 1).
                 let failure = error.to_string();
                 let _ = self.ws_tx.send(ServerEvent::ToolEnd {
+                    admitted_as: None,
                     execution: Some(swage_protocol::client::conversation::ToolExecution::refused()),
                     call_id: call_id.clone(),
                     tool: tool_name.to_string(),
@@ -583,10 +584,12 @@ impl NestedToolRuntime {
                 metadata.truncated,
                 metadata.total_bytes,
                 Some(execution),
+                None,
             )
             .await;
 
         let _ = self.ws_tx.send(ServerEvent::ToolEnd {
+            admitted_as: None,
             execution: Some(execution),
             call_id: call_id.to_string(),
             tool: tool_name.to_string(),

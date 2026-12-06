@@ -77,7 +77,7 @@ fn copy_tool_calls_for_branch(
     let mut stmt = conn.prepare(
         "SELECT agent_id, call_id, tool, arguments, result, status,
                 duration_ms, truncated, total_bytes, provider_round, position, created_at,
-                parent_call_id, display_summary, model_result, execution
+                parent_call_id, display_summary, model_result, execution, admitted_tool, admitted_arguments
          FROM tool_calls
          WHERE turn_id = ?1
          ORDER BY provider_round ASC, position ASC",
@@ -100,6 +100,8 @@ fn copy_tool_calls_for_branch(
             row.get::<_, Option<String>>(13)?,
             row.get::<_, Option<String>>(14)?,
             row.get::<_, Option<String>>(15)?,
+            row.get::<_, Option<String>>(16)?,
+            row.get::<_, Option<String>>(17)?,
         ))
     })?;
     let calls = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -122,6 +124,8 @@ fn copy_tool_calls_for_branch(
         display_summary,
         source_model_result,
         execution,
+        admitted_tool,
+        admitted_arguments,
     ) in calls
     {
         // Keep the source's model-safe replay and point its envelope at the
@@ -146,8 +150,9 @@ fn copy_tool_calls_for_branch(
             "INSERT INTO tool_calls
 	             (id, turn_id, agent_id, call_id, tool, arguments, result,
 	              model_result, status, duration_ms, truncated, total_bytes, provider_round,
-	              position, created_at, parent_call_id, display_summary, execution)
-	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+	              position, created_at, parent_call_id, display_summary, execution,
+                  admitted_tool, admitted_arguments)
+	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 Uuid::new_v4().to_string(),
                 child_turn_id,
@@ -167,6 +172,8 @@ fn copy_tool_calls_for_branch(
                 parent_call_id,
                 display_summary,
                 execution,
+                admitted_tool,
+                admitted_arguments,
             ],
         )?;
     }
@@ -1232,7 +1239,7 @@ mod tests {
             })
             .await
             .unwrap();
-        storage
+        let recorded_call = storage
             .create_tool_call(NewToolCall {
                 execution: None,
                 turn_id: parent_turn.id,
@@ -1251,6 +1258,25 @@ mod tests {
                 parent_call_id: None,
                 display_summary: None,
             })
+            .await
+            .unwrap();
+
+        let admitted = swage_protocol::client::conversation::ToolInvocation {
+            tool: "shell".into(),
+            arguments: serde_json::json!({"cmd": "pwd -P"}),
+        };
+        storage
+            .update_tool_call_result(
+                recorded_call.id,
+                "workspace",
+                recorded_call.model_result.as_deref().unwrap(),
+                "success",
+                12,
+                false,
+                Some(9),
+                Some(swage_protocol::client::conversation::ToolExecution::succeeded()),
+                Some(admitted.clone()),
+            )
             .await
             .unwrap();
 
@@ -1286,6 +1312,7 @@ mod tests {
         );
         assert_eq!(child_tool_calls[0].call_id, "call_1");
         assert_eq!(child_tool_calls[0].arguments, r#"{"cmd":"pwd"}"#);
+        assert_eq!(child_tool_calls[0].admitted_as.as_ref(), Some(&admitted));
         assert_eq!(
             child_tool_calls[0].model_result.as_deref(),
             Some(expected_model_result.as_str())

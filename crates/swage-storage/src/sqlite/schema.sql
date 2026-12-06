@@ -345,6 +345,8 @@ CREATE UNIQUE INDEX idx_messages_thread_position
         ON messages(thread_id, position);
 
 CREATE TABLE tool_calls (
+        admitted_tool TEXT,
+        admitted_arguments TEXT,
         execution TEXT,
         model_result TEXT,
         provider_round INTEGER NOT NULL DEFAULT 0,

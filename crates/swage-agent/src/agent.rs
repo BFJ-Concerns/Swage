@@ -2023,6 +2023,7 @@ impl Agent {
                                 "tool call refused: its record could not be written: {error}"
                             );
                             let _ = event_tx.send(AgentEvent::ToolEnd {
+                                admitted_as: None,
                                 execution: Some(
                                     swage_protocol::client::conversation::ToolExecution::refused(),
                                 ),
@@ -2239,6 +2240,9 @@ impl Agent {
                     let mut safe_result = safe_result;
                     let mut end_result = result_value;
                     let mut end_status = status.clone();
+                    let admitted_as = self.mask_admitted_invocation(
+                        admission.admitted_as(&call.name, &call.arguments),
+                    );
                     if let Err(error) = self
                         .storage
                         .update_tool_call_result(
@@ -2250,6 +2254,7 @@ impl Agent {
                             result_metadata.truncated,
                             result_metadata.total_bytes,
                             Some(dispatch_result.execution),
+                            admitted_as.clone(),
                         )
                         .await
                     {
@@ -2265,6 +2270,7 @@ impl Agent {
                         end_status = "error".to_string();
                     }
                     let _ = event_tx.send(AgentEvent::ToolEnd {
+                        admitted_as,
                         execution: Some(dispatch_result.execution),
                         call_id: call.call_id.clone(),
                         tool_name: call.name.clone(),
@@ -3153,6 +3159,8 @@ impl Agent {
                 .load(std::sync::atomic::Ordering::SeqCst),
         );
         let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
+        let admitted_as =
+            self.mask_admitted_invocation(ctx.admission.admitted_as(&call.name, &call.arguments));
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 swage_storage::store::CANCELLED_TOOL_RESULT,
@@ -3170,6 +3178,7 @@ impl Agent {
                     false,
                     None,
                     Some(execution_outcome),
+                    admitted_as.clone(),
                 )
                 .await
             {
@@ -3183,6 +3192,7 @@ impl Agent {
             }
         }
         let _ = event_tx.send(AgentEvent::ToolEnd {
+            admitted_as,
             execution: Some(execution_outcome),
             call_id: call.call_id.clone(),
             tool_name: call.name.clone(),
@@ -3191,6 +3201,22 @@ impl Agent {
             duration_ms: Some(duration_ms),
         });
         Err(AgentError::Cancelled)
+    }
+
+    fn mask_admitted_invocation(
+        &self,
+        invocation: Option<swage_protocol::client::conversation::ToolInvocation>,
+    ) -> Option<swage_protocol::client::conversation::ToolInvocation> {
+        invocation.map(|mut invocation| {
+            let secrets = self.storage.registered_secret_values();
+            secrets.mask(&mut invocation.tool);
+            let mut arguments = invocation.arguments.to_string();
+            if secrets.mask(&mut arguments) {
+                invocation.arguments =
+                    serde_json::from_str(&arguments).unwrap_or(Value::String(arguments));
+            }
+            invocation
+        })
     }
 
     /// Record reach the session allowed without a question, before it runs:

@@ -948,6 +948,7 @@ fn tool_call_record_to_view(record: swage_storage::model::ToolCallRecord) -> Too
         .map(|text| serde_json::from_str(&text).unwrap_or(JsonValue::String(text)));
 
     ToolCallView {
+        admitted_as: record.admitted_as,
         execution: record.execution,
         call_id: record.call_id,
         tool: record.tool,

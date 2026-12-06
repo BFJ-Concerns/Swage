@@ -2365,6 +2365,7 @@ async fn continuity_degradation_successor_keeps_established_facts_beside_the_dia
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -6570,6 +6571,7 @@ impl ToolCallStore for MockStorage {
             ));
         }
         let record = ToolCallRecord {
+            admitted_as: None,
             execution: tool_call.execution,
             id: Uuid::new_v4(),
             turn_id: tool_call.turn_id,
@@ -6621,6 +6623,7 @@ impl ToolCallStore for MockStorage {
         truncated: bool,
         total_bytes: Option<i64>,
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError> {
         if self.fail_tool_call_settlement.load(Ordering::SeqCst) {
             return Err(StorageError::QueryFailed(
@@ -6636,6 +6639,7 @@ impl ToolCallStore for MockStorage {
             tc.truncated = truncated;
             tc.total_bytes = total_bytes;
             tc.execution = execution;
+            tc.admitted_as = admitted_as;
         }
         Ok(())
     }
@@ -12883,6 +12887,7 @@ fn compact_tool_replay_messages_includes_nested_compact_rows() {
     let top_level_call_id = "python_parent".to_string();
     let records = vec![
         ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id: Uuid::new_v4(),
             turn_id,
@@ -12906,6 +12911,7 @@ fn compact_tool_replay_messages_includes_nested_compact_rows() {
             display_summary: None,
         },
         ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id: Uuid::new_v4(),
             turn_id,
@@ -12974,6 +12980,7 @@ fn compact_tool_replay_messages_includes_nested_compact_rows() {
 
 fn complete_replay_record(call_id: &str) -> ToolCallRecord {
     ToolCallRecord {
+        admitted_as: None,
         execution: None,
         id: Uuid::new_v4(),
         turn_id: Uuid::new_v4(),
@@ -23951,6 +23958,7 @@ async fn an_interrupted_turns_tool_round_is_settled_at_recovery_and_replayed() {
             "success",
             3,
             false,
+            None,
             None,
             None,
         )

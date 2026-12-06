@@ -140,6 +140,7 @@ function settleToolCall(calls: ToolCallView[], end: Extract<ServerEvent, { type:
     result: end.result,
     status: end.status,
     execution: end.execution,
+    admitted_as: end.admitted_as,
     duration_ms: end.duration_ms,
     truncated: end.truncated,
     total_bytes: end.total_bytes ?? null,

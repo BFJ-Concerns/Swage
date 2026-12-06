@@ -275,6 +275,8 @@ pub struct ConversationThreadDetail {
 #[ts(optional_fields = nullable)]
 pub struct ToolCallView {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub admitted_as: Option<ToolInvocation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub execution: Option<ToolExecution>,
     pub call_id: String,

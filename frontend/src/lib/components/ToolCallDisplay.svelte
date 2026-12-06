@@ -60,8 +60,11 @@
     return toolCall.status === "error" ? "Call failed." : null;
   });
   const isFailed = $derived(outcomeText !== null);
+  const displayedTool = $derived(toolCall.admitted_as?.tool ?? toolCall.tool);
+  const displayedArguments = $derived(toolCall.admitted_as ? toolCall.admitted_as.arguments : toolCall.arguments);
+  const argumentSummary = $derived(argsSummary(displayedArguments, toolCall.admitted_as ? null : toolCall.summary));
   const childIncomplete = $derived(
-    toolCall.tool === "delegate" && toolCall.status === "success" &&
+    displayedTool === "delegate" && toolCall.status === "success" &&
     toolCall.result !== null && typeof toolCall.result === "object" &&
     "incomplete_reason" in toolCall.result && typeof toolCall.result.incomplete_reason === "string",
   );
@@ -192,16 +195,11 @@
   // ---- Helpers --------------------------------------------------------------
 
   /**
-   * One-line headline for the call. The platform derives it from the tool's
-   * own display hints and sends it on the wire, so a new tool renders
-   * sensibly here without this component learning its name; a call without
-   * one falls back to the generic first key=value pair.
+   * Summarise the displayed arguments. The hint describes the raised call.
+   * Rewritten calls use the same fallback as calls without a hint.
    */
-  function argsSummary(call: ToolCallView): string {
-    if (typeof call.summary === "string" && call.summary.length > 0) {
-      return call.summary;
-    }
-    const args = call.arguments;
+  function argsSummary(args: unknown, hint?: string | null): string {
+    if (hint) return hint;
     if (Array.isArray(args)) {
       return args.length > 0 ? `[${args.length} items]` : "";
     }
@@ -250,10 +248,10 @@
       <span class="status-icon error-icon" aria-hidden="true">✗</span>
     {/if}
 
-    <span class="tool-name">{toolCall.tool}</span>
+    <span class="tool-name">{displayedTool}</span>
 
-    {#if argsSummary(toolCall)}
-      <span class="args-summary">{argsSummary(toolCall)}</span>
+    {#if argumentSummary}
+      <span class="args-summary">{argumentSummary}</span>
     {/if}
 
     {#if isInProgress}
@@ -317,9 +315,15 @@
     {/if}
   {/if}
 
-  {#if toolCall.arguments !== null}
+  {#if toolCall.admitted_as || toolCall.arguments !== null}
     <details class="tool-arguments">
-      <summary>Arguments</summary>
+      <summary>{toolCall.admitted_as ? "Arguments sent for execution" : "Arguments"}</summary>
+      <pre class="argument-content">{JSON.stringify(displayedArguments, null, 2)}</pre>
+    </details>
+  {/if}
+  {#if toolCall.admitted_as && toolCall.arguments !== null}
+    <details>
+      <summary>Original request for {toolCall.tool}</summary>
       <pre class="argument-content">{JSON.stringify(toolCall.arguments, null, 2)}</pre>
     </details>
   {/if}
