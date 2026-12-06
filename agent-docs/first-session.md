@@ -82,8 +82,9 @@ and `permissions` (default `["read"]`; use `["read","write"]` to allow
 writes). Set `set_as_default: true` to make the attachment the topic's
 default.
 
-Attaching a folder trusts it: its configured grants and workspace
-guidance apply from the next turn. Revoking trust takes the folder away
+Attaching a folder trusts it: the file tools can work in it from the
+agent's next call, a running turn included, and its workspace guidance
+applies from the next turn. Revoking trust takes the folder away
 from the topic's agents — an untrusted attachment grants no file access
 and contributes no `AGENTS.md` — until it is trusted again. A read-only attachment still blocks writes where it governs
 the path. A deeper trusted writable attachment can grant writes inside
