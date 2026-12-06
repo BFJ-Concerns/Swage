@@ -23,6 +23,7 @@ pub struct AgentBuilder {
     leak_detector: Option<Arc<LeakDetector>>,
     approval_registrar: Option<ApprovalChannelRegistrar>,
     request_judge: Option<crate::judge::SharedRequestJudge>,
+    model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
 }
@@ -38,6 +39,7 @@ impl AgentBuilder {
             leak_detector: None,
             approval_registrar: None,
             request_judge: None,
+            model_call_steps: None,
             delegation_handler: None,
             context_transfer_config: None,
         }
@@ -87,6 +89,14 @@ impl AgentBuilder {
         self
     }
 
+    /// The steps to run after each model call of the turn. While they are
+    /// set, a round's text is shown once they have settled its reply, not
+    /// as the provider streams it (crate::model_call).
+    pub fn model_call_steps(mut self, steps: Arc<dyn crate::model_call::ModelCallSteps>) -> Self {
+        self.model_call_steps = Some(steps);
+        self
+    }
+
     pub fn delegation_handler(
         mut self,
         handler: Arc<dyn crate::delegation::DelegationHandler>,
@@ -127,6 +137,7 @@ impl AgentBuilder {
             leak_detector: self.leak_detector,
             approval_registrar: self.approval_registrar,
             request_judge: self.request_judge,
+            model_call_steps: self.model_call_steps,
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
         })
