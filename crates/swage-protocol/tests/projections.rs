@@ -39,6 +39,7 @@ fn typescript_bindings_are_regenerated() {
     PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
     PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");
     SuccessionSummary::export_all(&cfg).expect("export succession summary");
+    plugin::isolate::ModelReply::export_all(&cfg).expect("export model reply");
     plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");

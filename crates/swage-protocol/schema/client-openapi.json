@@ -10453,6 +10453,11 @@
             "type": "string"
           },
           {
+            "const": "model_call",
+            "description": "Sends the assembled context to the model and takes its reply for one\nround of the turn.",
+            "type": "string"
+          },
+          {
             "const": "tool_dispatch",
             "description": "Runs the model's tool calls through the session's gates.",
             "type": "string"
