@@ -153,19 +153,17 @@ function surfaceButton(label: string): HTMLButtonElement {
   return button;
 }
 
-/** Mount App on a deep link, so a conversation is live before the test acts. */
-async function mountAppOnConversation(): Promise<MountedComponent> {
-  window.history.replaceState({}, "", "/conversations/conv-1");
-  const component = mount(App, { target: document.body });
-  await vi.waitFor(() => {
-    expect(document.querySelector('nav[aria-label="Surface"]')).not.toBeNull();
-    expect(document.body.textContent).toContain("History of conv-1");
-  });
-  return component;
-}
-
 describe("ambient channel control path", () => {
   let component: MountedComponent | undefined;
+
+  async function mountAppOnConversation(): Promise<void> {
+    window.history.replaceState({}, "", "/conversations/conv-1");
+    component = mount(App, { target: document.body });
+    await vi.waitFor(() => {
+      expect(document.querySelector('nav[aria-label="Surface"]')).not.toBeNull();
+      expect(document.body.textContent).toContain("History of conv-1");
+    });
+  }
 
   beforeEach(() => {
     vi.mocked(listTopics).mockResolvedValue([topic]);
@@ -188,7 +186,7 @@ describe("ambient channel control path", () => {
   });
 
   it("keeps the conversation socket when the user moves to the work surface", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     wsClient.connect.mockClear();
     vi.mocked(getConversation).mockClear();
 
@@ -216,7 +214,7 @@ describe("ambient channel control path", () => {
     const list = vi.mocked(listConversations);
     list.mockResolvedValueOnce([initial]);
 
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     expect(document.querySelector("aside .conversation-item")?.textContent).toContain("Last response failed");
 
     surfaceButton("Surfaces").click();
@@ -235,7 +233,7 @@ describe("ambient channel control path", () => {
   });
 
   it("keeps the selected conversation socket while the operator surface opens", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     wsClient.connect.mockClear();
     wsClient.disconnect.mockClear();
 
@@ -249,7 +247,7 @@ describe("ambient channel control path", () => {
   });
 
   it("cycles sessions in place, leaving the user on the work surface", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     surfaceButton("Surfaces").click();
     await vi.waitFor(() => {
       expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
@@ -298,7 +296,7 @@ describe("ambient channel control path", () => {
     { sequence: "an older refresh returns after the turn settles", refreshBeforeSend: true, settleBeforeRefresh: true },
   ])("keeps the local request when $sequence", async ({ refreshBeforeSend, settleBeforeRefresh }) => {
     const signal = mockSessionSignal();
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     const getDetail = vi.mocked(getConversation);
     getDetail.mockClear();
     const { promise, resolve } = Promise.withResolvers<ReturnType<typeof detail>>();
@@ -346,7 +344,7 @@ describe("ambient channel control path", () => {
 
   it("refreshes a turn running in another tab until it settles", async () => {
     const signal = mockSessionSignal();
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     const initial = detail("conv-1");
     const running = {
       ...initial,
@@ -371,7 +369,7 @@ describe("ambient channel control path", () => {
   });
 
   it("creates a conversation in place, leaving the user on the work surface", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     surfaceButton("Surfaces").click();
     await vi.waitFor(() => {
       expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
@@ -409,7 +407,7 @@ describe("ambient channel control path", () => {
   ])("never renders previous rows beneath the newly selected $name scope header", async (choice) => {
     const empty = { ...topic, id: "empty-topic", name: "Empty", slug: "empty" };
     vi.mocked(listTopics).mockResolvedValue([topic, empty]);
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     (document.querySelector('button.sessions-btn') as HTMLButtonElement).click();
     await vi.waitFor(() => expect(document.querySelector('.topic-choice select')).not.toBeNull());
     const select = document.querySelector<HTMLSelectElement>('.topic-choice select')!;
@@ -438,7 +436,7 @@ describe("ambient channel control path", () => {
   it("does not install a delayed creation after selecting a session in another topic", async () => {
     const other = { ...topic, id: "topic-2", name: "Other", slug: "other" };
     vi.mocked(listTopics).mockResolvedValue([topic, other]);
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
     vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     (document.querySelector('button.new-session') as HTMLButtonElement).click();
@@ -458,7 +456,7 @@ describe("ambient channel control path", () => {
   });
 
   it("does not install a delayed creation after selecting another session in the same topic", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
     vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     (document.querySelector('button.new-session') as HTMLButtonElement).click();
@@ -477,7 +475,7 @@ describe("ambient channel control path", () => {
   });
 
   it("does not install a session created for a chosen file after the person has moved on", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
     vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     (document.querySelector('button.new-session') as HTMLButtonElement).click();
@@ -499,7 +497,7 @@ describe("ambient channel control path", () => {
   });
 
   it("shows a structured creation error while keeping the conversation usable", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     vi.mocked(createConversation).mockRejectedValueOnce(new ApiError(422, "validation_error", "Choose an available agent"));
     (document.querySelector('button.new-session') as HTMLButtonElement).click();
     await sendDraft();
@@ -511,7 +509,7 @@ describe("ambient channel control path", () => {
   });
 
   it("reports a failed selection locally and retains the existing conversation", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     vi.mocked(getConversation).mockRejectedValueOnce(new ApiError(404, "not_found", "Conversation missing"));
     const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
     selector.value = "conv-2";
@@ -709,7 +707,7 @@ describe("ambient channel control path", () => {
   });
 
   it("returns to an already selected launching conversation from the operator surface", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     // The destination selection must work even if the operator read fails.
     vi.spyOn(operatorApi, "fetchOperatorOverview").mockRejectedValue(new Error("operator service unavailable"));
     surfaceButton("Operator").click();

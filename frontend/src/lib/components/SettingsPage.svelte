@@ -462,6 +462,10 @@
   $effect(() => {
     if (active) retainDraft = true;
     if (isPersisting) return;
+    // Restoring the saved request makes a failed edit obsolete. An explicit
+    // save of the current settings can still fail, for example before a
+    // speech model check.
+    if (failedSave && failedSave.draft !== savedRequest && !editsPending) failedSave = null;
     // A different draft can autosave. Retry can resend the failed draft.
     const canAutosave = editsPending && pendingRequest !== failedSave?.draft;
     if (!active) {

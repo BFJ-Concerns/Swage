@@ -1451,18 +1451,11 @@ async fn coordinate_turn(
             TurnState::Completed
         }
     };
-    // The turn's end, as recorded: the hooks at `turn_end` see the state
-    // the turn settled in, after every terminal write.
-    Box::pin(crate::plugin::slot::observe(
-        &turn_end_hooks,
-        "turn_end",
-        serde_json::json!({
-            "sessionId": session_id,
-            "turnId": final_turn_id,
-            "state": final_state,
-        }),
-    ))
-    .await;
+    // The turn's own events told the session how it ended, so the session
+    // is handed on as soon as they are delivered, before the hooks at
+    // `turn_end` run: the next message need not wait on them. Whatever
+    // queued behind the turn drains only if nothing has taken the session
+    // in the meantime (`hand_off`).
     turn_release::publish_recorded_ending(
         state,
         session_id,
@@ -1475,6 +1468,19 @@ async fn coordinate_turn(
         Some(owner) => turn_release::hand_off(state, owner, None).await,
         None => None,
     };
+
+    // The turn's end, as recorded: the hooks at `turn_end` see the state
+    // the turn settled in, after every terminal write.
+    Box::pin(crate::plugin::slot::observe(
+        &turn_end_hooks,
+        "turn_end",
+        serde_json::json!({
+            "sessionId": session_id,
+            "turnId": final_turn_id,
+            "state": final_state,
+        }),
+    ))
+    .await;
     if let Some(permission) = drain {
         crate::turn_queue::spawn_drain_after(state.clone(), permission);
     }

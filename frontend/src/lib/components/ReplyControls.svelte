@@ -36,13 +36,13 @@
     recordedId = recorded.id;
     return recorded.id;
   }
-  let open = $state<string | null>(null);
+  // Submitting a draft uses the offer that opened it, even after a refresh.
+  let opened = $state.raw<AvailableReplyControl | null>(null);
   let text = $state("");
   let running = $state<string | null>(null);
   let outcome = $state<{ message: string; failed: boolean } | null>(null);
 
   const key = (available: AvailableReplyControl) => available.function;
-  const opened = $derived(controls.find((available) => key(available) === open) ?? null);
 
   async function run(available: AvailableReplyControl, input: string | null) {
     if (running) return;
@@ -51,8 +51,10 @@
     try {
       const result = await invokeReplyControl(conversationId, await replyId(), available, input);
       outcome = { message: result.message, failed: false };
-      open = null;
-      text = "";
+      if (opened?.binding === available.binding) {
+        opened = null;
+        text = "";
+      }
     } catch (err: unknown) {
       outcome = { message: err instanceof Error ? err.message : "The control failed.", failed: true };
     } finally {
@@ -62,7 +64,7 @@
 
   function press(available: AvailableReplyControl) {
     if (available.control.text_label) {
-      open = open === key(available) ? null : key(available);
+      opened = opened?.binding === available.binding ? null : available;
       text = "";
       outcome = null;
     } else {
@@ -71,38 +73,50 @@
   }
 </script>
 
-<div class="reply-controls">
-  <div class="buttons">
-    {#each controls as available (key(available))}
-      <button
-        type="button"
-        class="reply-control"
-        disabled={running !== null}
-        aria-expanded={available.control.text_label ? open === key(available) : undefined}
-        onclick={() => press(available)}
-      >{running === key(available) ? `${available.control.label}…` : available.control.label}</button>
-    {/each}
+{#if controls.length > 0 || opened || outcome}
+  <div class="reply-controls">
+    {#if controls.length > 0}
+      <div class="buttons">
+        {#each controls as available (key(available))}
+          <button
+            type="button"
+            class="reply-control"
+            disabled={running !== null}
+            aria-expanded={available.control.text_label ? opened?.binding === available.binding : undefined}
+            onclick={() => press(available)}
+          >{running === key(available) ? `${available.control.label}…` : available.control.label}</button>
+        {/each}
+      </div>
+    {/if}
+    {#if opened?.control.text_label}
+      <form
+        class="reply-control-form"
+        aria-label={opened.control.label}
+        onsubmit={(event) => {
+          event.preventDefault();
+          if (opened) void run(opened, text.trim() ? text : null);
+        }}
+      >
+        <label>
+          <span>{opened.control.text_label}</span>
+          <textarea rows="2" bind:value={text}></textarea>
+        </label>
+        <div class="buttons">
+          <button type="submit" class="reply-control" disabled={running !== null}>{opened.control.label}</button>
+          <button
+            type="button"
+            class="reply-control"
+            disabled={running !== null}
+            onclick={() => { opened = null; text = ""; outcome = null; }}
+          >Cancel</button>
+        </div>
+      </form>
+    {/if}
+    {#if outcome}
+      <p class="outcome" class:failed={outcome.failed} role={outcome.failed ? "alert" : "status"}>{outcome.message}</p>
+    {/if}
   </div>
-  {#if opened?.control.text_label}
-    <form
-      class="reply-control-form"
-      aria-label={opened.control.label}
-      onsubmit={(event) => {
-        event.preventDefault();
-        void run(opened, text.trim() ? text : null);
-      }}
-    >
-      <label>
-        <span>{opened.control.text_label}</span>
-        <textarea rows="2" bind:value={text}></textarea>
-      </label>
-      <button type="submit" class="reply-control" disabled={running !== null}>{opened.control.label}</button>
-    </form>
-  {/if}
-  {#if outcome}
-    <p class="outcome" class:failed={outcome.failed} role={outcome.failed ? "alert" : "status"}>{outcome.message}</p>
-  {/if}
-</div>
+{/if}
 
 <style>
   .reply-controls { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; align-self: flex-start; max-width: 100%; }

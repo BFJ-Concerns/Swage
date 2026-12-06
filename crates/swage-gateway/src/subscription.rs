@@ -106,6 +106,29 @@ impl SubscriptionState {
         self.force_on || self.subscribed.contains(&channel)
     }
 
+    /// Produce the full event stream for a turn relayed to the session.
+    /// Each WebSocket applies its own subscription before sending a frame.
+    pub(crate) fn for_session_relay() -> Self {
+        Self::new(true)
+    }
+
+    /// Apply the receiving connection's subscription to an ordered event.
+    pub(crate) fn prepare_for_delivery(&self, event: &mut ServerEvent) -> bool {
+        if let ServerEvent::TurnComplete {
+            input_tokens,
+            output_tokens,
+            cost_microcents,
+            ..
+        } = event
+            && !self.is_subscribed(ObservabilityChannel::Context)
+        {
+            *input_tokens = None;
+            *output_tokens = None;
+            *cost_microcents = None;
+        }
+        self.should_deliver(event)
+    }
+
     /// Return whether a server event should be delivered to this connection.
     ///
     /// Gating rules:
@@ -117,7 +140,7 @@ impl SubscriptionState {
     /// | `ToolStart` / `ToolEnd` | Requires `Tools` subscription. |
     /// | `OutputSchemaRetry` | Requires `Context` subscription (observability noise). |
     /// | `TurnComplete` | Always delivered. Usage fields (input_tokens, etc.)
-    /// |   | are populated at construction time based on `Context` subscription. |
+    /// |   | are visible with a `Context` subscription. |
     /// | `OutputSchemaFailed` | Always delivered — error condition the client must surface. |
     /// | `Token` / `Error` / `Cancelled` / `Shutdown` | Always delivered. |
     pub fn should_deliver(&self, event: &ServerEvent) -> bool {
@@ -162,10 +185,7 @@ impl SubscriptionState {
                 self.is_subscribed(ObservabilityChannel::Retry)
             }
 
-            // TurnComplete always delivers the base event. Usage fields
-            // (input_tokens, output_tokens, cost_microcents, structured_output) are
-            // populated by the turn loop only when the connection is context-subscribed —
-            // the gating happens at construction time, not delivery time.
+            // The completion always arrives. Usage fields are gated separately.
             ServerEvent::TurnComplete { .. } => true,
 
             // OutputSchemaFailed is an error condition — always surface it so the
