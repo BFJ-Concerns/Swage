@@ -240,22 +240,6 @@ impl TopicService {
     }
 }
 
-#[cfg(test)]
-mod topic_slug_tests {
-    use super::{GatewayError, slugify, validate_topic_slug};
-
-    #[test]
-    fn punctuation_only_name_is_rejected_after_slugify() {
-        let err = validate_topic_slug(&slugify("!!! /// ___"))
-            .expect_err("punctuation-only names should be rejected");
-        assert!(matches!(err, GatewayError::ValidationError(_)));
-        assert!(
-            err.to_string()
-                .contains("at least one ASCII letter or digit")
-        );
-    }
-}
-
 /// Update the topic's authored fields and attribute the change to its caller.
 pub(crate) async fn update_topic(
     state: &AppState,
@@ -294,4 +278,20 @@ fn topic_fields(topic: &TopicResponse) -> serde_json::Value {
         "description": topic.description,
         "tags": topic.tags,
     })
+}
+
+#[cfg(test)]
+mod topic_slug_tests {
+    use super::{GatewayError, slugify, validate_topic_slug};
+
+    #[test]
+    fn punctuation_only_name_is_rejected_after_slugify() {
+        let err = validate_topic_slug(&slugify("!!! /// ___"))
+            .expect_err("punctuation-only names should be rejected");
+        assert!(matches!(err, GatewayError::ValidationError(_)));
+        assert!(
+            err.to_string()
+                .contains("at least one ASCII letter or digit")
+        );
+    }
 }

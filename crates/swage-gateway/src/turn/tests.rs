@@ -30332,7 +30332,7 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
     let refused = calls.iter().find(|call| call.call_id == "later").unwrap();
     assert_eq!(switched.status.as_deref(), Some("success"));
     assert_eq!(
-        serde_json::to_value(&refused.execution).unwrap()["stage"],
+        serde_json::to_value(refused.execution).unwrap()["stage"],
         "not_started"
     );
     assert!(
