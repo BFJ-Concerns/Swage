@@ -360,6 +360,12 @@ runtime_settings! {
     }
     /// Memory curation for attended conversations.
     section memory in "automation" as MemoryConfig / PartialMemoryConfig {
+        /// Whether the curator reads conversations you are in into your memory once they go quiet. Off stops every pass it would run unasked; an instruction you give it in Settings still runs.
+        curator: bool = true => {
+            label: "Memory curator",
+            levels: [Global],
+            input_label: "Curate memory from idle conversations",
+        },
         /// Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.
         #[ts(type = "number")]
         curator_idle_minutes: u64 = 10 => {

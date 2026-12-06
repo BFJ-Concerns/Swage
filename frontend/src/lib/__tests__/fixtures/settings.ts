@@ -69,7 +69,7 @@ export function emptySettings(): SettingsResponse {
       expiry_interval_secs: 60,
     },
     sessions: { archive_after_days: 7, max_delegation_depth: 4 },
-    memory: { curator_idle_minutes: 10 },
+    memory: { curator: true, curator_idle_minutes: 10 },
     attachments: { accepted_schemes: ["https", "data"] },
     judge: { model: "" },
     voice: {},

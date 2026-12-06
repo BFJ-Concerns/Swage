@@ -36,6 +36,20 @@ use crate::thread_selection::resolve_thread_for_session;
 /// look runs as the gateway starts.
 pub const CURATION_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Whether the curator runs passes nobody asked for: the operator has not
+/// switched it off in Settings, and the serving turn graph still carries its
+/// step. Either one stops every idle pass; an instruction the operator gives
+/// is asked for, and runs regardless.
+pub fn curator_runs_unasked(state: &AppState) -> bool {
+    state.active_config().runtime.memory.curator
+        && state
+            .turn_graph
+            .active()
+            .graph
+            .live_step(swage_protocol::client::turn_graph::TurnSlot::Curator)
+            .is_some()
+}
+
 /// Session metadata: the last message position of an attended conversation
 /// the curator has read. Absent means nothing read yet.
 pub const CURATION_POSITION_METADATA_KEY: &str = "memory_curation_position";
@@ -144,6 +158,9 @@ pub async fn sessions_due_for_curation(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<Vec<Session>, GatewayError> {
+    if !curator_runs_unasked(state) {
+        return Ok(Vec::new());
+    }
     let minutes = state.active_config().runtime.memory.curator_idle_minutes;
     let Some(idle) = i64::try_from(minutes).ok().and_then(Duration::try_minutes) else {
         tracing::warn!(
@@ -1086,6 +1103,52 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The Settings switch and the graph's curator step each stop every
+    /// pass nobody asked for; turning the switch back on resumes them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_curator_switched_off_or_removed_from_the_graph_runs_no_idle_pass() {
+        use swage_protocol::client::turn_graph::{
+            RevisionActivation, StepFiller, TurnGraph, TurnSlot,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(Vec::new(), root.path()).await;
+        let attended = attended_conversation(&storage, &[(Role::User, "hello")]).await;
+        let later = Utc::now() + Duration::minutes(11);
+        let due = |state: AppState| async move {
+            sessions_due_for_curation(&state, later)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(due(state.clone()).await, vec![attended.id]);
+
+        let mut config = state.active_config();
+        config.runtime.memory.curator = false;
+        *state.runtime_config.write().unwrap() = config.clone();
+        assert!(due(state.clone()).await.is_empty(), "switched off");
+        assert_eq!(curate_due_sessions(&state, later).await.unwrap(), 0);
+
+        config.runtime.memory.curator = true;
+        *state.runtime_config.write().unwrap() = config;
+        assert_eq!(due(state.clone()).await, vec![attended.id]);
+
+        let mut graph = TurnGraph::shipped();
+        graph.steps.retain(|step| step.slot != TurnSlot::Curator);
+        for step in &mut graph.steps {
+            step.filler = StepFiller::Builtin;
+        }
+        let revision = state.turn_graph.propose(graph, None).await.unwrap();
+        assert_eq!(
+            revision.activation,
+            RevisionActivation::Active,
+            "{:?}",
+            revision.failure
+        );
+        assert!(due(state.clone()).await.is_empty(), "removed from the graph");
     }
 
     #[tokio::test(flavor = "multi_thread")]

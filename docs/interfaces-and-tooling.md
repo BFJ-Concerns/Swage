@@ -144,6 +144,12 @@ since a reference alone does not identify a page across scopes.
 Memory is the only way the operator reads and edits pages from Settings; there
 is no direct page-editing interface — every change runs through the curator.
 
+**Settings → Automation → Memory curator** switches the curator off. Off, it
+runs no pass over a quiet conversation; an instruction given in the Memory
+tab still runs, because the operator asked for it. Beside the switch,
+**Memory curation** sets how many minutes a conversation must be quiet
+before a pass.
+
 ## Operator history
 
 The operator history pane shows the local **Audit record** first, with
@@ -1578,10 +1584,14 @@ The live path must use unique step IDs and include each required slot once.
 |---|---|---|
 | `context_program` | Yes | Built-in or plugin |
 | `succession` | No | Built-in, plugin or saved workflow |
-| `tool_dispatch`, `curator`, `judge` | Yes | Built-in |
+| `tool_dispatch`, `judge` | Yes | Built-in |
+| `curator` | No | Built-in |
 
 A named plugin must be serving and provide the slot. A named workflow must
 be saved in the general scope. Omitting `succession` removes that graph step.
+Omitting `curator` stops every curation pass nobody asked for, as switching
+the curator off in Settings does; an instruction from the Memory tab still
+runs.
 
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its

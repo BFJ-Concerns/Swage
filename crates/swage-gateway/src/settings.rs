@@ -2631,12 +2631,18 @@ mod tests {
 
         let mut request = voice_settings_request(None);
         request.runtime.memory = Some(swage_config::MemoryConfig {
+            curator: false,
             curator_idle_minutes: 45,
         });
         let response = save_settings(&state, request.clone())
             .await
             .expect("a declared section saves");
         assert_eq!(response.runtime.memory.curator_idle_minutes, 45);
+        assert!(!response.runtime.memory.curator);
+        assert!(
+            !crate::memory_curation::curator_runs_unasked(&state),
+            "switching the curator off stops its idle passes without a restart"
+        );
         assert_eq!(
             state.active_config().runtime.memory.curator_idle_minutes,
             45,
@@ -2651,10 +2657,12 @@ mod tests {
         )
         .expect("the saved section reloads through the file loader");
         assert_eq!(reloaded.runtime.memory.curator_idle_minutes, 45);
+        assert!(!reloaded.runtime.memory.curator);
 
         // The API refuses what the file would refuse, by the declaration's
         // rule — and leaves the applied value standing.
         request.runtime.memory = Some(swage_config::MemoryConfig {
+            curator: false,
             curator_idle_minutes: 0,
         });
         let error = save_settings(&state, request)

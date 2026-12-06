@@ -330,7 +330,7 @@ impl TurnGraphService {
             .find(|slot| !slots.contains(*slot) && !removable(**slot))
         {
             return Err(format!(
-                "slot '{}' is not on the live path, and the kernel runs no turn without it; only the succession step can be removed",
+                "slot '{}' is not on the live path, and the kernel runs no turn without it; only the succession and curator steps can be removed",
                 missing.as_str()
             ));
         }
@@ -587,10 +587,11 @@ fn takes(slot: TurnSlot, filler: &StepFiller) -> bool {
 }
 
 /// Whether a revision may leave `slot` off the live path: a turn without
-/// the succession step runs no succession pass, and every other step is
-/// one the kernel cannot run a turn without.
+/// the succession step runs no succession pass, a graph without the curator
+/// runs no pass nobody asked for, and every other step is one the kernel
+/// cannot run a turn without.
 fn removable(slot: TurnSlot) -> bool {
-    matches!(slot, TurnSlot::Succession)
+    matches!(slot, TurnSlot::Succession | TurnSlot::Curator)
 }
 
 fn takes_description(slot: TurnSlot) -> &'static str {

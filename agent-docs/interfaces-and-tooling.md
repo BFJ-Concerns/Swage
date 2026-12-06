@@ -86,6 +86,11 @@ tab changes memory by sending an instruction to the platform's curator; the
 curator's reply and every page it changed (returned whole) are shown in the
 same view.
 
+`memory.curator` (Settings → Automation → Memory curator) switches the
+curator off: off, it runs no idle pass, and an instruction from the Memory
+tab still runs. `memory.curator_idle_minutes` sets the quiet time before an
+idle pass.
+
 Three API routes support this:
 
 | Route | Method | Purpose |
@@ -1116,8 +1121,9 @@ Send `{"graph":{"steps":[...],"hooks":[...],"branches":[...]}}`.
 A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
 `{"kind":"plugin","name":"…"}` or `{"kind":"workflow","name":"…"}`.
 
-- The live path requires `context_program`, `tool_dispatch`, `curator` and
-  `judge` once each. It may include `succession` once. All slots take built-in
+- The live path requires `context_program`, `tool_dispatch` and `judge` once
+  each. It may include `succession` and `curator` once. A graph without
+  `curator` runs no idle curation pass, as `memory.curator = false` does. All slots take built-in
   fillers. Only `context_program` and `succession` take plugins, and only
   `succession` takes a saved general-scope workflow. A plugin must serve
   the named slot.
