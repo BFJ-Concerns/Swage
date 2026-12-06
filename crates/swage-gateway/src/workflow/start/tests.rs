@@ -478,6 +478,15 @@ provider_id = "scoped"
         })
         .await
         .expect("workflow");
+    // The person switched the calling conversation to read-only; the
+    // workflow step's workers run under that preset, not their default.
+    storage
+        .set_session_permission_preset(
+            calling_session.id,
+            swage_protocol::client::permission::PermissionPreset::ReadOnly,
+        )
+        .await
+        .unwrap();
     for key in ["reserve:reserve-wire", "topic-only", "agent-only"] {
         let args = json!({"model":key});
         let output = super::run_saved_workflow_for_slot(
@@ -545,6 +554,10 @@ provider_id = "scoped"
             .unwrap();
         assert_eq!(worker.selected_model_id.as_deref(), Some(key));
         assert_eq!(worker.topic_id, caller.id);
+        assert_eq!(
+            worker.permission_preset,
+            Some(swage_protocol::client::permission::PermissionPreset::ReadOnly)
+        );
     }
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 12);
