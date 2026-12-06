@@ -5760,6 +5760,7 @@ impl ThreadStore for MockStorage {
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
+        before: bool,
     ) -> Result<swage_storage::ThreadBranch, StorageError> {
         let mut db = self.db.lock().await;
         let parent =
@@ -5802,7 +5803,9 @@ impl ThreadStore for MockStorage {
             .messages
             .iter()
             .filter(|message| {
-                message.thread_id == parent_thread_id && message.position <= source_position
+                message.thread_id == parent_thread_id
+                    && (message.position < source_position
+                        || (!before && message.position == source_position))
             })
             .cloned()
             .collect();
