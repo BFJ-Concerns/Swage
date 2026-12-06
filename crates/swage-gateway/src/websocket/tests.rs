@@ -81,7 +81,9 @@ fn server_event_error_serialises() {
 
 #[test]
 fn server_event_cancelled_serialises() {
-    let event = ServerEvent::Cancelled {};
+    let event = ServerEvent::Cancelled {
+        turn_id: Uuid::new_v4(),
+    };
     let json = serde_json::to_value(&event).unwrap();
     assert_eq!(json["type"], "cancelled");
 }
@@ -689,6 +691,7 @@ fn message_appended_serialises_the_recorded_view() {
         session_id,
         message: swage_protocol::client::conversation::MessageView {
             id: message_id,
+            client_id: None,
             thread_id: Uuid::new_v4(),
             turn_id: None,
             role: "user".into(),
@@ -716,6 +719,7 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
         session_id: mine,
         message: swage_protocol::client::conversation::MessageView {
             id: Uuid::new_v4(),
+            client_id: None,
             thread_id: Uuid::new_v4(),
             turn_id: None,
             role: "user".into(),
@@ -1342,10 +1346,8 @@ async fn a_send_to_an_idle_session_runs_behind_input_a_stop_left_queued() {
     // Input queued behind a turn that was then stopped: the queue stands and
     // the session is idle.
     state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, tokio_util::sync::CancellationToken::new());
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
     crate::turn_queue::queue_input(
         &state,
         session_id,
@@ -1354,7 +1356,7 @@ async fn a_send_to_an_idle_session_runs_behind_input_a_stop_left_queued() {
     )
     .await
     .unwrap();
-    state.active_turns.lock().await.remove(&session_id);
+    state.vacate_session(session_id).await;
 
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     dispatch_client_message(
@@ -1406,10 +1408,8 @@ async fn queued_websocket_send_preserves_its_client_id() {
         .await
         .unwrap();
     state
-        .active_turns
-        .lock()
-        .await
-        .insert(session_id, tokio_util::sync::CancellationToken::new());
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
     let (listener, mut session_events) = tokio::sync::mpsc::unbounded_channel();
     state.listen_to_session(session_id, listener).await;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

@@ -34,10 +34,13 @@
 //! security model, not a relaxable check.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use swage_config::RESERVED_WORKFLOW_AGENT_ID;
+use swage_config::resolve::{load_config_layer, scoped_overlay_problems};
+use swage_config::{HierarchyLevel, configuration_hierarchy};
 use swage_core::ScopeLocation;
 use swage_protocol::client::access::AccessGateMode;
+use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::security_settings::{
     EffectiveSecurityChecks, RelaxedCheck, SaveSecuritySettingsRequest, SecurityCheck,
     SecurityOverrides, SecuritySettingsResponse, SettingsScope,
@@ -70,11 +73,12 @@ pub async fn save_security_settings(
     let _config_update = state.config_updates.lock().await;
     let prior = resolved.reading(state).await?;
 
-    let mut partial = read_partial(resolved.config_path()).await?;
-    apply_overrides(&mut partial, &request)?;
-    write_partial(resolved.config_path(), &partial).await?;
+    let file = resolved.file();
+    let mut partial = read_partial(&file.path, &file.level).await?;
+    apply_overrides(&mut partial, &request);
+    write_partial(&file.path, &file.level, &partial).await?;
 
-    if resolved.scope == SettingsScope::Install {
+    if file.scope == SettingsScope::Install {
         apply_to_active_config(state, &partial);
     }
 
@@ -98,8 +102,8 @@ pub async fn save_security_settings(
                 resolved.describe(),
                 describe_change(&prior, &current)
             ),
-            prior_state: Some(serde_json::to_value(&prior.response).map_err(snapshot_error)?),
-            new_state: Some(serde_json::to_value(&current.response).map_err(snapshot_error)?),
+            prior_state: Some(prior.record()?),
+            new_state: Some(current.record()?),
         },
     )
     .await?;
@@ -122,25 +126,18 @@ pub(crate) async fn record_relaxations_set_in_files(
     topic_id: Option<uuid::Uuid>,
     agent_id: &str,
 ) -> Result<(), swage_core::GatewayError> {
-    let mut scopes = vec![SettingsScope::Install];
-    let mut own_topic = None;
-    if let Some(topic_id) = topic_id {
-        let topic = state.topic_store.get(topic_id).await?;
-        if topic.is_some_and(|topic| !topic.is_general) {
-            scopes.push(SettingsScope::Topic { topic_id });
-            own_topic = Some(topic_id);
-        }
-    }
-    // The reserved workflow identity has no file of its own, as the
-    // configuration hierarchy defines.
-    if agent_id != RESERVED_WORKFLOW_AGENT_ID {
-        scopes.push(SettingsScope::Agent {
-            topic_id: own_topic,
-            agent_id: agent_id.to_owned(),
-        });
-    }
+    let topic = match topic_id {
+        Some(id) => state
+            .topic_store
+            .get(id)
+            .await?
+            .filter(|topic| !topic.is_general),
+        None => None,
+    };
+    let resolved = ResolvedScope::from_location(state, topic, Some(agent_id));
     let _config_update = state.config_updates.lock().await;
-    for scope in scopes {
+    for end in 1..=resolved.files.len() {
+        let scope = resolved.prefix(end);
         record_file_change(state, &scope)
             .await
             .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))?;
@@ -148,8 +145,21 @@ pub(crate) async fn record_relaxations_set_in_files(
     Ok(())
 }
 
-async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(), ApiError> {
-    let resolved = ResolvedScope::resolve(state, scope).await?;
+/// Record, once, the install's checks in force as the gateway starts with
+/// them, where the audit trail does not yet hold them — so a relaxation set
+/// by hand is on record before requests outside any turn use it, and an
+/// unchanged restart adds nothing.
+pub(crate) async fn record_install_settings_in_force(
+    state: &AppState,
+) -> Result<(), swage_core::GatewayError> {
+    let _config_update = state.config_updates.lock().await;
+    let resolved = ResolvedScope::from_location(state, None, None);
+    record_file_change(state, &resolved)
+        .await
+        .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))
+}
+
+async fn record_file_change(state: &AppState, resolved: &ResolvedScope) -> Result<(), ApiError> {
     // A scope whose settings do not read here — an install file mistyped
     // while the gateway runs, not in force until a restart that reports it —
     // is left for a turn that can read it: the turn runs on the
@@ -176,7 +186,7 @@ async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(
         .into_iter()
         .next()
         .map(|event| {
-            serde_json::from_value::<SecuritySettingsResponse>(event.metadata["new_state"].clone())
+            serde_json::from_value::<RecordedReading>(event.metadata["new_state"].clone())
                 .map_err(snapshot_error)
         })
         .transpose()?;
@@ -188,14 +198,18 @@ async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(
     // A topic's or an agent's file is read by every turn, while its checks in
     // force also follow the scopes it lies within, so it is compared on what
     // it holds itself.
-    let changed_by_hand = |reading: &SecuritySettingsResponse| match reading.scope {
-        SettingsScope::Install => serde_json::to_value(&reading.effective),
+    // Both are compared with the approval bundles the scope defines, so a
+    // bundle whose members change under the same name is a change.
+    let changed_by_hand = |reading: &Reading| match reading.response.scope {
+        SettingsScope::Install => {
+            serde_json::to_value((&reading.response.effective, &reading.bundles))
+        }
         SettingsScope::Topic { .. } | SettingsScope::Agent { .. } => {
-            serde_json::to_value(&reading.overrides)
+            serde_json::to_value((&reading.response.overrides, &reading.bundles))
         }
     };
-    if changed_by_hand(&prior.response).map_err(snapshot_error)?
-        == changed_by_hand(&current.response).map_err(snapshot_error)?
+    if changed_by_hand(&prior).map_err(snapshot_error)?
+        == changed_by_hand(&current).map_err(snapshot_error)?
     {
         return Ok(());
     }
@@ -212,8 +226,8 @@ async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(
                 resolved.describe(),
                 describe_change(&prior, &current)
             ),
-            prior_state: Some(serde_json::to_value(&prior.response).map_err(snapshot_error)?),
-            new_state: Some(serde_json::to_value(&current.response).map_err(snapshot_error)?),
+            prior_state: Some(prior.record()?),
+            new_state: Some(current.record()?),
         },
     )
     .await?;
@@ -221,12 +235,37 @@ async fn record_file_change(state: &AppState, scope: &SettingsScope) -> Result<(
 }
 
 /// A scope's reading beside what produced it: the tools a turn in it asks
-/// about, bundles expanded, and each scope's own overrides from the install
-/// inward, ending with this scope's.
+/// about, bundles expanded, each scope's own overrides from the install
+/// inward, ending with this scope's, and the approval bundles the scope
+/// itself defines — the install's as they are in force — which a record
+/// keeps so that a later reading expands the earlier approval list as it
+/// was defined.
 struct Reading {
     response: SecuritySettingsResponse,
     gated_tools: Vec<String>,
     layers: Vec<(SettingsScope, SecurityOverrides)>,
+    bundles: Bundles,
+}
+
+type Bundles = std::collections::BTreeMap<String, Vec<String>>;
+
+/// What a record of a scope's security settings holds: the reading, and
+/// the approval bundles the scope defined when it was taken.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecordedReading {
+    #[serde(flatten)]
+    response: SecuritySettingsResponse,
+    approval_bundles: Bundles,
+}
+
+impl Reading {
+    fn record(&self) -> Result<serde_json::Value, ApiError> {
+        serde_json::to_value(RecordedReading {
+            response: self.response.clone(),
+            approval_bundles: self.bundles.clone(),
+        })
+        .map_err(snapshot_error)
+    }
 }
 
 /// The tools a turn under `config` would ask about with `checks`' approval
@@ -234,106 +273,157 @@ struct Reading {
 fn gated_tools_for(
     config: &swage_config::ResolvedConfig,
     checks: &EffectiveSecurityChecks,
+    tools: &[Arc<dyn swage_tool::tool::Tool>],
 ) -> Result<Vec<String>, ApiError> {
     let mut config = config.clone();
-    config.tools.permissions.require_approval = config_entries(&checks.require_approval)?;
-    Ok(gated_tools(&config))
+    config.runtime.tools.permissions.require_approval = checks.require_approval.clone();
+    Ok(gated_tools(&config, checks, tools))
 }
 
-/// The tools a turn under `config` asks about, bundles expanded.
-fn gated_tools(config: &swage_config::ResolvedConfig) -> Vec<String> {
-    crate::turn::expand_require_approval_entries(config)
+/// The tools a turn under `config` with `checks` in force asks about before
+/// each call, sorted, as a turn's dispatcher decides them
+/// (`swage_tool::dispatch::enforced_approvals`): those an approval entry
+/// names, bundles expanded, and those of `tools` the session policy reviews
+/// of its own — without the sandbox, every call that can change something.
+/// Only tools the grants reach are counted, and none where the call policy
+/// reviews no call — questions skipped, or a session preset that asks
+/// nothing.
+fn gated_tools(
+    config: &swage_config::ResolvedConfig,
+    checks: &EffectiveSecurityChecks,
+    tools: &[Arc<dyn swage_tool::tool::Tool>],
+) -> Vec<String> {
+    let session = swage_tool::session_policy::SessionPolicy {
+        preset: checks.permission_preset,
+        sandbox_enabled: checks.sandbox_enabled,
+        skip_questions: checks.questions_skipped,
+        allow_unanswered_unattended: checks.questions_skipped,
+    };
+    let policy = swage_tool::session_policy::TurnCallPolicy {
+        session,
+        attendance: swage_tool::session_policy::TurnAttendance::Attended,
+        sandboxed: session.requests_sandbox(),
+    };
+    let grants = swage_tool::permission::PermissionConfig {
+        allow: config.runtime.tools.permissions.allow.clone(),
+        deny: config.runtime.tools.permissions.deny.clone(),
+        bundles: config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .clone()
+            .into_iter()
+            .collect(),
+        require_approval: crate::turn::expand_require_approval_entries(config),
+    };
+    swage_tool::dispatch::enforced_approvals(&grants, Some(&policy), tools)
         .into_iter()
         .map(|entry| entry.tool_name)
         .collect()
 }
 
-/// A scope with the configuration files it runs under resolved.
-struct ResolvedScope {
+/// The tools turns run with, as the settings account weighs them.
+fn registered_tools(state: &AppState) -> Vec<Arc<dyn swage_tool::tool::Tool>> {
+    let dispatcher = state.active_tool_dispatcher();
+    let registry = dispatcher.registry();
+    registry
+        .list()
+        .into_iter()
+        .filter_map(|name| registry.get(name))
+        .collect()
+}
+
+#[derive(Clone)]
+struct ScopeFile {
     scope: SettingsScope,
-    /// The install's file, then the topic's and the agent's where the scope
-    /// lies within them: this scope's own file is the last.
-    files: Vec<(SettingsScope, PathBuf)>,
-    /// The topic's name, for the change summary; absent outside a topic.
+    level: HierarchyLevel,
+    path: PathBuf,
+}
+
+struct ResolvedScope {
+    files: Vec<ScopeFile>,
+    /// The topic's name, for the change summary.
     topic_name: Option<String>,
 }
 
 impl ResolvedScope {
     async fn resolve(state: &AppState, scope: &SettingsScope) -> Result<Self, ApiError> {
-        let install = (
-            SettingsScope::Install,
-            state.config_root.join("config.toml"),
-        );
-        let topic_scope = |topic_id: uuid::Uuid| async move {
-            let topic = state
-                .topic_store
-                .get(topic_id)
-                .await
-                .map_err(storage_error)?
-                .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
-            if topic.is_general {
-                return Err(ApiError::validation(
-                    "the general scope has no settings of its own; its sessions run under the install's".into(),
-                ));
-            }
-            Ok::<_, ApiError>(topic)
+        let (topic_id, agent) = match scope {
+            SettingsScope::Install => (None, None),
+            SettingsScope::Topic { topic_id } => (Some(*topic_id), None),
+            SettingsScope::Agent { topic_id, agent_id } => (*topic_id, Some(agent_id.as_str())),
         };
-        match scope {
-            SettingsScope::Install => Ok(Self {
-                scope: scope.clone(),
-                files: vec![install],
-                topic_name: None,
-            }),
-            SettingsScope::Topic { topic_id } => {
-                let topic = topic_scope(*topic_id).await?;
-                let file = topic
-                    .location()
-                    .data_dir(&state.config_root)
-                    .join("config.toml");
-                Ok(Self {
-                    scope: scope.clone(),
-                    files: vec![install, (scope.clone(), file)],
-                    topic_name: Some(topic.name),
-                })
+        let topic = match topic_id {
+            Some(id) => {
+                let topic = state
+                    .topic_store
+                    .get(id)
+                    .await
+                    .map_err(storage_error)?
+                    .ok_or_else(|| ApiError::not_found("topic", id))?;
+                if topic.is_general {
+                    return Err(ApiError::validation(
+                        "the general scope has no settings of its own; its sessions run under the install's".into(),
+                    ));
+                }
+                Some(topic)
             }
-            SettingsScope::Agent { topic_id, agent_id } => {
-                let mut files = vec![install];
-                let (location, topic_name) = match topic_id {
-                    None => (ScopeLocation::General, None),
-                    Some(topic_id) => {
-                        let topic = topic_scope(*topic_id).await?;
-                        let location = topic.location();
-                        files.push((
-                            SettingsScope::Topic {
-                                topic_id: *topic_id,
-                            },
-                            location.data_dir(&state.config_root).join("config.toml"),
-                        ));
-                        (location, Some(topic.name))
-                    }
+            None => None,
+        };
+        Ok(Self::from_location(state, topic, agent))
+    }
+
+    fn from_location(
+        state: &AppState,
+        topic: Option<swage_storage::Topic>,
+        agent: Option<&str>,
+    ) -> Self {
+        let location = topic
+            .as_ref()
+            .map_or(ScopeLocation::General, |topic| topic.location());
+        let topic_id = topic.as_ref().map(|topic| topic.id);
+        let files = configuration_hierarchy(&state.config_root, &location, agent)
+            .into_iter()
+            .map(|(level, dir)| {
+                let scope = match level {
+                    HierarchyLevel::Global => SettingsScope::Install,
+                    HierarchyLevel::Topic => SettingsScope::Topic {
+                        topic_id: topic_id.expect("topic layer has a topic"),
+                    },
+                    HierarchyLevel::Agent => SettingsScope::Agent {
+                        topic_id,
+                        agent_id: agent.expect("agent layer has an agent").to_owned(),
+                    },
                 };
-                files.push((
-                    scope.clone(),
-                    location
-                        .agent_dir(&state.config_root, agent_id)
-                        .join("config.toml"),
-                ));
-                Ok(Self {
-                    scope: scope.clone(),
-                    files,
-                    topic_name,
-                })
-            }
+                ScopeFile {
+                    scope,
+                    level,
+                    path: dir.join("config.toml"),
+                }
+            })
+            .collect();
+        Self {
+            files,
+            topic_name: topic.map(|topic| topic.name),
         }
     }
 
-    /// The file this scope's own settings are written in.
-    fn config_path(&self) -> &Path {
-        &self.files.last().expect("every scope has its own file").1
+    fn file(&self) -> &ScopeFile {
+        self.files
+            .last()
+            .expect("every scope has a configuration layer")
+    }
+
+    fn prefix(&self, end: usize) -> Self {
+        Self {
+            files: self.files[..end].to_vec(),
+            topic_name: self.topic_name.clone(),
+        }
     }
 
     fn entity_id(&self) -> String {
-        match &self.scope {
+        match &self.file().scope {
             SettingsScope::Install => "install".to_owned(),
             SettingsScope::Topic { topic_id } => topic_id.to_string(),
             SettingsScope::Agent { topic_id, agent_id } => format!(
@@ -345,13 +435,13 @@ impl ResolvedScope {
 
     fn describe(&self) -> String {
         let topic = self.topic_name.as_ref().map(|name| format!("topic {name}"));
-        match (&self.scope, topic) {
+        match (&self.file().scope, topic) {
             (SettingsScope::Agent { agent_id, .. }, None) => format!("agent {agent_id}"),
             (SettingsScope::Agent { agent_id, .. }, Some(topic)) => {
                 format!("agent {agent_id} in {topic}")
             }
-            (_, Some(topic)) => topic,
-            (_, None) => "the install".to_owned(),
+            (SettingsScope::Topic { .. }, Some(topic)) => topic,
+            _ => "the install".to_owned(),
         }
     }
 
@@ -363,14 +453,17 @@ impl ResolvedScope {
     }
 
     async fn reading(&self, state: &AppState) -> Result<Reading, ApiError> {
-        let (config, layers) = self.configuration(state).await?;
-        let gated_tools = gated_tools(&config);
+        let (config, layers, bundles) = self.configuration(state).await?;
         let effective = EffectiveSecurityChecks {
             sandbox_enabled: config.sandbox.enabled,
             sandbox_network: config.sandbox.network,
-            require_approval: wire_entries(&config.tools.permissions.require_approval)?,
+            require_approval: config.runtime.tools.permissions.require_approval.clone(),
             access_gate: config.server.access,
+            permission_preset: config.permission_preset,
+            questions_skipped: config.dangerously_skip_permissions
+                || state.config.dangerously_skip_permissions,
         };
+        let gated_tools = gated_tools(&config, &effective, &registered_tools(state));
         let relaxed = relaxations(&effective, &gated_tools, &layers);
         let overrides = layers
             .last()
@@ -379,23 +472,21 @@ impl ResolvedScope {
         Ok(Reading {
             response: SecuritySettingsResponse {
                 available_tools: available_tools(state),
-                scope: self.scope.clone(),
+                scope: self.file().scope.clone(),
                 effective,
                 overrides,
                 relaxed,
             },
             gated_tools,
             layers,
+            bundles,
         })
     }
 
-    /// The configuration a turn in this scope runs under, as far as its
-    /// security checks go, beside each file's own overrides. The install's
-    /// file is in force as the active configuration, which takes the file's
-    /// hand edits at restart; the topic's and agent's files are read now and
-    /// laid over it. Nothing here resolves the model catalogue — the checks
-    /// do not depend on it, and a topic may lean on its agent's — so a
-    /// reading needs only that each file parse.
+    /// Overlay the scoped files on the running install and retain each
+    /// file's own overrides for attribution. Catalogue references are checked
+    /// when selecting a model for the full turn, where an agent's file can
+    /// complete the topic's catalogue.
     async fn configuration(
         &self,
         state: &AppState,
@@ -403,29 +494,39 @@ impl ResolvedScope {
         (
             swage_config::ResolvedConfig,
             Vec<(SettingsScope, SecurityOverrides)>,
+            Bundles,
         ),
         ApiError,
     > {
         let active = state.active_config();
         let mut layers = Vec::with_capacity(self.files.len());
-        let mut overlays = Vec::new();
-        for (index, (scope, path)) in self.files.iter().enumerate() {
-            let partial = read_partial(path).await?;
-            layers.push((scope.clone(), overrides_from_partial(&partial)?));
-            if index > 0 {
-                overlays.push(partial);
+        let mut chain = vec![swage_config::PartialConfig::from(active.clone())];
+        for file in &self.files {
+            let partial = read_partial(&file.path, &file.level).await?;
+            layers.push((file.scope.clone(), overrides_from_partial(&partial)));
+            if file.level != HierarchyLevel::Global {
+                chain.push(partial);
+                let problems = scoped_overlay_problems(&chain, &file.path);
+                if !problems.is_empty() {
+                    return Err(invalid_file(problems));
+                }
             }
         }
-        if overlays.is_empty() {
-            return Ok((active, layers));
-        }
-        let chain = std::iter::once(swage_config::PartialConfig::from(active))
-            .chain(overlays)
-            .collect();
-        Ok((
-            swage_config::merge::resolve(swage_config::merge::merge_chain(chain)),
-            layers,
-        ))
+        let bundles = if chain.len() == 1 {
+            active.runtime.tools.permissions.bundles.clone()
+        } else {
+            chain
+                .last()
+                .and_then(|own| own.runtime.tools.as_ref())
+                .and_then(|tools| tools.permissions.bundles.clone())
+                .unwrap_or_default()
+        };
+        let config = if chain.len() == 1 {
+            active
+        } else {
+            swage_config::merge::resolve(swage_config::merge::merge_chain(chain))
+        };
+        Ok((config, layers, bundles))
     }
 
     /// The reading a hand edit is described from. For the install, its last
@@ -438,10 +539,20 @@ impl ResolvedScope {
         &self,
         state: &AppState,
         current: &Reading,
-        recorded: Option<SecuritySettingsResponse>,
+        recorded: Option<RecordedReading>,
     ) -> Result<Reading, ApiError> {
-        let (config, _) = self.configuration(state).await?;
+        // The approval list is expanded with the bundles the scope defined
+        // when it was recorded; with no record, as they are now.
+        let (recorded, bundles) = match recorded {
+            Some(RecordedReading {
+                response,
+                approval_bundles,
+            }) => (Some(response), approval_bundles),
+            None => (None, current.bundles.clone()),
+        };
         if self.files.len() == 1 {
+            let mut config = state.active_config();
+            config.runtime.tools.permissions.bundles = bundles.clone().into_iter().collect();
             let response = recorded.unwrap_or_else(|| SecuritySettingsResponse {
                 available_tools: current.response.available_tools.clone(),
                 scope: SettingsScope::Install,
@@ -450,21 +561,28 @@ impl ResolvedScope {
                 relaxed: Vec::new(),
             });
             return Ok(Reading {
-                gated_tools: gated_tools_for(&config, &response.effective)?,
+                gated_tools: gated_tools_for(
+                    &config,
+                    &response.effective,
+                    &registered_tools(state),
+                )?,
                 layers: vec![(SettingsScope::Install, response.overrides.clone())],
                 response,
+                bundles,
             });
         }
         let overrides = recorded
             .map(|reading| reading.overrides)
             .unwrap_or_default();
-        let enclosing = Self {
-            scope: self.files[self.files.len() - 2].0.clone(),
-            files: self.files[..self.files.len() - 1].to_vec(),
-            topic_name: self.topic_name.clone(),
-        }
-        .reading(state)
-        .await?;
+        let enclosing_scope = self.prefix(self.files.len() - 1);
+        let enclosing = enclosing_scope.reading(state).await?;
+        let (mut config, _, _) = enclosing_scope.configuration(state).await?;
+        config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .extend(bundles.clone());
         let base = &enclosing.response.effective;
         let effective = EffectiveSecurityChecks {
             sandbox_enabled: overrides.sandbox_enabled.unwrap_or(base.sandbox_enabled),
@@ -475,21 +593,26 @@ impl ResolvedScope {
                 .unwrap_or_else(|| base.require_approval.clone()),
             // The access gate is the install's alone.
             access_gate: base.access_gate,
+            permission_preset: overrides
+                .permission_preset
+                .unwrap_or(base.permission_preset),
+            questions_skipped: base.questions_skipped,
         };
-        let gated_tools = gated_tools_for(&config, &effective)?;
+        let gated_tools = gated_tools_for(&config, &effective, &registered_tools(state))?;
         let mut layers = enclosing.layers;
-        layers.push((self.scope.clone(), overrides.clone()));
+        layers.push((self.file().scope.clone(), overrides.clone()));
         let relaxed = relaxations(&effective, &gated_tools, &layers);
         Ok(Reading {
             response: SecuritySettingsResponse {
                 available_tools: current.response.available_tools.clone(),
-                scope: self.scope.clone(),
+                scope: self.file().scope.clone(),
                 effective,
                 overrides,
                 relaxed,
             },
             gated_tools,
             layers,
+            bundles,
         })
     }
 }
@@ -503,7 +626,9 @@ fn available_tools(state: &AppState) -> Vec<String> {
         .into_iter()
         .map(str::to_owned)
         .collect();
+    tools.extend(state.plugins.serving_tool_names());
     tools.sort();
+    tools.dedup();
     tools
 }
 
@@ -514,9 +639,10 @@ fn shipped_defaults() -> EffectiveSecurityChecks {
     EffectiveSecurityChecks {
         sandbox_enabled: sandbox.enabled,
         sandbox_network: sandbox.network,
-        require_approval: wire_entries(&permissions.require_approval)
-            .expect("the shipped approval list is a valid wire list"),
+        require_approval: permissions.require_approval,
         access_gate: swage_config::ServerConfig::default().access,
+        permission_preset: Default::default(),
+        questions_skipped: false,
     }
 }
 
@@ -563,6 +689,24 @@ fn relaxations(
                 missing.join(", ")
             ),
         });
+    } else if effective.questions_skipped {
+        relaxed.push(RelaxedCheck {
+            check: SecurityCheck::ApprovalPrompts,
+            // Set in a configuration file or the gateway's own, never here.
+            relaxed_by: SettingsScope::Install,
+            detail: "Questions are skipped (dangerously_skip_permissions): locations, sites and \
+                     approvals are allowed without asking. The grants still decide every call."
+                .into(),
+        });
+    }
+    if effective.permission_preset == PermissionPreset::Unrestricted {
+        relaxed.push(RelaxedCheck {
+            check: SecurityCheck::SessionPreset,
+            relaxed_by: relaxed_by(|overrides| overrides.permission_preset.is_some()),
+            detail: "New sessions start unrestricted: they ask nothing and run without the \
+                     sandbox."
+                .into(),
+        });
     }
     if defaults.access_gate == AccessGateMode::Token
         && effective.access_gate != AccessGateMode::Token
@@ -594,6 +738,7 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         SecurityCheck::Sandbox,
         SecurityCheck::ApprovalPrompts,
         SecurityCheck::AccessGate,
+        SecurityCheck::SessionPreset,
     ]
     .into_iter()
     .filter_map(|check| {
@@ -606,7 +751,9 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         };
         let (before, after) = (find(prior), find(current));
         let movement = match check {
-            SecurityCheck::Sandbox => relaxation_movement(before, after, || None)?,
+            SecurityCheck::Sandbox | SecurityCheck::SessionPreset => {
+                relaxation_movement(before, after, || None)?
+            }
             SecurityCheck::AccessGate => relaxation_movement(before, after, || {
                 let strictness = |mode: AccessGateMode| match mode {
                     AccessGateMode::Token => 2,
@@ -624,7 +771,10 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
                 };
                 let (asked_before, asked_after) = (asked(prior_gated), asked(current_gated));
                 if asked_before == asked_after {
-                    return None;
+                    // Nothing is asked either side, but whether that is a
+                    // relaxation — questions skipped — can still move.
+                    return relaxation_movement(before, after, || None)
+                        .map(|movement| format!("{} {movement}", check_name(check)));
                 }
                 if asked_after.is_subset(&asked_before) {
                     if before.is_some() {
@@ -658,6 +808,7 @@ fn check_name(check: SecurityCheck) -> &'static str {
         SecurityCheck::Sandbox => "sandbox",
         SecurityCheck::ApprovalPrompts => "approval prompts",
         SecurityCheck::AccessGate => "access gate",
+        SecurityCheck::SessionPreset => "session preset",
     }
 }
 
@@ -685,20 +836,18 @@ fn relaxation_movement(
 }
 
 /// What a scope's own file says about the security checks.
-fn overrides_from_partial(
-    partial: &swage_config::PartialConfig,
-) -> Result<SecurityOverrides, ApiError> {
-    Ok(SecurityOverrides {
+fn overrides_from_partial(partial: &swage_config::PartialConfig) -> SecurityOverrides {
+    SecurityOverrides {
         sandbox_enabled: partial.sandbox.as_ref().and_then(|sandbox| sandbox.enabled),
         sandbox_network: partial.sandbox.as_ref().and_then(|sandbox| sandbox.network),
         require_approval: partial
+            .runtime
             .tools
             .as_ref()
-            .and_then(|tools| tools.require_approval.as_ref())
-            .map(|entries| wire_entries(entries))
-            .transpose()?,
+            .and_then(|tools| tools.permissions.require_approval.clone()),
         access_gate: partial.server.as_ref().and_then(|server| server.access),
-    })
+        permission_preset: partial.permission_preset,
+    }
 }
 
 /// Apply supplied overrides to the scope's partial configuration. Omission
@@ -706,7 +855,7 @@ fn overrides_from_partial(
 fn apply_overrides(
     partial: &mut swage_config::PartialConfig,
     overrides: &SaveSecuritySettingsRequest,
-) -> Result<(), ApiError> {
+) {
     if let Some(enabled) = overrides.sandbox_enabled {
         partial.sandbox.get_or_insert_with(Default::default).enabled = enabled;
     }
@@ -723,14 +872,15 @@ fn apply_overrides(
         partial.sandbox = None;
     }
     if let Some(entries) = &overrides.require_approval {
-        let entries = entries
-            .as_ref()
-            .map(|entries| config_entries(entries))
-            .transpose()?;
         partial
+            .runtime
             .tools
             .get_or_insert_with(Default::default)
-            .require_approval = entries;
+            .permissions
+            .require_approval = entries.clone();
+    }
+    if let Some(preset) = overrides.permission_preset {
+        partial.permission_preset = preset;
     }
     if let Some(access) = overrides.access_gate {
         partial.server.get_or_insert_with(Default::default).access = access;
@@ -740,7 +890,6 @@ fn apply_overrides(
     }) {
         partial.server = None;
     }
-    Ok(())
 }
 
 /// The install's running configuration takes the saved overrides at once,
@@ -754,11 +903,13 @@ fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfi
     let sandbox = partial.sandbox.clone().unwrap_or_default();
     config.sandbox.enabled = sandbox.enabled.unwrap_or(defaults.enabled);
     config.sandbox.network = sandbox.network.unwrap_or(defaults.network);
-    config.tools.permissions.require_approval = partial
+    config.runtime.tools.permissions.require_approval = partial
+        .runtime
         .tools
         .as_ref()
-        .and_then(|tools| tools.require_approval.clone())
+        .and_then(|tools| tools.permissions.require_approval.clone())
         .unwrap_or_else(|| swage_config::ToolPermissionConfig::default().require_approval);
+    config.permission_preset = partial.permission_preset.unwrap_or_default();
     config.server.access = partial
         .server
         .as_ref()
@@ -792,20 +943,6 @@ fn validate_overrides(
     Ok(())
 }
 
-fn wire_entries(
-    entries: &[swage_config::model::RequireApprovalEntry],
-) -> Result<Vec<RequireApprovalEntry>, ApiError> {
-    serde_json::from_value(serde_json::to_value(entries).map_err(snapshot_error)?)
-        .map_err(snapshot_error)
-}
-
-fn config_entries(
-    entries: &[RequireApprovalEntry],
-) -> Result<Vec<swage_config::model::RequireApprovalEntry>, ApiError> {
-    serde_json::from_value(serde_json::to_value(entries).map_err(snapshot_error)?)
-        .map_err(snapshot_error)
-}
-
 fn storage_error(error: swage_core::StorageError) -> ApiError {
     ApiError::from(swage_core::GatewayError::from(error))
 }
@@ -814,18 +951,31 @@ fn snapshot_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::validation(format!("invalid security settings: {error}"))
 }
 
-async fn read_partial(path: &Path) -> Result<swage_config::PartialConfig, ApiError> {
-    if !path.exists() {
-        return Ok(swage_config::PartialConfig::default());
-    }
-    let body = tokio::fs::read_to_string(path)
+/// Read a scope's own file using the configuration resolver.
+async fn read_partial(
+    path: &Path,
+    level: &HierarchyLevel,
+) -> Result<swage_config::PartialConfig, ApiError> {
+    let path = path.to_path_buf();
+    let level = level.clone();
+    tokio::task::spawn_blocking(move || load_config_layer(&path, &level))
         .await
-        .map_err(|error| ApiError::validation(format!("failed to read config: {error}")))?;
-    toml::from_str(&body)
-        .map_err(|error| ApiError::validation(format!("failed to parse config: {error}")))
+        .map_err(|error| ApiError::validation(format!("failed to read config: {error}")))?
+        .map(|partial| partial.unwrap_or_default())
+        .map_err(invalid_file)
 }
 
-async fn write_partial(path: &Path, partial: &swage_config::PartialConfig) -> Result<(), ApiError> {
+fn invalid_file(problems: Vec<swage_config::ConfigProblem>) -> ApiError {
+    let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
+    ApiError::validation(format!("invalid settings: {}", problems.join("; ")))
+}
+
+/// Write a scope's own file once the loader would read it back.
+async fn write_partial(
+    path: &Path,
+    level: &swage_config::HierarchyLevel,
+    partial: &swage_config::PartialConfig,
+) -> Result<(), ApiError> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|error| {
             ApiError::validation(format!("failed to create config directory: {error}"))
@@ -833,6 +983,8 @@ async fn write_partial(path: &Path, partial: &swage_config::PartialConfig) -> Re
     }
     let body = toml::to_string_pretty(partial)
         .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))?;
+    swage_config::validation::parse_and_validate_at_level(&body, path, level)
+        .map_err(invalid_file)?;
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         swage_client::runtime::write_atomically(&path, body.as_bytes())
@@ -855,6 +1007,12 @@ mod tests {
     const AGENT: &str = "gateway";
 
     async fn fixture() -> (AppState, Arc<SqliteStorage>, tempfile::TempDir) {
+        fixture_with_tools(vec![]).await
+    }
+
+    async fn fixture_with_tools(
+        tools: Vec<Arc<dyn crate::tool::Tool>>,
+    ) -> (AppState, Arc<SqliteStorage>, tempfile::TempDir) {
         let root = tempfile::tempdir().expect("config root");
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
         let config = swage_config::ResolvedConfig::default();
@@ -864,11 +1022,32 @@ mod tests {
             Arc::new(crate::turn::tests::MockProvider::new(vec![]))
                 as Arc<dyn swage_provider::LlmProvider>,
             config,
-            crate::tool::ToolDispatcher::allow_all(vec![]),
+            crate::tool::ToolDispatcher::allow_all(tools),
             None,
             root.path().to_path_buf(),
         );
         (state, storage, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_the_loader_refuses_is_neither_saved_over_nor_trimmed() {
+        let (state, _, root) = fixture().await;
+        let path = root.path().join("config.toml");
+        let body = "[misspelt_section]\nmember = 1\n";
+        std::fs::write(&path, body).unwrap();
+        let error = save_security_settings(
+            &state,
+            SettingsScope::Install,
+            serde_json::from_value(serde_json::json!({"require_approval": []})).unwrap(),
+        )
+        .await
+        .expect_err("the loader refuses the unknown section, so the save does too");
+        assert!(
+            error.message().contains("misspelt_section"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -878,6 +1057,7 @@ mod tests {
             &state,
             SettingsScope::Install,
             save(SecurityOverrides {
+                permission_preset: None,
                 sandbox_enabled: Some(false),
                 sandbox_network: None,
                 access_gate: Some(AccessGateMode::Warn),
@@ -920,6 +1100,7 @@ mod tests {
             &state,
             SettingsScope::Install,
             save(SecurityOverrides {
+                permission_preset: None,
                 sandbox_enabled: Some(false),
                 sandbox_network: None,
                 require_approval: Some(vec![]),
@@ -961,7 +1142,7 @@ mod tests {
     async fn concurrent_general_and_security_saves_preserve_both_fields() {
         let (state, _, root) = fixture().await;
         let mut general = general_save_from_reading(&state).await;
-        general["tool_runtime"]["max_output_bytes"] = serde_json::json!(123_456);
+        general["tools"]["max_output_bytes"] = serde_json::json!(123_456);
         let path = root.path().join("config.toml");
         let (waiting, resume) = crate::settings::config_write_pause::before_write(path.clone());
         let general_state = state.clone();
@@ -998,14 +1179,16 @@ mod tests {
             Ok(result) => result.unwrap(),
             Err(_) => security_save.await.unwrap(),
         }
-        let partial = read_partial(&path).await.unwrap();
+        let partial = read_partial(&path, &swage_config::HierarchyLevel::Global)
+            .await
+            .unwrap();
         assert_eq!(
-            partial.tools.as_ref().unwrap().max_output_bytes,
+            partial.runtime.tools.as_ref().unwrap().max_output_bytes,
             Some(123_456),
             "successful general save was lost by the concurrent security save"
         );
         assert_eq!(
-            overrides_from_partial(&partial).unwrap().sandbox_enabled,
+            overrides_from_partial(&partial).sandbox_enabled,
             Some(false),
             "successful security save was lost by the concurrent general save"
         );
@@ -1020,7 +1203,7 @@ mod tests {
         for field in ["sandbox", "restart_required", "can_restart"] {
             fields.remove(field);
         }
-        fields["tool_permissions"]
+        fields["tools"]
             .as_object_mut()
             .unwrap()
             .remove("require_approval");
@@ -1035,7 +1218,7 @@ mod tests {
         with_sandbox["sandbox"] =
             serde_json::json!({"enabled": false, "allow_degraded_execution": false});
         let mut with_approvals = general;
-        with_approvals["tool_permissions"]["require_approval"] = serde_json::json!([]);
+        with_approvals["tools"]["require_approval"] = serde_json::json!([]);
         for (body, field) in [
             (with_sandbox, "sandbox"),
             (with_approvals, "require_approval"),
@@ -1063,11 +1246,12 @@ mod tests {
             .collect();
         let mut config = state.active_config();
         config
+            .runtime
             .tools
             .permissions
             .bundles
             .insert("risky".into(), shipped);
-        config.tools.permissions.require_approval =
+        config.runtime.tools.permissions.require_approval =
             vec![swage_config::model::RequireApprovalEntry::Simple(
                 "risky".into(),
             )];
@@ -1110,6 +1294,7 @@ mod tests {
             && overrides.sandbox_network.is_none()
             && overrides.require_approval.is_none()
             && overrides.access_gate.is_none()
+            && overrides.permission_preset.is_none()
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1196,9 +1381,9 @@ mod tests {
     async fn a_change_to_a_relaxed_check_is_recorded_in_its_direction() {
         let (state, storage, _root) = fixture().await;
         for body in [
-            serde_json::json!({"require_approval": []}),
-            serde_json::json!({"require_approval": ["shell"]}),
-            serde_json::json!({"require_approval": []}),
+            serde_json::json!({"sandbox_enabled": false, "permission_preset": "unrestricted"}),
+            serde_json::json!({"sandbox_enabled": true}),
+            serde_json::json!({"sandbox_enabled": true, "permission_preset": null}),
         ] {
             save_security_settings(
                 &state,
@@ -1220,9 +1405,9 @@ mod tests {
         assert_eq!(
             summaries,
             [
-                "security settings saved for the install: approval prompts relaxed",
-                "security settings saved for the install: approval prompts partly restored",
-                "security settings saved for the install: approval prompts relaxed further",
+                "security settings saved for the install: sandbox relaxed, session preset relaxed",
+                "security settings saved for the install: sandbox restored",
+                "security settings saved for the install: session preset restored",
             ]
         );
     }
@@ -1234,7 +1419,7 @@ mod tests {
     async fn the_approval_prompts_move_by_the_tools_asked_about() {
         let (state, storage, _root) = fixture().await;
         let mut config = state.active_config();
-        config.tools.permissions.bundles.insert(
+        config.runtime.tools.permissions.bundles.insert(
             "editing".into(),
             vec!["file_edit".into(), "file_write".into()],
         );
@@ -1507,6 +1692,141 @@ mod tests {
         );
     }
 
+    /// Skipping questions bypasses every approval the list asks for, so the
+    /// install's record says the prompts were relaxed even where the list
+    /// itself is unchanged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bypass_of_the_approval_prompts_is_recorded_as_a_relaxation() {
+        let (state, storage, _root) = fixture().await;
+        let mut config = state.active_config();
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple("shell".into())];
+        *state.runtime_config.write().unwrap() = config.clone();
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("record");
+        config.dangerously_skip_permissions = true;
+        *state.runtime_config.write().unwrap() = config;
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("record");
+        let summaries = security_summaries(&storage).await;
+        assert_eq!(
+            summaries.last().map(String::as_str),
+            Some(
+                "security settings found in the configuration file for the install: \
+                 approval prompts relaxed"
+            ),
+            "{summaries:?}"
+        );
+
+        // With nothing on the list, the bypass alone still moves the check.
+        let (state, storage, _root) = fixture().await;
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("record");
+        state
+            .runtime_config
+            .write()
+            .unwrap()
+            .dangerously_skip_permissions = true;
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("record");
+        assert_eq!(
+            security_summaries(&storage)
+                .await
+                .last()
+                .map(String::as_str),
+            Some(
+                "security settings found in the configuration file for the install: \
+                 approval prompts relaxed"
+            )
+        );
+    }
+
+    /// Without the sandbox a workspace session already asks before each
+    /// write, so an approval entry for the write tool moves no check, and
+    /// no tightening or relaxation of the prompts is recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_entry_the_unsandboxed_review_covers_moves_no_prompt() {
+        let (state, storage, _root) =
+            fixture_with_tools(vec![Arc::new(crate::tool::file_write::FileWriteTool)]).await;
+        let overrides = |require_approval: Vec<RequireApprovalEntry>| SecurityOverrides {
+            permission_preset: None,
+            sandbox_enabled: Some(false),
+            sandbox_network: None,
+            access_gate: None,
+            require_approval: Some(require_approval),
+        };
+        save_security_settings(&state, SettingsScope::Install, save(overrides(vec![])))
+            .await
+            .unwrap();
+        let before = security_summaries(&storage).await.len();
+        for list in [
+            vec![RequireApprovalEntry::Simple("file_write".into())],
+            vec![],
+        ] {
+            save_security_settings(&state, SettingsScope::Install, save(overrides(list)))
+                .await
+                .unwrap();
+        }
+        let later = security_summaries(&storage).await.split_off(before);
+        assert!(
+            later
+                .iter()
+                .all(|summary| !summary.contains("approval prompts")),
+            "{later:?}"
+        );
+    }
+
+    /// A bundle on the approval list whose members change under the same
+    /// name changes what a turn asks about, and is recorded in its direction.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_approval_bundle_is_recorded() {
+        let (state, storage, _root) = fixture().await;
+        let mut config = state.active_config();
+        config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .insert("editing".into(), vec!["file_edit".into()]);
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple("editing".into())];
+        *state.runtime_config.write().unwrap() = config.clone();
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("record");
+        let recorded = security_summaries(&storage).await.len();
+
+        config.runtime.tools.permissions.bundles.insert(
+            "editing".into(),
+            vec!["file_edit".into(), "file_write".into()],
+        );
+        *state.runtime_config.write().unwrap() = config;
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("record");
+        let summaries = security_summaries(&storage).await;
+        assert_eq!(summaries.len(), recorded + 1, "{summaries:?}");
+        assert_eq!(
+            summaries.last().map(String::as_str),
+            Some(
+                "security settings found in the configuration file for the install: \
+                 approval prompts tightened"
+            )
+        );
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("record");
+        assert_eq!(
+            security_summaries(&storage).await.len(),
+            recorded + 1,
+            "a change is recorded once"
+        );
+    }
+
     /// A mistyped install file, not yet in force, leaves turns running.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_install_file_that_does_not_read_leaves_turns_running() {
@@ -1520,6 +1840,64 @@ mod tests {
             .await
             .expect("a file not yet in force does not stop the turn");
         assert!(security_summaries(&storage).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_security_save_preserves_a_topic_file_the_turn_resolver_refuses() {
+        let (state, storage, root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Orchard".into(),
+                slug: "orchard".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let location = topic.location();
+        let dir = location.data_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for (field, body) in [
+            (
+                "sessions.max_delegation_depth",
+                "[sessions]\nmax_delegation_depth = 0\n",
+            ),
+            ("server.access", "[server]\naccess = \"off\"\n"),
+        ] {
+            std::fs::write(&path, body).unwrap();
+
+            let error = swage_config::overlay_scope_layers(
+                state.active_config(),
+                root.path(),
+                &location,
+                AGENT,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(field), "{error}");
+
+            let scope = SettingsScope::Topic { topic_id: topic.id };
+            let error = read_security_settings(&state, scope.clone())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(field), "{error}");
+            let error = save_security_settings(
+                &state,
+                scope,
+                save(SecurityOverrides {
+                    sandbox_enabled: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(field), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            assert!(security_summaries(&storage).await.is_empty());
+        }
     }
 
     /// A topic naming a default model only its agent's catalogue supplies
@@ -1706,18 +2084,24 @@ mod tests {
         )
         .expect("reload");
         *state.runtime_config.write().unwrap() = reloaded;
-        for _ in 0..2 {
-            record_relaxations_set_in_files(&state, None, AGENT)
-                .await
-                .expect("reconcile");
-        }
+        record_install_settings_in_force(&state)
+            .await
+            .expect("audit the reloaded settings at startup");
+        let startup = security_summaries(&storage).await;
         assert_eq!(
-            security_summaries(&storage).await,
+            startup,
             [
                 "security settings saved for the install: approval prompts tightened",
                 "security settings found in the configuration file for the install: approval prompts relaxed",
             ]
         );
+        record_install_settings_in_force(&state)
+            .await
+            .expect("audit an unchanged restart");
+        record_relaxations_set_in_files(&state, None, AGENT)
+            .await
+            .expect("audit before a turn");
+        assert_eq!(security_summaries(&storage).await, startup);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1734,12 +2118,13 @@ mod tests {
         .expect("topic");
         let scope = SettingsScope::Topic { topic_id: topic.id };
 
-        // The install relaxes approvals; the topic inherits that, attributed to the install.
+        // The install starts sessions unrestricted; the topic inherits that,
+        // attributed to the install.
         save_security_settings(
             &state,
             SettingsScope::Install,
             save(SecurityOverrides {
-                require_approval: Some(vec![RequireApprovalEntry::Simple("shell".into())]),
+                permission_preset: Some(PermissionPreset::Unrestricted),
                 ..Default::default()
             }),
         )
@@ -1750,10 +2135,12 @@ mod tests {
             .expect("read");
         assert!(no_overrides(&inherited.overrides));
         assert_eq!(inherited.relaxed.len(), 1);
-        assert_eq!(inherited.relaxed[0].check, SecurityCheck::ApprovalPrompts);
+        assert_eq!(inherited.relaxed[0].check, SecurityCheck::SessionPreset);
         assert_eq!(inherited.relaxed[0].relaxed_by, SettingsScope::Install);
-        assert!(inherited.relaxed[0].detail.contains("file_write"));
-        assert!(!inherited.relaxed[0].detail.contains("shell"));
+        assert_eq!(
+            inherited.effective.permission_preset,
+            PermissionPreset::Unrestricted
+        );
 
         // The topic turns the sandbox off for itself: attributed to the topic,
         // written to the topic's own file, and read by a turn in the topic

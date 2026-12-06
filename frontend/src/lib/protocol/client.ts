@@ -16,6 +16,7 @@ import type { ConversationThreadDetail } from "./ConversationThreadDetail";
 import type { CreateChannelLinkCodeRequest } from "./CreateChannelLinkCodeRequest";
 import type { CreateConversationBranchRequest } from "./CreateConversationBranchRequest";
 import type { CreateConversationRequest } from "./CreateConversationRequest";
+import type { CreateSecretRequest } from "./CreateSecretRequest";
 import type { CreateSurfaceAnnotationRequest } from "./CreateSurfaceAnnotationRequest";
 import type { CreateSurfaceRequest } from "./CreateSurfaceRequest";
 import type { CreateTopicRequest } from "./CreateTopicRequest";
@@ -23,7 +24,10 @@ import type { DeleteSurfaceAnnotationResponse } from "./DeleteSurfaceAnnotationR
 import type { DeleteSurfaceModuleResponse } from "./DeleteSurfaceModuleResponse";
 import type { DocumentListResponse } from "./DocumentListResponse";
 import type { DocumentResponse } from "./DocumentResponse";
+import type { GenerateSecretRequest } from "./GenerateSecretRequest";
+import type { HostSandboxResponse } from "./HostSandboxResponse";
 import type { InstallPluginRequest } from "./InstallPluginRequest";
+import type { InvokeOfferedReplyControlRequest } from "./InvokeOfferedReplyControlRequest";
 import type { InvokeReplyControlRequest } from "./InvokeReplyControlRequest";
 import type { LibraryEntryResponse } from "./LibraryEntryResponse";
 import type { LibraryListResponse } from "./LibraryListResponse";
@@ -37,6 +41,7 @@ import type { PageTokenResponse } from "./PageTokenResponse";
 import type { PairClientRequest } from "./PairClientRequest";
 import type { PairClientResponse } from "./PairClientResponse";
 import type { PairingCodeResponse } from "./PairingCodeResponse";
+import type { PermissionPresetResponse } from "./PermissionPresetResponse";
 import type { PluginEnablementRequest } from "./PluginEnablementRequest";
 import type { PluginListResponse } from "./PluginListResponse";
 import type { PluginSettingsSectionValues } from "./PluginSettingsSectionValues";
@@ -49,20 +54,26 @@ import type { RecentSessionsResponse } from "./RecentSessionsResponse";
 import type { RelinkWorkspaceAttachmentRequest } from "./RelinkWorkspaceAttachmentRequest";
 import type { RememberedAnswerListResponse } from "./RememberedAnswerListResponse";
 import type { RenameSurfaceRequest } from "./RenameSurfaceRequest";
+import type { ReplyControlOffers } from "./ReplyControlOffers";
 import type { ReplyControlResult } from "./ReplyControlResult";
 import type { RestartStatusResponse } from "./RestartStatusResponse";
+import type { RotateSecretRequest } from "./RotateSecretRequest";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
 import type { SaveSecuritySettingsRequest } from "./SaveSecuritySettingsRequest";
 import type { SaveSettingsRequest } from "./SaveSettingsRequest";
 import type { SaveSurfaceToLibraryRequest } from "./SaveSurfaceToLibraryRequest";
 import type { SecretListResponse } from "./SecretListResponse";
+import type { SecretResponse } from "./SecretResponse";
+import type { SecretValidationResponse } from "./SecretValidationResponse";
 import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
+import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
 import type { StartProviderSignInResponse } from "./StartProviderSignInResponse";
 import type { SurfaceAnnotationView } from "./SurfaceAnnotationView";
 import type { SurfaceListResponse } from "./SurfaceListResponse";
 import type { SurfaceResponse } from "./SurfaceResponse";
+import type { SwitchPermissionPresetRequest } from "./SwitchPermissionPresetRequest";
 import type { TopicDefaultSurfaceRequest } from "./TopicDefaultSurfaceRequest";
 import type { TopicListResponse } from "./TopicListResponse";
 import type { TopicResponse } from "./TopicResponse";
@@ -70,10 +81,12 @@ import type { TurnContextResponse } from "./TurnContextResponse";
 import type { TurnGraphDiff } from "./TurnGraphDiff";
 import type { TurnGraphResponse } from "./TurnGraphResponse";
 import type { TurnGraphRevision } from "./TurnGraphRevision";
+import type { TurnListResponse } from "./TurnListResponse";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./WorkflowRunDetailResponse";
+import type { WorkflowRunListResponse } from "./WorkflowRunListResponse";
 import type { WorkspaceAttachmentResponse } from "./WorkspaceAttachmentResponse";
 import type { WriteSurfaceModuleRequest } from "./WriteSurfaceModuleRequest";
 import type { WriteSurfaceModuleResponse } from "./WriteSurfaceModuleResponse";
@@ -187,9 +200,9 @@ export async function createConversation(body?: CreateConversationRequest): Prom
 }
 
 /** The recent-sessions list across every scope, newest activity first, automated sessions grouped beneath their source; `topic_id` narrows to a topic and `archived=true` lists the archived sessions instead. */
-export async function listRecentSessions(topicId?: string, archived?: boolean): Promise<RecentSessionsResponse> {
+export async function listRecentSessions(topicId?: string | null, archived?: boolean): Promise<RecentSessionsResponse> {
   const query = new URLSearchParams();
-  if (topicId !== undefined) query.set("topic_id", topicId);
+  if (topicId != null) query.set("topic_id", topicId);
   if (archived !== undefined) query.set("archived", String(archived));
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<RecentSessionsResponse>("GET", `/api/sessions${suffix}`);
@@ -208,6 +221,26 @@ export async function createTopicSession(topicId: string, body?: CreateConversat
 /** Read a conversation. */
 export async function getConversation(id: string): Promise<ConversationDetail> {
   return request<ConversationDetail>("GET", `/api/conversations/${encodeURIComponent(id)}`);
+}
+
+/** List turns in a conversation thread, optionally filtered by state or agent. */
+export async function listConversationTurns(id: string, threadId?: string | null, state?: string | null, agentId?: string | null): Promise<TurnListResponse> {
+  const query = new URLSearchParams();
+  if (threadId != null) query.set("thread_id", threadId);
+  if (state != null) query.set("state", state);
+  if (agentId != null) query.set("agent_id", agentId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<TurnListResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/turns${suffix}`);
+}
+
+/** Read the preset a conversation runs under. */
+export async function getPermissionPreset(id: string): Promise<PermissionPresetResponse> {
+  return request<PermissionPresetResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/permission-preset`);
+}
+
+/** Switch the preset a conversation runs under, or say what confirms the switch. */
+export async function switchPermissionPreset(id: string, body: SwitchPermissionPresetRequest): Promise<PermissionPresetResponse> {
+  return request<PermissionPresetResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/permission-preset`, body);
 }
 
 /** List a conversation's branches: the sibling threads taken from earlier messages. */
@@ -240,6 +273,14 @@ export async function cancelConversationTurn(id: string): Promise<void> {
   return request<void>("POST", `/api/conversations/${encodeURIComponent(id)}/cancel`);
 }
 
+/** List workflow runs for a topic, optionally filtered by task. */
+export async function listWorkflowRuns(id: string, task?: string | null): Promise<WorkflowRunListResponse> {
+  const query = new URLSearchParams();
+  if (task != null) query.set("task", task);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<WorkflowRunListResponse>("GET", `/api/topics/${encodeURIComponent(id)}/workflow-runs${suffix}`);
+}
+
 /** Read a workflow run with its journal. */
 export async function getWorkflowRun(id: string): Promise<WorkflowRunDetailResponse> {
   return request<WorkflowRunDetailResponse>("GET", `/api/workflow-runs/${encodeURIComponent(id)}`);
@@ -266,18 +307,18 @@ export async function getTurnContext(id: string): Promise<TurnContextResponse> {
 }
 
 /** List every memory page of one scope — general memory, or a topic's. */
-export async function listMemoryPages(topicId?: string): Promise<MemoryPageListResponse> {
+export async function listMemoryPages(topicId?: string | null): Promise<MemoryPageListResponse> {
   const query = new URLSearchParams();
-  if (topicId !== undefined) query.set("topic_id", topicId);
+  if (topicId != null) query.set("topic_id", topicId);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<MemoryPageListResponse>("GET", `/api/memory/pages${suffix}`);
 }
 
 /** Read one memory page, whole, by the reference the index spells. */
-export async function getMemoryPage(reference: string, topicId?: string): Promise<MemoryPageResponse> {
+export async function getMemoryPage(reference: string, topicId?: string | null): Promise<MemoryPageResponse> {
   const query = new URLSearchParams();
   query.set("reference", reference);
-  if (topicId !== undefined) query.set("topic_id", topicId);
+  if (topicId != null) query.set("topic_id", topicId);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<MemoryPageResponse>("GET", `/api/memory/page${suffix}`);
 }
@@ -327,6 +368,11 @@ export async function setPluginEnablement(name: string, body: PluginEnablementRe
   return request<PluginSummary>("PUT", `/api/plugins/${encodeURIComponent(name)}/enablement`, body);
 }
 
+/** Grant or revoke one declared secret for the specified plugin revision. */
+export async function setPluginSecretBinding(name: string, body: SetPluginSecretBinding): Promise<PluginSummary> {
+  return request<PluginSummary>("PUT", `/api/plugins/${encodeURIComponent(name)}/secret-bindings`, body);
+}
+
 /** A plugin settings section's values, with the plugin revision serving. */
 export async function getPluginSettingsSection(name: string, section: string): Promise<PluginSettingsSectionValues> {
   return request<PluginSettingsSectionValues>("GET", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}`);
@@ -335,6 +381,16 @@ export async function getPluginSettingsSection(name: string, section: string): P
 /** Replace a plugin settings section's values, edited against the named revision. */
 export async function savePluginSettingsSection(name: string, section: string, body: PluginSettingsSectionValues): Promise<PluginSettingsSectionValues> {
   return request<PluginSettingsSectionValues>("PUT", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}`, body);
+}
+
+/** List the reply controls offered to this conversation. */
+export async function listReplyControls(id: string): Promise<ReplyControlOffers> {
+  return request<ReplyControlOffers>("GET", `/api/conversations/${encodeURIComponent(id)}/reply-controls`);
+}
+
+/** Run an offered control on an assistant reply of the conversation. */
+export async function invokeOfferedReplyControl(id: string, messageId: string, controlId: string, body: InvokeOfferedReplyControlRequest): Promise<ReplyControlResult> {
+  return request<ReplyControlResult>("POST", `/api/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/reply-controls/${encodeURIComponent(controlId)}`, body);
 }
 
 /** Run a plugin's control on an assistant reply of the conversation. */
@@ -440,6 +496,41 @@ export async function listSecrets(): Promise<SecretListResponse> {
   return request<SecretListResponse>("GET", `/api/secrets`);
 }
 
+/** Create a governed secret. */
+export async function createSecret(body: CreateSecretRequest): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets`, body);
+}
+
+/** Generate a managed secret and reveal its value once. */
+export async function generateSecret(body: GenerateSecretRequest): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets/generate`, body);
+}
+
+/** Read a governed secret without revealing its value. */
+export async function getSecret(id: string): Promise<SecretResponse> {
+  return request<SecretResponse>("GET", `/api/secrets/${encodeURIComponent(id)}`);
+}
+
+/** Rotate a governed secret. */
+export async function rotateSecret(id: string, body: RotateSecretRequest): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/rotate`, body);
+}
+
+/** Revoke a governed secret. */
+export async function revokeSecret(id: string): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/revoke`);
+}
+
+/** Restore a revoked secret. */
+export async function restoreSecret(id: string): Promise<SecretResponse> {
+  return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/restore`);
+}
+
+/** Resolve and validate a governed secret. */
+export async function validateSecret(id: string): Promise<SecretValidationResponse> {
+  return request<SecretValidationResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/validate`);
+}
+
 /** Read gateway settings. */
 export async function getSettings(): Promise<SettingsResponse> {
   return request<SettingsResponse>("GET", `/api/settings`);
@@ -453,6 +544,11 @@ export async function saveSettings(body: SaveSettingsRequest): Promise<SettingsR
 /** Whether the gateway gates this connection and whether it is admitted. */
 export async function accessStatus(): Promise<AccessStatusResponse> {
   return request<AccessStatusResponse>("GET", `/api/access`);
+}
+
+/** Whether this machine can run the per-turn sandbox, as the gateway found when it started, and whether the install asks for it. */
+export async function hostSandbox(): Promise<HostSandboxResponse> {
+  return request<HostSandboxResponse>("GET", `/api/host/sandbox`);
 }
 
 /** Issue a one-time pairing code; from the gateway's own machine only, over loopback or from its bound address. */

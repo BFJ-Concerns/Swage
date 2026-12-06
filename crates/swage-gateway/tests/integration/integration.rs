@@ -6,7 +6,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,6 +24,7 @@ use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
 };
+use swage_gateway::fixtures::ChannelProvider;
 use swage_gateway::{server::build_router, shutdown::recover_orphaned_turns, state::AppState};
 use swage_provider::LlmProvider;
 use swage_storage::{
@@ -78,59 +78,6 @@ impl LlmProvider for MockProvider {
     ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
         let chunks = std::mem::take(&mut *self.chunks.lock().unwrap());
         Box::pin(futures::stream::iter(chunks))
-    }
-}
-
-/// Per-call control via channels — each `stream` call pops the next
-/// receiver from the queue. The test sends chunks to the corresponding sender,
-/// giving it deterministic control over timing.
-struct ChannelProvider {
-    receivers: std::sync::Mutex<VecDeque<tokio::sync::mpsc::Receiver<StreamChunk>>>,
-}
-
-impl ChannelProvider {
-    fn new(receivers: Vec<tokio::sync::mpsc::Receiver<StreamChunk>>) -> Self {
-        Self {
-            receivers: std::sync::Mutex::new(receivers.into()),
-        }
-    }
-}
-
-#[async_trait]
-impl LlmProvider for ChannelProvider {
-    fn model_id(&self) -> &str {
-        "channel-model"
-    }
-
-    async fn complete(
-        &self,
-        _request: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
-        unimplemented!("not used in streaming tests")
-    }
-
-    async fn complete_with_tools(
-        &self,
-        _request: ToolCompletionRequest,
-    ) -> Result<ToolCompletionResponse, ProviderError> {
-        unimplemented!("not used in streaming tests")
-    }
-
-    fn stream(
-        &self,
-        _request: CompletionRequest,
-    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
-        let rx = self
-            .receivers
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("no more streams configured for ChannelProvider");
-
-        // Convert the mpsc::Receiver into a Stream.
-        Box::pin(futures::stream::unfold(rx, |mut rx| async {
-            rx.recv().await.map(|chunk| (chunk, rx))
-        }))
     }
 }
 
@@ -457,6 +404,7 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
         .unwrap();
     storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id: thread.id,
             turn_id: Some(turn.id),
             role: Role::User,
@@ -541,7 +489,7 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
 async fn stream_cancellation_preserves_partial_response() {
     let (tx1, rx1) = tokio::sync::mpsc::channel(10);
     let (tx2, rx2) = tokio::sync::mpsc::channel(10);
-    let provider = ChannelProvider::new(vec![rx1, rx2]);
+    let provider = ChannelProvider::new("channel-model", vec![rx1, rx2]);
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let state = AppState::new_with_config_root(
@@ -781,7 +729,7 @@ async fn startup_recovery_marks_orphaned_turns() {
 async fn a_message_sent_during_an_active_turn_queues_and_runs_as_the_next_turn() {
     let (tx1, rx1) = tokio::sync::mpsc::channel(10);
     let (tx2, rx2) = tokio::sync::mpsc::channel(10);
-    let provider = ChannelProvider::new(vec![rx1, rx2]);
+    let provider = ChannelProvider::new("channel-model", vec![rx1, rx2]);
     let (router, addr, _) = start_test_server(provider).await;
 
     // Create conversation + open WebSocket.
@@ -851,7 +799,7 @@ async fn queued_messages_reach_real_sockets_in_turn_order_and_stay_in_their_sess
     crate::support::journey(async {
     let (tx1, rx1) = tokio::sync::mpsc::channel(10);
     let (tx2, rx2) = tokio::sync::mpsc::channel(10);
-    let provider = ChannelProvider::new(vec![rx1, rx2]);
+    let provider = ChannelProvider::new("channel-model", vec![rx1, rx2]);
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let state = AppState::new_with_config_root(
@@ -1047,7 +995,7 @@ async fn tool_execution_round_trip_with_persistence() {
     // Round 2: after receiving tool results, model produces final text.
     let (tx1, rx1) = tokio::sync::mpsc::channel(10);
     let (tx2, rx2) = tokio::sync::mpsc::channel(10);
-    let provider = ChannelProvider::new(vec![rx1, rx2]);
+    let provider = ChannelProvider::new("channel-model", vec![rx1, rx2]);
 
     // Build a dispatcher with the echo tool so the execution loop can find it.
     let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![
@@ -1214,6 +1162,8 @@ async fn gateway_boot_recovers_delegation_before_accepting_work() {
     .unwrap();
     let delegate = storage
         .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "gateway".into(),
             recipient_agent_id: "worker".into(),
             kind: MessageKind::Delegate,

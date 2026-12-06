@@ -601,23 +601,24 @@ async fn assert_live_workflow_workers_write_only_inside_their_own_worktrees() {
         agent_call_results[0], agent_call_results[1],
         "parallel isolated siblings expose independently verifiable directories"
     );
-    let writes = placement_tool.writes.lock().expect("placement writes");
-    assert_eq!(writes.len(), 2);
-    assert!(
-        writes
-            .iter()
-            .any(|(file, path)| file == "first-marker" && paths.contains(path))
-    );
-    assert!(
-        writes
-            .iter()
-            .any(|(file, path)| file == "second-marker" && paths.contains(path))
-    );
-    assert_ne!(
-        writes[0].1, writes[1].1,
-        "workers must use distinct tool roots"
-    );
-    drop(writes);
+    {
+        let writes = placement_tool.writes.lock().expect("placement writes");
+        assert_eq!(writes.len(), 2);
+        assert!(
+            writes
+                .iter()
+                .any(|(file, path)| file == "first-marker" && paths.contains(path))
+        );
+        assert!(
+            writes
+                .iter()
+                .any(|(file, path)| file == "second-marker" && paths.contains(path))
+        );
+        assert_ne!(
+            writes[0].1, writes[1].1,
+            "workers must use distinct tool roots"
+        );
+    }
     assert!(!repo.join("first-marker").exists() && !repo.join("second-marker").exists());
     let path_for = |prompt: &str| {
         journal

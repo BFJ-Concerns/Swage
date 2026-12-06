@@ -16,7 +16,7 @@
  *   - Live tool calls without result have isLive=true (pulse indicator)
  *   - Live tool calls with a result have isLive=false (no pulse)
  */
-import { describe, it, expect, afterEach, onTestFinished, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeAll, onTestFinished, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { compile } from "svelte/compiler";
 vi.mock("../api/turns", () => ({
@@ -346,6 +346,15 @@ describe("provider failure notice", () => {
     expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=openai-2");
   });
 
+  it("links a failure to the provider that refused it when routing tried another first", () => {
+    const streaming = makeStreamingStore();
+    Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: "Model openai-2:m: provider 'openai-2' at http://127.0.0.1:1/v1: rate limited by provider backup" }) });
+    component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z" }]), streamingStore: streaming } });
+    flushSync();
+    expect(document.querySelector(".turn-error p")?.textContent).toContain("to provider backup");
+    expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=backup");
+  });
+
   it("shows an unassociated failure without offering to resend an earlier message", () => {
     const streaming = makeStreamingStore();
     Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: "opaque diagnostic" }) });
@@ -402,6 +411,25 @@ describe("turn context inspector trigger", () => {
     expect(retry).toBeDefined();
     retry!.click();
     expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith("Inspect the files.\n\nInclude their sizes.");
+  });
+
+  it("opens the record of a turn that failed before any reply from the person's message", async () => {
+    vi.mocked(fetchTurnContext).mockResolvedValueOnce(null);
+    const request: MessageView = { role: "user", origin: "user", content: "Hello", timestamp: "2026-11-29T22:00:00Z", turn_id: "refused-at-admission", turn_state: "failed", failure_message: "config error: agent config.toml: line 1" };
+    component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([request]), streamingStore: makeStreamingStore() } });
+    flushSync();
+    const contextLinks = document.querySelectorAll<HTMLButtonElement>("button.context-link");
+    expect(contextLinks).toHaveLength(1);
+    contextLinks[0].click();
+    await vi.waitFor(() => expect(fetchTurnContext).toHaveBeenCalledWith("refused-at-admission"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No context report was recorded for this turn."));
+  });
+
+  it("offers no record on a person's message whose turn is still running", () => {
+    const request: MessageView = { role: "user", origin: "user", content: "Hello", timestamp: "2026-11-29T22:00:00Z", turn_id: "running", turn_state: "processing" };
+    component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([request]), streamingStore: makeStreamingStore() } });
+    flushSync();
+    expect(document.querySelectorAll("button.context-link")).toHaveLength(0);
   });
 
   it("switches the shared inspector when two completed turns are opened in sequence", async () => {
@@ -565,7 +593,7 @@ describe("settled partial responses", () => {
       type: "token",
       content: partialContent,
     });
-    streamingStore.handleServerEvent({ type: "cancelled" });
+    streamingStore.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
 
     component = mount(MessageDisplay, {
       target: document.body,
@@ -780,7 +808,7 @@ describe("turns that ended without a reply, as loaded", () => {
 
   it("shows a running call stopped live as cancelled before any reload", async () => {
     const api = await import("../api/conversations");
-    vi.spyOn(api, "createConversation").mockResolvedValue({
+    vi.spyOn(api, "createConversation").mockResolvedValue({ permission_preset: "workspace",
       id: "conv-live",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -815,7 +843,7 @@ describe("turns that ended without a reply, as loaded", () => {
       duration_ms: 6200,
       truncated: false,
     });
-    streamingStore.handleServerEvent({ type: "cancelled" });
+    streamingStore.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
     flushSync();
 
     const request = document.body.querySelector('[aria-label="Your message"]');
@@ -1331,21 +1359,27 @@ describe("branching from a message", () => {
   });
 });
 
-describe("assistant message width", () => {
-  // Vitest mounts a component without its stylesheet, so compile the
-  // component's own CSS under the scoping class the mounted markup carries and
-  // apply it; getComputedStyle then resolves the cascade over the rendered
-  // elements. jsdom computes no layout, so these are constraints, not pixels.
+describe("assistant message width", { timeout: 15_000 }, () => {
+  const fixtureScope = "svelte-message-width-fixture";
+  let scopedCss: string;
+
+  beforeAll(() => {
+    // Vitest mounts the markup without the stylesheet. Compile the production
+    // selectors once and bind them to the scope on each rendered component.
+    const { css } = compile(messageDisplaySource, {
+      filename: "MessageDisplay.svelte",
+      css: "external",
+      cssHash: () => fixtureScope,
+    });
+    scopedCss = css!.code;
+  });
+
   function applyComponentStyles() {
     const scope = [...document.querySelector(".message-display")!.classList].find((name) =>
       name.startsWith("svelte-"),
     )!;
-    const { css } = compile(messageDisplaySource, {
-      filename: "MessageDisplay.svelte",
-      css: "external",
-      cssHash: () => scope,
-    });
-    const style = renderedStyles(css!.code);
+    // jsdom resolves the cascade over the rendered elements without laying them out.
+    const style = renderedStyles(scopedCss.replaceAll(fixtureScope, scope));
     onTestFinished(() => style.remove());
   }
 

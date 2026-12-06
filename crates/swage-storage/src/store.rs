@@ -10,23 +10,24 @@ use crate::model::{
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
     InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, Message, ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition,
-    NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob,
-    NewChannelInboundMessage, NewChannelLink, NewCurationAssertion, NewDeliveryRecord,
-    NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule,
-    NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun,
-    NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
-    NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
-    NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
+    LibrarySeeding, Material, Message, MessageHistory, ModuleDelivery, ModuleSourceReplacement,
+    NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
+    NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
+    NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry,
+    NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision,
+    NewSchedule, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
+    NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
+    NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
-    PluginRevisionRecord, PluginSettingsRecord, ProviderRoundRecord, RemovedSurfaceModule,
-    Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session, SessionActivity,
-    SessionListing, SessionVariable, SourceCapture, SourceObservation, StoredRememberedAnswer,
-    Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
-    TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
+    PluginSettingsRecord, ProviderRoundRecord, QueuedInputAdmission, QueuedMessageRefusal,
+    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session,
+    SessionActivity, SessionListing, SessionVariable, SourceCapture, SourceObservation,
+    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
+    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
+    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
+    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
     WorkspaceAttachment,
 };
@@ -169,6 +170,20 @@ pub trait SessionStore: Send + Sync {
         &self,
         id: Uuid,
         workspace_id: Option<Uuid>,
+    ) -> Result<Session, StorageError>;
+    /// Keep the preset the session runs under: the default it started with,
+    /// or the one the person switched it to.
+    async fn set_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError>;
+    /// Give the session `preset` only where it has none yet, in one write,
+    /// and return the session as stored: a preset set meanwhile stands.
+    async fn initialise_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
     ) -> Result<Session, StorageError>;
     async fn set_session_selected_model(
         &self,
@@ -334,7 +349,8 @@ pub trait TurnQueueStore: Send + Sync {
     ) -> Result<Vec<QueuedTurnInput>, StorageError>;
     /// Run the first consecutive thread group as one turn, atomically: the turn row created
     /// (its input the queued texts joined by a blank line), one message row per
-    /// input in that group in enqueue order with its origin, and those queue rows
+    /// input in that group in enqueue order with its origin — transcript-only
+    /// until the turn admits it (`settle_queued_input`) — and those queue rows
     /// removed — all or nothing. `None` when nothing was queued, or when the
     /// thread already holds a live turn and the one-live-turn index refused the
     /// claim; the queue is then untouched.
@@ -343,6 +359,31 @@ pub trait TurnQueueStore: Send + Sync {
         session_id: Uuid,
         agent_id: &str,
     ) -> Result<Option<DrainedTurnQueue>, StorageError>;
+    /// Sources and admission decisions in queue order, including vetoed rows.
+    async fn turn_input_accounts(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError>;
+    /// Admission sources for delivery and delegation recovery. A turn that
+    /// did not drain the queue has its own attribution (None). A drained
+    /// batch with no admitted input has an empty set of destinations.
+    async fn admitted_queued_sources(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Option<Vec<crate::turn_input_account::QueuedInputSource>>, StorageError> {
+        use crate::turn_input_account::InputOutcome;
+        let accounts = self.turn_input_accounts(batch_turn_id).await?;
+        if accounts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            accounts
+                .into_iter()
+                .filter(|account| account.outcome == InputOutcome::Admitted)
+                .map(|account| account.source)
+                .collect(),
+        ))
+    }
     /// Every session with something queued.
     async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError>;
 }
@@ -704,7 +745,40 @@ pub trait MessageStore: Send + Sync {
     ///
     /// The storage layer allocates the next monotonic `position` atomically so
     /// concurrent writers cannot race on client-side `len()` calculations.
-    async fn append_message(&self, message: AppendMessage) -> Result<Message, StorageError>;
+    async fn append_message(&self, message: AppendMessage) -> Result<Message, StorageError> {
+        self.append_message_with_history(message, MessageHistory::Replay)
+            .await
+    }
+
+    /// Append the message and its replay policy together at the next position.
+    async fn append_message_with_history(
+        &self,
+        message: AppendMessage,
+        history: MessageHistory,
+    ) -> Result<Message, StorageError>;
+
+    /// Settle the user rows a drained queue recorded for `turn_id` that are
+    /// still transcript-only, as the turn's admission decided. Rows already
+    /// in the model's history are left alone, so settling twice is harmless.
+    async fn settle_queued_input(
+        &self,
+        turn_id: Uuid,
+        admission: QueuedInputAdmission,
+    ) -> Result<(), StorageError>;
+
+    /// Give one queued message that admission refused the failed turn of its
+    /// own a refused direct message has, so the turn that drained it goes on
+    /// with the rest: a failed turn on the same thread, attended as the
+    /// draining turn was and created just before it, so that the draining
+    /// turn stays the session's latest, which the row moves to (`Kept`) or which keeps no
+    /// row (`Discarded`). The draining turn's recorded input drops the
+    /// message's text. `None` when `message_id` is not a queued row still
+    /// awaiting its live turn's admission, and nothing changes.
+    async fn refuse_queued_message(
+        &self,
+        message_id: Uuid,
+        refusal: QueuedMessageRefusal,
+    ) -> Result<Option<Uuid>, StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
@@ -1001,6 +1075,32 @@ pub trait PluginStore: Send + Sync {
     /// Every enablement row, by plugin name.
     async fn list_plugin_enablement(&self) -> Result<Vec<PluginEnablementRecord>, StorageError>;
 
+    /// The grants on serving revisions, including bindings to secrets that
+    /// have since been revoked in the inventory.
+    async fn list_plugin_secret_grants(&self) -> Result<Vec<PluginSecretGrant>, StorageError>;
+
+    /// Change the grant and record its old and new IDs in one transaction.
+    async fn set_plugin_secret_grant(
+        &self,
+        declaration: &PluginSecretDeclaration,
+        secret_id: Option<Uuid>,
+    ) -> Result<PluginSecretGrantChange, StorageError>;
+
+    /// Find the reference only while this revision and grant can serve it.
+    async fn plugin_secret_reference(
+        &self,
+        declaration: &PluginSecretDeclaration,
+        session_id: Option<Uuid>,
+    ) -> Result<Option<String>, StorageError>;
+
+    /// Record release only if the resolved secret and the grant are still current.
+    async fn record_plugin_secret_delivery(
+        &self,
+        declaration: &PluginSecretDeclaration,
+        secret: &SecretRecord,
+        event: NewAuditEvent,
+    ) -> Result<bool, StorageError>;
+
     /// Replace the saved values of `plugin_name`'s settings section
     /// `section`, checked against `revision`'s declaration.
     async fn save_plugin_settings(
@@ -1048,6 +1148,23 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Fetch a single approval request by id. Returns `None` if not found.
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError>;
+
+    /// Reconcile a session-owned question with its stored deadline for a
+    /// pending view or a timer wake. An answer checks again inside the
+    /// transaction that applies it.
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError>;
+
+    /// Settle a session question and apply its authorised changes together, if in time.
+    async fn decide_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+        decision: crate::model::SessionQuestionDecision,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError>;
 
     /// List all pending approval requests for a specific agent.
     ///
@@ -1119,8 +1236,8 @@ pub trait ApprovalStore: Send + Sync {
     async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError>;
 
     /// Stop remembering an answer, so that what it allowed is asked about
-    /// again. Returns whether an answer was kept under `id`.
-    async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError>;
+    /// again. Returns the deleted answer so callers can refresh its scope.
+    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError>;
 }
 
 /// Persistent mailbox for inter-agent messages.
@@ -1189,12 +1306,10 @@ pub trait AgentMessageStore: Send + Sync {
         correlation_id: Uuid,
     ) -> Result<Vec<AgentMessage>, StorageError>;
 
-    /// Expire pending messages older than `max_age`, transitioning them to
-    /// Failed with reason "delivery timeout". Returns the count of expired messages.
-    async fn expire_stale_messages(
-        &self,
-        max_age: std::time::Duration,
-    ) -> Result<u64, StorageError>;
+    /// Fail each pending message whose recorded deadline has arrived with
+    /// reason "delivery timeout". Sweeps and restart recovery use this same
+    /// transition. Returns the number of rows that changed state.
+    async fn expire_due_messages(&self) -> Result<u64, StorageError>;
 }
 
 /// Durable schedule and run storage.
@@ -1291,6 +1406,15 @@ pub trait ChannelQueueStore: Send + Sync {
         &self,
         turn_id: Uuid,
     ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
+    /// Attribute presented inbox rows to `turn_id`: the failed turn a
+    /// queued channel message refused at admission took, which presented
+    /// it in place of the turn that drained it. Rows not presented are left
+    /// alone.
+    async fn present_channel_messages_on(
+        &self,
+        turn_id: Uuid,
+        message_ids: &[Uuid],
+    ) -> Result<(), StorageError>;
 
     /// Return the presented rows of turns a restart cut off to the inbox,
     /// so they are drained again. A turn cut off while delegating is left
@@ -2008,6 +2132,20 @@ mod tests {
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
+        async fn set_session_permission_preset(
+            &self,
+            _: Uuid,
+            _: swage_protocol::client::permission::PermissionPreset,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
+        async fn initialise_session_permission_preset(
+            &self,
+            _: Uuid,
+            _: swage_protocol::client::permission::PermissionPreset,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
         async fn set_session_selected_model(
             &self,
             _: Uuid,
@@ -2168,6 +2306,13 @@ mod tests {
         ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
             unimplemented!()
         }
+        async fn present_channel_messages_on(
+            &self,
+            _: Uuid,
+            _: &[Uuid],
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
 
         async fn requeue_presented_for_inflight_turns(&self) -> Result<u64, StorageError> {
             unimplemented!()
@@ -2283,6 +2428,12 @@ mod tests {
             _: Uuid,
             _: &str,
         ) -> Result<Option<DrainedTurnQueue>, StorageError> {
+            unimplemented!()
+        }
+        async fn turn_input_accounts(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError> {
             unimplemented!()
         }
         async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
@@ -2942,7 +3093,25 @@ mod tests {
         async fn create_message(&self, _: NewMessage) -> Result<Message, StorageError> {
             unimplemented!()
         }
-        async fn append_message(&self, _: AppendMessage) -> Result<Message, StorageError> {
+        async fn settle_queued_input(
+            &self,
+            _: Uuid,
+            _: QueuedInputAdmission,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn refuse_queued_message(
+            &self,
+            _: Uuid,
+            _: QueuedMessageRefusal,
+        ) -> Result<Option<Uuid>, StorageError> {
+            unimplemented!()
+        }
+        async fn append_message_with_history(
+            &self,
+            _: AppendMessage,
+            _: MessageHistory,
+        ) -> Result<Message, StorageError> {
             unimplemented!()
         }
         async fn list_messages_by_thread(&self, _: Uuid) -> Result<Vec<Message>, StorageError> {
@@ -3072,6 +3241,34 @@ mod tests {
         ) -> Result<Vec<PluginEnablementRecord>, StorageError> {
             unimplemented!()
         }
+        async fn list_plugin_secret_grants(&self) -> Result<Vec<PluginSecretGrant>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn set_plugin_secret_grant(
+            &self,
+            _: &PluginSecretDeclaration,
+            _: Option<Uuid>,
+        ) -> Result<PluginSecretGrantChange, StorageError> {
+            Err(StorageError::QueryFailed(
+                "plugin secret grants require SQLite".into(),
+            ))
+        }
+        async fn plugin_secret_reference(
+            &self,
+            _: &PluginSecretDeclaration,
+            _: Option<Uuid>,
+        ) -> Result<Option<String>, StorageError> {
+            Ok(None)
+        }
+        async fn record_plugin_secret_delivery(
+            &self,
+            _: &PluginSecretDeclaration,
+            _: &SecretRecord,
+            _: NewAuditEvent,
+        ) -> Result<bool, StorageError> {
+            Ok(false)
+        }
+
         async fn save_plugin_settings(
             &self,
             _: &str,
@@ -3106,6 +3303,23 @@ mod tests {
 
     #[async_trait]
     impl ApprovalStore for StubStorage {
+        async fn decide_session_question(
+            &self,
+            _session_id: Uuid,
+            _id: Uuid,
+            _decision: crate::model::SessionQuestionDecision,
+        ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+            unimplemented!("session decisions require SQLite in these tests")
+        }
+
+        async fn refresh_session_question(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+            Ok(crate::model::SessionQuestionResult::Closed)
+        }
+
         async fn create_approval(
             &self,
             _: NewApprovalRequest,
@@ -3162,7 +3376,7 @@ mod tests {
         ) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
             unimplemented!()
         }
-        async fn forget_answer(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn forget_answer(&self, _: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
             unimplemented!()
         }
     }
@@ -3267,7 +3481,7 @@ mod tests {
         async fn list_by_correlation(&self, _: Uuid) -> Result<Vec<AgentMessage>, StorageError> {
             unimplemented!()
         }
-        async fn expire_stale_messages(&self, _: std::time::Duration) -> Result<u64, StorageError> {
+        async fn expire_due_messages(&self) -> Result<u64, StorageError> {
             unimplemented!()
         }
     }

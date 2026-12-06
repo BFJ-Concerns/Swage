@@ -6,16 +6,20 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use swage_config::QuestionTimers;
 use swage_plugin::HostCallFailure;
 use swage_protocol::client::{
     conversation::ToolOutcome,
-    question::{QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef},
+    question::{AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef},
 };
 use swage_storage::{NewApprovalRequest, NewAuditEvent, Storage};
 
 use crate::plugin::invocation::{EffectError, InvocationCall, InvocationEffect};
 use crate::websocket::ServerEvent;
-use swage_tool::output::ToolOutput;
+use swage_tool::{
+    output::ToolOutput,
+    question::{AskQuestion, QuestionError, ToolQuestion},
+};
 use uuid::Uuid;
 
 /// The gateway creates this after checking the reply's thread and session.
@@ -26,6 +30,7 @@ pub(crate) struct ReplyAction {
     pub thread_id: Uuid,
     pub reply_turn_id: Option<Uuid>,
     pub place: QuestionPlace,
+    label: String,
     pub(super) lifetime: crate::plugin::invocation::InvocationLifetime,
     /// The session's question timers and policies, for the questions the
     /// action asks.
@@ -47,6 +52,7 @@ impl ReplyAction {
     pub(super) fn new(
         lifetime: crate::plugin::invocation::InvocationLifetime,
         reply: &swage_storage::Message,
+        label: &str,
         place: QuestionPlace,
         hitl: swage_config::HitlConfig,
     ) -> Self {
@@ -58,6 +64,7 @@ impl ReplyAction {
             thread_id: reply.thread_id,
             reply_turn_id: reply.turn_id,
             place,
+            label: label.to_owned(),
             lifetime,
             hitl,
             calls: Mutex::default(),
@@ -307,6 +314,7 @@ pub(crate) struct ActionQuestion<'a> {
     pub tool_name: Option<String>,
     pub tool_arguments: Option<Value>,
     pub prompt: String,
+    pub context: Option<Value>,
     /// How long the question waits, and what its running out means; `None`
     /// where it waits until answered.
     pub timer: Option<swage_core::QuestionTimer>,
@@ -315,17 +323,14 @@ pub(crate) struct ActionQuestion<'a> {
 /// What the person answered a reply action's question.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ActionAnswer {
-    Allowed,
-    /// Refused, or not answered in time; the reason is the handler's.
+    Allowed(AnswerScope),
     Refused(String),
+    Expired(String),
 }
 
 impl ReplyAction {
-    /// Run a call of the action, asking in the reply's conversation about
-    /// each gate it meets, as a turn's call is asked about: the tool where
-    /// it needs approval, then each location outside what the session may
-    /// reach. The call runs once every gate is allowed; a refusal fails it
-    /// with the person's reason.
+    /// Run a call under the reply's session policy. Ask in the reply's
+    /// conversation when a tool or a location requires an answer.
     pub(crate) async fn dispatch_asking(
         &self,
         state: &crate::state::AppState,
@@ -333,8 +338,10 @@ impl ReplyAction {
         mut context: crate::tool_executor::GatewayToolContext,
         name: &str,
         arguments: Value,
+        parent_call_id: Option<&str>,
     ) -> Result<ToolOutput, HostCallFailure> {
         use swage_tool::context::ToolContext;
+        use swage_tool::session_policy::Reach;
         let refuse = |name: &str, message: String| HostCallFailure {
             name: name.to_owned(),
             message,
@@ -371,8 +378,7 @@ impl ReplyAction {
                     // The approval is of the call as the gates saw it.
                     name = gated_name;
                     arguments = gated_arguments;
-                    let prompt =
-                        format!("Plugin {} asks to run tool: {name}", self.lifetime.plugin);
+                    let prompt = format!("Run tool: {name}");
                     let subject = QuestionSubject::ToolCall { tool: name.clone() };
                     (subject, prompt, timeout_secs, timeout_policy)
                 }
@@ -402,27 +408,65 @@ impl ReplyAction {
                         context = context.with_allowed_path(root);
                         continue;
                     }
-                    let mut prompt = format!(
-                        "Plugin {} asks to {access} location: {path}",
-                        self.lifetime.plugin
-                    );
+                    let policy = dispatcher.call_policy().ok_or_else(|| {
+                        refuse(
+                            "HostUnavailableError",
+                            format!("'{name}' was not run: the session's permission policy is unavailable"),
+                        )
+                    })?;
+                    let subject = QuestionSubject::Location {
+                        path: path.clone(),
+                        access,
+                    };
+                    let root = std::path::PathBuf::from(&path);
+                    let subject = match policy.session.unanswered(root, subject, policy.attendance)
+                    {
+                        Reach::Ask(subject) => subject,
+                        Reach::Refuse(reason) => {
+                            return Err(refuse(
+                                "ToolError",
+                                format!("'{name}' was not run: {reason} ({access} {path})"),
+                            ));
+                        }
+                        Reach::Granted(root) => {
+                            context = context.with_allowed_path(root);
+                            continue;
+                        }
+                        Reach::AllowAndRecord(root, subject) => {
+                            let recorded = crate::question::record_unanswered_reach(
+                                state.storage.as_ref(),
+                                crate::question::UnansweredReach {
+                                    session_id: Some(self.place.session_id),
+                                    owner: QuestionOwner::ReplyAction(self.reference),
+                                    tool: &name,
+                                    parent_call_id,
+                                    subject: &subject,
+                                    reached: format!("{access} {path}"),
+                                    policy: &policy.session,
+                                },
+                            )
+                            .await;
+                            if !recorded {
+                                return Err(refuse(
+                                    "ToolError",
+                                    format!(
+                                        "'{name}' was not run: its access to {path} could not be recorded"
+                                    ),
+                                ));
+                            }
+                            context = context.with_allowed_path(root);
+                            continue;
+                        }
+                    };
+                    let mut prompt = format!("{access} location: {path}");
                     if let Some(holds) = holds {
                         prompt = format!("{prompt}\n\n{holds}");
                     }
-                    let subject = QuestionSubject::Location { path, access };
                     (subject, prompt, timeout_secs, timeout_policy)
                 }
                 other => break other,
             };
-            let timer = timeout_secs
-                .map(std::time::Duration::from_secs)
-                .or_else(|| self.hitl.timer_for(subject.kind()).map(|timer| timer.after))
-                .map(|after| swage_core::QuestionTimer {
-                    after,
-                    policy: timeout_policy
-                        .clone()
-                        .unwrap_or_else(|| self.hitl.policy_for(subject.kind())),
-                });
+            let timer = self.question_timer(subject.kind(), timeout_secs, timeout_policy);
             let location = match &subject {
                 QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
                 _ => None,
@@ -437,6 +481,7 @@ impl ReplyAction {
                         tool_name: Some(name.clone()),
                         tool_arguments: Some(arguments.clone()),
                         prompt,
+                        context: None,
                         timer,
                     },
                 )
@@ -455,11 +500,11 @@ impl ReplyAction {
                     ),
                 })?;
             match answer {
-                ActionAnswer::Allowed => match location {
+                ActionAnswer::Allowed(_) => match location {
                     Some(path) => context = context.with_allowed_path(path),
                     None => tool_allowed = true,
                 },
-                ActionAnswer::Refused(reason) => {
+                ActionAnswer::Refused(reason) | ActionAnswer::Expired(reason) => {
                     return Err(refuse(
                         "ToolError",
                         format!("'{name}' was not run: {reason}"),
@@ -468,6 +513,21 @@ impl ReplyAction {
             }
         };
         dispatched.map_err(|error| refuse("ToolError", error.to_string()))
+    }
+
+    fn question_timer(
+        &self,
+        kind: swage_protocol::client::question::QuestionKind,
+        seconds: Option<u64>,
+        policy: Option<swage_core::ApprovalTimeoutPolicy>,
+    ) -> Option<swage_core::QuestionTimer> {
+        let after = seconds
+            .map(std::time::Duration::from_secs)
+            .or_else(|| self.hitl.timer_for(kind).map(|timer| timer.after))?;
+        Some(swage_core::QuestionTimer {
+            after,
+            policy: policy.unwrap_or_else(|| self.hitl.policy_for(kind)),
+        })
     }
 
     /// Put a question to the person in the reply's conversation and wait for
@@ -492,7 +552,7 @@ impl ReplyAction {
                 .await
                 .cover(&question.subject);
         if remembered {
-            return Ok(ActionAnswer::Allowed);
+            return Ok(ActionAnswer::Allowed(AnswerScope::Once));
         }
         let offered = question.subject.offered_scopes(&self.place);
         let timeout_policy = question
@@ -503,6 +563,10 @@ impl ReplyAction {
         // The wait is an effect of the action's invocation: an interrupted
         // or stopped action, or a gateway shutting down, ends it and settles
         // the stored question, as the question's answer or timer would.
+        let mut context = json!({ "plugin": self.lifetime.plugin });
+        if let Some(detail) = question.context {
+            context["tool_question"] = detail;
+        }
         let waited = self
             .lifetime
             .effect(QuestionWait {
@@ -514,14 +578,16 @@ impl ReplyAction {
                 offered,
                 tool_name: question.tool_name,
                 tool_arguments: question.tool_arguments,
-                prompt: question.prompt,
-                context: json!({ "plugin": self.lifetime.plugin }),
+                prompt: format!("{} — {}", self.label, question.prompt),
+                context,
                 timer: question.timer,
                 open: None,
             })
             .await?;
         Ok(match waited {
-            Waited::Answered(decision) if decision.is_approved() => ActionAnswer::Allowed,
+            Waited::Answered(decision) if decision.is_approved() => {
+                ActionAnswer::Allowed(decision.scope)
+            }
             Waited::Answered(decision) => ActionAnswer::Refused(match decision.reason {
                 Some(reason) => format!("the person declined: {reason}"),
                 None => "the person declined".to_owned(),
@@ -534,9 +600,55 @@ impl ReplyAction {
                     self.lifetime
                         .interrupt(format!("the action was interrupted: {reason}"));
                 }
-                ActionAnswer::Refused(reason)
+                ActionAnswer::Expired(reason)
             }
         })
+    }
+}
+
+pub(super) struct ReplyActionQuestions {
+    pub(super) state: crate::state::AppState,
+    pub(super) action: Arc<ReplyAction>,
+    pub(super) agent_id: String,
+}
+
+#[async_trait::async_trait]
+impl AskQuestion for ReplyActionQuestions {
+    async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+        if !matches!(
+            question.subject,
+            QuestionSubject::ToolCall { .. }
+                | QuestionSubject::Location { .. }
+                | QuestionSubject::Site { .. }
+        ) {
+            return Err(QuestionError::UnsupportedSubject);
+        }
+        let timer = self.action.question_timer(
+            question.subject.kind(),
+            question.timeout_secs,
+            question.timeout_policy,
+        );
+        match self
+            .action
+            .ask(
+                &self.state,
+                ActionQuestion {
+                    agent_id: &self.agent_id,
+                    subject: question.subject,
+                    tool_name: Some(question.tool_name),
+                    tool_arguments: Some(question.arguments),
+                    prompt: question.prompt,
+                    context: question.context,
+                    timer,
+                },
+            )
+            .await
+            .map_err(|_| QuestionError::Unavailable)?
+        {
+            ActionAnswer::Allowed(scope) => Ok(scope),
+            ActionAnswer::Refused(_) => Err(QuestionError::Rejected),
+            ActionAnswer::Expired(_) => Err(QuestionError::Expired),
+        }
     }
 }
 
@@ -726,8 +838,8 @@ impl InvocationEffect for QuestionWait {
 /// The host a Python program run from a reply action calls tools through:
 /// each child call joins the action's account under the `python_execute`
 /// call that ran it, through the session's nested dispatcher, which carries
-/// the answer already given to that call. A location the child reaches
-/// outside the session is asked about as the action's own question.
+/// the answer already given to that call. A location question belongs to
+/// the reply action.
 pub(crate) struct ActionPythonHost {
     pub action: Arc<ReplyAction>,
     pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
@@ -765,6 +877,7 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                             self.context.clone().with_call_id(call_id),
                             tool_name,
                             arguments.clone(),
+                            Some(&self.parent_call_id),
                         )
                         .await
                 },

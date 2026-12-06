@@ -1033,8 +1033,8 @@ mod tests {
         // Insert a minimal approval request referencing the turn.
         conn.execute(
             "INSERT INTO approval_requests
-             (id, turn_id, agent_id, subject, offered, prompt, state, timeout_at, timeout_policy, created_at)
-             VALUES (?1,?2,'agent-test','{\"kind\":\"tool_call\",\"tool\":\"shell\"}','[\"once\"]','Approve shell?','pending',?3,'interrupt',?3)",
+             (id, owner, agent_id, subject, offered, prompt, state, timeout_at, timeout_policy, created_at)
+             VALUES (?1,json_object('turn_id',?2),'agent-test','{\"kind\":\"tool_call\",\"tool\":\"shell\"}','[\"once\"]','Approve shell?','pending',?3,'interrupt',?3)",
             rusqlite::params![uuid::Uuid::new_v4().to_string(), turn_id, now],
         )
         .expect("insert approval request");

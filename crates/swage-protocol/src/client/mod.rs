@@ -9,17 +9,20 @@ pub mod conversation;
 pub mod delivery;
 pub mod docs;
 pub mod error;
+pub mod host;
 pub mod knowledge;
 pub mod material;
 pub mod memory;
 pub mod openapi;
 pub mod page_token;
+pub mod permission;
 pub mod plugin;
 pub mod provider_account;
 pub mod provider_signin;
 pub mod question;
 pub mod recovery;
 pub mod routes;
+pub mod runtime_settings;
 pub mod schedule;
 pub mod security_settings;
 pub mod settings;
@@ -46,6 +49,10 @@ use schemars::JsonSchema;
 #[allow(dead_code)]
 pub struct ClientSurface {
     secret_list: crate::hosting::SecretListResponse,
+    create_secret_request: crate::hosting::CreateSecretRequest,
+    rotate_secret_request: crate::hosting::RotateSecretRequest,
+    generate_secret_request: crate::hosting::GenerateSecretRequest,
+    secret_validation: crate::hosting::SecretValidationResponse,
     api_error: error::ApiErrorBody,
     client_event: websocket::ClientEvent,
     server_event: websocket::ServerEvent,
@@ -58,6 +65,8 @@ pub struct ClientSurface {
     create_topic_request: topic::CreateTopicRequest,
     create_surface_request: surface::CreateSurfaceRequest,
     rename_surface_request: surface::RenameSurfaceRequest,
+    memory_scope_query: memory::MemoryScopeQuery,
+    memory_page_query: memory::MemoryPageQuery,
     memory_page_list: memory::MemoryPageListResponse,
     memory_page: memory::MemoryPageResponse,
     memory_instruction_request: memory::MemoryInstructionRequest,
@@ -92,6 +101,7 @@ pub struct ClientSurface {
     recent_sessions_query: conversation::RecentSessionsQuery,
     turn_list_query: turn::TurnListQuery,
     turn_list: turn::TurnListResponse,
+    translated_request: provider_account::TranslatedRequestEnvelope,
     conversation_list: conversation::ConversationListResponse,
     recent_sessions: conversation::RecentSessionsResponse,
     conversation_detail: conversation::ConversationDetail,
@@ -113,7 +123,10 @@ pub struct ClientSurface {
     plugin_list: plugin::PluginListResponse,
     install_plugin_request: plugin::InstallPluginRequest,
     plugin_enablement_request: plugin::PluginEnablementRequest,
+    set_plugin_secret_binding: plugin::SetPluginSecretBinding,
     plugin_settings_section_values: plugin::PluginSettingsSectionValues,
+    reply_control_offers: plugin::ReplyControlOffers,
+    invoke_offered_reply_control: plugin::InvokeOfferedReplyControlRequest,
     invoke_reply_control: plugin::InvokeReplyControlRequest,
     reply_control_result: plugin::ReplyControlResult,
     turn_graph: turn_graph::TurnGraphResponse,
@@ -122,7 +135,10 @@ pub struct ClientSurface {
     save_settings: settings::SaveSettingsRequest,
     security_settings: security_settings::SecuritySettingsResponse,
     remembered_answers: question::RememberedAnswerListResponse,
+    switch_permission_preset: permission::SwitchPermissionPresetRequest,
+    permission_preset: permission::PermissionPresetResponse,
     access_status: access::AccessStatusResponse,
+    host_sandbox: host::HostSandboxResponse,
     pairing_code: access::PairingCodeResponse,
     pair_client_request: access::PairClientRequest,
     pair_client_response: access::PairClientResponse,
@@ -161,6 +177,7 @@ pub struct ClientSurface {
     post_workflow_run_event_response: workflow::PostWorkflowRunEventResponse,
     workflow_decision_event_payload: workflow::WorkflowDecisionEventPayload,
     workflow_run_detail: workflow::WorkflowRunDetailResponse,
+    workflow_run_list_query: workflow::WorkflowRunListQuery,
     workflow_run_list: workflow::WorkflowRunListResponse,
     workflow_run_ending_notice: workflow::WorkflowRunEndingNotice,
     answer_workflow_run_hold_response: workflow::AnswerWorkflowRunHoldResponse,

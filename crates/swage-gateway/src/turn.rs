@@ -14,11 +14,9 @@ use swage_core::{
 };
 use swage_hook::{HookEvent, HookOutcome, HookRegistry};
 use swage_protocol::client::turn::MessageAttachment;
-use swage_protocol::client::turn_graph::{
-    ContextProgramAccount, RemovedStep, SuccessionAccount, TurnGraphAccount, TurnHookAccount,
-};
+use swage_protocol::client::turn_graph::{TurnGraphAccount, TurnHookAccount};
 use swage_protocol::client::workflow::{WorkflowAttemptResolution, WorkflowProviderRoundOutcome};
-use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+use swage_provider::attribution::CompletionAttribution;
 use swage_storage::model::{
     AppendMessage, ApprovalState, InboundAudit, NewAgentMessage, NewApprovalRequest, NewTurn,
     ToolCallRecord, TurnState,
@@ -50,6 +48,8 @@ use crate::tool_executor::{GatewayExecutionStrategy, SandboxedExecutor};
 
 use crate::{state::AppState, subscription::SubscriptionState, websocket::ServerEvent};
 
+pub(crate) use delegation::admit_delegation;
+
 mod configuration;
 mod context;
 mod context_selection;
@@ -61,6 +61,7 @@ mod entry_points;
 mod history;
 mod inbound_hooks;
 mod operator_guidance;
+pub(crate) mod ownership;
 mod projection;
 mod provider_record;
 mod runtime_launch;
@@ -76,7 +77,7 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 #[cfg(test)]
 use context_selection::WORKING_NORMS_FAMILY_FALLBACK;
-use context_selection::{execute_context_assembly, select_context_assembly};
+use context_selection::{ContextProgram, execute_context_assembly, select_context_assembly};
 pub(crate) use delegation::*;
 use detached_delivery::deliver_detached_results;
 #[cfg(test)]
@@ -106,8 +107,8 @@ pub(crate) use sandbox_policy::{SandboxGrants, TurnSandbox};
 pub use turn_input::TurnInput;
 pub(crate) use turn_input::*;
 use turn_release::{
-    record_agent_call_attempt_before_execution, record_failed_turn_and_release_on_error,
-    record_inbound_refusal_and_release, record_terminal_state_and_release, release_active_turn,
+    record_agent_call_attempt_before_execution, record_failed_turn_on_error,
+    record_inbound_refusal, record_terminal_state,
 };
 pub(crate) use workspace::*;
 
@@ -129,11 +130,29 @@ fn map_turn_creation_error(error: swage_core::StorageError, session_id: Uuid) ->
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TurnAttendance {
-    Attended,
-    Unattended,
+/// Who holds the session for the turn the coordinator runs.
+pub(crate) enum TurnAuthority {
+    /// The coordinator records a new turn and claims the session for it.
+    /// Stop and shutdown cancel `cancellation`, a fresh token when none.
+    New(Option<CancellationToken>),
+    /// A recorded turn nobody has claimed yet; the coordinator claims the
+    /// session for it.
+    Recorded(Uuid),
+    /// The caller claimed the session and started this turn.
+    Owned(ownership::OwnedTurn),
 }
+
+impl TurnAuthority {
+    fn turn_id(&self) -> Option<Uuid> {
+        match self {
+            Self::New(_) => None,
+            Self::Recorded(turn_id) => Some(*turn_id),
+            Self::Owned(owner) => Some(owner.id()),
+        }
+    }
+}
+
+pub(crate) use swage_tool::session_policy::TurnAttendance;
 
 // Because process_turn is spawned as a tokio task, it won't inherit the
 // HTTP request span. The instrument macro creates a self-contained "turn"
@@ -142,7 +161,7 @@ pub(crate) enum TurnAttendance {
 // Turn record exists.
 #[tracing::instrument(
     name = "turn",
-    skip(state, input, ws_tx, subscription, composition, compaction_focus),
+    skip(state, input, ws_tx, subscription, authority, composition, compaction_focus),
     fields(turn_id = tracing::field::Empty),
 )]
 #[allow(clippy::too_many_arguments)]
@@ -156,8 +175,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
-    cancellation_override: Option<CancellationToken>,
-    existing_turn_id: Option<Uuid>,
+    authority: TurnAuthority,
     attendance: TurnAttendance,
     composition: DispatchContextComposition,
     agent_call_scope: Option<Uuid>,
@@ -167,12 +185,128 @@ pub(super) async fn process_turn_with_composition_and_focus(
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
 ) -> Result<(), GatewayError> {
+    // Every path a turn can fail on ends here, so what a failed turn leaves
+    // — its explanation, and the message it was asked — is settled once
+    // for all of them rather than at each exit.
+    let mut prepared_turn_id = authority.turn_id();
+    let mut held = None;
+    let authority = match authority {
+        TurnAuthority::Owned(owner) => {
+            held = Some(owner);
+            None
+        }
+        other => Some(other),
+    };
+    let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
+    let announce_request_with_reply = unrecorded_input
+        .as_ref()
+        .is_some_and(|input| input.client_id.is_some());
+    let result = Box::pin(coordinate_turn(
+        state,
+        session_id,
+        target_thread_id,
+        input,
+        ws_tx,
+        subscription,
+        output_schema_override,
+        max_output_retries_override,
+        effort_override,
+        authority,
+        &mut held,
+        attendance,
+        composition,
+        agent_call_scope,
+        compaction_focus,
+        requested_model,
+        provider_failure_observer,
+        workflow_run_id,
+        reuse_persisted_input,
+        &mut prepared_turn_id,
+        &mut unrecorded_input,
+    ))
+    .await;
+    if let Some(turn_id) = prepared_turn_id {
+        if let Err(error) = &result {
+            turn_release::settle_failed_turn(
+                state,
+                session_id,
+                turn_id,
+                error,
+                unrecorded_input.as_ref(),
+            )
+            .await;
+        }
+        turn_release::publish_recorded_ending(
+            state,
+            session_id,
+            turn_id,
+            announce_request_with_reply,
+        )
+        .await;
+    }
+    // A turn that ended on its own handed its session on as it finished;
+    // one that returned early, or was stopped before its agent ran, is
+    // handed on here.
+    if let Some(owner) = held
+        && let Some(permission) = turn_release::hand_off(state, owner, result.as_ref().err()).await
+    {
+        crate::turn_queue::spawn_drain_after(state.clone(), permission);
+    }
+    result
+}
+
+/// The turn itself, from admission to settlement. `prepared_turn_id` is
+/// filled in once the turn's record exists, and `held` once the turn holds
+/// its session (from the start for a caller's own turn), so the caller can
+/// settle and hand on a turn that fails after that point. A turn that ends
+/// on its own publishes its ending, clears `prepared_turn_id` and takes
+/// `held` to hand its session on.
+#[allow(clippy::too_many_arguments)]
+async fn coordinate_turn(
+    state: &AppState,
+    session_id: Uuid,
+    target_thread_id: Option<Uuid>,
+    input: TurnInput,
+    ws_tx: mpsc::UnboundedSender<ServerEvent>,
+    subscription: Arc<Mutex<SubscriptionState>>,
+    output_schema_override: Option<serde_json::Value>,
+    max_output_retries_override: Option<u32>,
+    effort_override: Option<swage_core::Effort>,
+    authority: Option<TurnAuthority>,
+    held: &mut Option<ownership::OwnedTurn>,
+    mut attendance: TurnAttendance,
+    composition: DispatchContextComposition,
+    agent_call_scope: Option<Uuid>,
+    compaction_focus: Option<String>,
+    requested_model: Option<String>,
+    provider_failure_observer: Option<ProviderFailureObserver>,
+    workflow_run_id: Option<Uuid>,
+    reuse_persisted_input: bool,
+    prepared_turn_slot: &mut Option<Uuid>,
+    unrecorded_input: &mut Option<TurnInput>,
+) -> Result<(), GatewayError> {
+    let existing_turn_id = match &authority {
+        Some(authority) => authority.turn_id(),
+        None => held.as_ref().map(ownership::OwnedTurn::id),
+    };
     let TurnInput {
         text: content,
         attachments,
         origin,
-        ..
+        client_id,
     } = input;
+
+    let cancel_token = match &authority {
+        Some(TurnAuthority::New(cancellation)) => cancellation.clone().unwrap_or_default(),
+        _ => held
+            .as_ref()
+            .map(|owner| owner.cancellation().clone())
+            .unwrap_or_default(),
+    };
+    let admission = state
+        .session_authority
+        .admit(session_id, cancel_token.clone())
+        .await;
 
     // Step 1: Resolve the topic and target thread for this session.
     let mut session = state
@@ -233,8 +367,17 @@ pub(super) async fn process_turn_with_composition_and_focus(
     // and replace the cached write bit before assembly or sandbox creation.
     reauthorise_worker_placement_for_turn(state, &mut session).await?;
 
-    let (config, task_defines_output_retries) =
-        resolve_turn_admission_config(state, &scope, &session).await?;
+    let (config, task_defines_output_retries, browser) = {
+        let _settings = state.config_updates.lock().await;
+        let (config, output_retries) =
+            resolve_turn_admission_config(state, &scope, &session).await?;
+        let browser = state
+            .browser_runtime
+            .for_turn(session_id.to_string(), &config.runtime.tools.browser)
+            .await
+            .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+        (config, output_retries, Arc::new(browser))
+    };
 
     let (config, effective_model_source, selected_model_id) = resolve_turn_model_and_attachments(
         state,
@@ -265,10 +408,29 @@ pub(super) async fn process_turn_with_composition_and_focus(
 
     // Step 4: Ensure the turn exists before any hook execution so the raw
     // input is recorded durably even when inbound processing blocks the turn.
-    let prepared_turn_id = match existing_turn_id {
-        Some(turn_id) => turn_id,
-        None => {
-            state
+    // The turn holds the session from here: Stop reaches it during
+    // admission, and only it can hand the session on.
+    let claim_session = || async {
+        state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .ok_or(GatewayError::TurnInProgress { session_id })
+    };
+    let prepared_turn_id = match authority {
+        None => held.as_ref().map(ownership::OwnedTurn::id).ok_or_else(|| {
+            GatewayError::RuntimeError("a turn ran without a holder for its session".into())
+        })?,
+        Some(TurnAuthority::Owned(_)) => unreachable!("the caller's own turn is held"),
+        Some(TurnAuthority::Recorded(turn_id)) => {
+            let claim = claim_session().await?;
+            *held = Some(claim.start(turn_id, cancel_token.clone()));
+            turn_id
+        }
+        Some(TurnAuthority::New(_)) => {
+            let claim = claim_session().await?;
+            let turn_id = state
                 .storage
                 .create_attributed_turn(
                     NewTurn {
@@ -280,6 +442,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
                     },
                     swage_storage::model::TurnAttribution {
                         attended: attendance == TurnAttendance::Attended,
+                        client_id,
                         automation_owned: matches!(
                             origin,
                             swage_storage::MessageOrigin::Schedule
@@ -290,9 +453,12 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 )
                 .await
                 .map_err(|error| map_turn_creation_error(error, session_id))?
-                .id
+                .id;
+            *held = Some(claim.start(turn_id, cancel_token.clone()));
+            turn_id
         }
     };
+    *prepared_turn_slot = Some(prepared_turn_id);
 
     if session
         .metadata
@@ -311,8 +477,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         )
         .await
     {
-        record_terminal_state_and_release(state, session_id, prepared_turn_id, TurnState::Failed)
-            .await?;
+        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
         return Err(GatewayError::ConfigError(error.to_string()));
     }
 
@@ -332,13 +497,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     {
         Ok(request) => request,
         Err(error) => {
-            record_terminal_state_and_release(
-                state,
-                session_id,
-                prepared_turn_id,
-                TurnState::Failed,
-            )
-            .await?;
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
             return Err(GatewayError::ConfigError(error.to_string()));
         }
     };
@@ -352,23 +511,11 @@ pub(super) async fn process_turn_with_composition_and_focus(
     {
         Ok(frame) => frame,
         Err(error) => {
-            record_terminal_state_and_release(
-                state,
-                session_id,
-                prepared_turn_id,
-                TurnState::Failed,
-            )
-            .await?;
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
             return Err(GatewayError::ConfigError(error.to_string()));
         }
     };
 
-    // Step 5: Set up the cancellation token before any turn processing begins.
-    let cancel_token = cancellation_override.unwrap_or_default();
-    {
-        let mut turns = state.active_turns.lock().await;
-        turns.insert(session_id, cancel_token.clone());
-    }
     // A turn is active execution: an archived session it lands on returns
     // to the recent list now, before anything else the turn does. Always
     // asked, not gated on the row read above — a sweep between that read
@@ -391,18 +538,19 @@ pub(super) async fn process_turn_with_composition_and_focus(
     )
     .await;
     let worker_placement = worker_placement_path(session.metadata.as_ref());
-    if attendance == TurnAttendance::Unattended
-        && worker_placement.is_none()
-        && workspace_policy.active_workspace.is_none()
-        && !state.config_root.is_absolute()
-    {
-        record_terminal_state_and_release(state, session_id, prepared_turn_id, TurnState::Failed)
-            .await?;
-        return Err(GatewayError::ConfigError(format!(
-            "unattended turn has no deliberate tool root: attach a workspace or configure an absolute managed scratch root (current root: {})",
-            state.config_root.display()
-        )));
-    }
+    let has_deliberate_tool_root = worker_placement.is_some()
+        || workspace_policy.active_workspace.is_some()
+        || state.config_root.is_absolute();
+    let validate_attendance_root = |attendance| {
+        if attendance == TurnAttendance::Unattended && !has_deliberate_tool_root {
+            return Err(GatewayError::ConfigError(format!(
+                "unattended turn has no deliberate tool root: attach a workspace or configure an absolute managed scratch root (current root: {})",
+                state.config_root.display()
+            )));
+        }
+        Ok(())
+    };
+    validate_attendance_root(attendance)?;
     let (tool_root, mut allowed_paths) = resolve_turn_tool_root(
         &state.config_root,
         &workspace_policy,
@@ -421,75 +569,156 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let active_graph = state.turn_graph.active();
     let slot_context =
         crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
+    let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
+    let hook_turn = crate::plugin::slot::HookTurn {
+        topic_id: Some(topic_id),
+        config: &config,
+        turn_id: Some(prepared_turn_id),
+        provider: &hook_provider,
+        stop: Some(&cancel_token),
+    };
+    let hooks_at = |point| {
+        crate::plugin::slot::hooks_for_turn(state, &active_graph, point, &slot_context, &hook_turn)
+    };
+    use swage_protocol::client::turn_graph::HookPoint;
     let mut turn_hooks = TurnHookAccount::default();
-    let mut hooks_at = |point: swage_protocol::client::turn_graph::HookPoint| {
-        let hooks = crate::plugin::slot::hooks_for_turn(
-            state,
-            &active_graph.graph,
-            point,
-            &slot_context,
-            Some(topic_id),
-        );
+    let mut note = |hooks: crate::plugin::slot::TurnHooks| {
         turn_hooks.attached.extend(hooks.serving);
         turn_hooks.skipped.extend(hooks.skipped);
         hooks.attached
     };
-    let inbound_plugin_hooks =
-        hooks_at(swage_protocol::client::turn_graph::HookPoint::MessageInbound);
-    let turn_start_hooks = hooks_at(swage_protocol::client::turn_graph::HookPoint::TurnStart);
-    let call_hooks = hooks_at(swage_protocol::client::turn_graph::HookPoint::ToolCall);
-    let turn_end_hooks = hooks_at(swage_protocol::client::turn_graph::HookPoint::TurnEnd);
+    let inbound_plugin_hooks = note(Box::pin(hooks_at(HookPoint::MessageInbound)).await);
+    let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
+    let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
+    let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
     let call_hook = dispatcher::call_hook_for(state, call_hooks, Some(session_id));
 
     // Step 6: Canonicalise inbound content before persisting any thread message.
-    let mut before_inbound =
-        match dispatch_before_inbound(state.hook_registry.as_ref(), &content).await {
-            Ok(result) => result,
-            Err(error) => {
-                record_terminal_state_and_release(
-                    state,
-                    session_id,
-                    prepared_turn_id,
-                    TurnState::Failed,
-                )
-                .await?;
-                return Err(error);
-            }
-        };
-    // The plugin hooks the turn's revision attaches at `message_inbound`
-    // see the content after the registry's hooks; a rewrite is what the
-    // turn records, attributed to the plugin that made it, and a veto
-    // fails the turn as a block does.
-    if !inbound_plugin_hooks.is_empty() {
-        match Box::pin(crate::plugin::slot::inbound_hooks(
-            &inbound_plugin_hooks,
-            before_inbound.canonical_content.clone(),
-        ))
-        .await
+    // Input a drained queue recorded for this turn waits for this admission:
+    // each queued message passes the hooks on its own, as it would have sent
+    // directly, and the turn's input is the canonical messages joined as the
+    // drain joined them.
+    let awaiting_admission = if reuse_persisted_input {
+        record_failed_turn_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            input_awaiting_admission(state, thread_id, prepared_turn_id).await,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    // Each queued message is admitted on its own, as it would have been sent
+    // directly. One refused while others pass takes a failed turn of its own
+    // and the rest go on; when none passes, the turn ends on the last one's
+    // refusal, as a refused direct message's turn does.
+    let mut admitted = Vec::with_capacity(awaiting_admission.len());
+    let mut refused = Vec::new();
+    let mut modified_by_hooks = Vec::new();
+    for message in &awaiting_admission {
+        match admit_queued_message(state, &config, session_id, &inbound_plugin_hooks, message).await
         {
-            Ok(outcome) => {
-                before_inbound.canonical_content = outcome.content;
-                before_inbound
-                    .modified_by_hooks
-                    .extend(outcome.rewritten_by);
+            Ok(result) => {
+                modified_by_hooks.extend(result.modified_by_hooks);
+                admitted.push((message.id, result.canonical_content));
             }
-            Err(reason) => {
-                let refusal = GatewayError::ConfigError(format!(
-                    "a plugin hook vetoed the inbound message: {reason}"
-                ));
-                record_inbound_refusal_and_release(
-                    state,
-                    session_id,
-                    thread_id,
-                    prepared_turn_id,
-                    &session.agent_id,
-                    &refusal.to_string(),
-                )
-                .await?;
-                return Err(refusal);
-            }
+            Err(refusal) => refused.push((message, refusal)),
         }
     }
+    let turn_refusal = if admitted.is_empty() {
+        refused.pop()
+    } else {
+        None
+    };
+    for (message, refusal) in &refused {
+        record_failed_turn_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            turn_release::refuse_queued_message(
+                state,
+                session_id,
+                thread_id,
+                &session.agent_id,
+                message.id,
+                refusal,
+            )
+            .await,
+        )
+        .await?;
+    }
+    let inbound = match turn_refusal {
+        Some((message, refusal)) => Err((Some(message.id), refusal)),
+        None if awaiting_admission.is_empty() => pass_inbound_hooks(
+            state.hook_registry.as_ref(),
+            &inbound_plugin_hooks,
+            &content,
+        )
+        .await
+        .map(|result| (result, Vec::new()))
+        .map_err(|refusal| (None, refusal)),
+        None => Ok((
+            BeforeInboundDispatchResult {
+                canonical_content: admitted
+                    .iter()
+                    .map(|(_, content)| content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                modified_by_hooks,
+            },
+            admitted,
+        )),
+    };
+    let (before_inbound, admitted) = match inbound {
+        Ok(inbound) => inbound,
+        Err((_, InboundRefusal::Refused(error))) => {
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            return Err(error);
+        }
+        // A veto fails the turn and leaves an account in place of the
+        // message, which is not kept: a queued message recorded for the turn
+        // is removed, as a vetoed direct message is never recorded.
+        Err((queued, InboundRefusal::Vetoed(refusal))) => {
+            *unrecorded_input = None;
+            if let Some(message_id) = queued {
+                record_failed_turn_on_error(
+                    state,
+                    session_id,
+                    prepared_turn_id,
+                    state
+                        .storage
+                        .settle_queued_input(
+                            prepared_turn_id,
+                            swage_storage::QueuedInputAdmission::Discarded,
+                        )
+                        .await
+                        .map_err(GatewayError::from),
+                )
+                .await?;
+                // The views show the queued row as sent; it is not kept.
+                state
+                    .send_to_session(
+                        session_id,
+                        &swage_protocol::client::websocket::ServerEvent::MessagesRemoved {
+                            session_id,
+                            message_ids: vec![message_id],
+                        },
+                    )
+                    .await;
+            }
+            record_inbound_refusal(
+                state,
+                session_id,
+                thread_id,
+                prepared_turn_id,
+                &session.agent_id,
+                &refusal.to_string(),
+            )
+            .await?;
+            return Err(refusal);
+        }
+    };
     Box::pin(crate::plugin::slot::observe(
         &turn_start_hooks,
         "turn_start",
@@ -498,7 +727,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     .await;
 
     if !before_inbound.modified_by_hooks.is_empty() {
-        record_failed_turn_and_release_on_error(
+        record_failed_turn_on_error(
             state,
             session_id,
             prepared_turn_id,
@@ -517,14 +746,76 @@ pub(super) async fn process_turn_with_composition_and_focus(
         .await?;
     }
 
+    if !admitted.is_empty() {
+        let admitted_ids: Vec<Uuid> = admitted.iter().map(|(id, _)| *id).collect();
+        record_failed_turn_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            state
+                .storage
+                .settle_queued_input(
+                    prepared_turn_id,
+                    swage_storage::QueuedInputAdmission::Admitted(admitted),
+                )
+                .await
+                .map_err(GatewayError::from),
+        )
+        .await?;
+        // The views show each queued row as it was sent; one the conversation
+        // now records differently — the hooks rewrote it, or storage masked
+        // it — is announced as stored, as a direct message's view shows it.
+        for message_id in admitted_ids {
+            let sent = awaiting_admission
+                .iter()
+                .find(|message| message.id == message_id);
+            let stored = match state.storage.get_message(message_id).await {
+                Ok(stored) => stored,
+                Err(error) => {
+                    tracing::warn!(%error, %message_id, "an admitted queued message could not be read back");
+                    continue;
+                }
+            };
+            if let (Some(sent), Some(stored)) = (sent, stored)
+                && stored.content != sent.content
+                && let Err(error) =
+                    turn_release::announce_recorded_message(state, session_id, stored).await
+            {
+                tracing::warn!(%error, %prepared_turn_id, "a rewritten queued message could not be announced");
+            }
+        }
+    }
+    // A drained batch runs as the inputs admission let through: attended
+    // when one of them is, whatever a neighbour refused at admission was.
+    if reuse_persisted_input
+        && let Some(sources) = record_failed_turn_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            state
+                .storage
+                .admitted_queued_sources(prepared_turn_id)
+                .await
+                .map_err(GatewayError::from),
+        )
+        .await?
+    {
+        attendance = if sources.iter().any(|source| source.attended) {
+            TurnAttendance::Attended
+        } else {
+            TurnAttendance::Unattended
+        };
+        validate_attendance_root(attendance)?;
+    }
     if !reuse_persisted_input {
-        let recorded = record_failed_turn_and_release_on_error(
+        let recorded = record_failed_turn_on_error(
             state,
             session_id,
             prepared_turn_id,
             state
                 .storage
                 .append_message(AppendMessage {
+                    client_id,
                     thread_id,
                     attachments: attachment_records(&attachments),
                     turn_id: Some(prepared_turn_id),
@@ -542,7 +833,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         // the platform composed — a schedule's brief, a workflow's prompt —
         // reaches every open view here, so nobody learns of it on reload.
         if origin != swage_storage::MessageOrigin::User {
-            let view = record_failed_turn_and_release_on_error(
+            let view = record_failed_turn_on_error(
                 state,
                 session_id,
                 prepared_turn_id,
@@ -572,8 +863,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     )
     .await;
     if let Err(error) = delivery_result {
-        record_terminal_state_and_release(state, session_id, prepared_turn_id, TurnState::Failed)
-            .await?;
+        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
         return Err(error);
     }
 
@@ -594,19 +884,13 @@ pub(super) async fn process_turn_with_composition_and_focus(
     {
         Ok(context_choices) => context_choices,
         Err(error) => {
-            record_terminal_state_and_release(
-                state,
-                session_id,
-                prepared_turn_id,
-                TurnState::Failed,
-            )
-            .await?;
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
             return Err(error);
         }
     };
     let assembly_name = context_choices.assembly_name;
     let mut session_variables: std::collections::BTreeMap<String, String> =
-        record_failed_turn_and_release_on_error(
+        record_failed_turn_on_error(
             state,
             session_id,
             prepared_turn_id,
@@ -655,18 +939,32 @@ pub(super) async fn process_turn_with_composition_and_focus(
             subject.kind() != swage_protocol::client::question::QuestionKind::Location
         });
     }
+    let tool_surface = dispatcher::session_tool_surface(
+        state,
+        &config,
+        &agent_config.agent_id,
+        session.metadata.as_ref(),
+        Some(topic_id),
+        Some(CompletionAttribution {
+            session_id,
+            turn_id: Some(prepared_turn_id),
+        }),
+        &remembered_answers,
+        Some(browser),
+    )
+    .await;
     let offered_tools = dispatcher::turn_offered_tools(
         state,
         &config,
         &agent_config,
-        session.metadata.as_ref(),
+        &tool_surface.registry,
+        tool_surface.device.as_ref(),
         &remembered_answers,
-    )
-    .await;
+    );
     let replay_retrieval = swage_core::ReplayRetrieval::with_read_tool(
         offered_tools.is_offered(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
     );
-    let history_messages = record_failed_turn_and_release_on_error(
+    let history_messages = record_failed_turn_on_error(
         state,
         session_id,
         prepared_turn_id,
@@ -726,230 +1024,70 @@ pub(super) async fn process_turn_with_composition_and_focus(
     );
     let tokeniser = TiktokenTokeniser::new(config.default_model_id());
 
-    // Assemble context: a configured assembly name selects an operator's JS
-    // assembly from the config hierarchy; "default" (or empty) runs the
-    // built-in implementation. JS assemblies fail open to the default with
-    // the error recorded in the report.
-    // The context-program slot: the kernel's assembly, or the plugin the
-    // turn's revision filled it with, which composes the messages over the
-    // same elements and fails open to the kernel's — with the fallback, and
-    // what served, recorded in the report rather than a log line alone.
-    let context_program_filler = active_graph
-        .graph
-        .filler_for(swage_protocol::client::turn_graph::TurnSlot::ContextProgram);
-    let context_program_served = std::sync::Mutex::new(SlotService::builtin());
-    let context_program_plugin = match &context_program_filler {
-        swage_protocol::client::turn_graph::StepFiller::Plugin { name } => {
-            let draw = crate::plugin::slot::slot_variant(
-                state,
-                &config.experimentation,
-                swage_protocol::client::turn_graph::TurnSlot::ContextProgram,
-                name,
-                session_id,
-                Some(prepared_turn_id),
-                Some(topic_id),
-            )
-            .await;
-            match crate::plugin::slot::slot_for_plugin(
-                state,
-                &draw.name,
-                &slot_context,
-                Some(topic_id),
-            ) {
-                Ok(slot) => {
-                    context_program_served
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .fallback = draw.refusal;
-                    Some(slot)
-                }
-                Err(reason) => {
-                    *context_program_served
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        SlotService::fallback(after_reason(draw.refusal, reason));
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-    let assemble = |elements: &[Box<dyn ContextElement>]| {
-        let kernel = || {
-            execute_context_assembly(
-                &assembly_name,
-                &config,
-                elements,
-                &tokeniser,
-                Some(swage_root),
-                &scope,
-                &session.agent_id,
-                &session_variables,
-            )
-        };
-        match &context_program_plugin {
-            Some(slot) => {
-                match slot.context_program(
-                    elements,
-                    &session_variables,
-                    &tokeniser,
+    let mut context_program = ContextProgram::select(
+        state,
+        &config,
+        &active_graph,
+        &slot_context,
+        topic_id,
+        CompletionAttribution {
+            session_id,
+            turn_id: Some(prepared_turn_id),
+        },
+    )
+    .await;
+    let mut assemble = |elements: &[Box<dyn ContextElement>]| {
+        context_program.assemble(
+            elements,
+            &session_variables,
+            &tokeniser,
+            &assembly_name,
+            &config.runtime.context,
+            || {
+                execute_context_assembly(
                     &assembly_name,
-                    &config.context,
-                    kernel,
-                ) {
-                    Ok(output) => {
-                        context_program_served
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .served = format!("plugin {}", slot.plugin);
-                        output
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "the context-program plugin failed; the kernel's assembly serves");
-                        let mut served = context_program_served
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let earlier = served.fallback.take();
-                        *served = SlotService::fallback(after_reason(earlier, error));
-                        kernel()
-                    }
-                }
-            }
-            None => kernel(),
-        }
+                    &config,
+                    elements,
+                    &tokeniser,
+                    Some(swage_root),
+                    &scope,
+                    &session.agent_id,
+                    &session_variables,
+                )
+            },
+        )
     };
     let output = assemble(&elements);
-    // A revision without the succession step runs none: the first assembly
-    // stands, and over the threshold the agent runtime compacts as it does
-    // when a pass fails.
-    let succession_step = active_graph
-        .graph
-        .live_step(swage_protocol::client::turn_graph::TurnSlot::Succession)
-        .cloned();
-    let (output, succession_record) = match succession_step {
-        None => (
-            output,
-            SuccessionAccount::Removed {
-                removed: RemovedStep,
-            },
-        ),
-        Some(succession_step) => {
-            let succession_filler = succession_step.filler;
-            let succession_provider =
-                crate::startup::conversation_completion_provider(state, &config).await;
-            let diagnosis_models = succession::diagnosis_models(&config);
-            let diagnosis_entries = diagnosis_models.as_ref().ok();
-            let reader_provider = succession::diagnosis_stage_provider(
-                state,
-                &config,
-                diagnosis_entries.and_then(|models| models.reader_entry.as_deref()),
-                &succession_provider,
-            )
-            .await;
-            let synthesis_provider = succession::diagnosis_stage_provider(
-                state,
-                &config,
-                diagnosis_entries.and_then(|models| models.synthesis_entry.as_deref()),
-                &succession_provider,
-            )
-            .await;
-
-            let (mut summariser, succession_fallback) = Box::pin(summariser_for(
-                state,
-                &config.experimentation,
-                &succession_filler,
-                &slot_context,
-                Some(topic_id),
-                session_id,
-                Some(prepared_turn_id),
-            ))
-            .await;
-            summariser.use_provider(state, &succession_provider);
-            let succession_summariser = summariser.describe();
-            let mut shadows = Box::pin(succession_shadows(
-                state,
-                &active_graph.graph,
-                &config,
-                session_id,
-                prepared_turn_id,
-                &slot_context,
-                Some(topic_id),
-            ))
-            .await;
-            for shadow in &mut shadows {
-                shadow.summariser.use_provider(state, &succession_provider);
-            }
-            // Over the compaction threshold, or after the thread's recent turns kept
-            // hitting walls, the turn runs on a successor: the same elements rendered
-            // afresh, the older history summarised against them or diagnosed from
-            // outside (turn/succession.rs). Otherwise the first assembly stands.
-            let output = Box::pin(COMPLETION_ATTRIBUTION.scope(
-                CompletionAttribution {
-                    session_id,
-                    turn_id: Some(prepared_turn_id),
-                },
-                succession::succeed_over_threshold(
-                    succession::SuccessionSite {
-                        provider: succession_provider.as_ref(),
-                        diagnosis_providers: succession::DiagnosisProviders {
-                            reader: reader_provider.as_ref(),
-                            synthesis: synthesis_provider.as_ref(),
-                        },
-                        threshold: &compaction_threshold(&config),
-                        model: Some(config.default_model_id()).filter(|model| !model.is_empty()),
-                        focus: compaction_focus.as_deref(),
-                        variables: &session_variables,
-                        tokeniser: &tokeniser,
-                        degradation:
-                            succession::recent_degradation(state.storage.as_ref(), thread_id).await,
-                        diagnosis_models,
-                        summariser,
-                        shadows,
-                        summary_instructions: &succession::SessionSummaryInstructions {
-                            state,
-                            config: &config.experimentation,
-                            session_id,
-                            turn_id: prepared_turn_id,
-                        },
-                    },
-                    elements,
-                    output,
-                    assemble,
-                ),
-            ))
-            .await;
-            let served = succession_ran(&output.report.compaction_applied)
-                .then(|| succession_summariser.clone());
-            (
-                output,
-                SuccessionAccount::Configured {
-                    filler: succession_filler,
-                    summariser: succession_summariser,
-                    served,
-                    fallback: succession_fallback,
-                },
-            )
-        }
-    };
+    let (output, succession_record) = Box::pin(succession::apply_succession(
+        succession::SuccessionTurn {
+            state,
+            graph: &active_graph,
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            diagnosis_thread: Some(thread_id),
+            focus: compaction_focus.as_deref(),
+            variables: &session_variables,
+            tokeniser: &tokeniser,
+        },
+        elements,
+        output,
+        assemble,
+    ))
+    .await;
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
     redact_report_texts(state, &mut assembly_report).await;
     assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
         effective_root: tool_root.path.clone(),
     });
-    assembly_report.effective_tool_permissions = Some(effective_tool_permissions_record(&config));
     // The revision the turn ran under and what actually served each slot
     // and point: a filler the revision names and a fallback the turn took
     // are both here, so the record is of the turn, not of the declaration.
-    let context_program_served = context_program_served
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
     assembly_report.turn_graph = Some(TurnGraphAccount {
         revision: active_graph.revision,
-        context_program: ContextProgramAccount {
-            filler: context_program_filler,
-            served: context_program_served.served,
-            fallback: context_program_served.fallback,
-        },
+        context_program: context_program.account,
         succession: succession_record,
         hooks: turn_hooks,
         branches: active_graph
@@ -993,6 +1131,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let dispatcher_build = match settle_turn_dispatcher(
         state,
         DispatcherSettlement {
+            tool_surface,
             config: &config,
             agent_config: &agent_config,
             session_metadata: session.metadata.as_ref(),
@@ -1010,15 +1149,23 @@ pub(super) async fn process_turn_with_composition_and_focus(
     .await?
     {
         SettledDispatcher::Ready(build) => *build,
-        SettledDispatcher::Interrupted => return Ok(()),
+        SettledDispatcher::Ended => return Ok(()),
     };
     let sandbox_guard = dispatcher_build.sandbox_guard;
     let dispatcher = dispatcher_build.dispatcher;
+    // What the turn's tools may do, as its dispatcher decides their calls,
+    // in both the stored report and the one the live event carries.
+    let effective_tool_permissions =
+        effective_tool_permissions_record(&config, &dispatcher.enforced_approvals());
+    report_json["effective_tool_permissions"] =
+        serde_json::to_value(&effective_tool_permissions)
+            .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+    assembly_report.effective_tool_permissions = Some(effective_tool_permissions);
 
     // Step 10: Both runtimes emit AgentEvents into the same projection loop.
     let (event_tx, event_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let activity_tracker = state.activity_tracker.clone();
-    let pricing_config = state.active_config().pricing.clone();
+    let pricing_config = state.active_config().runtime.pricing.clone();
     let requested_effort = requested_effort(
         effort_override,
         session.metadata.as_ref(),
@@ -1050,6 +1197,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
             compaction_focus,
             event_tx,
             cancel_token,
+            admission: Arc::clone(&admission),
         },
     )
     .await?;
@@ -1128,10 +1276,12 @@ pub(super) async fn process_turn_with_composition_and_focus(
                     message: message.to_owned(),
                 });
             } else {
-                let _ = ws_tx.send(ServerEvent::Cancelled {});
+                let _ = ws_tx.send(ServerEvent::Cancelled {
+                    turn_id: ending_turn_id,
+                });
             }
         }
-        Ok(Err(error @ AgentError::ApprovalTimedOut)) => {
+        Ok(Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut))) => {
             let message = error.to_string();
             if let Some(reason) = projection::record_failure_explanation(
                 state,
@@ -1245,14 +1395,9 @@ pub(super) async fn process_turn_with_composition_and_focus(
         tracing::warn!(error = %error, "failed to shut down turn sandbox");
     }
 
-    release_active_turn(state, session_id, prepared_turn_id).await?;
-
-    // A turn that ended on its own hands the session to whatever queued
-    // behind it; a stopped turn leaves the queue standing. The state is
-    // read back from the turn's row — a reconstructive read (record
-    // durability contract): a row that cannot be read is a recorded gap,
-    // and the queue drains as the safe default, since a queue held for a
-    // stop nobody recorded would wait on a person who may not be there.
+    // The state is read back from the turn's row — a reconstructive read
+    // (record durability contract): a row that cannot be read is a
+    // recorded gap.
     let final_turn_id = turn_id.unwrap_or(prepared_turn_id);
     let final_state = match state.storage.get_turn(final_turn_id).await {
         Ok(Some(turn)) => turn.state,
@@ -1278,16 +1423,39 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 if let Err(error) = state.storage.force_turn_failure(final_turn_id).await {
                     tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
                 }
+                let message = format!(
+                    "The turn's audit record is incomplete: the final state could not be read ({reason}) and the gap could not be recorded ({gap_error})"
+                );
+                // Kept on the turn as the other integrity failures are, so a
+                // reload and the turn's poll say what the live view was told.
+                projection::record_failure_explanation(state, session_id, final_turn_id, &message)
+                    .await;
                 let _ = ws_tx.send(ServerEvent::Error {
                     code: "turn_record_lost".to_string(),
-                    message: format!(
-                        "The turn's audit record is incomplete: the final state could not be read ({reason}) and the gap could not be recorded ({gap_error})"
-                    ),
+                    message,
                 });
             }
             TurnState::Completed
         }
     };
+    // The turn's own events told the session how it ended, so the session
+    // is handed on as soon as they are delivered, before the hooks at
+    // `turn_end` run: the next message need not wait on them. Whatever
+    // queued behind the turn drains only if nothing has taken the session
+    // in the meantime (`hand_off`).
+    turn_release::publish_recorded_ending(
+        state,
+        session_id,
+        final_turn_id,
+        !reuse_persisted_input && client_id.is_some(),
+    )
+    .await;
+    *prepared_turn_slot = None;
+    let drain = match held.take() {
+        Some(owner) => turn_release::hand_off(state, owner, None).await,
+        None => None,
+    };
+
     // The turn's end, as recorded: the hooks at `turn_end` see the state
     // the turn settled in, after every terminal write.
     Box::pin(crate::plugin::slot::observe(
@@ -1300,49 +1468,29 @@ pub(super) async fn process_turn_with_composition_and_focus(
         }),
     ))
     .await;
-    if crate::turn_queue::drains_queue_after(final_state) {
-        crate::turn_queue::spawn_drain(state.clone(), session_id);
+    if let Some(permission) = drain {
+        crate::turn_queue::spawn_drain_after(state.clone(), permission);
     }
 
     Ok(())
-}
-
-/// What served a slot on one turn: the filler that ran, or the kernel's
-/// own with why the named filler did not.
-struct SlotService {
-    served: String,
-    fallback: Option<String>,
-}
-
-impl SlotService {
-    fn builtin() -> Self {
-        Self {
-            served: "builtin".to_owned(),
-            fallback: None,
-        }
-    }
-
-    fn fallback(reason: String) -> Self {
-        Self {
-            served: "builtin".to_owned(),
-            fallback: Some(reason),
-        }
-    }
 }
 
 /// Cancel the active turn for a session.
 ///
 /// Returns an error if there is no active turn to cancel.
 pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), GatewayError> {
-    let turns = state.active_turns.lock().await;
-    match turns.get(&session_id) {
-        Some(token) => {
-            token.cancel();
-            Ok(())
-        }
-        None => Err(GatewayError::WebSocketError(format!(
+    if state
+        .turn_ownership
+        .session(session_id)
+        .stop()
+        .await
+        .is_some()
+    {
+        Ok(())
+    } else {
+        Err(GatewayError::WebSocketError(format!(
             "no active turn for session {session_id}"
-        ))),
+        )))
     }
 }
 
@@ -1407,7 +1555,7 @@ async fn summariser_for(
             let draw = crate::plugin::slot::slot_variant(
                 state,
                 experimentation,
-                TurnSlot::Succession,
+                TurnSlot::Succession.as_str(),
                 name,
                 session_id,
                 turn_id,
@@ -1599,14 +1747,14 @@ mod output_scratch_regressions {
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.enabled = false;
         config.sandbox.allow_degraded_execution = true;
-        config.tools.max_output_bytes = 4;
-        config.tools.permissions.require_approval.clear();
-        let dispatcher = crate::startup::build_tool_dispatcher_with_browser(
-            &config,
-            storage.clone(),
-            None,
-            vec![],
-        );
+        // Without the sandbox, a workspace session asks before each command;
+        // nobody answers here.
+        config.permission_preset =
+            swage_protocol::client::permission::PermissionPreset::Unrestricted;
+        config.runtime.tools.max_output_bytes = 4;
+        config.runtime.tools.permissions.require_approval.clear();
+        let dispatcher =
+            crate::startup::build_tool_dispatcher_with_browser(&config, storage.clone(), false);
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage.clone(),

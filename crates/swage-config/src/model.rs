@@ -79,8 +79,8 @@ pub struct ProviderEndpointConfig {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// For a `plugin` provider, the installed adapter that speaks the
-    /// endpoint's request shape, as `<plugin>/<provider>`.
+    /// For a `plugin` provider, the adapter that speaks the
+    /// endpoint's request shape, as `providers.<function>` or `<plugin>/<provider>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,249 +239,12 @@ impl Default for LoggingConfig {
     }
 }
 
-/// Web search configuration for the supported SearxNG backend.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SearchProviderConfig {
-    /// Which search backend to use ("searxng").
-    pub provider_type: String,
-    /// The search provider's API endpoint (e.g. "http://localhost:8080").
-    pub base_url: String,
-}
-
-/// Tool permission configuration — controls which tools an agent may invoke.
-///
-/// Follows the same allow/deny/bundle model as `swage_tool::PermissionConfig`.
-/// When no permissions are configured at any level, tools remain broadly
-/// available, but high-risk tools are gated by human approval.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolPermissionConfig {
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
-    pub bundles: HashMap<String, Vec<String>>,
-    /// Tools that require explicit human approval before execution.
-    ///
-    /// Each entry is either a plain tool name (uses global HITL defaults) or
-    /// an object with per-tool timeout and policy overrides. Defaults to the
-    /// high-risk tools; an operator removes an entry to stop prompting for it.
-    #[serde(default)]
-    pub require_approval: Vec<RequireApprovalEntry>,
-}
-
-impl Default for ToolPermissionConfig {
-    fn default() -> Self {
-        let mut bundles = HashMap::new();
-        bundles.insert(
-            "browsing".to_string(),
-            vec![
-                "browser_navigate".to_string(),
-                "browser_snapshot".to_string(),
-            ],
-        );
-        bundles.insert(
-            "browser_actions".to_string(),
-            vec![
-                "browser_click".to_string(),
-                "browser_type".to_string(),
-                "browser_select".to_string(),
-                "browser_scroll".to_string(),
-            ],
-        );
-        // The schedule tools as one grantable unit: a user can allow (or deny)
-        // an agent's standing-schedule powers without touching the rest of its
-        // permissions.
-        bundles.insert(
-            "scheduling".to_string(),
-            vec!["schedule".to_string(), "wake_me_later".to_string()],
-        );
-        bundles.insert(
-            "session-authoring".to_string(),
-            vec!["session_values".to_string()],
-        );
-        // Authoring the durable definitions — the agents a person can pick
-        // and the task contracts a child runs under — as one grantable
-        // power, so an agent can be kept from reshaping who runs with what.
-        bundles.insert(
-            "definition-authoring".to_string(),
-            vec![
-                "agent_definition".to_string(),
-                "task_definition".to_string(),
-            ],
-        );
-        // Knowledge-base access at registry grain: reading the topic's
-        // gathered evidence and writing captures into it are separate powers,
-        // so gathering workers can hold write without every reader gaining it.
-        // Surfaces at the same grain: reading the session's work surfaces,
-        // writing on them, and reaching the shared library are separate
-        // powers.
-        bundles.insert(
-            "surfaces-read".to_string(),
-            vec!["surface_read".to_string(), "surface_library".to_string()],
-        );
-        bundles.insert(
-            "surfaces-write".to_string(),
-            vec!["surface_write".to_string()],
-        );
-        bundles.insert(
-            "knowledge-read".to_string(),
-            vec![
-                "knowledge_search".to_string(),
-                "knowledge_orient".to_string(),
-            ],
-        );
-        bundles.insert(
-            "knowledge-write".to_string(),
-            vec!["knowledge_record".to_string()],
-        );
-        bundles.insert(
-            "knowledge-curation".to_string(),
-            vec!["knowledge_curate".to_string()],
-        );
-        bundles.insert(
-            "knowledge-citation".to_string(),
-            vec!["knowledge_cite".to_string()],
-        );
-        bundles.insert(
-            "knowledge-orientation-curation".to_string(),
-            vec!["knowledge_curate_orientation".to_string()],
-        );
-        bundles.insert(
-            "materials-read".to_string(),
-            vec!["material_read".to_string()],
-        );
-        Self {
-            allow: vec!["*".into()],
-            deny: vec![],
-            bundles,
-            require_approval: default_high_risk_tool_approvals(),
-        }
-    }
-}
-
-/// Tools that run commands or code or write files, and so prompt before each
-/// call in an attended session. Unattended sessions run on their grants alone.
-fn default_high_risk_tool_approvals() -> Vec<RequireApprovalEntry> {
-    ["shell", "file_edit", "file_write", "python_execute"]
-        .into_iter()
-        .map(|tool| RequireApprovalEntry::Simple(tool.to_string()))
-        .collect()
-}
-
-/// Settings for the gateway-hosted browser tools.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BrowserScreenshotPolicy {
-    Off,
-    #[default]
-    Actions,
-    All,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BrowserToolConfig {
-    pub binary_path: Option<String>,
-    pub page_idle_secs: u64,
-    pub process_idle_secs: u64,
-    pub max_snapshot_bytes: usize,
-    pub screenshots: BrowserScreenshotPolicy,
-    #[serde(default)]
-    pub allow_hosts: Vec<String>,
-}
-
-impl Default for BrowserToolConfig {
-    fn default() -> Self {
-        Self {
-            binary_path: None,
-            page_idle_secs: 300,
-            process_idle_secs: 600,
-            max_snapshot_bytes: 40_000,
-            screenshots: BrowserScreenshotPolicy::Actions,
-            allow_hosts: Vec::new(),
-        }
-    }
-}
-
-/// Tool execution settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolConfig {
-    /// Identical failing calls permitted within one unattended turn.
-    pub max_identical_failures: u32,
-    /// Maximum seconds a shell command may run before being killed.
-    pub shell_timeout_secs: u64,
-    /// Python execution settings shared by python-backed features.
-    #[serde(default)]
-    pub python_execute: PythonExecuteToolConfig,
-    /// Output truncation threshold (bytes) applied to all tool results.
-    pub max_output_bytes: usize,
-    /// Web search provider configuration. None means web search is disabled.
-    pub search: Option<SearchProviderConfig>,
-    /// Gateway-hosted browser settings.
-    #[serde(default)]
-    pub browser: BrowserToolConfig,
-    /// Tool permission rules — controls which tools an agent may invoke.
-    /// Defaults to broad availability with approval gates for high-risk tools.
-    #[serde(default)]
-    pub permissions: ToolPermissionConfig,
-}
-
-impl Default for ToolConfig {
-    fn default() -> Self {
-        Self {
-            max_identical_failures: 3,
-            shell_timeout_secs: 30,
-            python_execute: PythonExecuteToolConfig::default(),
-            max_output_bytes: 100_000,
-            search: None,
-            browser: BrowserToolConfig::default(),
-            permissions: ToolPermissionConfig::default(),
-        }
-    }
-}
-
-/// Runtime discovery policy for Python-backed features.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PythonRuntimePolicy {
-    #[default]
-    BundledThenSystem,
-}
-
-/// Settings for child-process Python execution.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PythonExecuteToolConfig {
-    pub enabled: bool,
-    pub timeout_secs: u64,
-    pub startup_timeout_secs: u64,
-    pub idle_ttl_secs: u64,
-    pub warm_target: usize,
-    pub max_workers: usize,
-    pub runtime_policy: PythonRuntimePolicy,
-    pub runtime_path: Option<String>,
-    pub require_sandbox: bool,
-}
-
-fn default_python_max_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|parallelism| parallelism.get().min(8))
-        .unwrap_or(1)
-        .max(1)
-}
-
-impl Default for PythonExecuteToolConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            timeout_secs: 30,
-            startup_timeout_secs: 10,
-            idle_ttl_secs: 60,
-            warm_target: 1,
-            max_workers: default_python_max_workers(),
-            runtime_policy: PythonRuntimePolicy::BundledThenSystem,
-            runtime_path: None,
-            require_sandbox: true,
-        }
-    }
-}
+/// Tool settings and permission rules, declared with the runtime settings.
+pub use swage_protocol::client::settings::{
+    BrowserScreenshotPolicy, BrowserToolConfig, PythonExecuteToolConfig, PythonRuntimePolicy,
+    RequireApprovalEntry, RequireApprovalOptions, SearchProviderConfig, ToolConfig,
+    ToolPermissionConfig,
+};
 
 /// Context assembly settings — controls how the agent's context window is built
 /// before each inference call.
@@ -612,53 +375,25 @@ impl Default for OutputConfig {
     }
 }
 
-/// How long a question to the person waits for an answer.
-///
-/// A question has no timer unless one is set: it waits until the person
-/// answers it or the turn is stopped. `timeout` sets a timer for every kind
-/// of question, and a table named for a kind (`[hitl.location]`, say) sets
-/// one for that kind alone, in place of the one for every kind. A tool's
-/// own entry in `require_approval` may set one for that tool's calls.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct HitlConfig {
-    /// Seconds a question waits before `timeout_policy` is applied. Absent:
-    /// it waits until answered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u64>,
-    /// What a timer that runs out does to the turn.
-    #[serde(default)]
-    pub timeout_policy: ApprovalTimeoutPolicy,
-    /// The timer for a question about a tool's call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call: Option<QuestionTimerConfig>,
-    /// The timer for a question about a location outside the granted ones.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<QuestionTimerConfig>,
-    /// The timer for a question about a site the browser has not been
-    /// allowed on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub site: Option<QuestionTimerConfig>,
-    /// The timer for the question whether to run without the sandbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsandboxed: Option<QuestionTimerConfig>,
-}
+/// How long a question to the person waits for an answer, declared with the
+/// runtime settings.
+pub use swage_protocol::client::settings::{HitlConfig, QuestionTimerConfig};
 
-/// The timer for one kind of question. A field left out is taken from the
-/// timer for every kind.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct QuestionTimerConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_policy: Option<ApprovalTimeoutPolicy>,
-}
-
-impl HitlConfig {
+/// The timers that apply to each kind of question, read from [`HitlConfig`].
+pub trait QuestionTimers {
     /// The timer a question of `kind` runs under, or `None` where it waits
     /// until answered.
-    pub fn timer_for(&self, kind: QuestionKind) -> Option<QuestionTimer> {
-        let seconds = self
-            .for_kind(kind)
+    fn timer_for(&self, kind: QuestionKind) -> Option<QuestionTimer>;
+    /// What a timer that runs out does to the turn, for a question of
+    /// `kind`: its kind's policy, or else the one for every kind. A timer
+    /// its asker sets without a policy (a tool's `require_approval` entry,
+    /// a hook's request) takes this one.
+    fn policy_for(&self, kind: QuestionKind) -> ApprovalTimeoutPolicy;
+}
+
+impl QuestionTimers for HitlConfig {
+    fn timer_for(&self, kind: QuestionKind) -> Option<QuestionTimer> {
+        let seconds = timer_for_kind(self, kind)
             .and_then(|timer| timer.timeout)
             .or(self.timeout)?;
         Some(QuestionTimer {
@@ -667,159 +402,28 @@ impl HitlConfig {
         })
     }
 
-    /// What a timer that runs out does to the turn, for a question of
-    /// `kind`: its kind's policy, or else the one for every kind. A timer
-    /// its asker sets without a policy (a tool's `require_approval` entry,
-    /// a hook's request) takes this one.
-    pub fn policy_for(&self, kind: QuestionKind) -> ApprovalTimeoutPolicy {
-        self.for_kind(kind)
+    fn policy_for(&self, kind: QuestionKind) -> ApprovalTimeoutPolicy {
+        timer_for_kind(self, kind)
             .and_then(|timer| timer.timeout_policy.clone())
             .unwrap_or_else(|| self.timeout_policy.clone())
     }
+}
 
-    fn for_kind(&self, kind: QuestionKind) -> Option<&QuestionTimerConfig> {
-        match kind {
-            QuestionKind::ToolCall => self.tool_call.as_ref(),
-            QuestionKind::Location => self.location.as_ref(),
-            QuestionKind::Site => self.site.as_ref(),
-            QuestionKind::Unsandboxed => self.unsandboxed.as_ref(),
-        }
+fn timer_for_kind(hitl: &HitlConfig, kind: QuestionKind) -> Option<&QuestionTimerConfig> {
+    match kind {
+        QuestionKind::ToolCall => hitl.tool_call.as_ref(),
+        QuestionKind::Location => hitl.location.as_ref(),
+        QuestionKind::Site => hitl.site.as_ref(),
+        QuestionKind::Unsandboxed => hitl.unsandboxed.as_ref(),
+        QuestionKind::Unrestricted => hitl.unrestricted.as_ref(),
     }
 }
 
-/// A single entry in the `require_approval` list.
-///
-/// Deserialises from either a plain tool name string or an object that
-/// includes per-tool timeout overrides:
-///
-/// ```toml
-/// require_approval = ["write_file", { tool = "execute_command", timeout = 600 }]
-/// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RequireApprovalEntry {
-    /// Plain tool name — uses global HITL defaults for timeout and policy.
-    Simple(String),
-    /// Tool name with per-tool timeout and/or policy overrides.
-    WithOptions {
-        tool: String,
-        /// Per-tool timeout override in seconds. Falls back to HitlConfig.timeout.
-        timeout: Option<u64>,
-        /// Per-tool timeout policy override. Falls back to HitlConfig.timeout_policy.
-        timeout_policy: Option<ApprovalTimeoutPolicy>,
-    },
-}
-
-impl RequireApprovalEntry {
-    /// Returns the tool name regardless of which variant this is.
-    pub fn tool_name(&self) -> &str {
-        match self {
-            RequireApprovalEntry::Simple(name) => name,
-            RequireApprovalEntry::WithOptions { tool, .. } => tool,
-        }
-    }
-}
-
-// Re-exported from swage-core — single definition for both config and wire format.
-// The core type uses `serde(rename_all = "snake_case")` which is equivalent to
-// `lowercase` for all current single-word variants (None, Explicit, Summary).
-pub use swage_core::ContextTransferMode;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextTransferField {
-    System,
-    User,
-    Assistant,
-}
-
-/// Context transfer policy for a single target agent.
-///
-/// Overrides the defaults in [`ContextTransferConfig`] for a specific
-/// sender → target pair.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextTransferTargetConfig {
-    /// Transfer mode for this specific target.
-    pub mode: ContextTransferMode,
-    /// For `Explicit` mode: which context element types to include.
-    #[serde(default)]
-    pub allowed_fields: Vec<ContextTransferField>,
-    /// For `Summary` mode: the length the summary is asked to keep to, in
-    /// tokens. The summariser is told it as a word count; nothing cuts a
-    /// summary that runs over.
-    pub summary_budget: Option<u32>,
-}
-
-impl Default for ContextTransferTargetConfig {
-    fn default() -> Self {
-        Self {
-            mode: ContextTransferMode::None,
-            allowed_fields: vec![],
-            summary_budget: None,
-        }
-    }
-}
-
-/// Context transfer configuration — default policy and per-target overrides.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextTransferConfig {
-    /// Default transfer mode for all targets not in `targets`.
-    pub mode: ContextTransferMode,
-    /// For `Explicit` mode: default allowed fields.
-    #[serde(default)]
-    pub allowed_fields: Vec<ContextTransferField>,
-    /// For `Summary` mode: the default length the summary is asked to keep
-    /// to, in tokens.
-    pub summary_budget: Option<u32>,
-    /// Per-target overrides keyed by recipient agent_id.
-    #[serde(default)]
-    pub targets: HashMap<String, ContextTransferTargetConfig>,
-}
-
-impl Default for ContextTransferConfig {
-    fn default() -> Self {
-        Self {
-            mode: ContextTransferMode::None,
-            allowed_fields: vec![],
-            summary_budget: None,
-            targets: HashMap::new(),
-        }
-    }
-}
-
-/// Inter-agent communication settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CommunicationConfig {
-    /// Context transfer policy (default + per-target overrides).
-    #[serde(default)]
-    pub context_transfer: ContextTransferConfig,
-    /// How long a pending message survives before expiry (seconds).
-    /// Default: 86400 (24 hours).
-    #[serde(default = "default_message_ttl_secs")]
-    pub message_ttl_secs: u64,
-    /// How often the expiry task checks for stale messages (seconds).
-    /// Default: 60.
-    #[serde(default = "default_expiry_interval_secs")]
-    pub expiry_interval_secs: u64,
-}
-
-fn default_message_ttl_secs() -> u64 {
-    86400
-}
-
-fn default_expiry_interval_secs() -> u64 {
-    60
-}
-
-impl Default for CommunicationConfig {
-    fn default() -> Self {
-        Self {
-            context_transfer: ContextTransferConfig::default(),
-            message_ttl_secs: default_message_ttl_secs(),
-            expiry_interval_secs: default_expiry_interval_secs(),
-        }
-    }
-}
+/// Inter-agent communication settings, declared with the runtime settings.
+pub use swage_protocol::client::settings::{
+    CommunicationConfig, ContextTransferConfig, ContextTransferField, ContextTransferMode,
+    ContextTransferTargetConfig,
+};
 
 /// Scheduler settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -857,22 +461,8 @@ impl Default for SchedulingConfig {
 // type are one definition, with the partial, schema and semantics beside it.
 pub use swage_protocol::client::access::AccessGateMode;
 pub use swage_protocol::client::settings::{
-    AttachmentsConfig, JudgeConfig, MemoryConfig, SessionsConfig,
+    AttachmentsConfig, JudgeConfig, MemoryConfig, SessionsConfig, VoiceConfig,
 };
-
-/// Model routes for voice. Voice speaks only to the default provider's
-/// endpoint; each id is the model that endpoint serves for that audio API.
-/// An unset id leaves that capability unavailable — voice never falls back
-/// to the default chat model.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VoiceConfig {
-    /// Model id sent with speech-to-text requests (`/audio/transcriptions`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcription_model: Option<String>,
-    /// Model id sent with text-to-speech requests (`/audio/speech`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speech_model: Option<String>,
-}
 
 /// Named generation parameters that can be applied to provider requests.
 ///
@@ -937,8 +527,6 @@ fn default_telegram_poll_timeout_secs() -> u64 {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ResolvedConfig {
     pub server: ServerConfig,
-    /// Human-in-the-loop approval settings: timeout duration and expiry policy.
-    pub hitl: HitlConfig,
     /// Canonical provider catalogue. Prefer this over the legacy singular
     /// `provider` field when selecting runtime backends.
     pub providers: ProviderCatalogConfig,
@@ -946,13 +534,6 @@ pub struct ResolvedConfig {
     pub models: ModelCatalogConfig,
     pub sandbox: SandboxConfig,
     pub logging: LoggingConfig,
-    pub tools: ToolConfig,
-    pub context: ContextConfig,
-    /// Per-model pricing data for cost derivation. Empty by default — cost
-    /// computation returns None for any model absent from the map.
-    pub pricing: PricingConfig,
-    /// Observability settings — controls channel delivery behaviour.
-    pub observability: ObservabilityConfig,
     /// Experimentation settings — controls hidden runtime variants.
     pub experimentation: ExperimentationConfig,
     /// Output schema validation settings — JSON Schema and retry limits.
@@ -964,21 +545,12 @@ pub struct ResolvedConfig {
     /// populated after durable-definition resolution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_skills: Vec<String>,
-    /// Inter-agent communication settings — context transfer policy.
-    /// Defaults to no communication (context transfer mode = none).
-    pub communication: CommunicationConfig,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
-    /// Session list housekeeping: the inactivity archive.
-    pub sessions: SessionsConfig,
-    /// `[memory]` — when the curator passes over an attended conversation.
-    pub memory: MemoryConfig,
-    /// `[judge]` — the model that decides a request beyond a session's grants.
-    pub judge: JudgeConfig,
-    /// Image reference schemes admitted before provider capability checks.
-    pub attachments: AttachmentsConfig,
-    /// Model routes for transcription and speech synthesis.
-    pub voice: VoiceConfig,
+    /// The declared runtime sections, such as `[judge]`, `[voice]` and
+    /// `[sessions]`, collected in `swage_protocol::client::runtime_settings`.
+    #[serde(flatten)]
+    pub runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
     /// Named generation parameter presets available to model entries.
     pub generation: GenerationConfig,
     /// External communication channel configuration.
@@ -989,14 +561,16 @@ pub struct ResolvedConfig {
     /// Runtime metadata retained with the text, never reconstructed from it.
     #[serde(skip)]
     pub instruction_sources: Vec<HierarchyLevel>,
-    /// When true, the entire permission and approval system is bypassed:
-    /// tool allow/deny lists are ignored, `require_approval` gates do not
-    /// fire, and out-of-workspace location prompts are auto-approved. The
-    /// framework code stays in place; flipping this back to `false` (or
-    /// removing it from the config) restores normal enforcement. Mirrors
-    /// the spirit of Claude Code's `--dangerously-skip-permissions`.
+    /// Skip approval prompts for granted tools and out-of-workspace requests.
+    /// Tool grants and explicit denies still govern every call.
     #[serde(default)]
     pub dangerously_skip_permissions: bool,
+    /// The preset a new session in this scope starts under. A topic's
+    /// setting overlays the install's; a session keeps the preset it
+    /// started with, or the one the person switched it to, and a turn's
+    /// configuration carries its session's preset here.
+    #[serde(default)]
+    pub permission_preset: swage_protocol::client::permission::PermissionPreset,
 }
 
 impl ResolvedConfig {
@@ -1039,26 +613,7 @@ impl ResolvedConfig {
     }
 }
 
-/// Which level of the hierarchy a value or instruction came from.
-///
-/// Used by instruction assembly to attribute sections to their source level.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum HierarchyLevel {
-    Global,
-    Topic,
-    Agent,
-}
-
-impl std::fmt::Display for HierarchyLevel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            Self::Global => "Global",
-            Self::Topic => "Topic",
-            Self::Agent => "Agent",
-        };
-        write!(f, "{name}")
-    }
-}
+pub use swage_protocol::client::settings_section::HierarchyLevel;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -1215,9 +770,9 @@ mod tests {
     #[test]
     fn resolved_config_includes_tool_config() {
         let cfg = ResolvedConfig::default();
-        assert_eq!(cfg.tools.shell_timeout_secs, 30);
-        assert_eq!(cfg.tools.max_output_bytes, 100_000);
-        assert_eq!(cfg.tools.search, None);
+        assert_eq!(cfg.runtime.tools.shell_timeout_secs, 30);
+        assert_eq!(cfg.runtime.tools.max_output_bytes, 100_000);
+        assert_eq!(cfg.runtime.tools.search, None);
     }
 
     #[test]
@@ -1258,9 +813,9 @@ mod tests {
     #[test]
     fn resolved_config_includes_context() {
         let cfg = ResolvedConfig::default();
-        assert_eq!(cfg.context.assembly, "default");
-        assert_eq!(cfg.context.timeout, 5);
-        assert_eq!(cfg.context.budget, None);
+        assert_eq!(cfg.runtime.context.assembly, "default");
+        assert_eq!(cfg.runtime.context.timeout, 5);
+        assert_eq!(cfg.runtime.context.budget, None);
     }
 
     // --- PricingConfig tests ---
@@ -1312,7 +867,7 @@ mod tests {
     #[test]
     fn resolved_config_includes_empty_pricing() {
         let cfg = ResolvedConfig::default();
-        assert!(cfg.pricing.models.is_empty());
+        assert!(cfg.runtime.pricing.models.is_empty());
     }
 
     // --- ObservabilityConfig tests ---
@@ -1326,7 +881,7 @@ mod tests {
     #[test]
     fn resolved_config_includes_observability_default() {
         let cfg = ResolvedConfig::default();
-        assert!(!cfg.observability.force_on);
+        assert!(!cfg.runtime.observability.force_on);
     }
 
     #[test]
@@ -1368,11 +923,11 @@ timeout_policy = "interrupt"
 "#;
         let entry: RequireApprovalEntry = toml::from_str(toml_str).unwrap();
         assert_eq!(entry.tool_name(), "execute_command");
-        if let RequireApprovalEntry::WithOptions {
+        if let RequireApprovalEntry::WithOptions(RequireApprovalOptions {
             timeout,
             timeout_policy,
             ..
-        } = &entry
+        }) = &entry
         {
             assert_eq!(*timeout, Some(600));
             assert_eq!(*timeout_policy, Some(ApprovalTimeoutPolicy::Interrupt));
@@ -1389,11 +944,11 @@ timeout_policy = "reject"
 "#;
         let entry: RequireApprovalEntry = toml::from_str(toml_str).unwrap();
         assert_eq!(entry.tool_name(), "deploy");
-        if let RequireApprovalEntry::WithOptions {
+        if let RequireApprovalEntry::WithOptions(RequireApprovalOptions {
             timeout,
             timeout_policy,
             ..
-        } = &entry
+        }) = &entry
         {
             assert!(timeout.is_none());
             assert_eq!(*timeout_policy, Some(ApprovalTimeoutPolicy::Reject));
@@ -1407,11 +962,11 @@ timeout_policy = "reject"
         let simple = RequireApprovalEntry::Simple("bash".to_string());
         assert_eq!(simple.tool_name(), "bash");
 
-        let overrides = RequireApprovalEntry::WithOptions {
+        let overrides = RequireApprovalEntry::WithOptions(RequireApprovalOptions {
             tool: "deploy".to_string(),
             timeout: None,
             timeout_policy: None,
-        };
+        });
         assert_eq!(overrides.tool_name(), "deploy");
     }
 
@@ -1438,11 +993,11 @@ timeout_policy = "reject"
             entries: Vec<RequireApprovalEntry>,
         }
         let original = Wrapper {
-            entries: vec![RequireApprovalEntry::WithOptions {
+            entries: vec![RequireApprovalEntry::WithOptions(RequireApprovalOptions {
                 tool: "execute_command".to_string(),
                 timeout: Some(600),
                 timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
-            }],
+            })],
         };
         let serialised = toml::to_string(&original).expect("serialise failed");
         let restored: Wrapper = toml::from_str(&serialised).expect("deserialise failed");
@@ -1458,11 +1013,11 @@ timeout_policy = "reject"
         let original = Wrapper {
             entries: vec![
                 RequireApprovalEntry::Simple("write_file".to_string()),
-                RequireApprovalEntry::WithOptions {
+                RequireApprovalEntry::WithOptions(RequireApprovalOptions {
                     tool: "execute_command".to_string(),
                     timeout: Some(600),
                     timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
-                },
+                }),
             ],
         };
         let serialised = toml::to_string(&original).expect("serialise failed");
@@ -1473,7 +1028,7 @@ timeout_policy = "reject"
     // --- ToolPermissionConfig tests ---
 
     #[test]
-    fn tool_permission_config_default_gates_high_risk_tools() {
+    fn tool_permission_config_default_grants_everything_and_asks_nothing() {
         let cfg = ToolPermissionConfig::default();
         assert_eq!(cfg.allow, vec!["*".to_string()]);
         assert!(cfg.deny.is_empty());
@@ -1527,12 +1082,9 @@ timeout_policy = "reject"
                 .expect("knowledge orientation curation bundle"),
             &vec!["knowledge_curate_orientation".to_string()]
         );
-        assert_eq!(
-            cfg.require_approval
-                .iter()
-                .map(RequireApprovalEntry::tool_name)
-                .collect::<Vec<_>>(),
-            vec!["shell", "file_edit", "file_write", "python_execute"]
+        assert!(
+            cfg.require_approval.is_empty(),
+            "nothing inside the workspace asks by default"
         );
     }
 
@@ -1541,7 +1093,7 @@ timeout_policy = "reject"
         let original = ToolPermissionConfig {
             allow: vec!["*".into()],
             deny: vec![],
-            bundles: HashMap::new(),
+            bundles: Default::default(),
             require_approval: vec![RequireApprovalEntry::Simple("write_file".into())],
         };
         let serialised = toml::to_string(&original).expect("serialise failed");
@@ -1557,12 +1109,12 @@ timeout_policy = "reject"
         let original = ToolPermissionConfig {
             allow: vec!["*".into()],
             deny: vec![],
-            bundles: HashMap::new(),
-            require_approval: vec![RequireApprovalEntry::WithOptions {
+            bundles: Default::default(),
+            require_approval: vec![RequireApprovalEntry::WithOptions(RequireApprovalOptions {
                 tool: "execute_command".into(),
                 timeout: Some(600),
                 timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
-            }],
+            })],
         };
         let serialised = toml::to_string(&original).expect("serialise failed");
         let restored: ToolPermissionConfig =
@@ -1585,7 +1137,7 @@ timeout_policy = "reject"
         let original = ToolPermissionConfig {
             allow: vec!["*".into()],
             deny: vec!["shell_exec".into(), "file_write".into()],
-            bundles: HashMap::new(),
+            bundles: Default::default(),
             require_approval: vec![],
         };
         let serialised = toml::to_string(&original).expect("serialise failed");
@@ -1596,7 +1148,7 @@ timeout_policy = "reject"
 
     #[test]
     fn tool_permission_config_custom_allow_and_bundles_round_trips_toml() {
-        let mut bundles = HashMap::new();
+        let mut bundles = std::collections::BTreeMap::new();
         bundles.insert(
             "read_only".to_string(),
             vec!["file_read".into(), "web_search".into()],
@@ -1617,7 +1169,7 @@ timeout_policy = "reject"
 
     #[test]
     fn tool_config_with_permissions_serialises_correctly() {
-        let mut bundles = HashMap::new();
+        let mut bundles = std::collections::BTreeMap::new();
         bundles.insert("safe".to_string(), vec!["echo".into()]);
 
         let original = ToolConfig {
@@ -1695,22 +1247,11 @@ timeout_policy = "reject"
     // --- require_approval field in ToolPermissionConfig tests ---
 
     #[test]
-    fn tool_permission_config_require_approval_defaults_to_simple_entries() {
-        let cfg = ToolPermissionConfig::default();
-        assert!(!cfg.require_approval.is_empty());
-        assert!(
-            cfg.require_approval
-                .iter()
-                .all(|entry| matches!(entry, RequireApprovalEntry::Simple(_)))
-        );
-    }
-
-    #[test]
     fn tool_permission_config_require_approval_simple_toml_round_trip() {
         let original = ToolPermissionConfig {
             allow: vec!["*".into()],
             deny: vec![],
-            bundles: HashMap::new(),
+            bundles: Default::default(),
             require_approval: vec![RequireApprovalEntry::Simple("write_file".to_string())],
         };
         let serialised = toml::to_string(&original).expect("serialise failed");
@@ -1726,12 +1267,12 @@ timeout_policy = "reject"
         let original = ToolPermissionConfig {
             allow: vec!["*".into()],
             deny: vec![],
-            bundles: HashMap::new(),
-            require_approval: vec![RequireApprovalEntry::WithOptions {
+            bundles: Default::default(),
+            require_approval: vec![RequireApprovalEntry::WithOptions(RequireApprovalOptions {
                 tool: "execute_command".to_string(),
                 timeout: Some(600),
                 timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
-            }],
+            })],
         };
         let json = serde_json::to_string(&original).expect("serialise failed");
         let restored: ToolPermissionConfig =
@@ -1750,11 +1291,11 @@ timeout_policy = "reject"
 
     #[test]
     fn require_approval_entry_with_options_tool_name() {
-        let entry = RequireApprovalEntry::WithOptions {
+        let entry = RequireApprovalEntry::WithOptions(RequireApprovalOptions {
             tool: "execute_command".to_string(),
             timeout: Some(600),
             timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
-        };
+        });
         assert_eq!(entry.tool_name(), "execute_command");
     }
 
@@ -1770,11 +1311,11 @@ timeout_policy = "reject"
         let json = r#"{"tool":"execute_command","timeout":600,"timeout_policy":"interrupt"}"#;
         let entry: RequireApprovalEntry = serde_json::from_str(json).unwrap();
         assert_eq!(entry.tool_name(), "execute_command");
-        if let RequireApprovalEntry::WithOptions {
+        if let RequireApprovalEntry::WithOptions(RequireApprovalOptions {
             timeout,
             timeout_policy,
             ..
-        } = &entry
+        }) = &entry
         {
             assert_eq!(*timeout, Some(600));
             assert_eq!(*timeout_policy, Some(ApprovalTimeoutPolicy::Interrupt));
@@ -1789,11 +1330,11 @@ timeout_policy = "reject"
         let json = r#"{"tool":"shell"}"#;
         let entry: RequireApprovalEntry = serde_json::from_str(json).unwrap();
         assert_eq!(entry.tool_name(), "shell");
-        if let RequireApprovalEntry::WithOptions {
+        if let RequireApprovalEntry::WithOptions(RequireApprovalOptions {
             timeout,
             timeout_policy,
             ..
-        } = entry
+        }) = entry
         {
             assert!(timeout.is_none());
             assert!(timeout_policy.is_none());
@@ -1812,11 +1353,11 @@ timeout_policy = "reject"
 
     #[test]
     fn require_approval_entry_json_round_trip_with_options() {
-        let original = RequireApprovalEntry::WithOptions {
+        let original = RequireApprovalEntry::WithOptions(RequireApprovalOptions {
             tool: "execute_command".to_string(),
             timeout: Some(600),
             timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
-        };
+        });
         let json = serde_json::to_string(&original).unwrap();
         let restored: RequireApprovalEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(original, restored);
@@ -1841,7 +1382,20 @@ timeout_policy = "reject"
     fn a_kind_s_timer_takes_what_it_leaves_out_from_every_kind_s() {
         use swage_core::ApprovalTimeoutPolicy;
         let cfg: HitlConfig = toml::from_str(
-            "timeout = 60\ntimeout_policy = \"interrupt\"\n[location]\ntimeout = 600\n[unsandboxed]\ntimeout_policy = \"reject\"\n",
+            r#"
+timeout = 60
+timeout_policy = "interrupt"
+
+[location]
+timeout = 600
+
+[unsandboxed]
+timeout_policy = "reject"
+
+["site"]
+timeout = 1
+timeout_policy = "reject"
+"#,
         )
         .unwrap();
         let timer = |kind| cfg.timer_for(kind).map(|t| (t.after.as_secs(), t.policy));
@@ -1852,6 +1406,10 @@ timeout_policy = "reject"
         assert_eq!(
             timer(QuestionKind::Unsandboxed),
             Some((60, ApprovalTimeoutPolicy::Reject))
+        );
+        assert_eq!(
+            timer(QuestionKind::Site),
+            Some((1, ApprovalTimeoutPolicy::Reject))
         );
         assert_eq!(
             timer(QuestionKind::ToolCall),
@@ -1894,9 +1452,12 @@ timeout_policy = "reject"
     #[test]
     fn resolved_config_default_includes_hitl_defaults() {
         let cfg = ResolvedConfig::default();
-        assert_eq!(cfg.hitl.timeout, None, "a question has no timer by default");
         assert_eq!(
-            cfg.hitl.timeout_policy,
+            cfg.runtime.hitl.timeout, None,
+            "a question has no timer by default"
+        );
+        assert_eq!(
+            cfg.runtime.hitl.timeout_policy,
             ApprovalTimeoutPolicy::Reject,
             "default HITL timeout policy should be Reject",
         );

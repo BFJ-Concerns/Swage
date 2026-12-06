@@ -14,10 +14,10 @@
 use super::{
     AgentEvent, AppState, GatewayError, Uuid, WorkflowProviderRoundOutcome, record_durability,
 };
-use swage_core::secret_masking::{mask_json_strings, mask_text};
+use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text, mask_text};
 use swage_protocol::client::provider_account::{
     EffectiveModel, ProviderCaptureError, ProviderCaptureErrorKind, ProviderReasoningCapture,
-    ProviderRequestCapture, ProviderResponseCapture, ProviderVisibleSummary,
+    ProviderRequestCapture, ProviderResponseCapture,
 };
 
 pub(crate) fn append_provider_visible_request(
@@ -25,25 +25,21 @@ pub(crate) fn append_provider_visible_request(
     round: usize,
     request: serde_json::Value,
 ) {
-    with_provider_visible(report_json, |summary| {
-        summary.requests.push(ProviderRequestCapture {
-            round,
-            attempt_id: None,
-            request,
-        })
-    });
+    captures(report_json, "requests").push(capture_value(ProviderRequestCapture {
+        round,
+        attempt_id: None,
+        request,
+    }));
 }
 
 pub(crate) fn append_provider_visible_capture_error(
     report_json: &mut serde_json::Value,
     round: usize,
 ) {
-    with_provider_visible(report_json, |summary| {
-        summary.capture_errors.push(ProviderCaptureError {
-            round,
-            kind: ProviderCaptureErrorKind::SecretRedactionUnavailable,
-        })
-    });
+    captures(report_json, "capture_errors").push(capture_value(ProviderCaptureError {
+        round,
+        kind: ProviderCaptureErrorKind::SecretRedactionUnavailable,
+    }));
 }
 
 pub(crate) fn append_provider_visible_response(
@@ -51,11 +47,8 @@ pub(crate) fn append_provider_visible_response(
     round: usize,
     witness: swage_core::ProviderResponseWitness,
 ) {
-    with_provider_visible(report_json, |summary| {
-        summary
-            .responses
-            .push(ProviderResponseCapture { round, witness })
-    });
+    captures(report_json, "responses")
+        .push(capture_value(ProviderResponseCapture { round, witness }));
 }
 
 pub(crate) async fn redact_provider_visible_request(
@@ -126,22 +119,22 @@ pub(crate) async fn apply_provider_snapshot_event(
                     attempt_id: Some(record.id.clone()),
                     request: record.request.clone().unwrap_or_default(),
                 };
-                with_provider_visible(report_json, |summary| {
-                    let requests = &mut summary.requests;
-                    // Replace the provisional pre-stream snapshot with concrete
-                    // attempts. Settlements update the same entry, preserving the
-                    // order in which attempts ran, even if capture failed.
-                    requests
-                        .retain(|entry| entry.round != record.round || entry.attempt_id.is_some());
-                    if let Some(previous) = requests
-                        .iter_mut()
-                        .find(|entry| entry.attempt_id.as_deref() == Some(record.id.as_str()))
-                    {
-                        *previous = capture;
-                    } else {
-                        requests.push(capture);
-                    }
+                let requests = captures(report_json, "requests");
+                // Replace the provisional pre-stream snapshot with concrete
+                // attempts. Settlements update the same entry in place.
+                requests.retain(|entry| {
+                    entry["round"].as_u64() != Some(record.round as u64)
+                        || !entry["attempt_id"].is_null()
                 });
+                let capture = capture_value(capture);
+                if let Some(previous) = requests
+                    .iter_mut()
+                    .find(|entry| entry["attempt_id"].as_str() == Some(record.id.as_str()))
+                {
+                    *previous = capture;
+                } else {
+                    requests.push(capture);
+                }
             }
             if let Some(error) = &mut record.error {
                 match &secrets {
@@ -258,13 +251,11 @@ pub(crate) fn append_provider_visible_reasoning(
     content: String,
     details: Option<serde_json::Value>,
 ) {
-    with_provider_visible(report_json, |summary| {
-        summary.reasoning.push(ProviderReasoningCapture {
-            round,
-            content,
-            details,
-        })
-    });
+    captures(report_json, "reasoning").push(capture_value(ProviderReasoningCapture {
+        round,
+        content,
+        details,
+    }));
 }
 
 fn normalise_report_object(report_json: &mut serde_json::Value) {
@@ -274,29 +265,31 @@ fn normalise_report_object(report_json: &mut serde_json::Value) {
     }
 }
 
-/// Change the turn's provider-visible summary in its context report. The
-/// summary is read and written as its protocol type, so every writer here
-/// produces the shape the inspector's projection declares.
-fn with_provider_visible(
-    report_json: &mut serde_json::Value,
-    change: impl FnOnce(&mut ProviderVisibleSummary),
-) {
+/// Update one member at a time so a capture keeps its neighbours intact.
+fn provider_visible(report_json: &mut serde_json::Value) -> &mut serde_json::Value {
     normalise_report_object(report_json);
-    let object = report_json
-        .as_object_mut()
-        .expect("report_json was normalised to an object");
-    let mut summary = match object.remove("provider_visible") {
-        None | Some(serde_json::Value::Null) => ProviderVisibleSummary::default(),
-        Some(value) => serde_json::from_value(value).unwrap_or_else(|error| {
-            tracing::warn!(%error, "provider-visible summary was unreadable and starts afresh");
-            ProviderVisibleSummary::default()
-        }),
-    };
-    change(&mut summary);
-    object.insert(
-        "provider_visible".to_owned(),
-        serde_json::to_value(&summary).expect("provider-visible summary serialises"),
-    );
+    let summary = &mut report_json["provider_visible"];
+    if !summary.is_object() {
+        *summary = serde_json::json!({});
+    }
+    summary
+}
+
+fn captures<'a>(
+    report_json: &'a mut serde_json::Value,
+    name: &str,
+) -> &'a mut Vec<serde_json::Value> {
+    let field = &mut provider_visible(report_json)[name];
+    if !field.is_array() {
+        *field = serde_json::json!([]);
+    }
+    field
+        .as_array_mut()
+        .expect("provider captures are an array")
+}
+
+fn capture_value(value: impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(value).expect("provider capture serialises")
 }
 
 /// Open the record for a provider request that has just gone out.
@@ -393,9 +386,7 @@ pub(super) fn record_effort_snapshot(
     report_json: &mut serde_json::Value,
     resolved: &swage_core::ResolvedEffort,
 ) {
-    with_provider_visible(report_json, |summary| {
-        summary.effort = Some(resolved.clone())
-    });
+    provider_visible(report_json)["effort"] = capture_value(resolved);
 }
 
 /// Record the output limit the turn's request carries beside the effort:
@@ -406,7 +397,7 @@ pub(super) fn record_output_limit_snapshot(
     report_json: &mut serde_json::Value,
     resolved: swage_core::ResolvedOutputLimit,
 ) {
-    with_provider_visible(report_json, |summary| summary.output_limit = Some(resolved));
+    provider_visible(report_json)["output_limit"] = capture_value(resolved);
 }
 
 pub(super) fn record_effective_model_snapshot(
@@ -415,20 +406,18 @@ pub(super) fn record_effective_model_snapshot(
     model: &swage_config::ModelEndpointConfig,
     source: &str,
 ) {
-    with_provider_visible(report_json, |summary| {
-        summary.effective_model = Some(EffectiveModel {
-            catalogue_entry: catalogue_entry.to_owned(),
-            model_id: model.model_id.clone(),
-            provider_id: model.provider_id.clone(),
-            source: source.to_owned(),
-        })
+    provider_visible(report_json)["effective_model"] = capture_value(EffectiveModel {
+        catalogue_entry: catalogue_entry.to_owned(),
+        model_id: model.model_id.clone(),
+        provider_id: model.provider_id.clone(),
+        source: source.to_owned(),
     });
 }
 
 /// Mask every registered secret value in the texts an assembly report
-/// carries: each element's full text and each succession call's request,
-/// reply and the provider's stated stop reason. When the secrets cannot be
-/// read, those texts are left out and a warning says so.
+/// carries: each element's full text and the provider data a succession
+/// pass recorded. When the secrets cannot be read, those texts are withheld
+/// and a warning says so.
 pub(crate) async fn redact_report_texts(
     state: &AppState,
     report: &mut swage_protocol::client::context::AssemblyReport,
@@ -452,27 +441,30 @@ pub(crate) async fn redact_report_texts(
     }
     let secrets = known_secret_values(state).await.ok();
     visit(&mut report.elements, secrets.as_deref());
-    for call in report
-        .compaction_applied
-        .iter_mut()
-        .flat_map(|record| record.calls.iter_mut())
-    {
-        match &secrets {
-            Some(secrets) => {
-                if let Some(request) = &mut call.request {
-                    mask_json_strings(request, secrets);
+    let redact = |text: &mut String| match &secrets {
+        Some(secrets) => {
+            mask_record_text(text, secrets);
+        }
+        None => *text = REDACTED_SECRET.into(),
+    };
+    for record in &mut report.compaction_applied {
+        record.failure_reason.iter_mut().for_each(redact);
+        for call in &mut record.calls {
+            redact(&mut call.model);
+            call.failure_reason.iter_mut().for_each(redact);
+            match &secrets {
+                Some(secrets) => {
+                    if let Some(request) = &mut call.request {
+                        mask_json_strings(request, secrets);
+                    }
+                    call.response.iter_mut().for_each(redact);
+                    call.provider_stop_reason.iter_mut().for_each(redact);
                 }
-                for text in [&mut call.response, &mut call.provider_stop_reason]
-                    .into_iter()
-                    .flatten()
-                {
-                    mask_text(text, secrets);
+                None => {
+                    call.request = None;
+                    call.response = None;
+                    call.provider_stop_reason = None;
                 }
-            }
-            None => {
-                call.request = None;
-                call.response = None;
-                call.provider_stop_reason = None;
             }
         }
     }

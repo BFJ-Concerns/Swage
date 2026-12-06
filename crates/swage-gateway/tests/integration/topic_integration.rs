@@ -1956,7 +1956,7 @@ model_id = "agent-wire"
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn malformed_topic_config_preserves_the_topic_list() {
+async fn refused_topic_config_preserves_the_topic_list_and_reports_its_error() {
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let router = model_default_test_router(root.path(), storage);
@@ -1975,16 +1975,27 @@ async fn malformed_topic_config_preserves_the_topic_list() {
     )
     .await;
     let dir = swage_core::ScopeLocation::topic("broken").data_dir(root.path());
-    std::fs::write(dir.join("config.toml"), "[models\ndefault =").unwrap();
-    let (status, listed) = http_json(&router, "GET", "/api/topics", None).await;
-    assert_eq!(status, StatusCode::OK, "{listed}");
-    let topics = listed["topics"].as_array().unwrap();
-    assert_eq!(topics.len(), 2);
-    let broken = topics.iter().find(|t| t["id"] == bad["id"]).unwrap();
-    assert_eq!(broken["name"], "Broken");
-    assert!(broken["effective_default_model"].is_null());
-    assert_eq!(
-        topics.iter().find(|t| t["id"] == good["id"]).unwrap()["effective_default_model"],
-        "file-model"
-    );
+    for (config, detail) in [
+        ("[models\ndefault =", "line "),
+        (
+            "[sessions]\nmax_delegation_depth = 0\n",
+            "sessions.max_delegation_depth",
+        ),
+    ] {
+        std::fs::write(dir.join("config.toml"), config).unwrap();
+        let (status, listed) = http_json(&router, "GET", "/api/topics", None).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let topics = listed["topics"].as_array().unwrap();
+        assert_eq!(topics.len(), 2);
+        let broken = topics.iter().find(|t| t["id"] == bad["id"]).unwrap();
+        assert_eq!(broken["name"], "Broken");
+        assert!(broken["effective_default_model"].is_null());
+        let error = broken["configuration_error"].as_str().unwrap();
+        assert!(error.contains("topics/broken/config.toml"), "{error}");
+        assert!(error.contains(detail), "{error}");
+
+        let healthy = topics.iter().find(|t| t["id"] == good["id"]).unwrap();
+        assert_eq!(healthy["effective_default_model"], "file-model");
+        assert!(healthy.get("configuration_error").is_none());
+    }
 }

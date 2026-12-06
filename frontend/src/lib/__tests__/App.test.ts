@@ -20,6 +20,9 @@ import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
 import * as operatorApi from "../api/operator";
 import type { WebSocketClient } from "../api/websocket";
+import { MockWebSocket, installMockWebSocket, latestWs } from "./fixtures/websocket";
+
+vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
 
 const topic = {
   id: "topic-1",
@@ -53,6 +56,8 @@ const summaries = [
 function detail(id: string) {
   return {
     id,
+    agent_id: "gateway",
+    agent_display_name: "Swage default",
     topic_id: topic.id,
     created_at: "2026-08-29T10:00:00Z",
     last_activity: "2026-08-29T10:00:00Z",
@@ -75,6 +80,12 @@ const wsClient = {
   onStatusChange: vi.fn(),
 } satisfies WebSocketClient;
 
+// The shell's host-sandbox notice reads its own route; these tests count
+// the reads their subject makes, so it answers from here.
+vi.mock("../protocol/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../protocol/client")>()),
+  hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
+}));
 vi.mock("../api/websocket", () => ({
   createWebSocketClient: () => wsClient,
 }));
@@ -142,25 +153,24 @@ function surfaceButton(label: string): HTMLButtonElement {
   return button;
 }
 
-/** Mount App on a deep link, so a conversation is live before the test acts. */
-async function mountAppOnConversation(): Promise<MountedComponent> {
-  window.history.replaceState({}, "", "/conversations/conv-1");
-  const component = mount(App, { target: document.body });
-  await vi.waitFor(() => {
-    expect(document.querySelector('nav[aria-label="Surface"]')).not.toBeNull();
-    expect(document.body.textContent).toContain("History of conv-1");
-  });
-  return component;
-}
-
 describe("ambient channel control path", () => {
   let component: MountedComponent | undefined;
+
+  async function mountAppOnConversation(): Promise<void> {
+    window.history.replaceState({}, "", "/conversations/conv-1");
+    component = mount(App, { target: document.body });
+    await vi.waitFor(() => {
+      expect(document.querySelector('nav[aria-label="Surface"]')).not.toBeNull();
+      expect(document.body.textContent).toContain("History of conv-1");
+    });
+  }
 
   beforeEach(() => {
     vi.mocked(listTopics).mockResolvedValue([topic]);
     window.localStorage.clear();
     window.localStorage.setItem("swage:active-topic", JSON.stringify(topic.id));
     vi.clearAllMocks();
+    installMockWebSocket();
   });
 
   afterEach(() => {
@@ -169,12 +179,14 @@ describe("ambient channel control path", () => {
       component = undefined;
     }
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
     document.body.replaceChildren();
     window.history.replaceState({}, "", "/");
   });
 
   it("keeps the conversation socket when the user moves to the work surface", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     wsClient.connect.mockClear();
     vi.mocked(getConversation).mockClear();
 
@@ -202,7 +214,7 @@ describe("ambient channel control path", () => {
     const list = vi.mocked(listConversations);
     list.mockResolvedValueOnce([initial]);
 
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     expect(document.querySelector("aside .conversation-item")?.textContent).toContain("Last response failed");
 
     surfaceButton("Surfaces").click();
@@ -221,7 +233,7 @@ describe("ambient channel control path", () => {
   });
 
   it("keeps the selected conversation socket while the operator surface opens", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     wsClient.connect.mockClear();
     wsClient.disconnect.mockClear();
 
@@ -235,7 +247,7 @@ describe("ambient channel control path", () => {
   });
 
   it("cycles sessions in place, leaving the user on the work surface", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     surfaceButton("Surfaces").click();
     await vi.waitFor(() => {
       expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
@@ -266,14 +278,104 @@ describe("ambient channel control path", () => {
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
   }
 
+  function mockSessionSignal() {
+    const listeners: Array<(event: ServerEvent) => void> = [];
+    vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
+      onSignal: (handler) => { listeners.push(handler); },
+      onReconnect: () => {},
+      close: () => {},
+    });
+    return () => listeners.forEach((listener) =>
+      listener({ type: "session_updated", session_id: "conv-1" }),
+    );
+  }
+
+  it.each([
+    { sequence: "a refresh starts before the send", refreshBeforeSend: true, settleBeforeRefresh: false },
+    { sequence: "a refresh starts after the send", refreshBeforeSend: false, settleBeforeRefresh: false },
+    { sequence: "an older refresh returns after the turn settles", refreshBeforeSend: true, settleBeforeRefresh: true },
+  ])("keeps the local request when $sequence", async ({ refreshBeforeSend, settleBeforeRefresh }) => {
+    const signal = mockSessionSignal();
+    await mountAppOnConversation();
+    const getDetail = vi.mocked(getConversation);
+    getDetail.mockClear();
+    const { promise, resolve } = Promise.withResolvers<ReturnType<typeof detail>>();
+    getDetail.mockReturnValue(promise);
+    const requestText = () => Array.from(
+      document.querySelectorAll('[aria-label="Your message"]'),
+      (row) => row.textContent,
+    ).join("\n");
+
+    try {
+      if (refreshBeforeSend) {
+        signal();
+        expect(getDetail).toHaveBeenCalledExactlyOnceWith("conv-1");
+      }
+      await sendDraft();
+      await tick();
+      expect(wsClient.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: "send_message", content: "First message",
+      }));
+      expect(requestText()).toContain("First message");
+      if (!refreshBeforeSend) signal();
+      if (settleBeforeRefresh) {
+        const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+        const receive = wsClient.onEvent.mock.lastCall![0];
+        setStatus("connected");
+        receive({ type: "token", content: "The turn finished" });
+        receive({ type: "turn_complete", turn_id: "turn-1" });
+        setStatus("reconnecting");
+        await tick();
+        expect(document.querySelector('[aria-label="Assistant message"]')?.textContent)
+          .toContain("The turn finished");
+      }
+
+      // The detail was read before the pending socket sent the request.
+      resolve(detail("conv-1"));
+      await promise;
+      await tick();
+
+      expect(requestText()).toContain("First message");
+      expect(getDetail).toHaveBeenCalledTimes(refreshBeforeSend ? 1 : 0);
+    } finally {
+      getDetail.mockImplementation(async (id) => detail(id));
+    }
+  });
+
+  it("refreshes a turn running in another tab until it settles", async () => {
+    const signal = mockSessionSignal();
+    await mountAppOnConversation();
+    const initial = detail("conv-1");
+    const running = {
+      ...initial,
+      messages: [{ ...initial.messages[0], content: "Sent from another tab", turn_state: "processing" as const }],
+    };
+    vi.mocked(getConversation)
+      .mockResolvedValueOnce(running)
+      .mockResolvedValueOnce({
+        ...running,
+        messages: [
+          { ...running.messages[0], turn_state: "completed" },
+          { role: "assistant", content: "Reply from the gateway", timestamp: "2026-08-29T10:00:02Z", turn_state: "completed" },
+        ],
+      });
+
+    signal();
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Your message"]')?.textContent)
+      .toContain("Sent from another tab"));
+    signal();
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Assistant message"]')?.textContent)
+      .toContain("Reply from the gateway"));
+  });
+
   it("creates a conversation in place, leaving the user on the work surface", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     surfaceButton("Surfaces").click();
     await vi.waitFor(() => {
       expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
     });
 
-    vi.mocked(createConversation).mockResolvedValueOnce({
+    vi.mocked(createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "conv-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -305,7 +407,7 @@ describe("ambient channel control path", () => {
   ])("never renders previous rows beneath the newly selected $name scope header", async (choice) => {
     const empty = { ...topic, id: "empty-topic", name: "Empty", slug: "empty" };
     vi.mocked(listTopics).mockResolvedValue([topic, empty]);
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     (document.querySelector('button.sessions-btn') as HTMLButtonElement).click();
     await vi.waitFor(() => expect(document.querySelector('.topic-choice select')).not.toBeNull());
     const select = document.querySelector<HTMLSelectElement>('.topic-choice select')!;
@@ -334,7 +436,7 @@ describe("ambient channel control path", () => {
   it("does not install a delayed creation after selecting a session in another topic", async () => {
     const other = { ...topic, id: "topic-2", name: "Other", slug: "other" };
     vi.mocked(listTopics).mockResolvedValue([topic, other]);
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
     vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     (document.querySelector('button.new-session') as HTMLButtonElement).click();
@@ -345,7 +447,7 @@ describe("ambient channel control path", () => {
     selector.value = "conv-2";
     selector.dispatchEvent(new Event("change", { bubbles: true }));
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    release({ permission_preset: "workspace",  id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
@@ -354,7 +456,7 @@ describe("ambient channel control path", () => {
   });
 
   it("does not install a delayed creation after selecting another session in the same topic", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
     vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     (document.querySelector('button.new-session') as HTMLButtonElement).click();
@@ -364,7 +466,7 @@ describe("ambient channel control path", () => {
     selector.value = "conv-2";
     selector.dispatchEvent(new Event("change", { bubbles: true }));
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
@@ -373,7 +475,7 @@ describe("ambient channel control path", () => {
   });
 
   it("does not install a session created for a chosen file after the person has moved on", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
     vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     (document.querySelector('button.new-session') as HTMLButtonElement).click();
@@ -386,7 +488,7 @@ describe("ambient channel control path", () => {
     selector.value = "conv-2";
     selector.dispatchEvent(new Event("change", { bubbles: true }));
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
-    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
@@ -395,7 +497,7 @@ describe("ambient channel control path", () => {
   });
 
   it("shows a structured creation error while keeping the conversation usable", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     vi.mocked(createConversation).mockRejectedValueOnce(new ApiError(422, "validation_error", "Choose an available agent"));
     (document.querySelector('button.new-session') as HTMLButtonElement).click();
     await sendDraft();
@@ -407,7 +509,7 @@ describe("ambient channel control path", () => {
   });
 
   it("reports a failed selection locally and retains the existing conversation", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     vi.mocked(getConversation).mockRejectedValueOnce(new ApiError(404, "not_found", "Conversation missing"));
     const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
     selector.value = "conv-2";
@@ -455,17 +557,12 @@ describe("ambient channel control path", () => {
   }
 
   function openRunView(id: string) {
-    let listener: (event: ServerEvent) => void = () => {};
-    let reconnect: () => void = () => {};
-    const close = vi.fn();
-    vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
-      onSignal: (handler) => { listener = handler; },
-      onReconnect: (handler) => { reconnect = handler; },
-      close,
-    });
+    vi.useFakeTimers();
     window.history.replaceState({}, "", `/workflow-runs/${id}`);
     component = mount(App, { target: document.body });
-    return { signal: (event: ServerEvent) => listener(event), reconnect: () => reconnect(), close };
+    flushSync();
+    // Connect the shared signal socket while the shell is still initialising.
+    latestWs().simulateOpen();
   }
 
   it("refreshes an open run on its change signal and catches up on reconnect", async () => {
@@ -473,22 +570,26 @@ describe("ambient channel control path", () => {
       .mockImplementationOnce(async () => runResponse("live"))
       .mockImplementationOnce(async () => runResponse("live", "parked"))
       .mockImplementationOnce(async () => runResponse("live", "completed"));
-    const channel = openRunView("live");
-    await vi.waitFor(() => expect(document.querySelector(".run .state")?.textContent).toBe("running"));
+    openRunView("live");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".run .state")?.textContent).toBe("running");
 
-    channel.signal({ type: "workflow_run_updated", run_id: "another-run" });
-    vi.useFakeTimers();
-    try {
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(fetch).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
+    const socket = latestWs();
+    socket.simulateMessage({ type: "workflow_run_updated", run_id: "another-run" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
 
-    channel.signal({ type: "workflow_run_updated", run_id: "live" });
-    await vi.waitFor(() => expect(document.querySelector(".run .state")?.textContent).toBe("parked"));
-    channel.reconnect();
-    await vi.waitFor(() => expect(document.querySelector(".ending-line")?.textContent).toBe("Returned"));
+    socket.simulateMessage({ type: "workflow_run_updated", run_id: "live" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".run .state")?.textContent).toBe("parked");
+
+    socket.simulateUnexpectedClose();
+    await vi.advanceTimersByTimeAsync(1000);
+    const replacement = latestWs();
+    expect(replacement).not.toBe(socket);
+    replacement.simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".ending-line")?.textContent).toBe("Returned");
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 
@@ -497,54 +598,83 @@ describe("ambient channel control path", () => {
       .mockImplementationOnce(async () => runResponse("recovering"))
       .mockImplementationOnce(async () => new Response("Unavailable", { status: 503 }))
       .mockImplementationOnce(async () => runResponse("recovering", "completed"));
-    const channel = openRunView("recovering");
-    await vi.waitFor(() => expect(document.querySelector(".run .state")?.textContent).toBe("running"));
+    openRunView("recovering");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".run .state")?.textContent).toBe("running");
 
-    vi.useFakeTimers();
-    try {
-      channel.signal({ type: "workflow_run_updated", run_id: "recovering" });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(document.querySelector('.run [role="alert"]')?.textContent).toContain("Unavailable");
-      await vi.advanceTimersByTimeAsync(1000);
-      expect(document.querySelector(".ending-line")?.textContent).toBe("Returned");
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(fetch).toHaveBeenCalledTimes(3);
-    } finally {
-      vi.useRealTimers();
-    }
+    latestWs().simulateMessage({ type: "workflow_run_updated", run_id: "recovering" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector('.run [role="alert"]')?.textContent).toContain("Unavailable");
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(document.querySelector(".ending-line")?.textContent).toBe("Returned");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it("rereads after a run signal received during an outstanding read", async () => {
-    let release!: (response: Response) => void;
+    const firstRead = Promise.withResolvers<Response>();
     const fetch = vi.spyOn(globalThis, "fetch")
-      .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }))
+      .mockReturnValueOnce(firstRead.promise)
       .mockImplementationOnce(async () => runResponse("in-flight", "cancelled"));
-    const channel = openRunView("in-flight");
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
-    channel.signal({ type: "workflow_run_updated", run_id: "in-flight" });
-    channel.signal({ type: "lagged", dropped: 1 });
+    openRunView("in-flight");
+    await vi.advanceTimersByTimeAsync(0);
     expect(fetch).toHaveBeenCalledTimes(1);
-    release(runResponse("in-flight"));
-    await vi.waitFor(() => expect(document.querySelector(".ending-line")?.textContent).toBe("Cancelled"));
+
+    const socket = latestWs();
+    socket.simulateMessage({ type: "workflow_run_updated", run_id: "in-flight" });
+    socket.simulateMessage({ type: "lagged", dropped: 1 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    firstRead.resolve(runResponse("in-flight"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".ending-line")?.textContent).toBe("Cancelled");
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("releases the run subscription and ignores a pending read when leaving the route", async () => {
-    let release!: (response: Response) => void;
+    const openChannel = workSurface.openSharedWorkSurfaceChannel;
+    const subscribe = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockImplementation(() => {
+      const subscription = openChannel();
+      vi.spyOn(subscription, "close");
+      return subscription;
+    });
+    const pendingRead = Promise.withResolvers<Response>();
+    let runSubscription: workSurface.WorkSurfaceChannel | undefined;
     const fetch = vi.spyOn(globalThis, "fetch")
-      .mockImplementationOnce(async () => runResponse("leaving"))
-      .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }));
-    const channel = openRunView("leaving");
-    await vi.waitFor(() => expect(document.querySelector(".run .state")?.textContent).toBe("running"));
-    channel.signal({ type: "workflow_run_updated", run_id: "leaving" });
-    channel.signal({ type: "workflow_run_updated", run_id: "leaving" });
+      .mockImplementationOnce(async () => {
+        // The run view registers its subscription before starting its first GET.
+        runSubscription = subscribe.mock.results.at(-1)?.value;
+        return runResponse("leaving");
+      })
+      .mockReturnValueOnce(pendingRead.promise);
+    openRunView("leaving");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".run .state")?.textContent).toBe("running");
+    expect(runSubscription?.close).not.toHaveBeenCalled();
+
+    const update = { type: "workflow_run_updated", run_id: "leaving" };
+    const socket = latestWs();
+    socket.simulateMessage(update);
+    socket.simulateMessage(update);
+    expect(fetch).toHaveBeenCalledTimes(2);
+
     window.history.pushState({}, "", "/");
     window.dispatchEvent(new PopStateEvent("popstate"));
-    await vi.waitFor(() => expect(document.querySelector(".workflow-run")).toBeNull());
-    expect(channel.close).toHaveBeenCalledOnce();
-    release(runResponse("leaving", "completed"));
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".workflow-run")).toBeNull();
+    expect(runSubscription?.close).toHaveBeenCalledOnce();
+    expect(socket.readyState).toBe(MockWebSocket.OPEN);
+
+    socket.simulateMessage(update);
+    pendingRead.resolve(runResponse("leaving", "completed"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".workflow-run")).toBeNull();
     expect(fetch).toHaveBeenCalledTimes(2);
+
+    await unmount(component!);
+    component = undefined;
+    expect(socket.readyState).toBe(MockWebSocket.CLOSED);
   });
 
   it.each([
@@ -577,7 +707,7 @@ describe("ambient channel control path", () => {
   });
 
   it("returns to an already selected launching conversation from the operator surface", async () => {
-    component = await mountAppOnConversation();
+    await mountAppOnConversation();
     // The destination selection must work even if the operator read fails.
     vi.spyOn(operatorApi, "fetchOperatorOverview").mockRejectedValue(new Error("operator service unavailable"));
     surfaceButton("Operator").click();

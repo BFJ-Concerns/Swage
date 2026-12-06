@@ -1,7 +1,8 @@
 use super::{
-    AgentError, AppState, Arc, CancellationToken, DELEGATED_CHILDREN_METADATA_KEY,
-    DelegationExecutor, DelegationHandler, DispatchContextComposition, GatewayDispatcherRequest,
-    NewAgentMessage, ResolvedToolRoot, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
+    AgentError, AppState, Arc, BuildAuditOwner, CancellationToken, ContextProgram,
+    DELEGATED_CHILDREN_METADATA_KEY, DelegationExecutor, DelegationHandler,
+    DispatchContextComposition, GatewayDispatcherRequest, NewAgentMessage, ResolvedToolRoot,
+    ToolDispatcher, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
     WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
     WORKER_PLACEMENT_CWD_METADATA_KEY, WORKFLOW_CALL_TOOLS_METADATA_KEY,
     add_dispatch_bound_task_definition_ids, apply_agent_definition, apply_dispatch_bounds,
@@ -23,6 +24,8 @@ use swage_agent::{
 };
 use swage_context::tokeniser::TiktokenTokeniser;
 use swage_core::DelegateCompletionMode;
+use swage_protocol::client::turn_graph::{HookPoint, TurnGraphAccount, TurnHookAccount};
+use swage_provider::attribution::CompletionAttribution;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
@@ -43,9 +46,9 @@ struct DelegatedSelection {
 }
 
 struct ResolvedNamedChild {
-    session_id: Uuid,
     thread_id: Uuid,
     metadata: serde_json::Value,
+    session: swage_storage::Session,
 }
 
 /// Look up a child this session has delegated to under `name`, validate its
@@ -109,11 +112,12 @@ async fn resolve_named_child(
         )));
     }
     Ok(Some(ResolvedNamedChild {
-        session_id,
         thread_id,
         metadata: child_session
             .metadata
+            .clone()
             .unwrap_or_else(|| serde_json::json!({})),
+        session: child_session,
     }))
 }
 
@@ -219,6 +223,7 @@ struct GatewayDelegatedContextAssembler {
     /// The tools the child's own dispatcher offers it, by name: the standing
     /// text follows them.
     offered_tools: swage_tool::registry::OfferedTools,
+    delegated_tools: Option<super::dispatcher::DelegatedTools>,
 }
 
 pub(crate) fn delegated_context_assembler(
@@ -231,6 +236,7 @@ pub(crate) fn delegated_context_assembler(
     effective_tool_permissions: swage_protocol::client::context::EffectiveToolPermissions,
     composition: DispatchContextComposition,
     offered_tools: swage_tool::registry::OfferedTools,
+    delegated_tools: Option<super::dispatcher::DelegatedTools>,
 ) -> Arc<dyn DelegationContextAssembler> {
     let swage_root = resolve_swage_root(&state).to_path_buf();
     Arc::new(GatewayDelegatedContextAssembler {
@@ -244,6 +250,7 @@ pub(crate) fn delegated_context_assembler(
         effective_tool_permissions,
         composition,
         offered_tools,
+        delegated_tools,
     })
 }
 
@@ -254,7 +261,14 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         session: &swage_storage::Session,
         turn_id: Uuid,
         delegated_history: Vec<swage_core::ChatMessage>,
+        cancel_token: &CancellationToken,
     ) -> Result<DelegatedAssembly, AgentError> {
+        let active_graph = self.state.turn_graph.active();
+        let slot_context = crate::plugin::slot::slot_context(
+            Some(session.id),
+            &self.agent_id,
+            &self.tool_root.path,
+        );
         // This seam runs only after the executor has created a real child
         // turn. Selection records must never make its parent look active here.
         if let Some(value) = session
@@ -293,6 +307,55 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     "task prompt variant record unavailable; serving the definition default");
             }
         }
+        let provider =
+            crate::startup::conversation_completion_provider(&self.state, &self.config).await;
+        let hook_turn = crate::plugin::slot::HookTurn {
+            topic_id: Some(session.topic_id),
+            config: &self.config,
+            turn_id: Some(turn_id),
+            provider: &provider,
+            stop: Some(cancel_token),
+        };
+        let hooks_at = |point| {
+            crate::plugin::slot::hooks_for_turn(
+                &self.state,
+                &active_graph,
+                point,
+                &slot_context,
+                &hook_turn,
+            )
+        };
+        let mut hook_account = TurnHookAccount::default();
+        let mut account = |hooks: crate::plugin::slot::TurnHooks| {
+            hook_account.attached.extend(hooks.serving);
+            hook_account.skipped.extend(hooks.skipped);
+            hooks.attached
+        };
+        let start_hooks = account(hooks_at(HookPoint::TurnStart).await);
+        let dispatcher = match &self.delegated_tools {
+            Some(tools) => {
+                let hooks = account(hooks_at(HookPoint::ToolCall).await);
+                let call_hook =
+                    super::dispatcher::call_hook_for(&self.state, hooks, Some(session.id));
+                Some(
+                    tools
+                        .bind(session, turn_id, call_hook)
+                        .await
+                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
+                )
+            }
+            None => None,
+        };
+        let end_hooks = account(hooks_at(HookPoint::TurnEnd).await);
+        crate::plugin::slot::observe(
+            &start_hooks,
+            "turn_start",
+            serde_json::json!({ "sessionId": session.id, "turnId": turn_id }),
+        )
+        .await;
+        let offered_tools = dispatcher
+            .as_ref()
+            .map_or_else(|| self.offered_tools.clone(), ToolDispatcher::offered);
         let active_skills = load_active_skills_for_agent(
             &self.state,
             session.id,
@@ -322,10 +385,8 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             crate::memory::load_memory_index(&self.swage_root, &self.topic.location())
                 .await
                 .into_element(swage_context::memory::MemoryReach::for_tools(
-                    self.offered_tools
-                        .is_offered(crate::tool::memory::MEMORY_READ_TOOL),
-                    self.offered_tools
-                        .is_offered(crate::tool::memory::MEMORY_WRITE_TOOL),
+                    offered_tools.is_offered(crate::tool::memory::MEMORY_READ_TOOL),
+                    offered_tools.is_offered(crate::tool::memory::MEMORY_WRITE_TOOL),
                 )),
         );
         let reference_materials = crate::material::load_reference_materials(
@@ -333,8 +394,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             session.id,
             &self.topic,
             swage_context::materials::MaterialReach::for_tools(
-                self.offered_tools
-                    .is_offered(crate::tool::material::MATERIAL_READ_TOOL),
+                offered_tools.is_offered(crate::tool::material::MATERIAL_READ_TOOL),
             ),
             context_choices.material_quoting,
         )
@@ -381,24 +441,74 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             reference_materials,
             environment,
             available_skills,
-            self.offered_tools.clone(),
+            offered_tools,
             self.config.default_model_id(),
             context_choices.working_norms_scaffold,
             &hierarchy,
             self.composition.elements.as_deref(),
         );
         let tokeniser = TiktokenTokeniser::new(self.config.default_model_id());
-        let output = execute_context_assembly(
-            &assembly_name,
+        let mut context_program = ContextProgram::select(
+            &self.state,
             &self.config,
-            &elements,
-            &tokeniser,
-            Some(&self.swage_root),
-            &self.topic.location(),
-            &self.agent_id,
-            &session_variables,
-        );
+            &active_graph,
+            &slot_context,
+            self.topic.id,
+            CompletionAttribution {
+                session_id: session.id,
+                turn_id: Some(turn_id),
+            },
+        )
+        .await;
+        let mut assemble = |elements: &[Box<dyn swage_context::element::ContextElement>]| {
+            context_program.assemble(
+                elements,
+                &session_variables,
+                &tokeniser,
+                &assembly_name,
+                &self.config.runtime.context,
+                || {
+                    execute_context_assembly(
+                        &assembly_name,
+                        &self.config,
+                        elements,
+                        &tokeniser,
+                        Some(&self.swage_root),
+                        &self.topic.location(),
+                        &self.agent_id,
+                        &session_variables,
+                    )
+                },
+            )
+        };
+        let output = assemble(&elements);
+        let (output, succession) = Box::pin(super::succession::apply_succession(
+            super::succession::SuccessionTurn {
+                state: &self.state,
+                graph: &active_graph,
+                config: &self.config,
+                context: &slot_context,
+                topic_id: self.topic.id,
+                session_id: session.id,
+                turn_id,
+                diagnosis_thread: None,
+                focus: None,
+                variables: &session_variables,
+                tokeniser: &tokeniser,
+            },
+            elements,
+            output,
+            assemble,
+        ))
+        .await;
         let mut assembly_report = output.report;
+        assembly_report.turn_graph = Some(TurnGraphAccount {
+            revision: active_graph.revision,
+            context_program: context_program.account,
+            succession,
+            hooks: hook_account,
+            branches: Vec::new(),
+        });
         super::redact_report_texts(&self.state, &mut assembly_report).await;
         assembly_report.effective_tool_permissions = Some(self.effective_tool_permissions.clone());
         assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
@@ -421,9 +531,23 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 turn_id,
                 report: assembly_report,
             });
+        let session_id = session.id;
         Ok(DelegatedAssembly {
+            tool_dispatcher: dispatcher,
             messages: output.messages,
             report,
+            observe_end: (!end_hooks.is_empty()).then(|| {
+                Box::new(move |state| {
+                    Box::pin(async move {
+                        crate::plugin::slot::observe(
+                            &end_hooks,
+                            "turn_end",
+                            serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
+                        )
+                        .await;
+                    }) as futures::future::BoxFuture<'static, ()>
+                }) as _
+            }),
         })
     }
 }
@@ -607,7 +731,7 @@ async fn announce_delegated_outcome(
             cost_microcents: None,
             structured_output: turn.structured_output,
         },
-        TurnState::Cancelled => ServerEvent::Cancelled {},
+        TurnState::Cancelled => ServerEvent::Cancelled { turn_id },
         TurnState::Failed | TurnState::Refused | TurnState::Interrupted => ServerEvent::Error {
             code: match turn.state {
                 TurnState::Refused => "provider_refused",
@@ -657,7 +781,7 @@ async fn announce_delegated_outcome(
 
 // Both completion modes publish their child session through the same stop
 // registry; the executor owns the token and its lifetime remains the turn's.
-async fn track_delegated_session(
+pub(crate) async fn track_delegated_session(
     state: &AppState,
     token: CancellationToken,
     mut started_rx: tokio::sync::oneshot::Receiver<swage_agent::DetachedDelegation>,
@@ -673,18 +797,28 @@ async fn track_delegated_session(
                 Ok(started) => {
                     let session_id = started.child_session_id;
                     let turn_id = started.child_turn_id;
-                    state.active_turns.lock().await.insert(session_id, token);
-                    let registration = RegisteredChild { state: state.clone(), session_id, turn_id, settled: false };
+                    let owner = match state.turn_ownership.session(session_id).claim().await {
+                        Some(claim) => Some(claim.start(turn_id, token)),
+                        None => {
+                            tracing::warn!(%session_id, %turn_id, "a delegated child's session is held by another turn; Stop does not reach the child");
+                            None
+                        }
+                    };
+                    let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
                     if let Some(sender) = forward_started { let _ = sender.send(started); }
                     let result = execution.await;
-                    // The guard stays armed until the child leaves the running
-                    // registry: a stop can drop this future while it settles.
+                    // The guard stays armed until the child has handed its
+                    // session on: a stop can drop this future while it settles.
                     announce_delegated_outcome(state, session_id, turn_id, &result).await;
-                    state.active_turns.lock().await.remove(&session_id);
-                    registration.settle();
-                    crate::service::announce_session_updated(&state.broadcast, session_id);
-                    drain_queue_after_delegated_turn(state, session_id, turn_id).await;
+                    match registration.owner.take() {
+                        Some(owner) => {
+                            if let Some(permission) = super::turn_release::hand_off(state, owner, None).await {
+                                crate::turn_queue::spawn_drain_after(state.clone(), permission);
+                            }
+                        }
+                        None => drain_queue_after_delegated_turn(state, session_id, turn_id).await,
+                    }
                     result
                 }
                 Err(_) => execution.await,
@@ -705,32 +839,24 @@ async fn track_delegated_session(
     }
 }
 
-/// A delegated child registered as running. A Wait-mode child is awaited
+/// A delegated child holding its session. A Wait-mode child is awaited
 /// inside its parent's tool call, which is dropped when the parent is stopped;
-/// the child's execution goes with it. Dropped before it settles, the
-/// registration records the child's turn as cancelled, tells its open view so,
-/// and releases the session from the running registry, so the child is not
-/// shown or treated as running afterwards. Its queue stays standing, as after
-/// any stop.
+/// the child's execution goes with it. Dropped before its owner hands the
+/// session on, the registration records the child's turn as cancelled, tells
+/// its open view so, and frees the session, so the child is not shown or
+/// treated as running afterwards. Its queue stays standing, as after any stop.
 struct RegisteredChild {
     state: AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    settled: bool,
-}
-
-impl RegisteredChild {
-    /// The child has left the running registry; its caller settles the rest.
-    fn settle(mut self) {
-        self.settled = true;
-    }
+    owner: Option<super::ownership::OwnedTurn>,
 }
 
 impl Drop for RegisteredChild {
     fn drop(&mut self) {
-        if self.settled {
+        let Some(owner) = self.owner.take() else {
             return;
-        }
+        };
         let (state, session_id, turn_id) = (self.state.clone(), self.session_id, self.turn_id);
         // Drop is synchronous; the cleanup awaits storage and the registry.
         std::mem::drop(tokio::spawn(async move {
@@ -760,7 +886,8 @@ impl Drop for RegisteredChild {
             }
             announce_delegated_outcome(&state, session_id, turn_id, &Err(AgentError::Cancelled))
                 .await;
-            state.active_turns.lock().await.remove(&session_id);
+            // A stopped child leaves its queue standing.
+            let _ = owner.release(TurnState::Cancelled).await;
             crate::service::announce_session_updated(&state.broadcast, session_id);
         }));
     }
@@ -783,17 +910,17 @@ fn signalling_approval_registrar(state: AppState) -> swage_agent::ApprovalChanne
     })
 }
 
-/// Signal the session an approval's turn belongs to.
+/// Signal the session where the question was asked.
 fn announce_approval_session(state: &AppState, approval_id: Uuid) {
     let state = state.clone();
     tokio::spawn(async move {
-        let session_id = async {
-            let approval = state.storage.get_approval(approval_id).await.ok()??;
-            crate::question::owner_session_id(state.storage.as_ref(), &approval.owner)
-                .await
-                .ok()?
-        }
-        .await;
+        let session_id = state
+            .storage
+            .get_approval(approval_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|approval| approval.session_id);
         match session_id {
             Some(session_id) => {
                 crate::service::announce_session_updated(&state.broadcast, session_id)
@@ -865,6 +992,27 @@ impl GatewayDelegationHandler {
     }
 }
 
+pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
+    Arc::new(move |session_id, preset, stop| {
+        let state = state.clone();
+        Box::pin(async move {
+            let admission = state.session_authority.admit(session_id, stop).await;
+            let session = state
+                .storage
+                .get_session(session_id)
+                .await?
+                .ok_or(AgentError::SessionNotFound(session_id))?;
+            if session.permission_preset != Some(preset) {
+                return Err(AgentError::InvalidConfig(
+                    "the delegated session's permission preset changed while starting its turn"
+                        .into(),
+                ));
+            }
+            Ok(Box::new(admission) as Box<dyn Send + Sync>)
+        })
+    })
+}
+
 fn delegate_message_payload(
     composition: DispatchContextComposition,
     task: &str,
@@ -908,18 +1056,15 @@ impl DelegationHandler for GatewayDelegationHandler {
         let active_workspace_attachment_id =
             sender_filesystem_authority.active_workspace_attachment_id;
         let sender_session_id = sender_filesystem_authority.session_id;
-        let depth_limit =
-            match self.depth_limit {
-                Some(limit) => limit,
-                None => load_session_config(&self.state, &topic.location(), sender_agent_id)
-                    .map_err(|error| {
-                        AgentError::InvalidConfig(format!(
-                            "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
-                        ))
-                    })?
-                    .sessions
-                    .max_delegation_depth,
-            };
+        let sender_config = load_session_config(&self.state, &topic.location(), sender_agent_id)
+            .map_err(|error| {
+                AgentError::InvalidConfig(format!(
+                    "failed to load dispatch bound for agent {sender_agent_id:?}: {error}"
+                ))
+            })?;
+        let depth_limit = self
+            .depth_limit
+            .unwrap_or(sender_config.runtime.sessions.max_delegation_depth);
         let child_depth = self.depth + 1;
         let child_handler = Self {
             state: self.state.clone(),
@@ -1005,13 +1150,23 @@ impl DelegationHandler for GatewayDelegationHandler {
             None => composition,
         };
 
-        let target_resolved =
+        let (target_resolved, browser) = {
+            let _settings = self.state.config_updates.lock().await;
+            let target_resolved =
             load_session_config(&self.state, &topic.location(), target_agent_id).map_err(|error| {
                 AgentError::InvalidConfig(format!(
                     "failed to load config for delegated agent '{target_agent_id}' in topic '{}': {error}",
                     topic.slug
                 ))
             })?;
+            let browser = self
+                .state
+                .browser_runtime
+                .for_turn(String::new(), &target_resolved.runtime.tools.browser)
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+            (target_resolved, browser)
+        };
         let target_resolved = match crate::service::resolve_effective_agent_definition(
             self.state.storage.as_ref(),
             target_agent_id,
@@ -1057,6 +1212,18 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
             None => target_resolved,
         };
+        // A continued child runs under its own session's preset, as every
+        // session does: the one it started with, or the one it was switched
+        // to since. Its configuration and its dispatcher both follow.
+        if let Some(existing) = existing_named_child.as_ref() {
+            target_resolved.permission_preset = crate::permission_preset::settle(
+                self.state.storage.as_ref(),
+                &existing.session,
+                target_resolved.permission_preset,
+            )
+            .await
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        }
         let retain_effort = fixed_selection.is_some();
         let mut selection = match fixed_selection {
             Some(selection) => selection,
@@ -1264,7 +1431,11 @@ impl DelegationHandler for GatewayDelegationHandler {
             });
         }
         target_agent_config.approval_prompts_enabled = false;
-        let target_context_transfer_config = target_resolved.communication.context_transfer.clone();
+        let target_context_transfer_config = target_resolved
+            .runtime
+            .communication
+            .context_transfer
+            .clone();
 
         // Delegated child agents execute within the gateway runtime, but their
         // internal tool activity is not surfaced on the parent conversation's
@@ -1285,6 +1456,8 @@ impl DelegationHandler for GatewayDelegationHandler {
         let target_dispatcher_build = build_gateway_dispatcher_for_unattended_execution(
             &self.state,
             GatewayDispatcherRequest {
+                tool_surface: None,
+                browser: Some(Arc::new(browser)),
                 config: &effective_target_resolved,
                 agent_config: &target_agent_config,
                 session_metadata: Some(&session_metadata),
@@ -1296,6 +1469,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                 call_hook: None,
             },
             "delegated turn",
+            // The child executes without a session; its build's audit belongs
+            // to the sender's.
+            BuildAuditOwner::turn(Some(sender_session_id), sender_turn_id),
         )
         .await
         .map_err(|error| {
@@ -1312,8 +1488,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .offered_tools()
                     .contains(crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL),
             );
-            // A delegated child serves the authored frame, as its agent
-            // config does: its session draws no variant of its own.
+            // A delegated child serves the authored delivered-material frame.
             let history = match super::history::rebuild_thread_history_messages_with_retrieval(
                 &self.state,
                 existing.thread_id,
@@ -1335,7 +1510,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 }
             };
             Some(DelegatedChildContinuation {
-                session_id: existing.session_id,
+                session_id: existing.session.id,
                 thread_id: existing.thread_id,
                 history,
             })
@@ -1345,6 +1520,7 @@ impl DelegationHandler for GatewayDelegationHandler {
 
         let router = Arc::new(self.state.message_router());
         let executor = DelegationExecutor {
+            admission: Some(admit_delegation(self.state.clone())),
             execution_isolation: Some(super::turn_isolation(&target_dispatcher_build.isolation)),
             storage: self.state.storage.clone(),
             provider: child_provider,
@@ -1364,9 +1540,13 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_agent_id.to_string(),
                 tool_root,
                 silent_ws_tx,
-                effective_tool_permissions_record(&effective_target_resolved),
+                effective_tool_permissions_record(
+                    &effective_target_resolved,
+                    &target_dispatcher.enforced_approvals(),
+                ),
                 composition.clone(),
                 target_dispatcher.offered(),
+                target_dispatcher_build.delegated_tools,
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
         };
@@ -1387,6 +1567,8 @@ impl DelegationHandler for GatewayDelegationHandler {
 
         let delegate_msg = match router
             .send_message(NewAgentMessage {
+                topic_id: (!topic.is_general).then_some(topic.id),
+                lifetime_secs: sender_config.runtime.communication.message_ttl_secs,
                 sender_agent_id: sender_agent_id.to_string(),
                 recipient_agent_id: target_agent_id.to_string(),
                 kind: swage_core::MessageKind::Delegate,
@@ -1435,7 +1617,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                                 topic_id,
                                 target_agent_config,
                                 target_context_transfer_config,
-                                Some(target_dispatcher),
+                                None,
                                 session_metadata,
                                 child_cancel_token.clone(),
                                 Some(started_tx),
@@ -1547,7 +1729,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                             topic_id,
                             target_agent_config,
                             target_context_transfer_config,
-                            Some(target_dispatcher),
+                            None,
                             session_metadata,
                             child_cancel_token.clone(),
                             Some(started_tx),
@@ -1799,7 +1981,7 @@ mod settlement_tests {
             .unwrap();
         let execution = Box::pin(async {
             registered_rx.await.unwrap();
-            assert!(state.active_turns.lock().await.contains_key(&session_id));
+            assert!(state.session_is_occupied(session_id).await);
             if queue_message {
                 crate::turn_queue::queue_input(
                     &state,
@@ -1821,7 +2003,13 @@ mod settlement_tests {
             }
             if ending == TurnState::Cancelled {
                 super::super::cancel_turn(&state, session_id).await.unwrap();
-                assert!(state.active_turns.lock().await[&session_id].is_cancelled());
+                assert!(
+                    state
+                        .session_turn_token(session_id)
+                        .await
+                        .unwrap()
+                        .is_cancelled()
+                );
             }
             state
                 .storage
@@ -1831,6 +2019,8 @@ mod settlement_tests {
             state
                 .storage
                 .create_agent_message(swage_storage::NewAgentMessage {
+                    topic_id: None,
+                    lifetime_secs: 86_400,
                     sender_agent_id: "gateway".into(),
                     recipient_agent_id: "parent".into(),
                     kind: swage_core::MessageKind::Result,
@@ -1853,7 +2043,7 @@ mod settlement_tests {
         )
         .await
         .expect("tracked child should return its durable result");
-        assert!(!state.active_turns.lock().await.contains_key(&session_id));
+        assert!(!state.session_is_occupied(session_id).await);
         // Views of running work hear the child start and settle, as they do
         // for a turn started in the child's own conversation.
         let mut session_signals = 0;
@@ -1963,6 +2153,7 @@ mod settlement_tests {
         let reply = state
             .storage
             .append_message(swage_storage::model::AppendMessage {
+                client_id: None,
                 thread_id,
                 attachments: vec![],
                 turn_id: Some(turn.id),
@@ -1995,7 +2186,8 @@ mod settlement_tests {
             .try_recv()
             .expect("child must settle after its recorded reply");
         assert!(match ending {
-            TurnState::Cancelled => matches!(terminal, crate::websocket::ServerEvent::Cancelled {}),
+            TurnState::Cancelled =>
+                matches!(terminal, crate::websocket::ServerEvent::Cancelled { .. }),
             _ =>
                 matches!(terminal, crate::websocket::ServerEvent::TurnComplete { turn_id, .. } if turn_id == turn.id),
         });
@@ -2142,7 +2334,7 @@ mod settlement_tests {
             })
         };
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !state.active_turns.lock().await.contains_key(&session_id) {
+            while !state.session_is_occupied(session_id).await {
                 tokio::task::yield_now().await;
             }
         })
@@ -2154,7 +2346,7 @@ mod settlement_tests {
         let _ = tracking.await;
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while state.active_turns.lock().await.contains_key(&session_id) {
+            while state.session_is_occupied(session_id).await {
                 tokio::task::yield_now().await;
             }
         })
@@ -2164,7 +2356,8 @@ mod settlement_tests {
         assert_eq!(recorded.state, TurnState::Cancelled);
         let settled = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                if let Some(crate::websocket::ServerEvent::Cancelled {}) = receiver.recv().await {
+                if let Some(crate::websocket::ServerEvent::Cancelled { .. }) = receiver.recv().await
+                {
                     return;
                 }
             }

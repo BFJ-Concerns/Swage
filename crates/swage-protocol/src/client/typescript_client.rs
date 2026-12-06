@@ -100,7 +100,8 @@ fn render_function(out: &mut String, route: &Route) {
             ParameterType::Boolean => "boolean",
             ParameterType::Uuid | ParameterType::String => "string",
         };
-        format!("{}{}: {kind}", camel(parameter.name), optional)
+        let nullable = if parameter.nullable { " | null" } else { "" };
+        format!("{}{}: {kind}{nullable}", camel(&parameter.name), optional)
     }));
     let return_type = route
         .response
@@ -140,12 +141,18 @@ fn render_function(out: &mut String, route: &Route) {
     } else {
         out.push_str("  const query = new URLSearchParams();\n");
         for parameter in &route.query_parameters {
-            let name = camel(parameter.name);
+            let name = camel(&parameter.name);
             let value = match parameter.kind {
                 ParameterType::Boolean => format!("String({name})"),
                 ParameterType::Uuid | ParameterType::String => name.clone(),
             };
-            if parameter.required {
+            if parameter.nullable {
+                let _ = writeln!(
+                    out,
+                    "  if ({name} != null) query.set(\"{}\", {value});",
+                    parameter.name
+                );
+            } else if parameter.required {
                 let _ = writeln!(out, "  query.set(\"{}\", {value});", parameter.name);
             } else {
                 let _ = writeln!(
@@ -249,7 +256,7 @@ mod tests {
     fn archived_query_is_projected_as_a_serialised_boolean() {
         let rendered = render();
         assert!(rendered.contains(
-            "export async function listRecentSessions(topicId?: string, archived?: boolean): Promise<RecentSessionsResponse>"
+            "export async function listRecentSessions(topicId?: string | null, archived?: boolean): Promise<RecentSessionsResponse>"
         ));
         assert!(
             rendered

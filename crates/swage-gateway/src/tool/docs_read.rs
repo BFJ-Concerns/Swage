@@ -23,6 +23,10 @@ pub struct DocsReadTool {
 
 #[async_trait]
 impl Tool for DocsReadTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         DOCS_READ_TOOL
     }

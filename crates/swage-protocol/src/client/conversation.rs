@@ -132,6 +132,8 @@ pub struct ConversationResponse {
     pub agent_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    /// How much the session asks before it acts.
+    pub permission_preset: super::permission::PermissionPreset,
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
 }
@@ -168,6 +170,8 @@ pub struct ConversationDetail {
     pub agent_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    /// How much the session asks before it acts.
+    pub permission_preset: super::permission::PermissionPreset,
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
     /// The thread the conversation started on. `messages` are its messages;
@@ -345,6 +349,10 @@ impl std::str::FromStr for MessageOrigin {
 pub struct MessageView {
     /// The message's own identity — what a branch is taken from.
     pub id: Uuid,
+    /// Identifies the originating submission when the client supplied an ID.
+    /// A branch copy retains this value and has its own message ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<Uuid>,
     pub thread_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<Uuid>,

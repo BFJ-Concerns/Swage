@@ -1539,10 +1539,8 @@ mod tests {
                 .await
                 .unwrap();
         state
-            .active_turns
-            .lock()
-            .await
-            .insert(session.id, CancellationToken::new());
+            .occupy_session(session.id, CancellationToken::new())
+            .await;
 
         telegram.push_update(2, 777, "B");
         telegram.push_update(3, 777, "C");

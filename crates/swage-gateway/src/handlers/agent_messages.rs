@@ -28,9 +28,51 @@ pub async fn send_agent_message(
         .kind
         .parse::<MessageKind>()
         .map_err(|e| ApiError::validation(e.to_string()))?;
-    let topic_id = req.topic_id;
+    let sender_session = sender_turn_session(&state, req.sender_turn_id).await?;
+    if let Some(turn_id) = req.sender_turn_id
+        && sender_session.is_none()
+    {
+        return Err(ApiError::not_found("sender turn", turn_id));
+    }
+    let correlation = if matches!(kind, MessageKind::Result | MessageKind::Cancel)
+        && let Some(id) = req.correlation_id
+    {
+        let delegate = state
+            .storage
+            .get_agent_message(id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .filter(|message| message.kind == MessageKind::Delegate)
+            .ok_or_else(|| ApiError::not_found("delegate message", id))?;
+        Some(delegate.topic_id)
+    } else {
+        None
+    };
+    let general = state
+        .topic_store
+        .general_scope()
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let canonical = |id: Option<Uuid>| id.filter(|id| *id != general.id);
+    let inherited_topic = correlation.map(canonical).or_else(|| {
+        sender_session
+            .as_ref()
+            .map(|session| canonical(Some(session.topic_id)))
+    });
+    if let Some(inherited) = inherited_topic
+        && req.topic_id.is_some()
+        && canonical(req.topic_id) != inherited
+    {
+        return Err(ApiError::validation(
+            "the message topic disagrees with its sending scope".into(),
+        ));
+    }
+    let topic_id = inherited_topic.unwrap_or_else(|| canonical(req.topic_id));
+    let execution_topic_id = req
+        .topic_id
+        .or_else(|| sender_session.as_ref().map(|session| session.topic_id));
 
-    if kind == MessageKind::Delegate && topic_id.is_none() {
+    if kind == MessageKind::Delegate && execution_topic_id.is_none() {
         return Err(ApiError::validation(
             "delegate messages require topic_id so execution uses the correct topic configuration"
                 .to_string(),
@@ -42,11 +84,36 @@ pub async fn send_agent_message(
     let router = state.message_router();
     let sender_agent_id = req.sender_agent_id;
     let recipient_agent_id = req.recipient_agent_id;
+    if [&sender_agent_id, &recipient_agent_id]
+        .into_iter()
+        .any(|agent| {
+            !matches!(std::path::Path::new(agent).components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(name)] if *name == agent.as_str())
+        })
+    {
+        return Err(ApiError::validation(
+            "message agents must each name one agent".into(),
+        ));
+    }
     let payload = req.payload;
     let sender_turn_id = req.sender_turn_id;
 
+    let topic = if let Some(id) = topic_id {
+        state
+            .topic_store
+            .get(id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .ok_or_else(|| ApiError::not_found("topic", id))?
+    } else {
+        general
+    };
+    let config = crate::turn::load_session_config(&state, &topic.location(), &sender_agent_id)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     let msg = router
         .send_message(NewAgentMessage {
+            topic_id,
+            lifetime_secs: config.runtime.communication.message_ttl_secs,
             sender_agent_id,
             recipient_agent_id,
             kind,
@@ -57,7 +124,8 @@ pub async fn send_agent_message(
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     if msg.kind == MessageKind::Delegate {
-        let execution_topic_id = topic_id.expect("delegate topic_id was validated before storage");
+        let execution_topic_id =
+            execution_topic_id.expect("delegate topic_id was validated before storage");
         let state_for_task = state.clone();
         let msg_for_task = msg.clone();
         tokio::spawn(async move {
@@ -109,12 +177,21 @@ async fn execute_external_delegate_message(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("topic", topic_id))?;
 
-    let target_resolved = crate::turn::load_session_config(
-        &state,
-        &topic.location(),
-        &delegate_msg.recipient_agent_id,
-    )
-    .map_err(|error| ApiError::internal(error.to_string()))?;
+    let (target_resolved, browser) = {
+        let _settings = state.config_updates.lock().await;
+        let target_resolved = crate::turn::load_session_config(
+            &state,
+            &topic.location(),
+            &delegate_msg.recipient_agent_id,
+        )
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+        let browser = state
+            .browser_runtime
+            .for_turn(String::new(), &target_resolved.runtime.tools.browser)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        (target_resolved, browser)
+    };
     let mut bound_agent_ids = match sender_turn_id {
         Some(turn_id) => crate::turn::dispatch_bound_agent_ids_for_turn(&state, turn_id)
             .await
@@ -154,8 +231,10 @@ async fn execute_external_delegate_message(
     );
     let delegation_handler = crate::turn::GatewayDelegationHandler::new(state.clone());
 
-    let active_workspace_attachment_id =
-        active_workspace_attachment_for_sender_turn(&state, sender_turn_id).await?;
+    let sender_session = sender_turn_session(&state, sender_turn_id).await?;
+    let active_workspace_attachment_id = sender_session
+        .as_ref()
+        .and_then(|session| session.active_workspace_attachment_id);
     let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
         &state,
         delegate_msg.recipient_agent_id.clone(),
@@ -167,7 +246,11 @@ async fn execute_external_delegate_message(
     )
     .await;
     target_agent_config.approval_prompts_enabled = false;
-    let target_context_transfer_config = target_resolved.communication.context_transfer.clone();
+    let target_context_transfer_config = target_resolved
+        .runtime
+        .communication
+        .context_transfer
+        .clone();
     let composition = crate::turn::DispatchContextComposition::from_payload(&delegate_msg.payload)
         .map_err(|error| ApiError::validation(error.to_string()))?;
     // Delegated activity must not reach the parent WebSocket. Shared assembly
@@ -178,6 +261,8 @@ async fn execute_external_delegate_message(
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
+            tool_surface: None,
+            browser: Some(Arc::new(browser)),
             config: &effective_target_resolved,
             agent_config: &target_agent_config,
             session_metadata: None,
@@ -189,6 +274,14 @@ async fn execute_external_delegate_message(
             call_hook: None,
         },
         "external delegated turn",
+        // The child executes without a session; its build's audit belongs to
+        // the sender's session and turn, or, sent without a sender turn, to
+        // this message.
+        external_delegate_audit_owner(
+            sender_session.as_ref().map(|session| session.id),
+            sender_turn_id,
+            delegate_msg.id,
+        ),
     )
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -196,9 +289,10 @@ async fn execute_external_delegate_message(
     let router = Arc::new(state.message_router());
 
     let executor = DelegationExecutor {
+        admission: Some(crate::turn::admit_delegation(state.clone())),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
-        provider: state.active_provider(),
+        provider: crate::startup::selected_model_provider(&state, &target_resolved).await,
         hook_registry: state.hook_registry.clone(),
         leak_detector: None,
         approval_registrar: Some(crate::turn::build_approval_registrar(
@@ -217,32 +311,39 @@ async fn execute_external_delegate_message(
             delegate_msg.recipient_agent_id.clone(),
             tool_root,
             silent_ws_tx,
-            crate::turn::effective_tool_permissions_record(&effective_target_resolved),
+            crate::turn::effective_tool_permissions_record(
+                &effective_target_resolved,
+                &dispatcher_build.dispatcher.enforced_approvals(),
+            ),
             composition,
             dispatcher_build.dispatcher.offered(),
+            dispatcher_build.delegated_tools,
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),
         )),
     };
 
-    let result = executor
-        .execute_delegation(
-            &delegate_msg,
-            sender_turn_id,
-            None,
-            topic_id,
-            target_agent_config,
-            target_context_transfer_config,
-            Some(dispatcher_build.dispatcher),
-            session_metadata,
-            tokio_util::sync::CancellationToken::new(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let execution = executor.execute_delegation(
+        &delegate_msg,
+        sender_turn_id,
+        None,
+        topic_id,
+        target_agent_config,
+        target_context_transfer_config,
+        None,
+        session_metadata,
+        cancel.clone(),
+        Some(started_tx),
+        None,
+        None,
+        None,
+    );
+    let result =
+        crate::turn::track_delegated_session(&state, cancel, started_rx, None, Box::pin(execution))
+            .await;
 
     crate::turn::shutdown_sandbox_guard(
         &dispatcher_build.sandbox_guard,
@@ -262,10 +363,12 @@ async fn execute_external_delegate_message(
     Ok(())
 }
 
-async fn active_workspace_attachment_for_sender_turn(
+/// The session the sender turn belongs to; none when the request named no
+/// sender turn or the turn's session is gone.
+async fn sender_turn_session(
     state: &AppState,
     sender_turn_id: Option<Uuid>,
-) -> Result<Option<Uuid>, ApiError> {
+) -> Result<Option<swage_storage::model::Session>, ApiError> {
     let Some(turn_id) = sender_turn_id else {
         return Ok(None);
     };
@@ -283,15 +386,25 @@ async fn active_workspace_attachment_for_sender_turn(
     else {
         return Ok(None);
     };
-    let Some(session) = state
+    state
         .storage
         .get_session(thread.session_id)
         .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-    else {
-        return Ok(None);
-    };
-    Ok(session.active_workspace_attachment_id)
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
+
+fn external_delegate_audit_owner(
+    sender_session_id: Option<Uuid>,
+    sender_turn_id: Option<Uuid>,
+    message_id: Uuid,
+) -> crate::turn::BuildAuditOwner {
+    match sender_turn_id {
+        Some(turn_id) => crate::turn::BuildAuditOwner::turn(sender_session_id, turn_id),
+        None => crate::turn::BuildAuditOwner {
+            session_id: None,
+            subject: crate::turn::BuildAuditSubject::AgentMessage(message_id),
+        },
+    }
 }
 
 async fn deliver_external_delegate_completion(

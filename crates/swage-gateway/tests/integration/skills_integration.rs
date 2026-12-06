@@ -12,7 +12,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::support::{WsStream, start_live_server, ws_collect_until_with};
+use crate::support::{
+    WsStream, sandboxed_config_with_approvals, start_live_server, ws_collect_until,
+    ws_collect_until_with,
+};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -81,7 +84,7 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
     let root = tmp.path();
     let (provider, requests) = fixed_response_provider_with_capture("Commission ready.");
     let (router, addr, storage) =
-        start_test_server_with_config(root, provider, swage_config::ResolvedConfig::default())
+        start_test_server_with_config(root, provider, sandboxed_config_with_approvals(vec![]))
             .await;
     let topic = swage_storage::store::TopicStore::general_scope(storage.as_ref())
         .await
@@ -168,7 +171,6 @@ fn create_skill(base: &std::path::Path, name: &str, description: &str, instructi
 }
 
 /// Create a skill with a display name and tool requirements.
-#[allow(dead_code)]
 fn create_skill_with_tools(
     base: &std::path::Path,
     name: &str,
@@ -322,7 +324,7 @@ async fn slash_command_activates_skill_and_appears_in_assembly_report() {
         "Review the code change systematically:\n\n1. Correctness\n2. Edge cases\n3. Clarity",
     );
 
-    let config = swage_config::ResolvedConfig::default();
+    let config = sandboxed_config_with_approvals(vec![]);
     let (router, addr, storage) = start_test_server_with_config(
         root,
         fixed_response_provider("I'll review the code."),
@@ -429,7 +431,7 @@ async fn agent_level_skill_appears_in_assembly_without_invocation() {
         "You are a helpful coding assistant. Be precise and concise.",
     );
 
-    let config = swage_config::ResolvedConfig::default();
+    let config = sandboxed_config_with_approvals(vec![]);
     let (router, addr, _storage) = start_test_server_with_config(
         root,
         fixed_response_provider("Hello! How can I help?"),
@@ -515,7 +517,7 @@ async fn activated_skill_persists_across_multiple_turns() {
         "Help the user debug issues step by step.",
     );
 
-    let config = swage_config::ResolvedConfig::default();
+    let config = sandboxed_config_with_approvals(vec![]);
     let (provider, requests) = fixed_response_provider_with_capture("Let me help.");
     let (router, addr, storage) = start_test_server_with_config(root, provider, config).await;
 
@@ -577,8 +579,15 @@ async fn activated_skill_persists_across_multiple_turns() {
         )
         .await;
 
-        let context_assembled =
-            ws_wait_for_event(&mut stream, "context_assembled", WEBSOCKET_EVENT_DEADLINE).await;
+        let events = ws_collect_until(&mut stream, "turn_complete", WEBSOCKET_EVENT_DEADLINE).await;
+        let context_assembled = events
+            .iter()
+            .find(|event| event["type"] == "context_assembled")
+            .unwrap_or_else(|| panic!("missing assembly on turn {i}: {events:#?}"));
+        assert_eq!(
+            context_assembled["turn_id"],
+            events.last().unwrap()["turn_id"]
+        );
 
         let skills_element = context_assembled["report"]["elements"]
             .as_array()
@@ -600,11 +609,6 @@ async fn activated_skill_persists_across_multiple_turns() {
             source.contains("debug-helper"),
             "skill should persist in provenance across turns, turn {i}: {source}"
         );
-
-        // Context is emitted near the start of a turn. Wait for the turn to
-        // finish before sending the next message, otherwise the next send can
-        // race the active-turn guard under load.
-        ws_wait_for_event(&mut stream, "turn_complete", WEBSOCKET_EVENT_DEADLINE).await;
     }
 
     // Token counts should be consistent across turns (same skill, same content).
@@ -616,6 +620,141 @@ async fn activated_skill_persists_across_multiple_turns() {
         skill_token_counts[1], skill_token_counts[2],
         "skill token count should be consistent between turns 2 and 3"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscribed_connection_receives_queued_skill_context_and_usage() {
+    let events = observe_queued_skill_turn(true).await;
+    let context = events
+        .iter()
+        .find(|event| event["type"] == "context_assembled")
+        .unwrap_or_else(|| panic!("subscribed view missed recorded queued context: {events:#?}"));
+    let completed = events.last().unwrap();
+    assert_eq!(context["turn_id"], completed["turn_id"]);
+    assert!(
+        context["report"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|element| element["name"] == "skills"
+                && element["source"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("debug-helper"))
+    );
+    assert_eq!(completed["input_tokens"], 100);
+    assert_eq!(completed["output_tokens"], 50);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsubscribed_connection_receives_queued_completion_without_observability() {
+    let events = observe_queued_skill_turn(false).await;
+    assert!(
+        events
+            .iter()
+            .all(|event| event["type"] != "context_assembled"),
+        "an unsubscribed view must not receive successful assembly reports: {events:#?}"
+    );
+    let completed = events.last().unwrap();
+    assert!(completed["input_tokens"].is_null());
+    assert!(completed["output_tokens"].is_null());
+    assert!(completed["cost_microcents"].is_null());
+}
+
+async fn observe_queued_skill_turn(subscribe_to_context: bool) -> Vec<Value> {
+    let root = tempfile::TempDir::new().unwrap();
+    create_skill(
+        root.path(),
+        "debug-helper",
+        "Debugging assistance",
+        "Help the user debug issues step by step.",
+    );
+    let (first_chunks, first_round) = tokio::sync::mpsc::channel(4);
+    let (queued_chunks, queued_round) = tokio::sync::mpsc::channel(4);
+    let provider = swage_gateway::fixtures::ChannelProvider::new(
+        "mock-skills-model",
+        vec![first_round, queued_round],
+    );
+    let mut config = sandboxed_config_with_approvals(vec![]);
+    config.runtime.observability.force_on = false;
+    let (router, addr, storage) =
+        start_test_server_with_config(root.path(), provider, config).await;
+    let (status, conversation) = http(&router, "POST", "/api/conversations").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (mut sink, mut stream) = connect_ws(addr, conversation["id"].as_str().unwrap()).await;
+    if subscribe_to_context {
+        ws_send(
+            &mut sink,
+            json!({"type": "subscribe", "channels": ["context"]}),
+        )
+        .await;
+    }
+    ws_send(
+        &mut sink,
+        json!({"type": "send_message", "content": "/debug-helper"}),
+    )
+    .await;
+    let activated =
+        ws_wait_for_event(&mut stream, "skill_activated", WEBSOCKET_EVENT_DEADLINE).await;
+    assert_eq!(activated["name"], "debug-helper");
+    first_chunks
+        .send(StreamChunk::Delta {
+            content: "Let me help.".into(),
+        })
+        .await
+        .unwrap();
+    ws_wait_for_event(&mut stream, "token", WEBSOCKET_EVENT_DEADLINE).await;
+
+    // Hold the first round open until the socket confirms the follow-up is queued.
+    ws_send(
+        &mut sink,
+        json!({"type": "send_message", "content": "How do I start?"}),
+    )
+    .await;
+    let queued = ws_wait_for_event(&mut stream, "message_queued", WEBSOCKET_EVENT_DEADLINE).await;
+    assert_eq!(queued["queued"]["content"], "How do I start?");
+    let queued_id = &queued["queued"]["id"];
+    queued_chunks
+        .send(StreamChunk::Delta {
+            content: "Start by describing the error.".into(),
+        })
+        .await
+        .unwrap();
+    queued_chunks
+        .send(StreamChunk::Usage(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+        }))
+        .await
+        .unwrap();
+    for chunks in [first_chunks, queued_chunks] {
+        chunks
+            .send(StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            })
+            .await
+            .unwrap();
+    }
+
+    let first = ws_wait_for_event(&mut stream, "turn_complete", WEBSOCKET_EVENT_DEADLINE).await;
+    let events = ws_collect_until(&mut stream, "turn_complete", WEBSOCKET_EVENT_DEADLINE).await;
+    let drained = events
+        .iter()
+        .find(|event| event["type"] == "queue_drained")
+        .expect("queued input is served by the drain");
+    assert_eq!(drained["queued_ids"], json!([queued_id]));
+    let completed = events.last().unwrap();
+    assert_eq!(completed["turn_id"], drained["turn_id"]);
+    assert_ne!(first["turn_id"], completed["turn_id"]);
+    let turn_id = completed["turn_id"].as_str().unwrap().parse().unwrap();
+    assert!(
+        swage_storage::store::ContextSnapshotStore::get_snapshot(storage.as_ref(), turn_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the queued turn assembled and recorded its context"
+    );
+    events
 }
 
 /// Deactivation of agent-level skills is rejected.
@@ -638,7 +777,7 @@ async fn deactivating_agent_level_skill_returns_error() {
         "You are a code assistant.",
     );
 
-    let config = swage_config::ResolvedConfig::default();
+    let config = sandboxed_config_with_approvals(vec![]);
     let (router, addr, _storage) =
         start_test_server_with_config(root, fixed_response_provider("ok"), config).await;
 
@@ -711,7 +850,7 @@ async fn skills_listing_shows_resolved_skills_with_override() {
         "Format code according to topic standards.",
     );
 
-    let config = swage_config::ResolvedConfig::default();
+    let config = sandboxed_config_with_approvals(vec![]);
     let (router, _addr, storage) =
         start_test_server_with_config(root, fixed_response_provider("ok"), config).await;
 

@@ -21,6 +21,12 @@ pub trait ToolContext: Send + Sync {
     // into the concrete type's storage.
     fn user_info(&self) -> Option<&UserInfo>;
 
+    /// The execution's live question gate. If policy requires an answer and
+    /// this capability is absent, the tool must refuse the action.
+    fn questions(&self) -> Option<std::sync::Arc<dyn crate::question::AskQuestion>> {
+        None
+    }
+
     fn tool_output_directory(&self) -> Option<&Path> {
         None
     }
@@ -42,6 +48,45 @@ pub trait ToolContext: Send + Sync {
 
     fn turn_id(&self) -> Option<uuid::Uuid> {
         None
+    }
+}
+
+impl dyn ToolContext + '_ {
+    /// Ask about the action that the call's policy requires a person to review.
+    /// A tool waits before performing the action, even when it has already
+    /// done other work in this invocation.
+    ///
+    /// ```
+    /// # use swage_core::ToolError;
+    /// # use swage_tool::{context::ToolContext, question::ToolQuestion};
+    /// # use swage_protocol::client::question::QuestionSubject;
+    /// # async fn review(ctx: &dyn ToolContext, tool: &str, args: serde_json::Value) -> Result<(), ToolError> {
+    /// // The nested dispatcher has checked the grant and requested review.
+    /// ctx.ask(ToolQuestion {
+    ///     subject: QuestionSubject::ToolCall { tool: tool.into() },
+    ///     tool_name: tool.into(),
+    ///     arguments: args,
+    ///     prompt: format!("Allow {tool} to run?"),
+    ///     context: None,
+    ///     timeout_secs: None,
+    ///     timeout_policy: None,
+    /// }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn ask(
+        &self,
+        question: crate::question::ToolQuestion,
+    ) -> Result<swage_protocol::client::question::AnswerScope, swage_core::ToolError> {
+        let name = question.tool_name.clone();
+        let answer = match self.questions() {
+            Some(gate) => gate.ask(question).await,
+            None => Err(crate::question::QuestionError::Unavailable),
+        };
+        answer.map_err(|error| swage_core::ToolError::ExecutionFailed {
+            name,
+            message: error.to_string(),
+        })
     }
 }
 

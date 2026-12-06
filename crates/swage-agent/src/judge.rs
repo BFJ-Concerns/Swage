@@ -232,6 +232,16 @@ pub(crate) fn unanswered_location_feedback(tool_name: &str, path: &str, access: 
     )
 }
 
+/// What the model reads when a read-only session refuses a location nobody
+/// has answered for.
+pub(crate) fn read_only_location_feedback(tool_name: &str, path: &str, access: &str) -> String {
+    format!(
+        "Tool error: `{tool_name}` may not {access} `{path}`: the location lies outside this \
+         read-only session's granted locations, and a read-only session asks nobody to allow \
+         more. The call did not run."
+    )
+}
+
 /// What the model reads above a result the judge let through.
 pub(crate) fn allowed_note(reach: &RequestedReach, judgement: &Judgement) -> String {
     match reach {

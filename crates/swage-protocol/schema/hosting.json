@@ -206,6 +206,19 @@
             "reply_action"
           ],
           "type": "object"
+        },
+        {
+          "description": "A durable session decision that can be answered without a live waiter.",
+          "properties": {
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session_id"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -254,6 +267,13 @@
         "prompt"
       ],
       "type": "object"
+    },
+    "ApprovalTimeoutPolicy": {
+      "enum": [
+        "reject",
+        "interrupt"
+      ],
+      "type": "string"
     },
     "AssemblyHistoryEntry": {
       "description": "One turn whose persisted assembly report can be opened in the context inspector.",
@@ -368,6 +388,65 @@
         "summary",
         "metadata",
         "created_at"
+      ],
+      "type": "object"
+    },
+    "BrowserScreenshotPolicy": {
+      "description": "Which browser actions keep a screenshot.",
+      "enum": [
+        "off",
+        "actions",
+        "all"
+      ],
+      "type": "string"
+    },
+    "BrowserToolConfig": {
+      "additionalProperties": false,
+      "description": "The gateway-hosted browser.",
+      "properties": {
+        "allow_hosts": {
+          "description": "Hosts the browser may reach beyond the defaults.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "binary_path": {
+          "description": "The browser executable. Unset, the gateway looks for one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_snapshot_bytes": {
+          "description": "Most bytes of a page snapshot returned to the model.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "page_idle_secs": {
+          "description": "Seconds an idle page is kept open.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "process_idle_secs": {
+          "description": "Seconds an idle browser process is kept running.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "screenshots": {
+          "$ref": "#/$defs/BrowserScreenshotPolicy",
+          "description": "Which actions keep a screenshot."
+        }
+      },
+      "required": [
+        "page_idle_secs",
+        "process_idle_secs",
+        "max_snapshot_bytes",
+        "screenshots",
+        "allow_hosts"
       ],
       "type": "object"
     },
@@ -551,6 +630,52 @@
         "display_name",
         "description",
         "instructions"
+      ],
+      "type": "object"
+    },
+    "CreateSecretRequest": {
+      "properties": {
+        "backend_kind": {
+          "type": "string"
+        },
+        "external_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "material_kind": {
+          "type": "string"
+        },
+        "metadata": true,
+        "name": {
+          "type": "string"
+        },
+        "owner_kind": {
+          "type": "string"
+        },
+        "scope_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope_kind": {
+          "type": "string"
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "material_kind",
+        "owner_kind",
+        "backend_kind",
+        "scope_kind"
       ],
       "type": "object"
     },
@@ -944,6 +1069,44 @@
           "type": "object"
         }
       ]
+    },
+    "GenerateSecretRequest": {
+      "properties": {
+        "length": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "material_kind": {
+          "type": "string"
+        },
+        "metadata": true,
+        "name": {
+          "type": "string"
+        },
+        "owner_kind": {
+          "type": "string"
+        },
+        "scope_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope_kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "material_kind",
+        "owner_kind",
+        "scope_kind"
+      ],
+      "type": "object"
     },
     "GitCredentialRequest": {
       "description": "One HTTPS git credential lookup on the turn's private IPC socket.",
@@ -1500,43 +1663,49 @@
     },
     "PythonExecuteToolConfig": {
       "additionalProperties": false,
+      "description": "Child-process Python execution, shared by python-backed features.",
       "properties": {
         "enabled": {
+          "description": "Whether Python execution is offered at all.",
           "type": "boolean"
         },
         "idle_ttl_secs": {
+          "description": "Seconds an idle worker is kept.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "max_workers": {
+          "description": "Most workers at once. Unset, the machine's parallelism up to eight.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
-        "require_sandbox": {
-          "type": "boolean"
-        },
         "runtime_path": {
+          "description": "An interpreter to use in place of the one the policy finds.",
           "type": [
             "string",
             "null"
           ]
         },
         "runtime_policy": {
-          "$ref": "#/$defs/PythonRuntimePolicy"
+          "$ref": "#/$defs/PythonRuntimePolicy",
+          "description": "Where the interpreter is found."
         },
         "startup_timeout_secs": {
+          "description": "Seconds a worker may take to start.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "timeout_secs": {
+          "description": "Seconds one execution may run.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "warm_target": {
+          "description": "Workers kept started and waiting.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -1549,12 +1718,12 @@
         "idle_ttl_secs",
         "warm_target",
         "max_workers",
-        "runtime_policy",
-        "require_sandbox"
+        "runtime_policy"
       ],
       "type": "object"
     },
     "PythonRuntimePolicy": {
+      "description": "Where Python-backed features find their interpreter.",
       "enum": [
         "bundled_then_system"
       ],
@@ -1630,6 +1799,19 @@
             "kind"
           ],
           "type": "object"
+        },
+        {
+          "description": "Switching a session to the unrestricted preset, where it asks\nnothing and runs its commands without the sandbox.",
+          "properties": {
+            "kind": {
+              "const": "unrestricted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1649,6 +1831,64 @@
         "invocation_id",
         "message_id"
       ],
+      "type": "object"
+    },
+    "RequireApprovalEntry": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RequireApprovalOptions"
+        }
+      ]
+    },
+    "RequireApprovalOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "timeout": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timeout_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalTimeoutPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool"
+      ],
+      "type": "object"
+    },
+    "RotateSecretRequest": {
+      "properties": {
+        "external_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": true,
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "SandboxPolicy": {
@@ -1708,7 +1948,7 @@
         "tool_runtime": {
           "anyOf": [
             {
-              "$ref": "#/$defs/ToolRuntimeSettings"
+              "$ref": "#/$defs/ToolConfig"
             },
             {
               "type": "null"
@@ -1942,12 +2182,25 @@
     },
     "SearchProviderConfig": {
       "additionalProperties": false,
+      "description": "The web search backend. Unset, web search is off.",
       "properties": {
         "base_url": {
+          "description": "The backend's endpoint, such as http://localhost:8080.",
           "type": "string"
         },
         "provider_type": {
-          "type": "string"
+          "default": "searxng",
+          "description": "Which search backend answers.",
+          "enum": [
+            "searxng"
+          ],
+          "title": "Search provider",
+          "type": "string",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
         }
       },
       "required": [
@@ -2052,6 +2305,26 @@
       ],
       "type": "object"
     },
+    "SecretValidationResponse": {
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "valid": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "valid",
+        "detail"
+      ],
+      "type": "object"
+    },
     "SessionPolicy": {
       "description": "Which session each run executes in.\n\n- `fresh` — every run creates a new session in the selected topic, or\n  the general scope when `topic_id` is absent, for\n  `agent_id`, with a deliberately assembled opening context (the\n  schedule's message plus the previous run's outcome).\n- `continuation` — every run continues the named session, executing as\n  whatever agent that session has at run time.",
       "oneOf": [
@@ -2113,15 +2386,62 @@
       ],
       "type": "object"
     },
-    "ToolRuntimeSettings": {
+    "ToolConfig": {
+      "additionalProperties": false,
+      "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nother fields have no Settings control, and a general save carries them\nunchanged.",
       "properties": {
+        "allow": {
+          "description": "Tool names, bundle names, or `*` for every tool.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "browser": {
+          "$ref": "#/$defs/BrowserToolConfig",
+          "description": "The gateway-hosted browser."
+        },
+        "bundles": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Bundle name to the tool names it stands for.",
+          "type": "object"
+        },
+        "deny": {
+          "description": "Tool names or patterns withheld even when allowed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_identical_failures": {
+          "description": "Identical failing calls permitted within one unattended turn.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_output_bytes": {
+          "description": "Bytes of a tool's result kept before the rest is cut.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "python_execute": {
-          "$ref": "#/$defs/PythonExecuteToolConfig"
+          "$ref": "#/$defs/PythonExecuteToolConfig",
+          "description": "Python execution, shared by python-backed features."
+        },
+        "require_approval": {
+          "default": [],
+          "description": "Tools that ask a person before each call: a tool name, or a table\nwith `tool` and its own `timeout` and `timeout_policy`.",
+          "items": {
+            "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": "array",
+          "x-settings-save-route": "scoped_security"
         },
         "search": {
           "anyOf": [
@@ -2131,20 +2451,29 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "The web search backend. Unset, web search is off."
         },
         "shell_timeout_secs": {
+          "description": "Seconds a shell command may run before it is stopped.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
+        "max_identical_failures",
         "shell_timeout_secs",
         "python_execute",
-        "max_output_bytes"
+        "max_output_bytes",
+        "browser",
+        "allow",
+        "deny",
+        "bundles"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
     },
     "UpdateAgentDefinitionRequest": {
       "description": "Whole replacement supplied when updating a durable agent definition.",
@@ -2266,11 +2595,17 @@
     "audit_events": {
       "$ref": "#/$defs/AuditEventListResponse"
     },
+    "create_secret_request": {
+      "$ref": "#/$defs/CreateSecretRequest"
+    },
     "devices": {
       "$ref": "#/$defs/DeviceListResponse"
     },
     "effective_agent_definition_list": {
       "$ref": "#/$defs/EffectiveAgentDefinitionListResponse"
+    },
+    "generate_secret_request": {
+      "$ref": "#/$defs/GenerateSecretRequest"
     },
     "git_credential_request": {
       "$ref": "#/$defs/GitCredentialRequest"
@@ -2296,8 +2631,14 @@
     "presence": {
       "$ref": "#/$defs/PresenceSnapshotResponse"
     },
+    "rotate_secret_request": {
+      "$ref": "#/$defs/RotateSecretRequest"
+    },
     "sandbox": {
       "$ref": "#/$defs/SandboxPolicy"
+    },
+    "secret_validation": {
+      "$ref": "#/$defs/SecretValidationResponse"
     },
     "secrets": {
       "$ref": "#/$defs/SecretListResponse"
@@ -2310,6 +2651,10 @@
     "git_sign_request",
     "git_sign_response",
     "secrets",
+    "create_secret_request",
+    "rotate_secret_request",
+    "generate_secret_request",
+    "secret_validation",
     "presence",
     "approvals",
     "approval_decision",

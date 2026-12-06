@@ -84,7 +84,9 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
     let shell_timeout_secs = runtime.map_or(defaults.shell_timeout_secs, |settings| {
         settings.shell_timeout_secs
     });
-    let max_output_bytes = defaults.max_output_bytes;
+    let max_output_bytes = runtime.map_or(defaults.max_output_bytes, |settings| {
+        settings.max_output_bytes
+    });
 
     vec![
         Box::new(EchoTool),
@@ -163,6 +165,13 @@ async fn main() {
                 _ => (None, None),
             },
             _ => (None, None),
+        };
+        let (port, host) = match swage_gateway::cli::install::with_saved_defaults(port, host) {
+            Ok(bind) => bind,
+            Err(error) => {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            }
         };
         swage_gateway::startup::run_gateway(port, host).await;
         return;

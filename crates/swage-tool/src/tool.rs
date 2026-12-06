@@ -77,6 +77,12 @@ pub trait Tool: Send + Sync {
     /// Human-readable description shown to the model.
     fn description(&self) -> &str;
 
+    /// What this invocation can do outside the conversation. Classify the
+    /// final arguments after any hook rewrite. Arbitrary code is an action.
+    fn effect(&self, _params: &Value) -> crate::session_policy::CallEffect {
+        crate::session_policy::CallEffect::Act
+    }
+
     /// Rendering hints for this tool's calls. Defaults to none — override
     /// where one argument is the call's natural headline.
     fn display_hints(&self) -> ToolDisplayHints {

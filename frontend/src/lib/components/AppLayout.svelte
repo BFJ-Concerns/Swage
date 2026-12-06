@@ -17,6 +17,7 @@
   import { untrack } from "svelte";
   import ConversationChannel from "./ConversationChannel.svelte";
   import ConversationList from "./ConversationList.svelte";
+  import HostSandboxNotice from "./HostSandboxNotice.svelte";
   import OperatorDashboard from "./OperatorDashboard.svelte";
   import SurfacesPane from "./SurfacesPane.svelte";
   import SurfaceLibrary from "./SurfaceLibrary.svelte";
@@ -71,6 +72,7 @@
     onSelectTheme?: (mode: ThemeMode) => void;
     modelOptions?: string[];
     modelCatalogueReady?: boolean;
+    topicConfigurationError?: string | null;
     defaultModelId?: string | null;
     route?: Route;
     onNavigate?: (path: string) => void;
@@ -100,6 +102,7 @@
     onSelectTheme,
     modelOptions = [],
     modelCatalogueReady = false,
+    topicConfigurationError = null,
     defaultModelId = null,
     route,
     onNavigate,
@@ -224,6 +227,7 @@
   const settingsTopicSlug = $derived(route?.settingsTopicSlug ?? null);
   const settingsTopicTab = $derived(route?.settingsTopicTab ?? null);
   const settingsMode = $derived(settingsTab !== null || settingsTopicSlug !== null);
+  let retainSettingsDraft = $state(false);
   const libraryMode = $derived(route?.library ?? false);
   const settingsTopic = $derived(
     settingsTopicSlug
@@ -273,6 +277,7 @@
 </script>
 
 <div class="app-layout">
+<HostSandboxNotice />
 {#if inScope || settingsMode}
   <header class="topbar">
     <button type="button" class="sessions-btn" onclick={() => onOpenSessions?.()}>All sessions</button>
@@ -300,6 +305,51 @@
   </header>
 {/if}
 
+{#if settingsMode || retainSettingsDraft}
+  <!-- The settings window chrome lives here; the surfaces own their content only. -->
+  <div class:settings-window={settingsMode}>
+    {#if settingsMode}
+      <header class="settings-chrome">
+        <h2>Settings</h2>
+        <nav aria-label="Settings sections">
+          {#each SETTINGS_PAGES as [page, label] (page)}
+            <button class:active={settingsTab === page} onclick={() => onNavigate?.(`/settings/${page}`)}>{label}</button>
+          {/each}
+          {#each topicStore?.topics ?? [] as topic (topic.id)}
+            <button
+              class="topic-tab"
+              class:active={settingsTopicSlug === topic.slug}
+              onclick={() => onNavigate?.(`/settings/topic/${encodeURIComponent(topic.slug)}/overview`)}
+            >
+              {topic.name}
+            </button>
+          {/each}
+        </nav>
+        <button class="close" onclick={closeSettings} aria-label="Close settings">×</button>
+      </header>
+    {/if}
+    <div class:settings-body={settingsMode}>
+      {#if settingsTab || retainSettingsDraft}
+        <SettingsPage
+          active={settingsTab !== null}
+          bind:retainDraft={retainSettingsDraft}
+          tab={settingsTab ?? undefined}
+          topicId={currentTopic?.id ?? null}
+          topics={topicStore?.topics ?? []}
+          memoryPage={route?.settingsMemoryPage ?? null}
+          provider={route?.settingsProvider ?? null}
+          {onSettingsSaved}
+          {onNavigate}
+        />
+      {/if}
+      {#if settingsTopicSlug}
+        <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} onTopicsChanged={() => topicStore?.loadTopics()} />
+      {/if}
+    </div>
+  </div>
+{/if}
+
+{#if !settingsMode}
 {#if workflowRunId}
   <!-- A run addressed directly by URL owns the body: its terminal account
        and detailed journal are the complete record of the visit. -->
@@ -320,35 +370,6 @@
       errorMessage={workflowRunError}
     />
   </main>
-{:else if settingsMode}
-  <!-- The settings window chrome lives here; the surfaces own their content only. -->
-  <div class="settings-window">
-    <header class="settings-chrome">
-      <h2>Settings</h2>
-      <nav aria-label="Settings sections">
-        {#each SETTINGS_PAGES as [page, label] (page)}
-          <button class:active={settingsTab === page} onclick={() => onNavigate?.(`/settings/${page}`)}>{label}</button>
-        {/each}
-        {#each topicStore?.topics ?? [] as topic (topic.id)}
-          <button
-            class="topic-tab"
-            class:active={settingsTopicSlug === topic.slug}
-            onclick={() => onNavigate?.(`/settings/topic/${encodeURIComponent(topic.slug)}/overview`)}
-          >
-            {topic.name}
-          </button>
-        {/each}
-      </nav>
-      <button class="close" onclick={closeSettings} aria-label="Close settings">×</button>
-    </header>
-    <div class="settings-body">
-      {#if settingsTopicSlug}
-        <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} onTopicsChanged={() => topicStore?.loadTopics()} />
-      {:else}
-        <SettingsPage tab={settingsTab ?? undefined} topicId={currentTopic?.id ?? null} topics={topicStore?.topics ?? []} memoryPage={route?.settingsMemoryPage ?? null} provider={route?.settingsProvider ?? null} {onSettingsSaved} {onNavigate} />
-      {/if}
-    </div>
-  </div>
 {:else if libraryMode}
   <!-- The shared library's catalogue: what is saved, described and tagged,
        reachable from any session or from the front door. -->
@@ -420,13 +441,14 @@
         <p class="no-session">Surfaces belong to a session: send the first message to start one, then its surfaces open here.</p>
       {/if}
     </div>
-    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelCatalogueReady} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
+    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
   </main>
 {:else}
   <main class="conversation">
     <aside><ConversationList store={conversationStore} {onNewConversation} /></aside>
-    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelCatalogueReady} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
+    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
   </main>
+{/if}
 {/if}
 </div>
 

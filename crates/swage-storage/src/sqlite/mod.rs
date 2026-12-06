@@ -21,6 +21,7 @@ pub mod schedule;
 mod schema;
 pub mod secret;
 pub mod session;
+pub(super) mod session_question;
 pub mod session_variable;
 pub mod skill_activation;
 pub mod surface;
@@ -345,6 +346,7 @@ mod tests {
         );
         storage
             .append_message(AppendMessage {
+                client_id: None,
                 thread_id: thread.id,
                 attachments: Vec::new(),
                 turn_id: Some(turn.id),
@@ -423,6 +425,7 @@ mod tests {
             .unwrap();
         storage
             .enqueue_turn_input(NewQueuedTurnInput {
+                unattended_only: false,
                 requested_model: None,
                 delivery_targets: Vec::new(),
                 client_id: None,

@@ -30,8 +30,20 @@ fn repo_root() -> PathBuf {
 fn typescript_bindings_are_regenerated() {
     let cfg = ts_rs::Config::new().with_out_dir(repo_root().join("frontend/src/lib/protocol"));
 
+    use plugin::isolate::{
+        PluginCompletionReply, PluginCompletionRequest, PluginHandlerContext, ReplyControlInput,
+        SuccessionSummary,
+    };
+    PluginHandlerContext::export_all(&cfg).expect("export plugin handler context");
+    ReplyControlInput::export_all(&cfg).expect("export reply control input");
+    PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
+    PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");
+    SuccessionSummary::export_all(&cfg).expect("export succession summary");
     plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
+    client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
+    write_settings_controls();
+
     plugin::ContextCompactionOutput::export_all(&cfg).expect("export context compaction");
     plugin::ContextOperation::export_all(&cfg).expect("export context operations");
     plugin::ContextProgramInput::export_all(&cfg).expect("export context input");
@@ -58,13 +70,19 @@ fn typescript_bindings_are_regenerated() {
     client::channel::ChannelLinkListResponse::export_all(&cfg).expect("export channel links");
     client::channel::ChannelLinkCodeListResponse::export_all(&cfg).expect("export channel codes");
     client::error::ApiErrorBody::export_all(&cfg).expect("export api error body");
+    client::host::HostSandboxResponse::export_all(&cfg).expect("export host sandbox");
     client::question::RememberedAnswerListResponse::export_all(&cfg)
         .expect("export remembered answers");
+    client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
+        .expect("export preset switch");
+    client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
     client::websocket::ClientEvent::export_all(&cfg).expect("export client events");
     client::websocket::ServerEvent::export_all(&cfg).expect("export server events");
     client::topic::CreateTopicRequest::export_all(&cfg).expect("export create topic");
     client::topic::UpdateTopicRequest::export_all(&cfg).expect("export update topic");
     client::topic::TopicListResponse::export_all(&cfg).expect("export topics");
+    client::memory::MemoryScopeQuery::export_all(&cfg).expect("export memory scope query");
+    client::memory::MemoryPageQuery::export_all(&cfg).expect("export memory page query");
     client::memory::MemoryPageListResponse::export_all(&cfg).expect("export memory pages");
     client::memory::MemoryPageResponse::export_all(&cfg).expect("export memory page");
     client::memory::MemoryInstructionRequest::export_all(&cfg)
@@ -100,8 +118,12 @@ fn typescript_bindings_are_regenerated() {
     client::plugin::PluginListResponse::export_all(&cfg).expect("export plugin list");
     client::plugin::InstallPluginRequest::export_all(&cfg).expect("export install plugin");
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
+    client::plugin::SetPluginSecretBinding::export_all(&cfg).expect("export plugin secret binding");
     client::plugin::PluginSettingsSectionValues::export_all(&cfg)
         .expect("export plugin section values");
+    client::plugin::ReplyControlOffers::export_all(&cfg).expect("export reply control offers");
+    client::plugin::InvokeOfferedReplyControlRequest::export_all(&cfg)
+        .expect("export offered reply control request");
     client::plugin::InvokeReplyControlRequest::export_all(&cfg)
         .expect("export reply control invocation");
     client::plugin::ReplyControlResult::export_all(&cfg).expect("export reply control result");
@@ -120,6 +142,8 @@ fn typescript_bindings_are_regenerated() {
     client::conversation::ConversationThreadDetail::export_all(&cfg)
         .expect("export conversation thread");
     client::context::TurnContextResponse::export_all(&cfg).expect("export turn context");
+    client::provider_account::TranslatedRequestEnvelope::export_all(&cfg)
+        .expect("export translated request envelope");
     client::turn::SubmitTurnRequest::export_all(&cfg).expect("export submit turn");
     client::turn::SubmitTurnResponse::export_all(&cfg).expect("export submit turn response");
     client::conversation::RecentSessionsQuery::export_all(&cfg)
@@ -202,6 +226,7 @@ fn typescript_bindings_are_regenerated() {
     client::workflow::WorkflowDecisionEventPayload::export_all(&cfg)
         .expect("export workflow decision event payload");
     client::workflow::WorkflowRunDetailResponse::export_all(&cfg).expect("export workflow detail");
+    client::workflow::WorkflowRunListQuery::export_all(&cfg).expect("export workflow runs query");
     client::workflow::WorkflowRunListResponse::export_all(&cfg).expect("export workflow runs");
     client::workflow::WorkflowRunStartedEvent::export_all(&cfg)
         .expect("export workflow started event");
@@ -210,6 +235,10 @@ fn typescript_bindings_are_regenerated() {
         .expect("export workflow completed event");
     client::workflow::WorkerIsolation::export_all(&cfg).expect("export worker isolation");
     client::skill::SkillListResponse::export_all(&cfg).expect("export skill catalogue");
+    hosting::CreateSecretRequest::export_all(&cfg).expect("export secret creation request");
+    hosting::RotateSecretRequest::export_all(&cfg).expect("export secret rotation request");
+    hosting::GenerateSecretRequest::export_all(&cfg).expect("export secret generation request");
+    hosting::SecretValidationResponse::export_all(&cfg).expect("export secret validation response");
     hosting::SecretListResponse::export_all(&cfg).expect("export governed secret choices");
     hosting::PresenceSnapshotResponse::export_all(&cfg).expect("export hosting presence");
     hosting::ApprovalListResponse::export_all(&cfg).expect("export hosting approvals");
@@ -291,6 +320,7 @@ fn surface_schemas() -> Vec<serde_json::Value> {
         schema::<channel::ChannelSurface>(),
         schema::<hosting::HostingSurface>(),
         schema::<plugin::PluginProcessSurface>(),
+        schema::<plugin::isolate::PluginIsolateSurface>(),
         schema::<plugin::provider::PluginProviderSurface>(),
     ]
 }
@@ -410,8 +440,14 @@ fn collect_rust_sources(directory: &Path, into: &mut Vec<PathBuf>) {
     }
 }
 
-/// The struct or enum a `struct Foo {` / `enum Foo {` line opens.
+/// The struct or enum a `struct Foo {` / `enum Foo {` line opens, or the
+/// section type a settings declaration's `section … as Foo / PartialFoo {`
+/// line names.
 fn declared_type(line: &str) -> Option<&str> {
+    if line.starts_with("section ") {
+        let (_, named) = line.split_once(" as ")?;
+        return named.split_whitespace().next();
+    }
     let rest = line.strip_prefix("pub ").unwrap_or(line);
     let rest = rest
         .strip_prefix("struct ")
@@ -420,6 +456,32 @@ fn declared_type(line: &str) -> Option<&str> {
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()?;
     (!name.is_empty()).then_some(name)
+}
+
+/// Project just the editable sections into the browser bundle. Keep the keys
+/// literal so a control addresses the same section as the Settings payload.
+fn write_settings_controls() {
+    let mut schema = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<client::runtime_settings::RuntimeSettings>()
+        .to_value();
+    schema.sort_all_objects();
+    let mut sections = Vec::new();
+    for (section, definition) in schema["properties"].as_object().expect("runtime sections") {
+        sections.push(serde_json::json!({
+            "section": section,
+            "panel": definition["x-settings-panel"].as_str().expect("settings panel"),
+            "fields": definition["properties"],
+            "saveRoute": definition["x-settings-save-route"].as_str().expect("settings save route"),
+        }));
+    }
+    let mut controls = serde_json::Value::from(sections);
+    controls.sort_all_objects();
+    let body = serde_json::to_string_pretty(&controls).expect("settings controls serialise");
+    std::fs::write(repo_root().join("frontend/src/lib/protocol/settings-controls.ts"),
+        format!("// Generated from the runtime settings schema.\nexport const settingsControls = {body} as const;\n"))
+        .expect("write settings controls");
 }
 
 /// The field a `name: Type,` line declares, in a struct body or an
@@ -500,6 +562,11 @@ fn hosting_schema_is_regenerated() {
 fn plugin_process_schema_is_regenerated() {
     write_schema::<plugin::PluginProcessSurface>("plugin-process.json");
 }
+#[test]
+fn plugin_isolate_schema_is_regenerated() {
+    write_schema::<plugin::isolate::PluginIsolateSurface>("plugin-isolate.json");
+}
+
 #[test]
 fn plugin_provider_schema_is_regenerated() {
     write_schema::<plugin::provider::PluginProviderSurface>("plugin-provider.json");

@@ -1,3 +1,5 @@
+pub(super) mod redaction;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -24,8 +26,7 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 #[async_trait]
 impl ContextSnapshotStore for SqliteStorage {
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
-        let mut report_json = report_json.to_owned();
-        self.mask(&mut report_json);
+        let report_json = report_json.to_owned();
         let now = Utc::now().to_rfc3339();
 
         self.with_conn(move |conn| {

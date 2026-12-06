@@ -11,6 +11,102 @@ use super::{
     configuration_hierarchy, is_default_context_assembly,
 };
 
+use crate::plugin::slot::{PluginSlot, slot_for_plugin, slot_variant};
+use std::collections::BTreeMap;
+use swage_config::{ResolvedConfig, model::ContextConfig};
+use swage_context::report::AssemblyOutput;
+use swage_plugin::runtime::InvocationContext;
+use swage_protocol::client::turn_graph::{ContextProgramAccount, StepFiller, TurnSlot};
+use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+
+/// A turn's context program selection, retained when succession reassembles
+/// the context. Its account describes the assembly the turn will use.
+pub(super) struct ContextProgram {
+    plugin: Option<PluginSlot>,
+    selection_fallback: Option<String>,
+    attribution: CompletionAttribution,
+    pub(super) account: ContextProgramAccount,
+}
+
+impl ContextProgram {
+    pub(super) async fn select(
+        state: &AppState,
+        config: &ResolvedConfig,
+        graph: &crate::turn_graph::ActiveGraph,
+        context: &InvocationContext,
+        topic_id: Uuid,
+        attribution: CompletionAttribution,
+    ) -> Self {
+        let filler = graph.graph.filler_for(TurnSlot::ContextProgram);
+        let (plugin, selection_fallback) = match &filler {
+            StepFiller::Plugin { name } => {
+                let draw = slot_variant(
+                    state,
+                    &config.experimentation,
+                    TurnSlot::ContextProgram.as_str(),
+                    name,
+                    attribution.session_id,
+                    attribution.turn_id,
+                    Some(topic_id),
+                )
+                .await;
+                match slot_for_plugin(state, &draw.name, context, Some(topic_id)) {
+                    Ok(slot) => (Some(slot), draw.refusal),
+                    Err(reason) => (None, Some(super::after_reason(draw.refusal, reason))),
+                }
+            }
+            _ => (None, None),
+        };
+        Self {
+            plugin,
+            selection_fallback,
+            attribution,
+            account: ContextProgramAccount {
+                filler,
+                served: "builtin".into(),
+                fallback: None,
+            },
+        }
+    }
+
+    pub(super) fn assemble(
+        &mut self,
+        elements: &[Box<dyn ContextElement>],
+        variables: &BTreeMap<String, String>,
+        tokeniser: &TiktokenTokeniser,
+        assembly_name: &str,
+        config: &ContextConfig,
+        kernel: impl Fn() -> AssemblyOutput,
+    ) -> AssemblyOutput {
+        self.account.served = "builtin".into();
+        self.account.fallback.clone_from(&self.selection_fallback);
+        let Some(slot) = &self.plugin else {
+            return kernel();
+        };
+        match COMPLETION_ATTRIBUTION.sync_scope(self.attribution, || {
+            slot.context_program(
+                elements,
+                variables,
+                tokeniser,
+                assembly_name,
+                config,
+                &kernel,
+            )
+        }) {
+            Ok(output) => {
+                self.account.served = format!("plugin {}", slot.plugin);
+                output
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the context-program plugin failed; the kernel's assembly serves");
+                self.account.fallback =
+                    Some(super::after_reason(self.account.fallback.take(), error));
+                kernel()
+            }
+        }
+    }
+}
+
 pub(super) struct ContextChoices {
     pub(super) assembly_name: String,
     pub(super) working_norms_scaffold: swage_context::working_norms::WorkingNormsScaffold,
@@ -38,10 +134,11 @@ pub(super) async fn select_context_assembly(
     // report and every model-facing surface stay function-named; the audit
     // record is the only place the variant id appears.
     let configured_assembly = call_override
-        .unwrap_or(&config.context.assembly)
+        .unwrap_or(&config.runtime.context.assembly)
         .trim()
         .to_owned();
     let assembly_variants = config
+        .runtime
         .context
         .alternatives
         .iter()
@@ -117,7 +214,7 @@ pub(super) fn execute_context_assembly(
     if is_default_context_assembly(assembly_name) {
         return swage_context::assembly::default_assembly_with_variables(
             elements,
-            &config.context,
+            &config.runtime.context,
             tokeniser,
             variables,
         );
@@ -135,7 +232,7 @@ pub(super) fn execute_context_assembly(
         assembly_name,
         source_path.as_deref(),
         elements,
-        &config.context,
+        &config.runtime.context,
         tokeniser,
         variables,
     )

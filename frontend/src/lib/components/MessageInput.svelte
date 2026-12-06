@@ -19,6 +19,7 @@
     selectedModelId?: string | null;
     modelOptions?: string[];
     modelCatalogueReady?: boolean;
+    topicConfigurationError?: string | null;
     onNavigate?: (path: string) => void;
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     canSelectAgent?: boolean;
@@ -31,6 +32,7 @@
     selectedModelId = null,
     modelOptions = [],
     modelCatalogueReady = false,
+    topicConfigurationError = null,
     onNavigate,
     agentDefinitions = [],
     canSelectAgent = false,
@@ -39,6 +41,7 @@
   }: Props = $props();
 
   const hasNoConfiguredModels = $derived(modelCatalogueReady && modelOptions.length === 0);
+  const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels);
   const isStreamingHere = $derived(
     store?.streamFor?.(sessionId).isStreaming ?? store?.isStreaming ?? false,
   );
@@ -348,7 +351,7 @@
     const trimmed = content.trim();
     // Guard: no-op when there is nothing to send. A turn in progress is not
     // a reason to refuse: the gateway queues the message for the next turn.
-    if (!store || (!trimmed && images.length === 0) || hasNoConfiguredModels || pendingReads > 0 || sending) return;
+    if (!store || (!trimmed && images.length === 0) || modelUnavailable || pendingReads > 0 || sending) return;
 
     // At session start the gateway resolves the agent's current preference
     // unless the person explicitly chose a model in the composer.
@@ -430,8 +433,8 @@
           void attachFolder(files);
         }}
       />
-      <button type="button" disabled={!store || pendingReads > 0 || hasNoConfiguredModels} onclick={() => fileInput?.click()}>Attach files</button>
-      <button type="button" disabled={!store || pendingReads > 0 || hasNoConfiguredModels} onclick={() => folderInput?.click()}>Attach folder</button>
+      <button type="button" disabled={!store || pendingReads > 0 || modelUnavailable} onclick={() => fileInput?.click()}>Attach files</button>
+      <button type="button" disabled={!store || pendingReads > 0 || modelUnavailable} onclick={() => folderInput?.click()}>Attach folder</button>
       <span class="attachment-hint">Images go with your next message; files and folders stay with this session for the agent to read.</span>
     </div>
     {#if pendingReads > 0}<p class="attachment-feedback" role="status">Attaching…</p>{/if}
@@ -487,7 +490,9 @@
     {#if stopError}
       <p class="stop-notice" role="alert">Stop did not reach the turn: {stopError}</p>
     {/if}
-    {#if hasNoConfiguredModels}
+    {#if topicConfigurationError !== null}
+      <p class="model-guidance configuration-error" role="alert">{topicConfigurationError}</p>
+    {:else if hasNoConfiguredModels}
       <p class="model-guidance">
         No models are configured. Add a provider in
         <button type="button" onclick={() => onNavigate?.("/settings/providers")}>Settings</button>.
@@ -503,7 +508,7 @@
     <button
       class="action send"
       onclick={send}
-      disabled={(!content.trim() && images.length === 0) || !store || hasNoConfiguredModels || pendingReads > 0 || sending}
+      disabled={(!content.trim() && images.length === 0) || !store || modelUnavailable || pendingReads > 0 || sending}
     >
       Send
     </button>
@@ -628,6 +633,11 @@
     color: var(--ink-soft);
     font-family: var(--font-body);
     font-size: 0.8rem;
+  }
+
+  .configuration-error {
+    overflow-wrap: anywhere;
+    white-space: pre-line;
   }
 
   .model-guidance button {

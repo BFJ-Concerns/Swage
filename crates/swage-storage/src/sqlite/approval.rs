@@ -6,7 +6,7 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use swage_protocol::client::question::{
-    QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor, ReplyActionRef,
+    QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
 };
 
 use crate::model::{
@@ -37,7 +37,7 @@ fn parse_uuid(s: &str) -> rusqlite::Result<Uuid> {
     })
 }
 
-fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
+pub(super) fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
         .map_err(|e| {
@@ -74,9 +74,9 @@ fn parse_json(text: &str, col: usize) -> rusqlite::Result<serde_json::Value> {
 
 /// The columns every SELECT of an approval row reads, in the order
 /// `row_to_approval` takes them.
-const APPROVAL_COLUMNS: &str = "id, turn_id, reply_message_id, reply_invocation_id, agent_id, subject, offered, tool_name, \
+const APPROVAL_COLUMNS: &str = "id, owner, agent_id, subject, offered, tool_name, \
      tool_arguments, hook_name, prompt, context, state, timeout_at, timeout_policy, \
-     decision_reason, created_at, decided_at";
+     decision_reason, created_at, decided_at, session_id";
 
 fn parse_typed_json<T: serde::de::DeserializeOwned>(text: &str, col: usize) -> rusqlite::Result<T> {
     serde_json::from_str(text).map_err(|e| {
@@ -95,39 +95,21 @@ fn to_json_text<T: serde::Serialize>(value: &T) -> rusqlite::Result<String> {
 
 fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest> {
     let id: String = row.get(0)?;
-    let turn_id: Option<String> = row.get(1)?;
-    let reply_message_id: Option<String> = row.get(2)?;
-    let reply_invocation_id: Option<String> = row.get(3)?;
-    let owner = match (turn_id, reply_message_id, reply_invocation_id) {
-        (Some(turn_id), None, None) => QuestionOwner::Turn(parse_uuid(&turn_id)?),
-        (None, Some(message_id), Some(invocation_id)) => {
-            QuestionOwner::ReplyAction(ReplyActionRef {
-                invocation_id: parse_uuid(&invocation_id)?,
-                message_id: parse_uuid(&message_id)?,
-            })
-        }
-        _ => {
-            return Err(rusqlite::Error::FromSqlConversionFailure(
-                1,
-                rusqlite::types::Type::Text,
-                Box::new(ParseError("a question without exactly one owner".into())),
-            ));
-        }
-    };
-    let agent_id: String = row.get(4)?;
-    let subject_text: String = row.get(5)?;
-    let offered_text: String = row.get(6)?;
-    let tool_name: Option<String> = row.get(7)?;
-    let tool_arguments_text: Option<String> = row.get(8)?;
-    let hook_name: Option<String> = row.get(9)?;
-    let prompt: String = row.get(10)?;
-    let context_text: Option<String> = row.get(11)?;
-    let state_str: String = row.get(12)?;
-    let timeout_at_str: Option<String> = row.get(13)?;
-    let timeout_policy_str: String = row.get(14)?;
-    let decision_reason: Option<String> = row.get(15)?;
-    let created_at_str: String = row.get(16)?;
-    let decided_at_str: Option<String> = row.get(17)?;
+    let owner: String = row.get(1)?;
+    let agent_id: String = row.get(2)?;
+    let subject_text: String = row.get(3)?;
+    let offered_text: String = row.get(4)?;
+    let tool_name: Option<String> = row.get(5)?;
+    let tool_arguments_text: Option<String> = row.get(6)?;
+    let hook_name: Option<String> = row.get(7)?;
+    let prompt: String = row.get(8)?;
+    let context_text: Option<String> = row.get(9)?;
+    let state_str: String = row.get(10)?;
+    let timeout_at_str: Option<String> = row.get(11)?;
+    let timeout_policy_str: String = row.get(12)?;
+    let decision_reason: Option<String> = row.get(13)?;
+    let created_at_str: String = row.get(14)?;
+    let decided_at_str: Option<String> = row.get(15)?;
 
     let tool_arguments = tool_arguments_text
         .as_deref()
@@ -141,10 +123,15 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest>
 
     Ok(ApprovalRequest {
         id: parse_uuid(&id)?,
-        owner,
+        owner: parse_typed_json(&owner, 1)?,
+        session_id: row
+            .get::<_, Option<String>>(16)?
+            .as_deref()
+            .map(parse_uuid)
+            .transpose()?,
         agent_id,
-        subject: parse_typed_json(&subject_text, 5)?,
-        offered: parse_typed_json(&offered_text, 6)?,
+        subject: parse_typed_json(&subject_text, 3)?,
+        offered: parse_typed_json(&offered_text, 4)?,
         tool_name,
         tool_arguments,
         hook_name,
@@ -192,6 +179,39 @@ fn row_to_remembered_answer(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredR
 // ApprovalStore
 // ---------------------------------------------------------------------------
 
+fn store_remembered_answer(
+    conn: &rusqlite::Connection,
+    answer: RememberedAnswer,
+    approval_id: Option<Uuid>,
+) -> rusqlite::Result<StoredRememberedAnswer> {
+    let subject_text = to_json_text(&answer.subject)?;
+    let (session_id, topic_id) = match answer.remembered_for {
+        RememberedFor::Session { session_id } => (Some(session_id.to_string()), None),
+        RememberedFor::Topic { topic_id } => (None, Some(topic_id.to_string())),
+        RememberedFor::Everywhere => (None, None),
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO remembered_answers
+         (id, subject, session_id, topic_id, approval_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            Uuid::new_v4().to_string(),
+            &subject_text,
+            &session_id,
+            &topic_id,
+            approval_id.map(|id| id.to_string()),
+            Utc::now().to_rfc3339(),
+        ],
+    )?;
+    conn.query_row(
+        "SELECT id, subject, session_id, topic_id, approval_id, created_at
+         FROM remembered_answers
+         WHERE subject = ?1 AND session_id IS ?2 AND topic_id IS ?3",
+        params![&subject_text, &session_id, &topic_id],
+        row_to_remembered_answer,
+    )
+}
+
 #[async_trait]
 impl ApprovalStore for SqliteStorage {
     async fn create_approval(
@@ -215,10 +235,6 @@ impl ApprovalStore for SqliteStorage {
             let state_str = ApprovalState::Pending.to_string();
             let timeout_at_str = approval.timeout_at.map(|at| at.to_rfc3339());
             let timeout_policy_str = approval.timeout_policy.to_string();
-            let reply_action = match approval.owner {
-                QuestionOwner::Turn(_) => None,
-                QuestionOwner::ReplyAction(action) => Some(action),
-            };
 
             // Serialise optional JSON fields to text.
             let tool_arguments_text = approval
@@ -241,15 +257,12 @@ impl ApprovalStore for SqliteStorage {
 
             conn.execute(
                 "INSERT INTO approval_requests
-                 (id, turn_id, reply_message_id, reply_invocation_id, agent_id, subject,
-                  offered, tool_name, tool_arguments, hook_name, prompt, context, state,
-                  timeout_at, timeout_policy, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 (id, owner, agent_id, subject, offered, tool_name, tool_arguments,
+                  hook_name, prompt, context, state, timeout_at, timeout_policy, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     id.to_string(),
-                    approval.owner.turn_id().map(|id| id.to_string()),
-                    reply_action.map(|action| action.message_id.to_string()),
-                    reply_action.map(|action| action.invocation_id.to_string()),
+                    to_json_text(&approval.owner)?,
                     &approval.agent_id,
                     &subject_text,
                     &offered_text,
@@ -265,24 +278,11 @@ impl ApprovalStore for SqliteStorage {
                 ],
             )?;
 
-            Ok(ApprovalRequest {
-                id,
-                owner: approval.owner,
-                agent_id: approval.agent_id,
-                subject: approval.subject,
-                offered: approval.offered,
-                tool_name: approval.tool_name,
-                tool_arguments: approval.tool_arguments,
-                hook_name: approval.hook_name,
-                prompt: approval.prompt,
-                context: approval.context,
-                state: ApprovalState::Pending,
-                timeout_at: approval.timeout_at,
-                timeout_policy: approval.timeout_policy,
-                decision_reason: None,
-                created_at: now,
-                decided_at: None,
-            })
+            conn.query_row(
+                &format!("SELECT {APPROVAL_COLUMNS} FROM session_questions WHERE id = ?1"),
+                params![id.to_string()],
+                row_to_approval,
+            )
         })
         .await
     }
@@ -290,11 +290,68 @@ impl ApprovalStore for SqliteStorage {
     async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
-                &format!("SELECT {APPROVAL_COLUMNS} FROM approval_requests WHERE id = ?1"),
+                &format!("SELECT {APPROVAL_COLUMNS} FROM session_questions WHERE id = ?1"),
                 params![id.to_string()],
                 row_to_approval,
             )
             .optional()
+        })
+        .await
+    }
+
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+        self.with_conn(|conn| {
+            super::session_question::while_pending(conn, session_id, id, |_| Ok(()))
+        })
+        .await
+    }
+
+    async fn decide_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+        decision: crate::model::SessionQuestionDecision,
+    ) -> Result<crate::model::SessionQuestionResult<()>, StorageError> {
+        use crate::model::SessionQuestionDecision;
+
+        self.with_conn(move |conn| {
+            super::session_question::while_pending(conn, session_id, id, |tx| {
+                let (outcome, reason) = match decision {
+                    SessionQuestionDecision::Reject { reason } => (ApprovalState::Rejected, reason),
+                    SessionQuestionDecision::AllowPreset {
+                        preset,
+                        remember,
+                        reason,
+                    } => {
+                        if let Some(answer) = remember {
+                            store_remembered_answer(tx, answer, Some(id))?;
+                        }
+                        tx.execute(
+                            "UPDATE sessions SET permission_preset = ?1 WHERE id = ?2",
+                            params![
+                                super::session::preset_column(preset),
+                                session_id.to_string()
+                            ],
+                        )?;
+                        (ApprovalState::Approved, reason)
+                    }
+                };
+                tx.execute(
+                    "UPDATE approval_requests
+                     SET state = ?1, decision_reason = ?2, decided_at = ?3 WHERE id = ?4",
+                    params![
+                        outcome.to_string(),
+                        reason,
+                        Utc::now().to_rfc3339(),
+                        id.to_string()
+                    ],
+                )?;
+                Ok(())
+            })
         })
         .await
     }
@@ -306,7 +363,7 @@ impl ApprovalStore for SqliteStorage {
         let agent_id = agent_id.to_owned();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS} FROM approval_requests
+                "SELECT {APPROVAL_COLUMNS} FROM session_questions
                  WHERE state = 'pending' AND agent_id = ?1
                  ORDER BY created_at ASC"
             ))?;
@@ -322,20 +379,10 @@ impl ApprovalStore for SqliteStorage {
     ) -> Result<Vec<ApprovalRequest>, StorageError> {
         let session_id_str = session_id.to_string();
         self.with_conn(move |conn| {
-            // Join through the owning turn or reply → thread to scope approvals
-            // to this session.
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS} FROM approval_requests
+                "SELECT {APPROVAL_COLUMNS} FROM session_questions
                  WHERE state = 'pending'
-                   AND (turn_id IN (
-                       SELECT t.id FROM turns t
-                       INNER JOIN threads th ON th.id = t.thread_id
-                       WHERE th.session_id = ?1
-                   ) OR reply_message_id IN (
-                       SELECT m.id FROM messages m
-                       INNER JOIN threads th ON th.id = m.thread_id
-                       WHERE th.session_id = ?1
-                   ))
+                   AND session_id = ?1
                  ORDER BY created_at ASC"
             ))?;
             let rows = stmt.query_map(params![&session_id_str], row_to_approval)?;
@@ -347,7 +394,7 @@ impl ApprovalStore for SqliteStorage {
     async fn list_all_pending(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS} FROM approval_requests
+                "SELECT {APPROVAL_COLUMNS} FROM session_questions
                  WHERE state = 'pending'
                  ORDER BY created_at ASC"
             ))?;
@@ -360,7 +407,7 @@ impl ApprovalStore for SqliteStorage {
     async fn list_approvals(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {APPROVAL_COLUMNS} FROM approval_requests ORDER BY created_at DESC"
+                "SELECT {APPROVAL_COLUMNS} FROM session_questions ORDER BY created_at DESC"
             ))?;
             let rows = stmt.query_map([], row_to_approval)?;
             rows.collect()
@@ -397,7 +444,7 @@ impl ApprovalStore for SqliteStorage {
                 "UPDATE approval_requests
                  SET state = 'expired'
                  WHERE state = 'pending'
-                   AND turn_id NOT IN (SELECT id FROM turns)",
+                   AND id IN (SELECT id FROM session_questions WHERE session_id IS NULL)",
                 [],
             )?;
             Ok(rows_changed as u64)
@@ -410,35 +457,8 @@ impl ApprovalStore for SqliteStorage {
         answer: RememberedAnswer,
         approval_id: Option<Uuid>,
     ) -> Result<StoredRememberedAnswer, StorageError> {
-        self.with_conn(move |conn| {
-            let subject_text = to_json_text(&answer.subject)?;
-            let (session_id, topic_id) = match answer.remembered_for {
-                RememberedFor::Session { session_id } => (Some(session_id.to_string()), None),
-                RememberedFor::Topic { topic_id } => (None, Some(topic_id.to_string())),
-                RememberedFor::Everywhere => (None, None),
-            };
-            conn.execute(
-                "INSERT OR IGNORE INTO remembered_answers
-                 (id, subject, session_id, topic_id, approval_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    Uuid::new_v4().to_string(),
-                    &subject_text,
-                    &session_id,
-                    &topic_id,
-                    approval_id.map(|id| id.to_string()),
-                    Utc::now().to_rfc3339(),
-                ],
-            )?;
-            conn.query_row(
-                "SELECT id, subject, session_id, topic_id, approval_id, created_at
-                 FROM remembered_answers
-                 WHERE subject = ?1 AND session_id IS ?2 AND topic_id IS ?3",
-                params![&subject_text, &session_id, &topic_id],
-                row_to_remembered_answer,
-            )
-        })
-        .await
+        self.with_conn(move |conn| store_remembered_answer(conn, answer, approval_id))
+            .await
     }
 
     async fn remembered_answers(
@@ -479,7 +499,7 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn forget_answer(&self, id: Uuid) -> Result<bool, StorageError> {
+    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
             let kept = transaction
@@ -491,7 +511,7 @@ impl ApprovalStore for SqliteStorage {
                 )
                 .optional()?;
             let Some(kept) = kept else {
-                return Ok(false);
+                return Ok(None);
             };
             transaction.execute(
                 "DELETE FROM remembered_answers WHERE id = ?1",
@@ -517,7 +537,7 @@ impl ApprovalStore for SqliteStorage {
                 },
             )?;
             transaction.commit()?;
-            Ok(true)
+            Ok(Some(kept.answer))
         })
         .await
     }
@@ -625,7 +645,10 @@ mod tests {
             .create_approval(tool_request(turn_id))
             .await
             .unwrap();
-        assert_eq!(created.owner.turn_id(), Some(turn_id));
+        assert_eq!(
+            created.owner,
+            swage_protocol::client::question::QuestionOwner::Turn(turn_id)
+        );
         assert_eq!(created.agent_id, "test-agent");
         assert_eq!(created.tool_name.as_deref(), Some("shell"));
         assert_eq!(created.state, ApprovalState::Pending);
@@ -634,7 +657,7 @@ mod tests {
 
         let fetched = storage.get_approval(created.id).await.unwrap().unwrap();
         assert_eq!(fetched.id, created.id);
-        assert_eq!(fetched.owner.turn_id(), Some(turn_id));
+        assert_eq!(fetched.owner, created.owner);
         assert_eq!(fetched.state, ApprovalState::Pending);
         assert_eq!(fetched.subject, created.subject);
         assert_eq!(
@@ -814,8 +837,8 @@ mod tests {
                 conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
                 conn.execute(
                     "INSERT INTO approval_requests
-                     (id, turn_id, agent_id, subject, offered, prompt, state, timeout_at, timeout_policy, created_at)
-                     VALUES (?1,?2,'orphan-agent','{\"kind\":\"unsandboxed\"}','[\"session\"]','?','pending',?3,'reject',?4)",
+                     (id, owner, agent_id, subject, offered, prompt, state, timeout_at, timeout_policy, created_at)
+                     VALUES (?1,json_object('turn_id',?2),'orphan-agent','{\"kind\":\"unsandboxed\"}','[\"session\"]','?','pending',?3,'reject',?4)",
                     params![orphan_id.to_string(), ghost_turn_id.to_string(), far_future, now],
                 )?;
                 conn.execute_batch("PRAGMA foreign_keys=ON;")?;
@@ -1029,8 +1052,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(storage.forget_answer(stored.id).await.unwrap());
-        assert!(!storage.forget_answer(stored.id).await.unwrap());
+        assert_eq!(
+            storage.forget_answer(stored.id).await.unwrap(),
+            Some(stored.answer)
+        );
+        assert_eq!(storage.forget_answer(stored.id).await.unwrap(), None);
 
         assert!(storage.remembered_answers(place).await.unwrap().is_empty());
         let events = storage.list_audit_events().await.unwrap();
@@ -1047,7 +1073,10 @@ mod tests {
         let storage = SqliteStorage::in_memory().unwrap();
         let turn_id = make_turn(&storage).await;
         let approval = storage
-            .create_approval(tool_request(turn_id))
+            .create_approval(NewApprovalRequest {
+                context: Some(serde_json::json!({"hook_reason": "touches /tmp"})),
+                ..tool_request(turn_id)
+            })
             .await
             .unwrap();
 
@@ -1057,7 +1086,10 @@ mod tests {
             .find(|event| event.event_kind == "question_asked")
             .expect("an audit event for the waiting question");
         assert_eq!(asked.entity_id, approval.id.to_string());
-        assert!(asked.session_id.is_some());
+        let session_id = approval.session_id.expect("question's session");
+        let session = storage.get_session(session_id).await.unwrap().unwrap();
+        assert_eq!(asked.session_id, Some(session_id));
+        assert_eq!(asked.metadata["topic_id"], session.topic_id.to_string());
         assert_eq!(asked.metadata["kind"], "tool_call");
         assert_eq!(asked.metadata["subject"]["tool"], "shell");
         assert_eq!(
@@ -1066,7 +1098,42 @@ mod tests {
         );
         assert_eq!(asked.metadata["tool_arguments"]["cmd"], "rm -rf /tmp/test");
         assert_eq!(asked.metadata["prompt"], "Approve shell command?");
+        assert_eq!(asked.metadata["context"]["hook_reason"], "touches /tmp");
         assert!(asked.metadata["timeout_at"].is_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn granting_and_forgetting_report_the_same_scope() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (topic_id, session_id) = make_session(&storage, "research").await;
+        let place = QuestionPlace {
+            session_id,
+            topic_id: Some(topic_id),
+        };
+        for scope in [
+            AnswerScope::Session,
+            AnswerScope::Topic,
+            AnswerScope::Everywhere,
+        ] {
+            let answer = RememberedAnswer::given(read_of("/srv/notes"), scope, &place).unwrap();
+            let expected = serde_json::to_value(answer.remembered_for).unwrap();
+            let stored = storage.remember_answer(answer, None).await.unwrap();
+            assert_eq!(
+                storage.forget_answer(stored.id).await.unwrap(),
+                Some(stored.answer)
+            );
+
+            let events = storage.list_audit_events().await.unwrap();
+            for kind in ["answer_remembered", "answer_forgotten"] {
+                let event = events
+                    .iter()
+                    .find(|event| {
+                        event.event_kind == kind && event.entity_id == stored.id.to_string()
+                    })
+                    .unwrap_or_else(|| panic!("missing {kind} for {scope:?}"));
+                assert_eq!(event.metadata["remembered_for"], expected, "{kind}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

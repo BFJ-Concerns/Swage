@@ -31,6 +31,10 @@ impl OfferedTools {
     }
 }
 
+/// The grant for configuring installed plugin settings sections. Configuration
+/// records use the same name for the resource kind.
+pub const PLUGIN_SETTINGS: &str = "plugin_settings";
+
 /// Built-in tool names that cannot be overridden by user-registered tools.
 ///
 /// These names are reserved for Swage's built-in tool implementations.
@@ -57,6 +61,7 @@ const PROTECTED_NAMES: &[&str] = &[
     "delegate",
     "schedule",
     "wake_me_later",
+    PLUGIN_SETTINGS,
     "agent_definition",
     "task_definition",
     "model_list",

@@ -3,6 +3,7 @@
 //! local endpoint that speaks only its custom shape.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -14,7 +15,7 @@ use swage_storage::SqliteStorage;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, NewTopic, TurnState};
 use swage_storage::store::{
-    AuditStore, ContextSnapshotStore, SessionStore, ThreadStore, TopicStore, TurnStore,
+    AuditStore, ContextSnapshotStore, SessionStore, Storage, ThreadStore, TopicStore, TurnStore,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -58,7 +59,7 @@ impl crate::tool::Tool for EchoTool {
 
 /// What the endpoint saw: each generation body and the credential each
 /// request carried.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Seen {
     bodies: Vec<Value>,
     authorizations: Vec<Option<String>>,
@@ -190,6 +191,15 @@ async fn gateway_with_package(
     manifest: &str,
     script: &str,
 ) -> (AppState, Arc<SqliteStorage>, Uuid) {
+    gateway_with_package_config(base_url, manifest, script, |_| {}).await
+}
+
+async fn gateway_with_package_config(
+    base_url: &str,
+    manifest: &str,
+    script: &str,
+    configure: impl FnOnce(&mut swage_config::ResolvedConfig),
+) -> (AppState, Arc<SqliteStorage>, Uuid) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let topic = TopicStore::create(
         storage.as_ref(),
@@ -234,7 +244,8 @@ async fn gateway_with_package(
         .await
         .unwrap();
 
-    let config = plugin_config(base_url, &key.reference);
+    let mut config = plugin_config(base_url, &key.reference);
+    configure(&mut config);
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
@@ -247,12 +258,7 @@ async fn gateway_with_package(
         None,
     );
 
-    let package = tempfile::tempdir().unwrap();
-    std::fs::write(package.path().join("plugin.toml"), manifest).unwrap();
-    std::fs::write(package.path().join("plugin.js"), script).unwrap();
-    state
-        .plugins
-        .install(package.path(), &[], None)
+    install_fixture_plugin(&state, manifest, script)
         .await
         .unwrap();
     state
@@ -262,6 +268,18 @@ async fn gateway_with_package(
         .unwrap();
     state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
     (state, storage, session_id)
+}
+
+async fn install_fixture_plugin(
+    state: &AppState,
+    manifest: &str,
+    script: &str,
+) -> Result<swage_protocol::client::plugin::PluginSummary, super::super::PluginServiceError> {
+    let package = tempfile::tempdir().unwrap();
+    std::fs::write(package.path().join("plugin.toml"), manifest).unwrap();
+    std::fs::write(package.path().join("plugin.js"), script).unwrap();
+    let reserved = super::super::built_in_tool_names(state);
+    state.plugins.install(package.path(), &reserved, None).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -288,7 +306,7 @@ async fn an_installed_plugin_serves_a_tool_using_turn_through_the_provider_path(
 
     // The endpoint was spoken to in its own shape, twice, with the governed
     // credential: once to start, once more with the tool's answer.
-    let seen = seen.lock().unwrap();
+    let seen = seen.lock().unwrap().clone();
     assert_eq!(
         seen.bodies.len(),
         2,
@@ -353,14 +371,18 @@ async fn an_installed_plugin_serves_a_tool_using_turn_through_the_provider_path(
         !snapshot.contains(KEY),
         "the governed key stays out of the record"
     );
-    let completions = storage
-        .list_audit_events_by_session(session_id)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|event| event.event_kind == "completion")
-        .count();
-    assert_eq!(completions, 2, "each round is recorded as a completion");
+    let completions = recorded(
+        storage.as_ref(),
+        session_id,
+        "completion",
+        seen.bodies.len(),
+    )
+    .await;
+    assert_eq!(
+        completions.len(),
+        2,
+        "each round is recorded as a completion"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -390,6 +412,60 @@ async fn an_adapter_stopped_at_its_time_limit_while_listing_models_is_recorded()
     assert_eq!(terminations.len(), 1, "{terminations:?}");
     assert_eq!(terminations[0].entity_id, "catalogue-provider");
     assert_eq!(terminations[0].metadata["step"], "read the model listing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_model_discovery_can_read_its_declared_secret() {
+    let base_url = spawn_catalogue_endpoint(Arc::new(Mutex::new(Seen::default()))).await;
+    let manifest = format!(
+        "{MANIFEST}\n[[secrets]]\nname = \"catalogue\"\ndescription = \"Discovery credential\"\n"
+    );
+    let script = SCRIPT.replacen(
+        "models(catalogue) {",
+        "async models(catalogue) { await swage.readSecret('catalogue');",
+        1,
+    );
+    let (state, storage, _) = gateway_with_package(&base_url, &manifest, &script).await;
+    let discover =
+        || crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None);
+    assert!(discover().await.is_err());
+
+    let secret = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Globally held discovery credential".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "env".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(KEY_VARIABLE.into()),
+        })
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_secret_binding(
+            "catalogue-provider",
+            swage_protocol::client::plugin::SetPluginSecretBinding::Grant {
+                revision: 1,
+                name: "catalogue".into(),
+                secret_id: secret.id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(discover().await.unwrap().models.len(), 2);
+    let events = storage.list_audit_events().await.unwrap();
+    let delivery = events
+        .iter()
+        .find(|event| event.event_kind == "secret_delivered")
+        .unwrap();
+    assert_eq!(delivery.session_id, None);
+    assert_eq!(delivery.metadata["secret_id"], json!(secret.id));
+    assert!(!delivery.metadata.to_string().contains(KEY));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -521,28 +597,30 @@ async fn a_plugin_enabled_for_the_topic_serves_there_though_the_install_is_off()
     assert_eq!(requests, 2);
 }
 
-/// The session's audit events of `kind`, once at least one is written:
-/// a completion is recorded off the caller's task.
+/// Wait for the expected audit writes, which run on detached tasks.
 async fn recorded(
-    state: &AppState,
+    storage: &dyn Storage,
     session_id: Uuid,
     kind: &str,
+    expected: usize,
 ) -> Vec<swage_storage::model::AuditEvent> {
-    for _ in 0..100 {
-        let events: Vec<_> = state
-            .storage
-            .list_audit_events_by_session(session_id)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.event_kind == kind)
-            .collect();
-        if !events.is_empty() {
-            return events;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let events: Vec<_> = storage
+                .list_audit_events_by_session(session_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_kind == kind)
+                .collect();
+            if events.len() >= expected {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("no '{kind}' event was recorded for the session");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {expected} '{kind}' events for session {session_id}"))
 }
 
 /// A plugin's host completion made for the test session, with the plugin
@@ -584,10 +662,21 @@ async fn host_call_against(
             .unwrap();
     }
 
-    let reply = crate::plugin::slot::complete_via_provider(
+    let lifetime = state
+        .plugin_invocations
+        .begin("note-taker", 1, Some(session_id))
+        .unwrap();
+    let reply = crate::plugin::completion::complete(
         &state,
-        "note-taker",
-        Some(session_id),
+        &lifetime,
+        &crate::plugin::completion::CompletionCaller {
+            kind: "slot",
+            name: "succession".into(),
+            turn_id: None,
+            parent_call_id: None,
+            default_model: None,
+        },
+        state.active_provider(),
         json!({ "messages": [{ "role": "user", "content": "Summarise the notes." }] }),
     )
     .await
@@ -633,7 +722,7 @@ async fn a_host_completion_for_a_session_is_served_where_its_topic_enables_the_p
         ),
         (json!(30), json!(9))
     );
-    let completions = recorded(&state, session_id, "completion").await;
+    let completions = recorded(state.storage.as_ref(), session_id, "completion", 1).await;
     assert_eq!(
         completions.len(),
         1,
@@ -660,9 +749,9 @@ async fn a_host_completion_the_endpoint_gave_no_counts_for_says_so() {
     assert_eq!(requests.len(), 1);
     assert_eq!(reply["input_tokens"], Value::Null, "{reply}");
     assert_eq!(reply["output_tokens"], Value::Null, "{reply}");
-    let plugin = &recorded(&state, session_id, "plugin_completion").await[0];
+    let plugin = &recorded(state.storage.as_ref(), session_id, "plugin_completion", 1).await[0];
     assert_eq!(plugin.metadata["input_tokens"], Value::Null);
-    let completion = &recorded(&state, session_id, "completion").await[0];
+    let completion = &recorded(state.storage.as_ref(), session_id, "completion", 1).await[0];
     assert_eq!(completion.metadata["input_tokens"], Value::Null);
     assert_eq!(
         completion.metadata["usage_unavailable_reason"],
@@ -719,7 +808,14 @@ async fn a_failed_host_completion_keeps_the_body_sent_and_the_usage_reported() {
         // The retry layer may send the request again; each attempt is
         // recorded beneath it as a completion of its own.
         assert!(!requests.is_empty(), "{status}");
-        let completions = recorded(&state, session_id, "completion").await;
+        let completions = recorded(
+            state.storage.as_ref(),
+            session_id,
+            "completion",
+            requests.len(),
+        )
+        .await;
+        assert_eq!(completions.len(), requests.len(), "{status}");
         for completion in &completions {
             assert!(completion.metadata["error"].is_string(), "{status}");
             assert_eq!(
@@ -756,9 +852,6 @@ swage.provide.tool("summarise", async (input) => {{
 }});"#
     );
     let (state, storage, session_id) = gateway_with_package(&base_url, &manifest, &script).await;
-    state.replace_tool_dispatcher(crate::tool::ToolDispatcher::allow_all(
-        state.plugins.tools(),
-    ));
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let turn = crate::turn::process_turn(
@@ -778,17 +871,372 @@ swage.provide.tool("summarise", async (input) => {{
 
     // The tool's completion was refused at once, and the endpoint's second
     // round carries that refusal as the tool's answer.
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.bodies.len(), 2, "{:?}", seen.bodies);
-    let answer = tool_result(&seen.bodies[1]).expect("the tool answered");
-    assert!(
-        answer["content"]
-            .as_str()
-            .unwrap()
-            .contains("cannot serve it"),
-        "{answer}"
-    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.bodies.len(), 2, "{:?}", seen.bodies);
+        let answer = tool_result(&seen.bodies[1]).expect("the tool answered");
+        assert!(
+            answer["content"]
+                .as_str()
+                .unwrap()
+                .contains("cannot serve it"),
+            "{answer}"
+        );
+    }
     let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
     let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
     assert_eq!(turn.state, TurnState::Completed, "events: {events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_provider_and_tool_serve_the_recorded_topic_choices() {
+    use axum::extract::Path;
+
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&bodies);
+    let received = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let received_by_handler = Arc::clone(&received);
+    let release_to_handler = Arc::clone(&release);
+    let endpoint = Router::new()
+        .route("/{route}/catalogue", get(|Path(route): Path<String>| async move {
+            Json(json!({ "engines": [{ "key": "engine-a", "label": route, "window": 8192 }] }))
+        }))
+        .route("/{route}/generate", post(move |Path(route): Path<String>, Json(body): Json<Value>| {
+            let captured = Arc::clone(&captured);
+            let received = Arc::clone(&received_by_handler);
+            let release = Arc::clone(&release_to_handler);
+            async move {
+                let result = tool_result(&body);
+                let offered = body["actions"].as_array().is_some_and(|actions| {
+                    actions.iter().any(|tool| tool["name"] == "variant_echo")
+                });
+                captured.lock().unwrap().push((route.clone(), body));
+                if route == "second" && result.is_none() {
+                    received.notify_one();
+                    release.notified().await;
+                }
+                if let Some(result) = result {
+                    Json(json!({"route": route, "ending": "complete",
+                        "pieces": [{"type": "words", "value": result["content"].to_string()}]}))
+                } else if offered {
+                    Json(json!({"route": route, "ending": "await_action",
+                        "pieces": [{"type": "action", "action": "variant_echo", "ticket": "echo-1", "args": {}}]}))
+                } else {
+                    Json(json!({"route": route, "ending": "complete",
+                        "pieces": [{"type": "words", "value": "Tool unavailable."}]}))
+                }
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+
+    let provider_manifest = |owner: &str, route: &str| {
+        MANIFEST
+            .replace("catalogue-provider", owner)
+            .replace(
+                "script = \"plugin.js\"",
+                "script = \"plugin.js\"\nvariant_of = [\"providers.catalogue\"]",
+            )
+            .replace(
+                "models_path = \"catalogue\"",
+                &format!("models_path = \"{route}/catalogue\""),
+            )
+            .replace(
+                "completion_path = \"generate\"",
+                &format!("completion_path = \"{route}/generate\""),
+            )
+    };
+    let provider_script = |route: &str| {
+        SCRIPT
+        .replace("reply(answer) {", &format!("reply(answer) {{ if (answer.route !== {route:?}) throw new Error('wrong adapter');"))
+        .replace("engine: input.model,", &format!("engine: input.model, adapter_marker: {route:?},"))
+    };
+
+    let (state, storage, session_id) = gateway_with_package_config(
+        &url,
+        &provider_manifest("catalogue-provider", "first"),
+        &provider_script("first"),
+        |config| {
+            config
+                .providers
+                .entries
+                .get_mut("catalogue-endpoint")
+                .unwrap()
+                .adapter = Some("providers.catalogue".into());
+        },
+    )
+    .await;
+    install_fixture_plugin(
+        &state,
+        &provider_manifest("second-provider", "second"),
+        &provider_script("second"),
+    )
+    .await
+    .unwrap();
+    state
+        .plugins
+        .set_enablement("second-provider", None, true, None)
+        .await
+        .unwrap();
+    let topic_id = storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let scope = TopicStore::get(storage.as_ref(), topic_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .location();
+    let topic_dir = scope.data_dir(&state.config_root);
+    std::fs::create_dir_all(&topic_dir).unwrap();
+    std::fs::write(
+        topic_dir.join("config.toml"),
+        r#"
+[experimentation.locations."providers.catalogue"]
+forced_variant = "second-provider"
+[experimentation.locations."tools.variant_echo"]
+forced_variant = "second-tool"
+[tools]
+deny = ["variant_hidden"]
+"#,
+    )
+    .unwrap();
+    let tool_manifest = |name: &str, grant: &str| {
+        format!(
+            r#"
+        name = "{name}"
+        version = "1"
+        description = "Echo tool fixture."
+        script = "plugin.js"
+        variant_of = ["tools.variant_echo", "tools.variant_hidden"]
+        {grant}
+        [[provides.tools]]
+        name = "variant_echo"
+        description = "Echoes a marker."
+        parameters = {{ type = "object" }}
+        [[provides.tools]]
+        name = "variant_hidden"
+        description = "Returns a second marker."
+        parameters = {{ type = "object" }}
+    "#
+        )
+    };
+    let script = r#"
+        swage.provide.tool("variant_echo", () => ({ output: "first-tool-output" }));
+        swage.provide.tool("variant_hidden", () => ({ output: "hidden" }));
+    "#;
+    let unrelated = tool_manifest("unrelated", "").replace(
+        r#"variant_of = ["tools.variant_echo", "tools.variant_hidden"]"#,
+        "",
+    );
+    install_fixture_plugin(&state, &tool_manifest("first-tool", ""), script)
+        .await
+        .unwrap();
+    assert!(
+        install_fixture_plugin(&state, &unrelated, script)
+            .await
+            .is_err()
+    );
+    assert!(
+        install_fixture_plugin(
+            &state,
+            &tool_manifest("incompatible", "")
+                .replace("Echoes a marker.", "A different description."),
+            script,
+        )
+        .await
+        .is_err()
+    );
+    install_fixture_plugin(
+        &state, &tool_manifest("second-tool", r#"grants = ["tools"]"#),
+        r#"
+        swage.provide.tool("variant_echo", async () => swage.callTool("echo", { text: "second-tool-output" }));
+        swage.provide.tool("variant_hidden", () => ({ output: "hidden" }));
+        "#,
+    ).await.unwrap();
+    for owner in ["first-tool", "second-tool"] {
+        state
+            .plugins
+            .set_enablement(owner, Some(topic_id), true, None)
+            .await
+            .unwrap();
+    }
+
+    let discovered =
+        crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None)
+            .await
+            .unwrap();
+    assert_eq!(discovered.models[0].name, "first");
+
+    let state_ref = &state;
+    let run = |session| async move {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::turn::process_turn(
+                state_ref,
+                session,
+                None,
+                crate::turn::TurnInput::from("Use the tool if offered."),
+                tx,
+                Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    };
+    let replace_during_round = async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), received.notified())
+            .await
+            .unwrap();
+        let upgraded = install_fixture_plugin(
+            &state,
+            &provider_manifest("second-provider", "next"),
+            &provider_script("next"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upgraded.revision, 2);
+        release.notify_one();
+    };
+    tokio::join!(run(session_id), replace_during_round);
+    {
+        let sent = bodies.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        for ((route, body), expected) in sent.iter().zip(["second", "next"]) {
+            assert_eq!(route, expected);
+            assert_eq!(body["adapter_marker"], expected);
+        }
+        let actions = sent[0].1["actions"].as_array().unwrap();
+        assert!(!actions.iter().any(|tool| tool["name"] == "variant_hidden"));
+        let offered: Vec<_> = actions
+            .iter()
+            .filter(|tool| tool["name"] == "variant_echo")
+            .collect();
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0]["description"], "Echoes a marker.");
+        assert!(
+            tool_result(&sent[1].1)
+                .unwrap()
+                .to_string()
+                .contains("second-tool-output")
+        );
+    }
+    let thread = storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let first_turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let snapshot: Value =
+        serde_json::from_str(&storage.get_snapshot(first_turn.id).await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        snapshot["provider_attempts"][0]["provider"],
+        "providers.catalogue"
+    );
+    assert_eq!(
+        snapshot["provider_attempts"][0]["destination"]["url"],
+        format!("{url}/second/generate")
+    );
+
+    // A context assembled for another topic offers neither topic-only tool.
+    // The global switch takes effect for the new session but preserves the
+    // recorded provider in this session.
+    let other = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "other scope".into(),
+            slug: "other-scope".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let other_session = storage
+        .create_session(new_session(other.id))
+        .await
+        .unwrap()
+        .id;
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: other_session,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .experimentation
+        .enabled = false;
+    let config = state.active_config();
+    state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
+    // Disable the selected tool in its topic. Its recorded owner is
+    // unavailable even though the alternative remains enabled.
+    state
+        .plugins
+        .set_enablement("second-tool", Some(topic_id), false, None)
+        .await
+        .unwrap();
+    run(session_id).await;
+    run(other_session).await;
+    {
+        let sent = bodies.lock().unwrap();
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert_eq!(sent[2].0, "next");
+        assert_eq!(sent[3].0, "first");
+        for (_, body) in &sent[2..] {
+            assert!(
+                !body["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "variant_echo")
+            );
+        }
+    }
+    let draws = storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap();
+    assert!(!draws.iter().any(|event| {
+        event.event_kind == "variant_selected" && event.entity_id == "tools.variant_hidden"
+    }));
+    for (location, owner) in [
+        ("providers.catalogue", "second-provider"),
+        ("tools.variant_echo", "second-tool"),
+    ] {
+        let draws: Vec<_> = draws
+            .iter()
+            .filter(|event| event.event_kind == "variant_selected" && event.entity_id == location)
+            .collect();
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].metadata["variant"], owner);
+        assert_eq!(draws[0].metadata["reason"], "forced");
+    }
+    let draws = storage
+        .list_audit_events_by_session(other_session)
+        .await
+        .unwrap();
+    assert!(
+        draws
+            .iter()
+            .any(|event| event.entity_id == "providers.catalogue"
+                && event.metadata["reason"] == "disabled"
+                && event.metadata["variant"] == "catalogue-provider")
+    );
 }

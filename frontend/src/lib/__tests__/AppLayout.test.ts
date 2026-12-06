@@ -19,6 +19,13 @@ import {
 
 import * as operatorApi from "../api/operator";
 
+// The shell's host-sandbox notice reads its own route; these tests count
+// the reads their subject makes, so it answers from here.
+vi.mock("../protocol/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../protocol/client")>()),
+  hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
+}));
+
 vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
 
 vi.mock("../api/sessions", () => ({
@@ -160,6 +167,7 @@ function mockConnectionStore(): ConnectionStore {
     get errorMessage() {
       return null;
     },
+    hasLocalStream: () => false,
     connectTo: () => {},
     disconnect: () => {},
     sendMessage: () => {},

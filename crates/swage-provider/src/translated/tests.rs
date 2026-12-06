@@ -1,3 +1,4 @@
+use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::Mutex;
@@ -32,8 +33,24 @@ impl EndpointTranslator for CatalogueTranslator {
         "catalogue-provider/catalogue"
     }
 
-    fn completion_path(&self) -> Option<String> {
+    fn completion_path_hint(&self) -> Option<String> {
         self.serving.then(|| "generate".to_owned())
+    }
+
+    async fn bind(self: Arc<Self>) -> Result<Arc<dyn EndpointRound>, ProviderError> {
+        if !self.serving {
+            return Err(ProviderError::InvalidConfig {
+                message: "the adapter is not installed".into(),
+            });
+        }
+        Ok(self)
+    }
+}
+
+#[async_trait]
+impl EndpointRound for CatalogueTranslator {
+    fn completion_path(&self) -> &str {
+        "generate"
     }
 
     async fn prepare(
@@ -136,7 +153,7 @@ async fn a_turn_round_sends_the_prepared_body_and_streams_the_translated_reply()
         sent,
         json!({ "engine": "engine-a", "transcript": 1, "preparation": 1 })
     );
-    let StreamChunk::ProviderRequestSent { request } = &chunks[0] else {
+    let StreamChunk::ProviderRequestSent { request, .. } = &chunks[0] else {
         panic!("the sent body comes first: {chunks:?}");
     };
     assert_eq!(request["provider"], "catalogue-provider/catalogue");
@@ -516,13 +533,13 @@ fn tool_request() -> ToolCompletionRequest {
 }
 
 /// The request document and the usage a non-streamed call reported.
-fn sent_and_usage(reported: Mutex<Vec<StreamChunk>>) -> (Option<Value>, Option<TokenUsage>) {
+fn sent_and_usage(reported: Mutex<Vec<CallObservation>>) -> (Option<Value>, Option<TokenUsage>) {
     let mut sent = None;
     let mut usage = None;
     for chunk in reported.into_inner().unwrap() {
         match chunk {
-            StreamChunk::ProviderRequestSent { request } => sent = Some(request),
-            StreamChunk::Usage(reported) => usage = Some(reported),
+            CallObservation::RequestSent { request, .. } => sent = Some(request),
+            CallObservation::Usage(reported) => usage = Some(reported),
             other => panic!("a non-streamed call reports only its body and usage: {other:?}"),
         }
     }

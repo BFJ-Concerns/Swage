@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use swage_config::ResolvedConfig;
 use swage_core::{SandboxError, ToolError};
 use swage_sandbox::Sandbox;
 use swage_storage::store::Storage;
@@ -26,11 +27,24 @@ use crate::secret::SecretManager;
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
 
+/// Where a turn's Python runs: the boundary its shell commands run under,
+/// with the turn's sandbox whose policy at each call that call's worker
+/// takes.
+#[derive(Clone)]
+pub(crate) enum PythonBoundary {
+    /// On the host with no boundary: the turn's sandbox is switched off.
+    Host,
+    /// Inside bubblewrap under the turn's policy.
+    Sandboxed(Arc<crate::turn::TurnSandbox>),
+    /// On the host under the turn's policy, as Landlock rules where the
+    /// kernel has Landlock and unconfined where it has not: the permitted
+    /// fallback where bubblewrap cannot run.
+    Governed(Arc<crate::turn::TurnSandbox>),
+}
+
 #[derive(Clone)]
 pub struct PythonExecution {
-    /// The turn's sandbox, whose policy at each call that call's worker
-    /// runs under; none where the turn runs Python on the host.
-    pub(crate) sandbox: Option<Arc<crate::turn::TurnSandbox>>,
+    pub(crate) boundary: PythonBoundary,
     pub egress: Option<swage_sandbox::EgressSetup>,
     /// Nested calls covered by the model turn's Python approval use this
     /// dispatcher. Reply-action children use the session dispatcher and
@@ -50,6 +64,10 @@ pub(crate) enum ToolInvocation {
 
 #[derive(Clone)]
 pub struct GatewayToolContext {
+    questions: Option<Arc<dyn swage_tool::question::AskQuestion>>,
+    /// The policy the turn's dispatcher decides this call under, for a tool
+    /// that decides its own reach — a browser destination — the same way.
+    call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
     invocation: Option<ToolInvocation>,
     base: SerializableToolContext,
     pub(crate) python_execution: Option<PythonExecution>,
@@ -69,6 +87,7 @@ pub struct GatewayToolContext {
     /// plugin's brokered process): the sandbox its commands run in, or
     /// none where the turn runs without one.
     process_placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
+    plugin_completion_config: Option<Arc<ResolvedConfig>>,
 }
 
 impl GatewayToolContext {
@@ -78,6 +97,8 @@ impl GatewayToolContext {
         storage: Arc<dyn Storage>,
     ) -> Self {
         Self {
+            questions: ctx.questions(),
+            call_policy: None,
             invocation: ctx
                 .as_any()
                 .downcast_ref::<Self>()
@@ -90,7 +111,32 @@ impl GatewayToolContext {
             app_state: None,
             session_dispatcher: None,
             process_placement: None,
+            plugin_completion_config: None,
         }
+    }
+
+    /// Decide this call's reach under the turn's call policy.
+    pub fn with_call_policy(
+        mut self,
+        policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    ) -> Self {
+        self.call_policy = policy;
+        self
+    }
+
+    /// The policy the turn decides this call under; absent outside a turn.
+    pub fn call_policy(&self) -> Option<swage_tool::session_policy::TurnCallPolicy> {
+        self.call_policy
+    }
+
+    /// Carry the question gate of the call this context is built for — a
+    /// nested call raises its questions through the call that runs it.
+    pub fn with_questions(
+        mut self,
+        questions: Option<Arc<dyn swage_tool::question::AskQuestion>>,
+    ) -> Self {
+        self.questions = questions;
+        self
     }
 
     pub(crate) fn for_reply_action(mut self, action: Arc<ReplyAction>) -> Self {
@@ -148,6 +194,10 @@ impl GatewayToolContext {
         self.session_dispatcher.as_ref()
     }
 
+    pub(crate) fn plugin_completion_config(&self) -> Option<&Arc<ResolvedConfig>> {
+        self.plugin_completion_config.as_ref()
+    }
+
     pub fn ws_tx(&self) -> &mpsc::UnboundedSender<ServerEvent> {
         &self.ws_tx
     }
@@ -163,6 +213,10 @@ impl GatewayToolContext {
 }
 
 impl ToolContext for GatewayToolContext {
+    fn questions(&self) -> Option<Arc<dyn swage_tool::question::AskQuestion>> {
+        self.questions.clone()
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -280,6 +334,10 @@ pub struct GatewayExecutionStrategy {
     session_dispatcher: Option<Arc<ToolDispatcher>>,
     /// Where this turn places processes started on the session's behalf.
     process_placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
+    /// The policy the dispatcher this strategy serves decides its calls
+    /// under, handed to each call's context.
+    call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    plugin_completion_config: Option<Arc<ResolvedConfig>>,
 }
 
 impl GatewayExecutionStrategy {
@@ -301,6 +359,8 @@ impl GatewayExecutionStrategy {
             app_state,
             session_dispatcher: None,
             process_placement: None,
+            call_policy: None,
+            plugin_completion_config: None,
         }
     }
 
@@ -319,8 +379,22 @@ impl GatewayExecutionStrategy {
         self
     }
 
+    /// The configuration selected for this execution, including any turn
+    /// model override, supplies the default for a plugin's completion.
+    pub(crate) fn with_plugin_completion_config(mut self, config: Arc<ResolvedConfig>) -> Self {
+        self.plugin_completion_config = Some(config);
+        self
+    }
+
     pub fn with_python_execution(mut self, execution: PythonExecution) -> Self {
         self.python_execution = Some(execution);
+        self
+    }
+
+    /// The policy the dispatcher this strategy serves decides its calls
+    /// under.
+    pub fn with_call_policy(mut self, policy: swage_tool::session_policy::TurnCallPolicy) -> Self {
+        self.call_policy = Some(policy);
         self
     }
 }
@@ -349,8 +423,10 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             GatewayToolContext::new(ctx, self.ws_tx.clone(), Arc::clone(&self.storage))
                 .with_app_state(self.app_state.clone())
                 .with_session_dispatcher(self.session_dispatcher.clone())
-                .with_process_placement(self.process_placement.clone());
+                .with_process_placement(self.process_placement.clone())
+                .with_call_policy(self.call_policy);
         gateway_ctx.python_execution = self.python_execution.clone();
+        gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
 
         if let Some(device) = self
             .device
@@ -845,7 +921,7 @@ mod tests {
         // The managed-secret backend reads its encryption key from the
         // environment; the guard sets it and holds it against the other
         // tests that set it, for as long as this test runs.
-        let _key = crate::secret::tests::with_secret_env();
+        let _key = crate::secret::tests::with_secret_env().await;
         let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(RecordingStrategy::new(json!({"via": "strategy"})));
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());

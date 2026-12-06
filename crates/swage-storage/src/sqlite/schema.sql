@@ -13,9 +13,21 @@ CREATE TABLE turn_queue (
     delivery_targets TEXT NOT NULL DEFAULT '[]',
     schedule_run_id TEXT REFERENCES schedule_runs(id) ON DELETE CASCADE,
     attended    INTEGER NOT NULL CHECK (attended IN (0, 1)),
+    unattended_only INTEGER NOT NULL CHECK (unattended_only IN (0, 1) AND NOT (unattended_only AND attended)),
     client_id   TEXT,
     requested_model TEXT,
     UNIQUE (session_id, seq)
+);
+
+-- message_id remains the request's identity after a veto deletes its message.
+CREATE TABLE turn_input_accounts (
+    message_id     TEXT PRIMARY KEY NOT NULL,
+    batch_turn_id  TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    seq            INTEGER NOT NULL,
+    source         TEXT NOT NULL,
+    turn_id        TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    outcome        TEXT NOT NULL CHECK (outcome IN ('awaiting', 'admitted', 'refused')),
+    UNIQUE (batch_turn_id, seq)
 );
 
 CREATE TABLE turn_queue_channel_messages (
@@ -81,7 +93,8 @@ CREATE TABLE sessions (
     selected_model_id TEXT,
     origin_kind TEXT NOT NULL DEFAULT 'direct',
     origin_source_id TEXT,
-    archived_at TEXT
+    archived_at TEXT,
+    permission_preset TEXT
 );
 
 CREATE INDEX idx_sessions_topic_id ON sessions(topic_id);
@@ -205,6 +218,7 @@ CREATE TABLE turns (
     delivery_targets   TEXT NOT NULL DEFAULT '[]',
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
+    client_id          TEXT,
     cost_microcents INTEGER,
     structured_output TEXT,
     parent_turn_id TEXT,
@@ -293,6 +307,7 @@ CREATE INDEX idx_audit_events_created_at
 
 CREATE TABLE messages (
     id           TEXT    NOT NULL PRIMARY KEY,
+    client_id    TEXT,
     thread_id    TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     role         TEXT    NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
     -- Who authored the row: a person, the model, a tool, or the platform
@@ -304,6 +319,9 @@ CREATE TABLE messages (
     -- than typed or addressed to it. The history rebuild frames delivered
     -- rows for the model; views show the content as stored either way.
     delivered    INTEGER NOT NULL DEFAULT 0,
+    transcript_only INTEGER NOT NULL DEFAULT 0 CHECK (transcript_only IN (0, 1)),
+    -- An inherited input follows its original message until admission settles.
+    branch_input_source_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
     content      TEXT    NOT NULL,
     -- Content parts submitted beside the text, as a JSON array of the
     -- client wire's tagged attachment values; '[]' for text-only rows.
@@ -319,6 +337,9 @@ CREATE TABLE messages (
 CREATE INDEX idx_messages_thread_id ON messages(thread_id);
 
 CREATE INDEX idx_messages_agent_id  ON messages(agent_id);
+
+CREATE INDEX idx_messages_branch_input_source ON messages(branch_input_source_id)
+    WHERE branch_input_source_id IS NOT NULL;
 
 CREATE UNIQUE INDEX idx_messages_thread_position
         ON messages(thread_id, position);
@@ -387,12 +408,15 @@ CREATE TABLE active_skills (
 
 CREATE TABLE approval_requests (
     id              TEXT NOT NULL PRIMARY KEY,
-    -- What is waiting for the answer: a model turn, or one invocation of a
-    -- plugin's control on a stored reply (QuestionOwner, client/question.rs).
-    -- Exactly one owner is set; the question goes with it.
-    turn_id         TEXT REFERENCES turns(id) ON DELETE CASCADE,
-    reply_message_id    TEXT REFERENCES messages(id) ON DELETE CASCADE,
-    reply_invocation_id TEXT,
+    -- QuestionOwner in its protocol representation. Each parent key follows
+    -- its own lifetime, including a reply that has no originating turn.
+    owner           TEXT NOT NULL CHECK (json_valid(owner)),
+    turn_id         TEXT GENERATED ALWAYS AS (json_extract(owner, '$.turn_id'))
+                    REFERENCES turns(id) ON DELETE CASCADE,
+    reply_message_id TEXT GENERATED ALWAYS AS (json_extract(owner, '$.reply_action.message_id'))
+                    REFERENCES messages(id) ON DELETE CASCADE,
+    owner_session_id TEXT GENERATED ALWAYS AS (json_extract(owner, '$.session_id'))
+                    REFERENCES sessions(id) ON DELETE CASCADE,
     agent_id        TEXT NOT NULL,
     -- What the person is asked to allow, and the scopes an allowing answer
     -- may be given: a QuestionSubject and a list of AnswerScope, as JSON
@@ -410,9 +434,17 @@ CREATE TABLE approval_requests (
     decision_reason TEXT,
     created_at      TEXT NOT NULL,
     decided_at      TEXT,
-    CHECK ((turn_id IS NULL) <> (reply_message_id IS NULL)),
-    CHECK ((reply_message_id IS NULL) = (reply_invocation_id IS NULL))
+    CHECK ((turn_id IS NOT NULL) + (reply_message_id IS NOT NULL) + (owner_session_id IS NOT NULL) = 1),
+    CHECK ((reply_message_id IS NOT NULL) = (json_extract(owner, '$.reply_action.invocation_id') IS NOT NULL))
 );
+
+-- Resolve the session from the owner for listings, answer scopes and audit.
+CREATE VIEW session_questions AS
+    SELECT a.*, COALESCE(a.owner_session_id, th.session_id) AS session_id
+    FROM approval_requests a
+    LEFT JOIN turns t ON t.id = a.turn_id
+    LEFT JOIN messages m ON m.id = a.reply_message_id
+    LEFT JOIN threads th ON th.id = COALESCE(t.thread_id, m.thread_id);
 
 CREATE INDEX idx_approval_requests_turn_id  ON approval_requests(turn_id);
 
@@ -424,6 +456,8 @@ CREATE INDEX idx_approval_requests_state    ON approval_requests(state);
 
 CREATE TABLE agent_messages (
     id                  TEXT PRIMARY KEY,
+    topic_id            TEXT,
+    expires_at_ms       INTEGER NOT NULL,
     sender_agent_id     TEXT NOT NULL,
     recipient_agent_id  TEXT NOT NULL,
     kind                TEXT NOT NULL,
@@ -434,6 +468,9 @@ CREATE TABLE agent_messages (
     created_at          TEXT NOT NULL,
     delivered_at        TEXT
 );
+
+CREATE INDEX idx_agent_messages_pending_deadline
+        ON agent_messages(expires_at_ms) WHERE status = 'pending';
 
 CREATE INDEX idx_agent_messages_recipient_status
         ON agent_messages(recipient_agent_id, status);
@@ -472,7 +509,8 @@ CREATE INDEX idx_remembered_answers_topic_id ON remembered_answers(topic_id);
 CREATE TABLE thread_branches (
     child_thread_id          TEXT NOT NULL PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
     parent_thread_id         TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    branched_from_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    -- The recorded branch point remains identifiable after its message is removed.
+    branched_from_message_id TEXT NOT NULL,
     created_at               TEXT NOT NULL
 );
 
@@ -513,28 +551,18 @@ CREATE TRIGGER trg_approval_asked_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            COALESCE(
-                (
-                    SELECT th.session_id
-                    FROM turns t
-                    INNER JOIN threads th ON th.id = t.thread_id
-                    WHERE t.id = NEW.turn_id
-                ),
-                (
-                    SELECT th.session_id
-                    FROM messages m
-                    INNER JOIN threads th ON th.id = m.thread_id
-                    WHERE m.id = NEW.reply_message_id
-                )
-            ),
+            (SELECT session_id FROM session_questions WHERE id = NEW.id),
             'approval',
             NEW.id,
             'question_asked',
             'question asked: ' || json_extract(NEW.subject, '$.kind'),
             json_object(
-                'turn_id', NEW.turn_id,
-                'reply_message_id', NEW.reply_message_id,
-                'reply_invocation_id', NEW.reply_invocation_id,
+                'owner', json(NEW.owner),
+                'topic_id', (
+                    SELECT sessions.topic_id FROM session_questions
+                    JOIN sessions ON sessions.id = session_questions.session_id
+                    WHERE session_questions.id = NEW.id
+                ),
                 'agent_id', NEW.agent_id,
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
@@ -543,6 +571,7 @@ CREATE TRIGGER trg_approval_asked_audit
                 'tool_arguments', json(NEW.tool_arguments),
                 'hook_name', NEW.hook_name,
                 'prompt', NEW.prompt,
+                'context', json(NEW.context),
                 'timeout_at', NEW.timeout_at,
                 'timeout_policy', NEW.timeout_policy
             ),
@@ -558,20 +587,7 @@ CREATE TRIGGER trg_approval_state_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            COALESCE(
-                (
-                    SELECT th.session_id
-                    FROM turns t
-                    INNER JOIN threads th ON th.id = t.thread_id
-                    WHERE t.id = NEW.turn_id
-                ),
-                (
-                    SELECT th.session_id
-                    FROM messages m
-                    INNER JOIN threads th ON th.id = m.thread_id
-                    WHERE m.id = NEW.reply_message_id
-                )
-            ),
+            (SELECT session_id FROM session_questions WHERE id = NEW.id),
             'approval',
             NEW.id,
             'state_transition',
@@ -579,9 +595,12 @@ CREATE TRIGGER trg_approval_state_audit
             json_object(
                 'from_state', OLD.state,
                 'to_state', NEW.state,
-                'turn_id', NEW.turn_id,
-                'reply_message_id', NEW.reply_message_id,
-                'reply_invocation_id', NEW.reply_invocation_id,
+                'owner', json(NEW.owner),
+                'topic_id', (
+                    SELECT sessions.topic_id FROM session_questions
+                    JOIN sessions ON sessions.id = session_questions.session_id
+                    WHERE session_questions.id = NEW.id
+                ),
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
                 'decision_reason', COALESCE(NEW.decision_reason, '')
@@ -600,18 +619,7 @@ CREATE TRIGGER trg_remembered_answer_audit
             COALESCE(
                 NEW.session_id,
                 (
-                    SELECT th.session_id
-                    FROM approval_requests a
-                    INNER JOIN turns t ON t.id = a.turn_id
-                    INNER JOIN threads th ON th.id = t.thread_id
-                    WHERE a.id = NEW.approval_id
-                ),
-                (
-                    SELECT th.session_id
-                    FROM approval_requests a
-                    INNER JOIN messages m ON m.id = a.reply_message_id
-                    INNER JOIN threads th ON th.id = m.thread_id
-                    WHERE a.id = NEW.approval_id
+                    SELECT session_id FROM session_questions WHERE id = NEW.approval_id
                 )
             ),
             'remembered_answer',
@@ -627,6 +635,11 @@ CREATE TRIGGER trg_remembered_answer_audit
                 'subject', json(NEW.subject),
                 'session_id', NEW.session_id,
                 'topic_id', NEW.topic_id,
+                'remembered_for', json(CASE
+                    WHEN NEW.session_id IS NOT NULL THEN json_object('scope', 'session', 'session_id', NEW.session_id)
+                    WHEN NEW.topic_id IS NOT NULL THEN json_object('scope', 'topic', 'topic_id', NEW.topic_id)
+                    ELSE json_object('scope', 'everywhere')
+                END),
                 'approval_id', NEW.approval_id
             ),
             strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -760,7 +773,6 @@ CREATE TABLE attachments (
     mime_type         TEXT NOT NULL,
     content_bytes     BLOB NOT NULL,
     byte_count        INTEGER NOT NULL,
-    ingested_markdown TEXT,
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -828,20 +840,6 @@ CREATE UNIQUE INDEX idx_workspace_attachments_one_default_per_topic
 
 CREATE INDEX idx_sessions_active_workspace_attachment_id
         ON sessions(active_workspace_attachment_id);
-
-CREATE TRIGGER trg_messages_role_valid_insert
-        BEFORE INSERT ON messages
-        WHEN NEW.role NOT IN ('system', 'user', 'assistant', 'tool')
-    BEGIN
-        SELECT RAISE(ABORT, 'messages.role must be one of system, user, assistant, tool');
-    END;
-
-CREATE TRIGGER trg_messages_role_valid_update
-        BEFORE UPDATE OF role ON messages
-        WHEN NEW.role NOT IN ('system', 'user', 'assistant', 'tool')
-    BEGIN
-        SELECT RAISE(ABORT, 'messages.role must be one of system, user, assistant, tool');
-    END;
 
 CREATE TABLE source_observations (
     id                TEXT NOT NULL PRIMARY KEY,
@@ -1419,6 +1417,17 @@ CREATE TABLE plugin_enablement (
     enabled     INTEGER NOT NULL CHECK (enabled IN (0, 1)),
     changed_at  TEXT    NOT NULL,
     PRIMARY KEY (plugin_name, scope)
+);
+
+-- A row is the live grant. Its creation, replacement or removal shares a
+-- transaction with the audit event recording the old and new held-secret IDs.
+CREATE TABLE plugin_secret_grants (
+    plugin_name   TEXT    NOT NULL,
+    revision      INTEGER NOT NULL,
+    declared_name TEXT    NOT NULL,
+    secret_id     TEXT    NOT NULL REFERENCES secrets(id),
+    PRIMARY KEY (plugin_name, revision, declared_name),
+    FOREIGN KEY (plugin_name, revision) REFERENCES plugin_revisions(plugin_name, revision)
 );
 
 CREATE TABLE plugin_settings (

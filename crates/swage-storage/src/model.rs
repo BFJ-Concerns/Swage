@@ -364,6 +364,10 @@ pub struct Session {
     /// surfaces or queued continuations changes, and the next turn on the
     /// session clears it.
     pub archived_at: Option<DateTime<Utc>>,
+    /// The permission preset the session runs under, kept when it is first
+    /// resolved from its scope's default and when the person switches it.
+    /// `None` until then.
+    pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1533,6 +1537,45 @@ pub enum LibrarySeeding {
     ShapeOnly,
 }
 
+/// Whether a recorded message participates in the model's rebuilt history.
+/// Both kinds appear in the conversation with their recorded author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageHistory {
+    Replay,
+    TranscriptOnly,
+}
+
+/// What a turn's admission made of the input a drained queue recorded for it.
+/// The drain records each queued input as transcript-only, because it has not
+/// yet passed the checks a direct message passes before it is recorded; the
+/// turn settles those rows once it has decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedInputAdmission {
+    /// Every row passed: each, by id, takes the content the inbound hooks
+    /// left and joins the model's history.
+    Admitted(Vec<(Uuid, String)>),
+    /// The input was refused before it reached the agent: the rows stay in
+    /// the transcript only, and lose the attachments admission may have
+    /// refused.
+    Refused,
+    /// An inbound hook vetoed the input: the rows are removed, as a vetoed
+    /// direct message is never recorded.
+    Discarded,
+}
+
+/// What becomes of one queued message refused at admission while others
+/// queued beside it go on to their turn (`refuse_queued_message`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedMessageRefusal {
+    /// The message stays in the transcript only, without the attachments
+    /// admission may have refused, as a refused direct message is kept.
+    Kept,
+    /// An inbound hook vetoed the message: its row is removed, as a vetoed
+    /// direct message is never recorded.
+    Discarded,
+}
+
 /// A message within a thread.
 ///
 /// Messages are scoped to a thread and may optionally reference the turn that
@@ -1541,6 +1584,8 @@ pub enum LibrarySeeding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: Uuid,
+    /// The submitting client's correlation ID, preserved on branch copies.
+    pub client_id: Option<Uuid>,
     /// The thread this message belongs to.
     pub thread_id: Uuid,
     /// The turn that produced this message, when known.
@@ -1559,6 +1604,7 @@ pub struct Message {
     /// that writes the row, so the history rebuild frames every delivered row
     /// for the model without guessing from role or origin.
     pub delivered: bool,
+    pub history: MessageHistory,
     pub content: String,
     /// Content parts submitted beside the text, one generic JSON value per
     /// part exactly as the client wire carried it. Storage keeps them
@@ -1838,6 +1884,26 @@ pub struct PluginEnablementRecord {
     pub changed_at: DateTime<Utc>,
 }
 
+/// The declared name that may hold a grant on one installed revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSecretDeclaration {
+    pub plugin_name: String,
+    pub revision: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSecretGrant {
+    pub declaration: PluginSecretDeclaration,
+    pub secret_id: Uuid,
+}
+
+pub enum PluginSecretGrantChange {
+    Applied,
+    StaleRevision,
+    UnavailableSecret,
+}
+
 /// The values a person saved for one of a plugin's settings sections, and
 /// the plugin revision whose declaration they were checked against. The
 /// values are the section's fields by name, kept as the JSON object the
@@ -1990,18 +2056,37 @@ impl FromStr for ApprovalState {
     }
 }
 
+/// What a transaction found when it took a pending session question for
+/// observation or decision. Only the writer of `ExpiredNow` announces expiry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionQuestionResult<T> {
+    InTime(T),
+    ExpiredNow,
+    /// Already settled, absent, or owned by someone else.
+    Closed,
+}
+
+pub enum SessionQuestionDecision {
+    Reject {
+        reason: Option<String>,
+    },
+    AllowPreset {
+        preset: swage_protocol::client::permission::PermissionPreset,
+        remember: Option<swage_protocol::client::question::RememberedAnswer>,
+        reason: Option<String>,
+    },
+}
+
 /// A persisted question to the person — one row in the `approval_requests`
 /// table.
 ///
-/// Created when an agent turn, or a plugin's control acting on a stored
-/// reply, reaches a gate. A turn is suspended in
-/// `TurnState::AwaitingApproval` until this record reaches a terminal state
-/// (Approved / Rejected / Expired); a reply action waits on it without one.
+/// The owner identifies what an answer resumes or changes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub id: Uuid,
-    /// What is waiting for the answer.
     pub owner: QuestionOwner,
+    /// Resolved from the owner. Absent for a row whose parent was lost.
+    pub session_id: Option<Uuid>,
     /// Agent that triggered the gate.
     pub agent_id: String,
     /// What the person is asked to allow. Its kind, the answers it offers
@@ -2078,6 +2163,11 @@ pub struct StoredRememberedAnswer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMessage {
     pub id: Uuid,
+    /// Topic of the send, retained so a correlated reply can use the same topic.
+    pub topic_id: Option<Uuid>,
+    /// UTC delivery deadline in Unix milliseconds. Only an ephemeral Notify
+    /// returned directly by the router has no deadline.
+    pub expires_at_ms: Option<i64>,
     /// The agent that originated this message.
     pub sender_agent_id: String,
     /// The intended recipient agent.
@@ -2105,6 +2195,14 @@ pub struct AgentMessage {
 /// the fields they control.
 #[derive(Debug, Clone)]
 pub struct NewAgentMessage {
+    /// A Result or Cancel belongs to its delegate's recorded topic, including
+    /// during restart recovery. A turn sends in its session topic. A direct
+    /// send without either uses the request topic, or the Global and Agent
+    /// layers alone when absent. An explicit topic must agree with the owner.
+    pub topic_id: Option<Uuid>,
+    /// The sending agent's effective communication.message_ttl_secs in that
+    /// scope. Each durable send starts its own lifetime when enqueued.
+    pub lifetime_secs: u64,
     pub sender_agent_id: String,
     pub recipient_agent_id: String,
     pub kind: swage_core::MessageKind,
@@ -2114,6 +2212,18 @@ pub struct NewAgentMessage {
 }
 
 impl NewAgentMessage {
+    /// Stamp the deadline from the same clock reading used for creation.
+    pub fn expires_at_ms(&self, created_at: DateTime<Utc>) -> Result<i64, StorageError> {
+        self.lifetime_secs
+            .checked_mul(1000)
+            .and_then(|ms| created_at.timestamp_millis().checked_add_unsigned(ms))
+            .ok_or_else(|| {
+                StorageError::ConstraintViolation(
+                    "message lifetime exceeds the supported deadline".into(),
+                )
+            })
+    }
+
     pub fn validate(&self) -> Result<(), StorageError> {
         match self.kind {
             swage_core::MessageKind::Result | swage_core::MessageKind::Cancel => {
@@ -2219,6 +2329,10 @@ pub struct NewThread {
 /// Attendance, delivery and ownership recorded when a turn starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnAttribution {
+    /// The originating client submission for a direct turn. Queued turns
+    /// keep each submission's identity on its own input account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<Uuid>,
     /// A batch is attended if any of its inputs was attended at its source.
     pub attended: bool,
     /// The automation that started this turn owns its recovery.
@@ -2231,6 +2345,7 @@ pub struct TurnAttribution {
 impl TurnAttribution {
     pub fn from_queue(queued: &[QueuedTurnInput]) -> Self {
         Self {
+            client_id: None,
             attended: queued.iter().any(|input| input.attended),
             automation_owned: queued.iter().all(|input| {
                 matches!(
@@ -2393,11 +2508,13 @@ pub struct NewMessage {
 /// arrival order to be the next turn's input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnInput {
-    /// Identifies the originating client's optimistic send, when supplied.
     pub delivery_targets: Vec<serde_json::Value>,
+    /// Identifies the originating client's optimistic send, when supplied.
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
+    /// This input requires a turn that will run unattended.
+    pub unattended_only: bool,
     pub id: Uuid,
     pub session_id: Uuid,
     pub thread_id: Uuid,
@@ -2416,12 +2533,21 @@ pub struct QueuedTurnInput {
     pub channel_message_ids: Vec<Uuid>,
 }
 
+impl QueuedTurnInput {
+    pub fn shares_turn_with(&self, other: &Self) -> bool {
+        self.thread_id == other.thread_id
+            && self.requested_model == other.requested_model
+            && self.unattended_only == other.unattended_only
+    }
+}
+
 /// Input for queueing a message behind a running turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewQueuedTurnInput {
     pub delivery_targets: Vec<serde_json::Value>,
     pub client_id: Option<Uuid>,
     pub attended: bool,
+    pub unattended_only: bool,
     pub session_id: Uuid,
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.
@@ -2454,6 +2580,8 @@ pub struct DrainedTurnQueue {
 /// The storage layer assigns the next monotonic position atomically.
 #[derive(Debug, Clone)]
 pub struct AppendMessage {
+    /// The client ID supplied with this input, if any.
+    pub client_id: Option<Uuid>,
     pub thread_id: Uuid,
     /// The turn that produced this message, when known.
     pub turn_id: Option<Uuid>,
@@ -3196,12 +3324,14 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: Some(Uuid::new_v4()),
             role: Role::User,
             origin: MessageOrigin::User,
             delivered: false,
+            history: MessageHistory::Replay,
             content: "hello".to_string(),
             position: 0,
             agent_id: "agent-1".to_string(),
@@ -3230,12 +3360,14 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: None,
             role: Role::Assistant,
             origin: MessageOrigin::User,
             delivered: false,
+            history: MessageHistory::Replay,
             content: "sure".to_string(),
             position: 1,
             agent_id: "agent-1".to_string(),
@@ -3534,6 +3666,8 @@ mod tests {
         let id = Uuid::new_v4();
         let now = Utc::now();
         let msg = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
@@ -3555,6 +3689,8 @@ mod tests {
         use swage_core::{MessageKind, MessageStatus};
         let now = Utc::now();
         let msg = AgentMessage {
+            topic_id: None,
+            expires_at_ms: None,
             id: Uuid::new_v4(),
             sender_agent_id: "a".to_string(),
             recipient_agent_id: "b".to_string(),
@@ -3581,6 +3717,8 @@ mod tests {
         let sender = Uuid::new_v4();
         let _ = sender; // correlation_id is Option<Uuid>, not necessarily sender
         let nm = NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
             kind: MessageKind::Cancel,

@@ -216,7 +216,7 @@ describe("createConversation", () => {
     await store.refreshConversations!();
     expect(store.conversations).toEqual([recorded]);
 
-    finishCreation({ ...makeDetail(recorded.id), topic_id: "proj-1" });
+    finishCreation({ permission_preset: "workspace",  ...makeDetail(recorded.id), topic_id: "proj-1" });
     await creating;
     expect(store.conversations).toEqual([recorded]);
     expect(store.activeConversation?.id).toBe(recorded.id);
@@ -229,6 +229,7 @@ describe("createConversation", () => {
       agent_id: "gateway",
       agent_display_name: "Swage default",
       topic_id: "default",
+      permission_preset: "workspace" as const,
       created_at: "2026-01-05T00:00:00Z",
       last_activity: "2026-01-05T00:00:00Z",
     };
@@ -256,7 +257,7 @@ describe("createConversation", () => {
     ]);
     await store.loadConversations("proj-1");
 
-    vi.mocked(api.createConversation).mockResolvedValueOnce({
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -272,7 +273,7 @@ describe("createConversation", () => {
 
   it("threads the selected agent and effort to the creation API", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -668,6 +669,55 @@ describe("refreshActiveConversation", () => {
   });
 });
 
+describe("refreshConversationRecord", () => {
+  const timestamp = "2026-04-07T12:00:00Z";
+  const request = (id: string, content: string, client_id: string) => ({
+    id, content, client_id, timestamp, role: "user" as const, turn_state: "completed" as const,
+  });
+  const held = {
+    id: "queue-1", client_id: "earlier-send", content: "Held request", thread_id: "root",
+    origin: "user" as const, queued_at: timestamp,
+  };
+
+  it.each([
+    { source: "a drained request", earlier: request("drained-row", held.content, held.client_id), queued: [held] },
+    { source: "another client", earlier: request("other-row", "Other request", "other-send"), queued: [] },
+  ])("matches a recorded send past an unseen input from $source", async ({ earlier, queued }) => {
+    const store = createConversationStore();
+    const initial = { ...makeDetail("conv-1"), root_thread_id: "root", queued, messages: [
+      request("opening-row", "Opening request", "opening-send"),
+    ] };
+    vi.mocked(api.getConversation).mockResolvedValueOnce(initial);
+    await store.selectConversation(initial.id);
+    store.appendOptimisticUserMessage({ client_id: "local-send", content: "New request", timestamp });
+
+    const recorded = { ...initial, queued: [], messages: [
+      ...initial.messages, earlier, request("recorded-row", "New request", "local-send"),
+    ] };
+    vi.mocked(api.getConversation).mockResolvedValue(recorded);
+    for (let read = 0; read < 2; read += 1) {
+      await store.refreshConversationRecord(initial.id, null, { reportFailure: true });
+      expect(store.activeConversation?.messages).toEqual(recorded.messages);
+      expect(store.activeConversation?.queued).toEqual([]);
+    }
+  });
+
+  it("keeps an unconfirmed local send next to another client's identical request", async () => {
+    const store = createConversationStore();
+    const initial = makeDetail("conv-1");
+    vi.mocked(api.getConversation).mockResolvedValueOnce(initial);
+    await store.selectConversation(initial.id);
+    store.appendOptimisticUserMessage({ client_id: "local-send", content: "Same text", timestamp });
+
+    const other = request("other-row", "Same text", "other-send");
+    vi.mocked(api.getConversation).mockResolvedValue({ ...initial, messages: [other] });
+    await store.refreshConversationRecord(initial.id, null, { reportFailure: true });
+    expect(store.activeConversation?.messages).toEqual([
+      other, expect.objectContaining({ client_id: "local-send", turn_state: "pending" }),
+    ]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // loadConversations — topic-scoped
 // ---------------------------------------------------------------------------
@@ -709,7 +759,7 @@ describe("loadConversations (topic-scoped)", () => {
 describe("createConversation (topic-scoped)", () => {
   it("passes the topicId through to the API", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",

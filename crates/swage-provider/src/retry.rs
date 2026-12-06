@@ -18,7 +18,7 @@ use swage_core::{
 use swage_core::{ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord};
 
 use crate::provider::{
-    LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
+    CallReport, LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
     spawn_stream_forwarder,
 };
 
@@ -224,11 +224,19 @@ impl LlmProvider for RetryProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
         let mut attempt = 0u32;
         let mut resent_at_learned_limit = false;
         loop {
             let limit_before = provider_output_limit(self.inner.as_ref(), request.model.as_deref());
-            match self.inner.complete(request.clone()).await {
+            match self.inner.complete_reporting(request.clone(), report).await {
                 Ok(response) => return Ok(response),
                 Err(_)
                     if !resent_at_learned_limit
@@ -254,11 +262,23 @@ impl LlmProvider for RetryProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
+        self.complete_with_tools_reporting(request, &|_| {}).await
+    }
+
+    async fn complete_with_tools_reporting(
+        &self,
+        request: ToolCompletionRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
         let mut attempt = 0u32;
         let mut resent_at_learned_limit = false;
         loop {
             let limit_before = provider_output_limit(self.inner.as_ref(), request.model.as_deref());
-            match self.inner.complete_with_tools(request.clone()).await {
+            match self
+                .inner
+                .complete_with_tools_reporting(request.clone(), report)
+                .await
+            {
                 Ok(response) => return Ok(response),
                 Err(_)
                     if !resent_at_learned_limit
@@ -325,6 +345,7 @@ impl LlmProvider for RetryProvider {
                     started_at_ms: now_ms(),
                     ended_at_ms: None,
                     outcome: ProviderAttemptOutcome::Outstanding,
+                    usage: None,
                     error: None,
                 };
                 if tx
@@ -343,6 +364,19 @@ impl LlmProvider for RetryProvider {
                     chunk = stream.next() => chunk,
                 } {
                     match &chunk {
+                        StreamChunk::Usage(usage) => {
+                            let total = attempt_record.usage.get_or_insert_with(Default::default);
+                            total.input_tokens =
+                                total.input_tokens.saturating_add(usage.input_tokens);
+                            total.output_tokens =
+                                total.output_tokens.saturating_add(usage.output_tokens);
+                            if tx
+                                .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
                         StreamChunk::Error { message }
                         | StreamChunk::ProviderAnomaly { message } => {
                             settle_attempt(&tx, &mut attempt_record, sends, Some(message.clone()));
@@ -355,9 +389,14 @@ impl LlmProvider for RetryProvider {
                     match chunk {
                         // The adapter's account of what this attempt sent
                         // replaces the snapshot the record opened with.
-                        StreamChunk::ProviderRequestSent { request } => {
+                        StreamChunk::ProviderRequestSent {
+                            request,
+                            destination,
+                        } => {
                             if attempt_record.ended_at_ms.is_none() {
                                 attempt_record.request = Some(request);
+                                attempt_record.destination =
+                                    destination.or(attempt_record.destination);
                                 if tx
                                     .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
                                     .is_err()

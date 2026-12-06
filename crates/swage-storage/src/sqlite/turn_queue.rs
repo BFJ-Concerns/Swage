@@ -16,7 +16,7 @@ use crate::sqlite::message::encode_attachments;
 use crate::store::TurnQueueStore;
 use swage_core::Role;
 
-const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model";
+const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, unattended_only";
 
 fn parse_uuid(value: &str) -> rusqlite::Result<Uuid> {
     value.parse::<Uuid>().map_err(|error| {
@@ -80,6 +80,7 @@ fn row_to_queued(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedTurnInput> {
             .transpose()?,
         channel_message_ids: Vec::new(),
         requested_model: row.get(12)?,
+        unattended_only: row.get(13)?,
     })
 }
 
@@ -112,7 +113,7 @@ fn enqueue_inputs(
         )?;
         tx.execute(
                 &format!(
-                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
                 ),
                 params![
                     id.to_string(),
@@ -128,6 +129,7 @@ fn enqueue_inputs(
                     input.client_id.map(|id| id.to_string()),
                     serde_json::to_string(&input.delivery_targets).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
                     &input.requested_model,
+                    input.unattended_only,
                 ],
             )?;
         for message_id in &input.channel_message_ids {
@@ -144,6 +146,7 @@ fn enqueue_inputs(
             requested_model: input.requested_model,
             delivery_targets: input.delivery_targets,
             attended: input.attended,
+            unattended_only: input.unattended_only,
             client_id: input.client_id,
             id,
             session_id: input.session_id,
@@ -272,7 +275,7 @@ impl TurnQueueStore for SqliteStorage {
             let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM turns JOIN threads ON threads.id = turns.thread_id WHERE threads.session_id = ?1 AND turns.state IN ('pending', 'processing', 'awaiting_approval', 'delegating'))", params![session_id.to_string()], |row| row.get(0))?;
             if live { return Ok(None); }
             let group_len = queued.iter()
-                .take_while(|item| item.thread_id == thread_id && item.requested_model == first.requested_model)
+                .take_while(|item| item.shares_turn_with(first))
                 .count();
             queued.truncate(group_len);
             let now = Utc::now();
@@ -314,7 +317,10 @@ impl TurnQueueStore for SqliteStorage {
             }
 
             // One recorded message per queued input, in enqueue order, each
-            // with the origin it arrived with.
+            // with the origin it arrived with. Each is transcript-only until
+            // the turn admits it (`settle_queued_input`): it has not yet
+            // passed the checks a direct message passes before it is
+            // recorded, so nothing replays it to a model before then.
             let mut messages = Vec::with_capacity(queued.len());
             for (index, item) in queued.iter().enumerate() {
                 let recorded_at = now + chrono::Duration::nanoseconds(index as i64);
@@ -326,8 +332,8 @@ impl TurnQueueStore for SqliteStorage {
                 let message_id = Uuid::new_v4();
                 tx.execute(
                     "INSERT INTO messages
-                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10)",
+                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, transcript_only, client_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, 1, ?11)",
                     params![
                         message_id.to_string(),
                         thread_id.to_string(),
@@ -339,16 +345,29 @@ impl TurnQueueStore for SqliteStorage {
                         recorded_at.to_rfc3339(),
                         encode_attachments(&item.attachments)?,
                         item.origin.as_str(),
+                        item.client_id.map(|id| id.to_string()),
+                    ],
+                )?;
+                let source = crate::turn_input_account::QueuedInputSource::from(item);
+                tx.execute(
+                    "INSERT INTO turn_input_accounts
+                     (message_id, batch_turn_id, seq, source, turn_id, outcome)
+                     VALUES (?1, ?2, ?3, ?4, ?2, 'awaiting')",
+                    params![
+                        message_id.to_string(), turn_id.to_string(), item.seq,
+                        serde_json::to_string(&source).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
                     ],
                 )?;
                 messages.push(Message {
                     id: message_id,
+                    client_id: item.client_id,
                     thread_id,
                     attachments: item.attachments.clone(),
                     turn_id: Some(turn_id),
                     role: Role::User,
                     origin: item.origin,
                     delivered: false,
+                    history: crate::model::MessageHistory::TranscriptOnly,
                     content: item.content.clone(),
                     position,
                     agent_id: agent_id.clone(),
@@ -416,6 +435,50 @@ impl TurnQueueStore for SqliteStorage {
         .await
     }
 
+    async fn turn_input_accounts(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Vec<crate::turn_input_account::TurnInputAccount>, StorageError> {
+        use crate::turn_input_account::{InputOutcome, TurnInputAccount};
+        self.with_conn(move |conn| {
+            let mut query = conn.prepare(
+                "SELECT message_id, source, turn_id, outcome FROM turn_input_accounts
+                 WHERE batch_turn_id = ?1 ORDER BY seq",
+            )?;
+            query
+                .query_map(params![batch_turn_id.to_string()], |row| {
+                    let source =
+                        serde_json::from_str(&row.get::<_, String>(1)?).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                    let outcome = match row.get::<_, String>(3)?.as_str() {
+                        "awaiting" => InputOutcome::AwaitingAdmission,
+                        "admitted" => InputOutcome::Admitted,
+                        "refused" => InputOutcome::Refused,
+                        other => {
+                            return Err(rusqlite::Error::FromSqlConversionFailure(
+                                3,
+                                rusqlite::types::Type::Text,
+                                format!("unknown admission outcome {other}").into(),
+                            ));
+                        }
+                    };
+                    Ok(TurnInputAccount {
+                        message_id: parse_uuid(&row.get::<_, String>(0)?)?,
+                        source,
+                        turn_id: parse_uuid(&row.get::<_, String>(2)?)?,
+                        outcome,
+                    })
+                })?
+                .collect()
+        })
+        .await
+    }
+
     async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt =
@@ -466,6 +529,7 @@ mod tests {
 
     fn queued(session_id: Uuid, thread_id: Uuid, content: &str) -> NewQueuedTurnInput {
         NewQueuedTurnInput {
+            unattended_only: false,
             requested_model: None,
             delivery_targets: Vec::new(),
             attended: true,
@@ -478,6 +542,66 @@ mod tests {
             schedule_run_id: None,
             channel_message_ids: Vec::new(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admission_accounts_survive_equal_text_and_discarded_messages() {
+        use crate::model::{QueuedInputAdmission, QueuedMessageRefusal};
+        use crate::store::{MessageStore, TurnStore};
+        use crate::turn_input_account::{InputOutcome, QueuedInputSource};
+
+        let (storage, session, thread) = session_and_thread().await;
+        for attended in [false, true] {
+            storage
+                .enqueue_turn_input(NewQueuedTurnInput {
+                    client_id: Some(Uuid::new_v4()),
+                    attended,
+                    delivery_targets: vec![serde_json::json!({"chat": Uuid::new_v4()})],
+                    ..queued(session, thread, "same")
+                })
+                .await
+                .unwrap();
+        }
+        let batch = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        let split = storage
+            .refuse_queued_message(batch.messages[0].id, QueuedMessageRefusal::Discarded)
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .settle_queued_input(batch.turn.id, QueuedInputAdmission::Discarded)
+            .await
+            .unwrap();
+        let rows = storage.turn_input_accounts(batch.turn.id).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for ((account, input), message) in rows.iter().zip(&batch.inputs).zip(&batch.messages) {
+            assert_eq!(account.source, QueuedInputSource::from(input));
+            assert_eq!(account.message_id, message.id);
+            assert_eq!(account.outcome, InputOutcome::Refused);
+            assert!(storage.get_message(message.id).await.unwrap().is_none());
+        }
+        assert_eq!(rows[0].turn_id, split);
+        assert!(
+            !storage
+                .get_turn(split)
+                .await
+                .unwrap()
+                .unwrap()
+                .attribution
+                .attended
+        );
+        assert_eq!(rows[1].turn_id, batch.turn.id);
+        assert_eq!(
+            storage
+                .admitted_queued_sources(batch.turn.id)
+                .await
+                .unwrap(),
+            Some(vec![])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -907,11 +1031,65 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        drop(reopened);
+        let reopened = SqliteStorage::open(&database).unwrap();
+        let recorded = crate::store::MessageStore::list_messages_by_thread(&reopened, thread_id)
+            .await
+            .unwrap();
+        let [message] = recorded.as_slice() else {
+            panic!("the drain should have recorded one request");
+        };
+        assert_eq!(message.client_id, held.client_id);
+        assert_eq!(
+            message.history,
+            crate::model::MessageHistory::TranscriptOnly
+        );
+
+        let accounts = reopened.turn_input_accounts(drained.turn.id).await.unwrap();
+        let [account] = accounts.as_slice() else {
+            panic!("the drain should have accounted for one input");
+        };
+        assert_eq!(account.message_id, message.id);
+        assert_eq!(account.source.client_id, held.client_id);
+        assert_eq!(
+            account.outcome,
+            crate::turn_input_account::InputOutcome::AwaitingAdmission
+        );
         assert_eq!(
             (listed, drained.attended),
             (vec![held], false),
             "a reopened queue must retain its client's identity and source attendance through the drain"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn api_and_attended_requests_keep_separate_execution() {
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                attended: false,
+                unattended_only: true,
+                ..queued(session_id, thread_id, "API request")
+            })
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "Browser request"))
+            .await
+            .unwrap();
+
+        let drained = storage
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!drained.attended);
+        assert_eq!(drained.inputs.len(), 1);
+        assert_eq!(drained.inputs[0].content, "API request");
+        let waiting = storage.list_queued_turn_inputs(session_id).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].content, "Browser request");
+        assert!(waiting[0].attended);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1222,5 +1400,230 @@ mod tests {
             .unwrap();
         let listed = storage.list_queued_turn_inputs(session_id).await.unwrap();
         assert_eq!(listed[0].attachments, vec![image]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drained_input_waits_for_its_turn_to_admit_it() {
+        use crate::model::{MessageHistory, QueuedInputAdmission};
+        use crate::store::{MessageStore, TurnStore};
+
+        let (storage, session, thread) = session_and_thread().await;
+        let image = serde_json::json!({ "kind": "image_url", "url": "https://example.test/a.png" });
+        let drain = |contents: &'static [&'static str]| {
+            let storage = &storage;
+            let image = image.clone();
+            async move {
+                for content in contents {
+                    storage
+                        .enqueue_turn_input(NewQueuedTurnInput {
+                            attachments: vec![image.clone()],
+                            ..queued(session, thread, content)
+                        })
+                        .await
+                        .unwrap();
+                }
+                let drained = storage
+                    .drain_queued_turn_inputs(session, "gateway")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                storage
+                    .update_turn_state(drained.turn.id, TurnState::Completed)
+                    .await
+                    .unwrap();
+                drained
+            }
+        };
+        let rows_of = |turn_id: Uuid| {
+            let storage = &storage;
+            async move {
+                storage
+                    .list_messages_by_thread(thread)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|message| message.turn_id == Some(turn_id))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let admitted = drain(&["one", "two"]).await;
+        assert!(
+            admitted
+                .messages
+                .iter()
+                .all(|message| message.history == MessageHistory::TranscriptOnly)
+        );
+        assert!(
+            rows_of(admitted.turn.id)
+                .await
+                .iter()
+                .all(|message| message.history == MessageHistory::TranscriptOnly),
+            "nothing replays a drained input before its turn admits it"
+        );
+        let admission = QueuedInputAdmission::Admitted(vec![
+            (admitted.messages[0].id, "one".into()),
+            (admitted.messages[1].id, "[two]".into()),
+        ]);
+        storage
+            .settle_queued_input(admitted.turn.id, admission.clone())
+            .await
+            .unwrap();
+        let rows = rows_of(admitted.turn.id).await;
+        assert_eq!(
+            rows.iter()
+                .map(|message| (message.content.as_str(), message.history))
+                .collect::<Vec<_>>(),
+            [
+                ("one", MessageHistory::Replay),
+                ("[two]", MessageHistory::Replay)
+            ]
+        );
+        assert!(rows.iter().all(|message| message.attachments.len() == 1));
+
+        let refused = drain(&["three"]).await;
+        storage
+            .settle_queued_input(refused.turn.id, QueuedInputAdmission::Refused)
+            .await
+            .unwrap();
+        let rows = rows_of(refused.turn.id).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].history, MessageHistory::TranscriptOnly);
+        assert!(
+            rows[0].attachments.is_empty(),
+            "a refused input keeps only its text"
+        );
+
+        let vetoed = drain(&["four"]).await;
+        storage
+            .settle_queued_input(vetoed.turn.id, QueuedInputAdmission::Discarded)
+            .await
+            .unwrap();
+        assert!(rows_of(vetoed.turn.id).await.is_empty());
+
+        // A settled row is not settled again: admitted input stays admitted.
+        storage
+            .settle_queued_input(admitted.turn.id, QueuedInputAdmission::Discarded)
+            .await
+            .unwrap();
+        assert_eq!(rows_of(admitted.turn.id).await.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_queued_message_leaves_its_neighbours_with_their_turn() {
+        use crate::model::{MessageHistory, QueuedMessageRefusal};
+        use crate::store::{MessageStore, SessionStore, TurnStore};
+
+        let (storage, session, thread) = session_and_thread().await;
+        let image = serde_json::json!({ "kind": "image_url", "url": "ftp://example.test/a.png" });
+        for content in ["one", "two", "three"] {
+            storage
+                .enqueue_turn_input(NewQueuedTurnInput {
+                    attachments: vec![image.clone()],
+                    ..queued(session, thread, content)
+                })
+                .await
+                .unwrap();
+        }
+        let drained = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        let [one, two, three] = &drained.messages[..] else {
+            panic!("three rows were drained");
+        };
+
+        let kept = storage
+            .refuse_queued_message(two.id, QueuedMessageRefusal::Kept)
+            .await
+            .unwrap()
+            .expect("a queued row awaiting admission is refused");
+        let vetoed = storage
+            .refuse_queued_message(three.id, QueuedMessageRefusal::Discarded)
+            .await
+            .unwrap()
+            .expect("a queued row awaiting admission is refused");
+
+        let rows = storage.list_messages_by_thread(thread).await.unwrap();
+        let of = |turn_id: Uuid| {
+            rows.iter()
+                .filter(|message| message.turn_id == Some(turn_id))
+                .map(|message| message.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(drained.turn.id),
+            [one.id],
+            "the neighbour keeps its turn"
+        );
+        assert_eq!(of(kept), [two.id]);
+        assert!(of(vetoed).is_empty(), "a vetoed row is not kept");
+        let two_row = rows.iter().find(|message| message.id == two.id).unwrap();
+        assert_eq!(two_row.history, MessageHistory::TranscriptOnly);
+        assert!(
+            two_row.attachments.is_empty(),
+            "a refused row keeps only its text"
+        );
+        let one_row = rows.iter().find(|message| message.id == one.id).unwrap();
+        assert_eq!(
+            one_row.attachments.len(),
+            1,
+            "the neighbour keeps its attachments"
+        );
+
+        storage
+            .settle_queued_input(
+                drained.turn.id,
+                crate::QueuedInputAdmission::Admitted(vec![(one.id, one.content.clone())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .admitted_queued_sources(drained.turn.id)
+                .await
+                .unwrap(),
+            Some(vec![crate::turn_input_account::QueuedInputSource::from(
+                &drained.inputs[0]
+            )])
+        );
+
+        let draining = storage.get_turn(drained.turn.id).await.unwrap().unwrap();
+        assert_eq!(draining.state, TurnState::Pending);
+        assert_eq!(draining.user_input.as_deref(), Some("one"));
+        for (turn_id, input) in [(kept, "two"), (vetoed, "three")] {
+            let refused = storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert_eq!(refused.state, TurnState::Failed);
+            assert_eq!(refused.thread_id, thread);
+            assert_eq!(refused.user_input.as_deref(), Some(input));
+            assert!(refused.completed_at.is_some());
+        }
+
+        assert_eq!(
+            storage
+                .refuse_queued_message(two.id, QueuedMessageRefusal::Kept)
+                .await
+                .unwrap(),
+            None,
+            "a row already refused is not refused again"
+        );
+
+        // The turn the rest runs stays the session's latest; the refusals
+        // do not stand in for how its reply ended.
+        storage
+            .update_turn_state(drained.turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        let activity = storage
+            .get_session_activity(session)
+            .await
+            .unwrap()
+            .unwrap();
+        let latest = activity.latest_turn.expect("the session has a latest turn");
+        assert_eq!(
+            (latest.id, latest.state),
+            (drained.turn.id, TurnState::Completed)
+        );
     }
 }

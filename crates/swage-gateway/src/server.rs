@@ -96,6 +96,10 @@ async fn registered_value_masking_middleware(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
     if !path.starts_with("/api/")
+        || response
+            .extensions()
+            .get::<crate::answer_masking::MaskedContextReport>()
+            .is_some()
         || owned_text
         || !is_json
         || state
@@ -185,7 +189,7 @@ pub fn build_router(state: AppState) -> Router {
             post(workflow::start_saved_run),
         )
         .route(
-            "/api/topics/{id}/workflow-runs",
+            swage_protocol::client::routes::WORKFLOW_RUN_LIST_PATH,
             get(workflow::list_runs).post(workflow::start_inline_run),
         )
         .route(
@@ -203,6 +207,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_RESUME_PATH,
             post(workflow::resume_run),
+        )
+        .route(
+            "/api/conversations/{id}/permission-preset",
+            get(handlers::conversations::get_permission_preset)
+                .put(handlers::conversations::switch_permission_preset),
         )
         .route(
             "/api/conversations/{id}/branches",
@@ -282,9 +291,21 @@ pub fn build_router(state: AppState) -> Router {
             put(handlers::plugins::set_plugin_enablement),
         )
         .route(
+            "/api/plugins/{name}/secret-bindings",
+            put(handlers::plugins::set_plugin_secret_binding),
+        )
+        .route(
             "/api/plugins/{name}/settings/{section}",
             get(handlers::plugins::get_plugin_settings_section)
                 .put(handlers::plugins::save_plugin_settings_section),
+        )
+        .route(
+            "/api/conversations/{id}/reply-controls",
+            get(handlers::plugins::list_reply_controls),
+        )
+        .route(
+            "/api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}",
+            post(handlers::plugins::invoke_offered_reply_control),
         )
         .route(
             "/api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}",
@@ -500,7 +521,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/turns/{id}", get(handlers::turns::get_turn))
         // Turn listing per conversation.
         .route(
-            "/api/conversations/{id}/turns",
+            swage_protocol::client::routes::CONVERSATION_TURNS_PATH,
             get(handlers::turns::list_turns),
         )
         // Agent messaging — send and query inter-agent messages.
@@ -590,6 +611,7 @@ pub fn build_router(state: AppState) -> Router {
         // The token gate on a binding beyond loopback: whether this request
         // is admitted, and pairing (crate::access_gate).
         .route("/api/access", get(handlers::access::access_status))
+        .route("/api/host/sandbox", get(crate::host_sandbox::host_sandbox))
         .route(
             "/api/pair/codes",
             post(handlers::access::issue_pairing_code),

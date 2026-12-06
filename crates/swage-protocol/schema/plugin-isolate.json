@@ -1,0 +1,310 @@
+{
+  "$defs": {
+    "CompletionRole": {
+      "description": "The text messages accepted by `swage.complete`.",
+      "enum": [
+        "system",
+        "user",
+        "assistant"
+      ],
+      "type": "string"
+    },
+    "FinishReason": {
+      "description": "Reason the model stopped generating tokens.",
+      "oneOf": [
+        {
+          "const": "stop",
+          "description": "Natural end of response.",
+          "type": "string"
+        },
+        {
+          "const": "length",
+          "description": "Hit the max_tokens limit.",
+          "type": "string"
+        },
+        {
+          "const": "tool_use",
+          "description": "Model chose to invoke a tool.",
+          "type": "string"
+        },
+        {
+          "const": "refusal",
+          "description": "The provider explicitly refused the request.",
+          "type": "string"
+        },
+        {
+          "const": "content_filter",
+          "description": "Content was filtered by safety systems.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Reason not recognised or not provided.",
+          "type": "string"
+        }
+      ]
+    },
+    "PluginCompletionMessage": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/CompletionRole"
+        }
+      },
+      "required": [
+        "role",
+        "content"
+      ],
+      "type": "object"
+    },
+    "PluginCompletionReply": {
+      "description": "A reply to `swage.complete`. Null token counts denote unreported usage.",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "cost": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "finish_reason": {
+          "$ref": "#/$defs/FinishReason"
+        },
+        "input_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "output_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "provider_stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "content",
+        "model",
+        "finish_reason"
+      ],
+      "type": "object"
+    },
+    "PluginCompletionRequest": {
+      "description": "Request for a plain model completion. Omitted or null generation\noptions use the session provider's defaults.",
+      "properties": {
+        "max_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/$defs/PluginCompletionMessage"
+          },
+          "type": "array"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "temperature": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "messages"
+      ],
+      "type": "object"
+    },
+    "PluginHandlerContext": {
+      "anyOf": [
+        {
+          "description": "Where a tool call comes from, as the plugin's handler sees it.",
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "callId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "settings": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/PluginSettingValue"
+                },
+                "type": "object"
+              },
+              "type": "object"
+            },
+            "workingDirectory": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionId",
+            "agentId",
+            "workingDirectory",
+            "settings"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "settings": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/PluginSettingValue"
+                },
+                "type": "object"
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "settings"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Second argument to each handler. Provider translations get the settings\nsnapshot without the fields of a session call."
+    },
+    "PluginSettingValue": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "format": "int32",
+          "type": "integer"
+        }
+      ],
+      "description": "The default determines the field's editor and the type accepted on save."
+    },
+    "ReplyControlInput": {
+      "description": "The stored assistant reply and the optional text submitted with its control.",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "message_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "message_id",
+        "content"
+      ],
+      "type": "object"
+    },
+    "ReplyControlResult": {
+      "additionalProperties": false,
+      "description": "Plain-text feedback from the control's handler after its action finishes.",
+      "properties": {
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "SuccessionSummary": {
+      "description": "Notes returned by a succession filler or passed between its after steps.",
+      "properties": {
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "summary"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "completion_reply": {
+      "$ref": "#/$defs/PluginCompletionReply"
+    },
+    "completion_request": {
+      "$ref": "#/$defs/PluginCompletionRequest"
+    },
+    "handler_context": {
+      "$ref": "#/$defs/PluginHandlerContext"
+    },
+    "read_secret_reply": {
+      "description": "Successful result of swage.readSecret, delivered as text to this isolate.",
+      "type": "string"
+    },
+    "read_secret_request": {
+      "description": "Argument to swage.readSecret(name), the name declared in plugin.toml.",
+      "type": "string"
+    },
+    "reply_control_input": {
+      "$ref": "#/$defs/ReplyControlInput"
+    },
+    "reply_control_result": {
+      "$ref": "#/$defs/ReplyControlResult"
+    },
+    "succession_summary": {
+      "$ref": "#/$defs/SuccessionSummary"
+    }
+  },
+  "required": [
+    "handler_context",
+    "reply_control_input",
+    "reply_control_result",
+    "read_secret_request",
+    "read_secret_reply",
+    "completion_request",
+    "completion_reply",
+    "succession_summary"
+  ],
+  "title": "PluginIsolateSurface",
+  "type": "object"
+}

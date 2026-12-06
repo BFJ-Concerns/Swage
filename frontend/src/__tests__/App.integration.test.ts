@@ -22,6 +22,7 @@ import * as operatorApi from "../lib/api/operator";
 import * as sessionsApi from "../lib/api/sessions";
 import * as settingsApi from "../lib/api/settings";
 import * as topicsApi from "../lib/api/topics";
+import * as workSurface from "../lib/api/work-surface";
 import {
   makeConversationDetail,
   makeConversationSummary,
@@ -89,11 +90,30 @@ const websocketHarness = vi.hoisted(() => {
       return clientsByConversation.get(conversationId);
     },
     factory: vi.fn(createClient),
+    submittedClientId(conversationId?: string) {
+      const client = conversationId ? clientsByConversation.get(conversationId) : clients.at(-1);
+      const event = client?.send.mock.lastCall?.[0];
+      if (event?.type !== "send_message" || !event.client_id) throw new Error("No submitted client ID");
+      return event.client_id;
+    },
     fireEvent(event: ServerEvent, conversationId?: string) {
       (conversationId
         ? clientsByConversation.get(conversationId)
         : clients[0]
       )?.fireEvent(event);
+    },
+    acknowledgeTurn(turnId: string, conversationId?: string) {
+      const client = conversationId ? clientsByConversation.get(conversationId) : clients[0];
+      const sent = client?.send.mock.calls.findLast(([event]) => event.type === "send_message")?.[0];
+      if (sent?.type !== "send_message" || !sent.client_id) {
+        throw new Error("No client request to acknowledge");
+      }
+      client?.fireEvent({
+        type: "turn_started",
+        client_id: sent.client_id,
+        turn_id: turnId,
+        thread_id: sent.thread_id ?? "root-thread",
+      });
     },
     fireStatus(status: ConnectionStatus, conversationId?: string) {
       (conversationId
@@ -216,7 +236,8 @@ function makeSettings(
     models,
     default_model: defaultModel,
     generation_presets: {},
-    tool_runtime: {
+    tools: {
+      max_identical_failures: 3,
       shell_timeout_secs: 30,
       python_execute: {
         enabled: true,
@@ -227,12 +248,17 @@ function makeSettings(
         max_workers: 1,
         runtime_policy: "bundled_then_system",
         runtime_path: null,
-        require_sandbox: true,
       },
       max_output_bytes: 100_000,
       search: null,
-    },
-    tool_permissions: {
+      browser: {
+        binary_path: null,
+        page_idle_secs: 300,
+        process_idle_secs: 600,
+        max_snapshot_bytes: 40_000,
+        screenshots: "actions",
+        allow_hosts: [],
+      },
       allow: ["*"],
       deny: [],
       bundles: {},
@@ -240,7 +266,7 @@ function makeSettings(
     },
     hitl: { timeout: 300, timeout_policy: "reject" },
     sandbox: { enabled: true, allow_degraded_execution: false, network: "open", egress_hosts: [], environment_passthrough: [] },
-    context: { assembly: "default", timeout: 5, budget: null },
+    context: { assembly: "default", alternatives: [], timeout: 5, budget: null },
     pricing: { models: {} },
     observability: { force_on: false },
     communication: {
@@ -463,7 +489,7 @@ describe("App", () => {
   });
 
   it("starts a general-assistant session from the front door and creates it on the first message", async () => {
-    const created: ConversationResponse = {
+    const created: ConversationResponse = { permission_preset: "workspace",
       id: "conv-general",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -524,7 +550,7 @@ describe("App", () => {
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockImplementation(
       async (topicId) => topicId === topic.id ? [agent] : [],
     );
-    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "conv-topic-reviewer",
       topic_id: topic.id,
       agent_id: agent.id,
@@ -616,7 +642,7 @@ describe("App", () => {
     flushSync(() => allSessions!.click());
     await settleUi();
 
-    resolveCreation({
+    resolveCreation({ permission_preset: "workspace",
       id: "conv-late",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -632,6 +658,49 @@ describe("App", () => {
     expect(
       document.querySelector('[aria-label="Recent sessions"]'),
     ).not.toBeNull();
+  });
+
+  it("keeps a superseded creation and its unsent prompt out of the destination conversation", async () => {
+    const topic = makeTopic();
+    const destination = makeConversationSummary({ id: "destination", message_preview: "Existing session" });
+    vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
+    vi.mocked(conversationsApi.listConversations).mockResolvedValue([destination]);
+    vi.mocked(conversationsApi.getConversation).mockResolvedValue(
+      makeConversationDetail({ id: destination.id, topic_id: topic.id }),
+    );
+    let finishCreation!: (value: ConversationResponse) => void;
+    vi.mocked(conversationsApi.createConversation).mockReturnValueOnce(
+      new Promise((resolve) => { finishCreation = resolve; }),
+    );
+
+    component = mount(App, { target: document.body });
+    await settleUi();
+    await startSessionInTopic(topic.id);
+    sendDraft();
+    expect(conversationsApi.createConversation).toHaveBeenCalledTimes(1);
+
+    flushSync(() => document.querySelector<HTMLButtonElement>(".conversation-select-btn")!.click());
+    await settleUi();
+    expect(window.location.pathname).toBe("/conversations/destination");
+    const client = websocketHarness.clientFor(destination.id)!;
+    expect(client.connect).toHaveBeenCalledWith(destination.id);
+
+    finishCreation({
+      permission_preset: "workspace",
+      id: "superseded",
+      topic_id: topic.id,
+      agent_id: "gateway",
+      agent_display_name: "Swage default",
+      created_at: "2026-04-07T12:03:00Z",
+      last_activity: "2026-04-07T12:03:00Z",
+    });
+    await settleUi();
+
+    expect(window.location.pathname).toBe("/conversations/destination");
+    expect(document.querySelector(".message-display")).not.toBeNull();
+    expect(document.body.textContent).not.toContain("Could not create a conversation");
+    expect(client.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "send_message" }));
+    expect(websocketHarness.clientFor("superseded")).toBeUndefined();
   });
 
   it("opens to the recent-sessions list and resumes a session from it", async () => {
@@ -931,7 +1000,7 @@ describe("App", () => {
       );
 
     const deletedConversation = makeConversationSummary({ id: "deleted-id" });
-    const replacementConversation: ConversationResponse = {
+    const replacementConversation: ConversationResponse = { permission_preset: "workspace",
       id: "replacement-id",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1299,7 +1368,7 @@ describe("App", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(makeSettings({
       global: entry, "topic-a": entry,
     }));
-    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "created-topic-session", topic_id: selectedTopic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z",
@@ -1319,13 +1388,20 @@ describe("App", () => {
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, model, null, null);
   });
 
-  it.each([null, "global"])("topic default %s controls model availability", async (model) => {
-    const selectedTopic = makeTopic({ effective_default_model: model });
+  it.each([
+    { model: "global", error: null },
+    { model: null, error: null },
+    { model: null, error: "sessions.max_delegation_depth must be at least 1" },
+  ])("shows the topic model or its unavailability ($model, $error)", async ({ model, error }) => {
+    const selectedTopic = makeTopic({
+      effective_default_model: model,
+      configuration_error: error,
+    });
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([selectedTopic]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([]);
     const entry = { provider_id: "local", model_id: "wire", aliases: [], generation_preset: null, default_effort: null };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(makeSettings({ global: entry }));
-    if (model) vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+    if (model) vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "created-topic-session", topic_id: selectedTopic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z",
@@ -1336,8 +1412,14 @@ describe("App", () => {
     const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]');
     const offered = Array.from(picker?.options ?? []).map(option => option.value);
     expect(offered).toEqual(model ? ["global"] : []);
-    if (model) expect(picker?.value).toBe("global");
-    else expect(document.body.textContent).toContain("No models are configured.");
+    if (model) {
+      expect(picker?.value).toBe("global");
+    } else if (error) {
+      expect(document.querySelector(".model-guidance[role=alert]")?.textContent).toBe(error);
+      expect(document.body.textContent).not.toContain("No models are configured.");
+    } else {
+      expect(document.body.textContent).toContain("No models are configured.");
+    }
     const textarea = document.querySelector("textarea")!;
     flushSync(() => {
       textarea.value = "Use the inherited model";
@@ -1366,7 +1448,7 @@ describe("App", () => {
     vi.mocked(settingsApi.saveSettings).mockResolvedValue(saved);
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]).mockResolvedValueOnce([{ ...topic, effective_default_model: "new-model" }]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValue([]);
-    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "created-topic-session", topic_id: topic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z",
@@ -1403,7 +1485,7 @@ describe("App", () => {
 
   it("creates and navigates on the first send from a sidebar draft", async () => {
     const defaultTopic = makeTopic({ effective_default_model: "local:reasoning" });
-    const created: ConversationResponse = {
+    const created: ConversationResponse = { permission_preset: "workspace",
       id: "conv-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1459,7 +1541,7 @@ describe("App", () => {
   it("offers the agent choice in the draft opened by either New control", async () => {
     const defaultTopic = makeTopic();
     const existing = makeConversationSummary({ id: "conv-existing" });
-    const createdFromChannel: ConversationResponse = {
+    const createdFromChannel: ConversationResponse = { permission_preset: "workspace",
       id: "conv-channel-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1467,7 +1549,7 @@ describe("App", () => {
       created_at: "2026-04-07T12:03:00Z",
       last_activity: "2026-04-07T12:03:00Z",
     };
-    const createdFromSidebar: ConversationResponse = {
+    const createdFromSidebar: ConversationResponse = { permission_preset: "workspace",
       id: "conv-sidebar-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1529,7 +1611,7 @@ describe("App", () => {
 
   it("connects exactly once when the composer auto-creates a conversation", async () => {
     const defaultTopic = makeTopic();
-    const created: ConversationResponse = {
+    const created: ConversationResponse = { permission_preset: "workspace",
       id: "conv-auto",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1567,7 +1649,7 @@ describe("App", () => {
 
   it("creates the conversation under the agent chosen in the composer", async () => {
     const defaultTopic = makeTopic();
-    const created: ConversationResponse = {
+    const created: ConversationResponse = { permission_preset: "workspace",
       id: "conv-agent",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1752,6 +1834,7 @@ describe("App", () => {
     );
     expect(document.querySelector(".action.stop")).not.toBeNull();
 
+    websocketHarness.acknowledgeTurn("turn-123");
     websocketHarness.fireEvent({ type: "token", content: "Streamed " });
     websocketHarness.fireEvent({ type: "token", content: "reply." });
     await settleUi();
@@ -1817,6 +1900,7 @@ describe("App", () => {
     flushSync(() =>
       document.querySelector<HTMLButtonElement>(".action.send")!.click(),
     );
+    websocketHarness.acknowledgeTurn("turn-a", "conv-a");
     websocketHarness.fireEvent({ type: "token", content: "Reply for A" });
     await settleUi();
 
@@ -1866,6 +1950,7 @@ describe("App", () => {
     });
     expect(document.querySelector(".action.stop")).not.toBeNull();
 
+    websocketHarness.acknowledgeTurn("turn-b", "conv-b");
     websocketHarness.fireEvent(
       { type: "token", content: "Reply for B" },
       "conv-b",
@@ -2045,6 +2130,15 @@ describe("App", () => {
         id: "conv-a",
         messages: [
           {
+            id: "request-a",
+            client_id: websocketHarness.submittedClientId("conv-a"),
+            role: "user",
+            content: "A needs recovery",
+            timestamp: "2026-04-07T12:03:00Z",
+            turn_state: "completed",
+            turn_id: "turn-a",
+          },
+          {
             role: "assistant",
             content: "Recovered A",
             timestamp: "2026-04-07T12:04:00Z",
@@ -2105,6 +2199,399 @@ describe("App", () => {
     expect(websocketHarness.client.connect).not.toHaveBeenCalled();
   });
 
+  const reconnectId = "conv-reconnect";
+  const rootThread = "main-thread";
+  const branchThread = "branch-thread";
+  const reconnectDetail = (overrides: Partial<ConversationDetail> = {}) =>
+    makeConversationDetail({ id: reconnectId, root_thread_id: rootThread, ...overrides });
+  const requestText = (content: string) =>
+    Array.from(document.querySelectorAll('[aria-label="Your message"]')).find(
+      (row) => row.textContent?.includes(content),
+    );
+
+  async function openForReconnect(initial = reconnectDetail()) {
+    vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([makeTopic()]);
+    vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
+      makeConversationSummary({ id: reconnectId }),
+    ]);
+    vi.mocked(conversationsApi.getConversation).mockResolvedValue(initial);
+    setPath(`/conversations/${reconnectId}`);
+    component = mount(App, { target: document.body });
+    await vi.waitFor(() => expect(websocketHarness.clientFor(reconnectId)).toBeDefined());
+    websocketHarness.fireStatus("connected");
+  }
+
+  function submitReconnectMessage(content: string) {
+    const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+    flushSync(() => {
+      textarea.value = content;
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+    expect(websocketHarness.client.send).toHaveBeenLastCalledWith(expect.objectContaining({ content }));
+    return websocketHarness.submittedClientId();
+  }
+
+  function reconnectConversation() {
+    websocketHarness.fireStatus("reconnecting");
+    websocketHarness.fireStatus("connected");
+  }
+
+  function queuedInput(id: string, thread_id = rootThread) {
+    return { id, thread_id, origin: "user" as const, content: id, queued_at: "2026-04-07T12:00:04Z" };
+  }
+
+  it("keeps a send and a queue arrival made during an idle reconnect read", async () => {
+    await openForReconnect(reconnectDetail({ queued: [queuedInput("Previously held")] }));
+    const read = Promise.withResolvers<ConversationDetail>();
+    vi.mocked(conversationsApi.getConversation).mockReturnValueOnce(read.promise);
+    reconnectConversation();
+    expect(conversationsApi.getConversation).toHaveBeenCalledTimes(2);
+
+    submitReconnectMessage("Sent after reconnect");
+    websocketHarness.fireEvent({
+      type: "message_queued", session_id: reconnectId, queued: queuedInput("Newly held"),
+    });
+    read.resolve(reconnectDetail());
+    await settleUi();
+
+    expect.soft(requestText("Sent after reconnect")).toBeDefined();
+    const queue = document.querySelector('[aria-label="Queued message"]');
+    expect(queue?.textContent).toContain("Newly held");
+  });
+
+  const recoveredRequest = {
+    id: "request-1", thread_id: rootThread, role: "user" as const, origin: "user" as const,
+    content: "Recover the whole turn", timestamp: "2026-04-07T12:00:01Z", turn_id: "turn-1",
+  };
+  it("drops a vetoed queue drain on reconnect and keeps a message that arrives during the read", async () => {
+    const initial = reconnectDetail({ queued: [queuedInput("Vetoed request")] });
+    await openForReconnect(initial);
+    const drained = {
+      id: "drained-request", thread_id: rootThread, turn_id: "vetoed-turn",
+      role: "user" as const, origin: "user", content: "Vetoed request", timestamp: "2026-04-07T12:00:05Z",
+      turn_state: "pending", tool_calls: [],
+    } satisfies import("../lib/protocol/MessageView").MessageView;
+    websocketHarness.fireEvent({
+      type: "queued_message_sent", session_id: reconnectId, queued_id: "Vetoed request", message: drained,
+    });
+    await vi.waitFor(() => expect(requestText(drained.content)).toBeDefined());
+
+    const refusal = {
+      ...drained, id: "veto-notice", origin: "platform" as const, turn_state: "failed" as const,
+      content: "Your message was refused before it reached the agent.",
+    };
+    const read = Promise.withResolvers<ConversationDetail>();
+    vi.mocked(conversationsApi.getConversation).mockReturnValueOnce(read.promise);
+    reconnectConversation();
+
+    const later = {
+      ...refusal, id: "later-notice", turn_id: "later-turn", timestamp: "2026-04-07T12:00:06Z",
+      content: "A new notice arrived during the read.",
+    };
+    websocketHarness.fireEvent({ type: "message_appended", session_id: reconnectId, message: later });
+    read.resolve(reconnectDetail({ messages: [refusal] }));
+
+    const transcript = document.querySelector(".message-display")!;
+    await vi.waitFor(() => expect(transcript.textContent).toContain(refusal.content));
+    expect(requestText(drained.content)).toBeUndefined();
+    expect(transcript.textContent).toContain(later.content);
+  });
+
+  const recoveredTool = {
+    call_id: "call-1", tool: "recorded_tool", arguments: {}, result: "Recorded effect",
+    status: "success", duration_ms: 2, truncated: false, total_bytes: null,
+  };
+
+  it.each([
+    { state: "completed", event: { type: "turn_complete", turn_id: "turn-1" } },
+    { state: "cancelled", event: { type: "cancelled", turn_id: "turn-1" } },
+    { state: "failed", event: { type: "turn_failed", turn_id: "turn-1", code: "agent_error", message: "Provider failed" } },
+  ] as const)("recovers the recorded $state turn after a socket misses part of it", async ({ state, event }) => {
+    await openForReconnect();
+    const clientId = submitReconnectMessage(recoveredRequest.content);
+    websocketHarness.acknowledgeTurn("turn-1");
+    websocketHarness.fireEvent({ type: "token", content: "Visible before disconnect" });
+
+    const processing = Promise.withResolvers<ConversationDetail>();
+    const recorded = reconnectDetail({
+      messages: [
+        { ...recoveredRequest, client_id: clientId, turn_state: state },
+        {
+          id: "reply-1", thread_id: rootThread, role: "assistant", origin: "assistant",
+          turn_id: "turn-1", timestamp: "2026-04-07T12:00:02Z", turn_state: state,
+          content: "Visible before disconnect and the missed text", tool_calls: [recoveredTool],
+        },
+        {
+          id: "notice-1", thread_id: rootThread, role: "user", origin: "platform",
+          turn_id: "turn-1", timestamp: "2026-04-07T12:00:03Z", turn_state: state,
+          content: "Notice recorded while disconnected",
+          ...(state === "failed" ? { failure_message: "Provider failed" } : {}),
+        },
+      ],
+      queued: [queuedInput("Held after this turn")],
+    });
+    vi.mocked(conversationsApi.getConversation).mockReturnValueOnce(processing.promise).mockResolvedValue(recorded);
+    reconnectConversation();
+    websocketHarness.fireEvent(event);
+    await settleUi();
+
+    // The first read captured processing even though the terminal read saw the whole account.
+    processing.resolve(reconnectDetail({ messages: [{ ...recoveredRequest, client_id: clientId, turn_state: "processing" }] }));
+    await settleUi();
+
+    const transcript = document.querySelector(".message-display")!;
+    const request = requestText(recoveredRequest.content);
+    expect.soft(request?.querySelector('[aria-label="Branch from this message"]') ?? null).not.toBeNull();
+    expect.soft(transcript.textContent).toContain("the missed text");
+    expect.soft(transcript.querySelector(".tool-calls-history")?.textContent ?? "").toContain("recorded_tool");
+    expect.soft(transcript.textContent).toContain("Notice recorded while disconnected");
+    const order = transcript.textContent ?? "";
+    expect.soft(order.indexOf("the missed text")).toBeLessThan(order.indexOf("Notice recorded while disconnected"));
+    expect.soft(document.querySelector('[aria-label="Queued message"]')?.textContent ?? "").toContain("Held after this turn");
+    expect.soft(document.querySelectorAll('[aria-label="Assistant message"]')).toHaveLength(1);
+    expect(document.querySelector(".action.send")).not.toBeNull();
+  });
+
+  const branch = {
+    child_thread_id: branchThread, parent_thread_id: rootThread, branched_from_message_id: "request-1",
+    state: "idle", created_at: "2026-04-07T12:00:00Z",
+  };
+  const branchDetail = {
+    id: branchThread, session_id: reconnectId, agent_id: "gateway", state: "idle",
+    messages: [{ ...recoveredRequest, id: "branch-request", content: "Branch history", thread_id: branchThread, turn_state: "completed" as const }],
+  };
+
+  async function switchReconnectThread(threadId: string, expected: string) {
+    const picker = document.querySelector<HTMLSelectElement>('[aria-label="Active thread"]')!;
+    flushSync(() => {
+      picker.value = threadId;
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(requestText(expected)).toBeDefined());
+  }
+
+  it("refreshes the selected branch transcript and the session queue together on reconnect", async () => {
+    vi.mocked(conversationsApi.listBranches).mockResolvedValue([branch]);
+    vi.mocked(conversationsApi.getThread).mockResolvedValue(branchDetail);
+    await openForReconnect(reconnectDetail({ queued: [queuedInput("Stale branch queue", branchThread)] }));
+    await switchReconnectThread(branchThread, "Branch history");
+    expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain("Stale branch queue");
+
+    vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
+      messages: [{ ...recoveredRequest, content: "Root history" }],
+      queued: [queuedInput("Current branch queue", branchThread), queuedInput("Only on root")],
+    }));
+    vi.mocked(conversationsApi.getThread).mockResolvedValue({
+      ...branchDetail, messages: [{ ...branchDetail.messages[0], content: "Updated branch history" }],
+    });
+    reconnectConversation();
+    await vi.waitFor(() => expect(requestText("Updated branch history")).toBeDefined());
+
+    expect(requestText("Root history")).toBeUndefined();
+    const queue = document.querySelectorAll('[aria-label="Queued message"]');
+    expect(queue).toHaveLength(1);
+    expect(queue[0].textContent).toContain("Current branch queue");
+  });
+
+  it("keeps a reconnected root reply off the branch selected during the turn", async () => {
+    vi.mocked(conversationsApi.listBranches).mockResolvedValue([branch]);
+    vi.mocked(conversationsApi.getThread).mockResolvedValue(branchDetail);
+    await openForReconnect();
+    const clientId = submitReconnectMessage(recoveredRequest.content);
+    websocketHarness.acknowledgeTurn("turn-1");
+    websocketHarness.fireEvent({ type: "token", content: "Root fragment" });
+    await switchReconnectThread(branchThread, "Branch history");
+
+    const processing = Promise.withResolvers<ConversationDetail>();
+    const terminal = Promise.withResolvers<ConversationDetail>();
+    vi.mocked(conversationsApi.getConversation)
+      .mockReturnValueOnce(processing.promise)
+      .mockReturnValueOnce(terminal.promise);
+    reconnectConversation();
+    websocketHarness.fireEvent({ type: "turn_complete", turn_id: "turn-1" });
+    await settleUi();
+    expect(document.querySelector(".message-display")?.textContent).not.toContain("Root fragment");
+
+    const recorded = reconnectDetail({
+      messages: [
+        { ...recoveredRequest, client_id: clientId, turn_state: "completed" },
+        {
+          id: "root-reply", thread_id: rootThread, role: "assistant", turn_id: "turn-1",
+          timestamp: "2026-04-07T12:00:02Z", turn_state: "completed", content: "The complete root reply",
+        },
+      ],
+    });
+    terminal.resolve(recorded);
+    processing.resolve(reconnectDetail({ messages: [{ ...recoveredRequest, client_id: clientId, turn_state: "processing" }] }));
+    vi.mocked(conversationsApi.getConversation).mockResolvedValue(recorded);
+    await settleUi();
+    expect(document.querySelector(".message-display")?.textContent).not.toContain("The complete root reply");
+    await switchReconnectThread("", recoveredRequest.content);
+    expect(document.querySelector(".message-display")?.textContent).toContain("The complete root reply");
+  });
+
+  it("recovers an older turn when the replacement socket first announces its queued successor", async () => {
+    await openForReconnect();
+    const clientId = submitReconnectMessage(recoveredRequest.content);
+    websocketHarness.acknowledgeTurn("turn-1");
+    websocketHarness.fireEvent({ type: "token", content: "Older reply fragment" });
+
+    const processing = Promise.withResolvers<ConversationDetail>();
+    vi.mocked(conversationsApi.getConversation).mockReturnValueOnce(processing.promise).mockResolvedValue(reconnectDetail({
+      messages: [
+        { ...recoveredRequest, client_id: clientId, turn_state: "completed" },
+        {
+          id: "reply-1", thread_id: rootThread, role: "assistant", turn_id: "turn-1",
+          timestamp: "2026-04-07T12:00:02Z", turn_state: "completed", content: "The recovered older reply",
+        },
+      ],
+    }));
+    reconnectConversation();
+    websocketHarness.fireEvent({
+      type: "queue_drained", session_id: reconnectId, thread_id: rootThread,
+      turn_id: "successor", queued_ids: ["queued-input"],
+    });
+    websocketHarness.fireEvent({ type: "token", content: "The queued reply is streaming" });
+    processing.resolve(reconnectDetail({ messages: [{ ...recoveredRequest, client_id: clientId, turn_state: "processing" }] }));
+
+    const transcript = document.querySelector(".message-display")!;
+    await vi.waitFor(() => expect(transcript.textContent).toContain("The recovered older reply"));
+    expect(transcript.textContent).toContain("The queued reply is streaming");
+    expect(document.querySelector(".action.stop")).not.toBeNull();
+  });
+
+  it("shows a usable partial reply when the reconnect record cannot be read", async () => {
+    const listeners: Array<(event: ServerEvent) => void> = [];
+    const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
+      onSignal: (listener) => { listeners.push(listener); },
+      onReconnect: () => {},
+      close: () => {},
+    });
+    try {
+      await openForReconnect();
+      const clientId = submitReconnectMessage(recoveredRequest.content);
+      websocketHarness.acknowledgeTurn("turn-1");
+      websocketHarness.fireEvent({ type: "token", content: "Only the visible part" });
+      vi.mocked(conversationsApi.getConversation).mockRejectedValue(new Error("Connection interrupted"));
+      reconnectConversation();
+      websocketHarness.fireEvent({ type: "turn_complete", turn_id: "turn-1" });
+      await settleUi();
+
+      const transcript = document.querySelector(".message-display")!;
+      expect(transcript.textContent).toContain("Only the visible part");
+      expect(requestText(recoveredRequest.content)).toBeDefined();
+      expect(document.querySelector(".action.send")).not.toBeNull();
+      expect(transcript.textContent).toContain("Could not recover the complete conversation");
+
+      submitReconnectMessage("A send after the read failed");
+      vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
+        messages: [
+          { ...recoveredRequest, client_id: clientId, turn_state: "completed" },
+          {
+            id: "reply-1", thread_id: rootThread, role: "assistant", turn_id: "turn-1",
+            timestamp: "2026-04-07T12:00:02Z", turn_state: "completed", content: "The complete reply",
+          },
+        ],
+      }));
+      for (const listener of listeners) listener({ type: "session_updated", session_id: reconnectId });
+      await vi.waitFor(() => expect(transcript.textContent).toContain("The complete reply"));
+      expect(transcript.textContent).not.toContain("Could not recover the complete conversation");
+      expect(requestText("A send after the read failed")).toBeDefined();
+      expect(document.querySelector(".action.stop")).not.toBeNull();
+    } finally {
+      signals.mockRestore();
+    }
+  });
+
+  it.each([
+    { sequence: "the processing read returns before completion", lateProcessing: false, nextTurn: false },
+    { sequence: "the processing read returns after completion", lateProcessing: true, nextTurn: false },
+    { sequence: "the completed reply arrives during a newer turn", lateProcessing: false, nextTurn: true },
+  ])("recovers the full reply when $sequence", async ({ lateProcessing, nextTurn }) => {
+    const id = "conv-reconnect";
+    const turnId = "interrupted-stream";
+    const request = {
+      id: "request-1",
+      role: "user" as const,
+      content: "Recover the whole reply",
+      timestamp: "2026-04-07T12:00:01Z",
+      turn_id: turnId,
+    };
+
+    vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([makeTopic()]);
+    vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
+      makeConversationSummary({ id }),
+    ]);
+    const { promise: read, resolve: finishRead } = Promise.withResolvers<ConversationDetail>();
+    const { promise: recorded, resolve: finishRecordingRead } = Promise.withResolvers<ConversationDetail>();
+    vi.mocked(conversationsApi.getConversation)
+      .mockResolvedValueOnce(makeConversationDetail({ id }))
+      .mockReturnValueOnce(read)
+      .mockReturnValueOnce(recorded);
+    setPath(`/conversations/${id}`);
+    component = mount(App, { target: document.body });
+    await settleUi();
+    websocketHarness.fireStatus("connected");
+
+    function submit(text: string) {
+      const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      flushSync(() => {
+        textarea.value = text;
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+    }
+    submit(request.content);
+    const clientId = websocketHarness.submittedClientId();
+    const processing = makeConversationDetail({
+      id, messages: [{ ...request, client_id: clientId, turn_state: "processing" }],
+    });
+    const completed = makeConversationDetail({
+      id, messages: [
+        { ...request, client_id: clientId, turn_state: "completed" },
+        {
+          id: "reply-1", role: "assistant", content: "First half. Second half.",
+          timestamp: "2026-04-07T12:00:02Z", turn_id: turnId, turn_state: "completed",
+        },
+      ],
+    });
+    websocketHarness.acknowledgeTurn(turnId);
+    websocketHarness.fireEvent({ type: "token", content: "First half. " });
+    await settleUi();
+    expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain("First half.");
+
+    websocketHarness.fireStatus("reconnecting");
+    websocketHarness.fireStatus("connected");
+    expect(conversationsApi.getConversation).toHaveBeenCalledTimes(2);
+    if (!lateProcessing) {
+      finishRead(processing);
+      await settleUi();
+    }
+    websocketHarness.fireEvent({ type: "turn_complete", turn_id: turnId });
+    await settleUi();
+    if (nextTurn) {
+      submit("A newer request");
+      websocketHarness.fireEvent({ type: "token", content: "A newer reply is streaming" });
+    }
+    finishRecordingRead(completed);
+    await settleUi();
+    if (lateProcessing) {
+      finishRead(processing);
+      await settleUi();
+    }
+
+    const replies = document.querySelectorAll('[aria-label="Assistant message"]');
+    expect(replies).toHaveLength(nextTurn ? 2 : 1);
+    expect(replies[0].textContent).toContain("First half. Second half.");
+    if (nextTurn) {
+      expect(replies[1].textContent).toContain("A newer reply is streaming");
+      expect(document.querySelector(".action.stop")).not.toBeNull();
+    } else {
+      expect(document.querySelector(".action.stop")).toBeNull();
+    }
+  });
+
   it("keeps a newer stream live when reconnect refresh completes late", async () => {
     const defaultTopic = makeTopic();
     let resolveReconnectRefresh!: (conversation: ConversationDetail) => void;
@@ -2118,7 +2605,8 @@ describe("App", () => {
     ]);
     vi.mocked(conversationsApi.getConversation)
       .mockResolvedValueOnce(makeConversationDetail({ id: "conv-reconnect" }))
-      .mockReturnValueOnce(reconnectRefresh);
+      .mockReturnValueOnce(reconnectRefresh)
+      .mockRejectedValueOnce(new Error("Terminal read interrupted"));
 
     setPath("/conversations/conv-reconnect");
     component = mount(App, { target: document.body });
@@ -2134,6 +2622,7 @@ describe("App", () => {
     flushSync(() =>
       document.querySelector<HTMLButtonElement>(".action.send")!.click(),
     );
+    websocketHarness.acknowledgeTurn("older-turn");
     websocketHarness.fireEvent({
       type: "token",
       content: "Older live content",
@@ -2156,6 +2645,7 @@ describe("App", () => {
     flushSync(() =>
       document.querySelector<HTMLButtonElement>(".action.send")!.click(),
     );
+    websocketHarness.acknowledgeTurn("newer-turn");
     websocketHarness.fireEvent({ type: "token", content: "New live content" });
     await settleUi();
 
@@ -2258,6 +2748,7 @@ describe("App", () => {
       content: "Send with the newly saved model",
       selected_model_id: "local/new-model",
     });
+    websocketHarness.acknowledgeTurn("first-model-turn");
     websocketHarness.fireEvent({
       type: "turn_complete",
       turn_id: "first-model-turn",

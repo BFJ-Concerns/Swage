@@ -518,10 +518,7 @@ async fn write_retained_placements<'a>(marker: &Path, paths: impl Iterator<Item 
 /// hooks it may run see none of the gateway's own variables.
 fn host_git(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
-    swage_sandbox::construct_environment(
-        &mut command,
-        swage_sandbox::CommandPlacement::OperatorProgram,
-    );
+    swage_sandbox::construct_environment(&mut command, swage_sandbox::CommandPlacement::Host);
     command
 }
 

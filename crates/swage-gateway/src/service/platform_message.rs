@@ -61,6 +61,7 @@ pub(crate) async fn append_platform_message(
     let recorded = state
         .storage
         .append_message(AppendMessage {
+            client_id: None,
             thread_id: message.thread_id,
             turn_id: message.turn_id,
             role: Role::User,
@@ -163,6 +164,83 @@ mod tests {
             }
             other => panic!("expected the announcement, got {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_message_supplies_its_submission_identity() {
+        use swage_storage::{NewTurn, TurnState, model::TurnAttribution};
+
+        let (state, session_id) = make_state_with_session(Vec::new()).await;
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .expect("thread");
+        let client_id = Uuid::new_v4();
+        let attributed_client_id = Uuid::new_v4();
+        let turn = state
+            .storage
+            .create_attributed_turn(
+                NewTurn {
+                    thread_id: thread.id,
+                    agent_id: "gateway".into(),
+                    state: TurnState::Failed,
+                    user_input: Some("Explain the result".into()),
+                    parent_turn_id: None,
+                },
+                TurnAttribution {
+                    client_id: Some(attributed_client_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("turn");
+        let request = state
+            .storage
+            .append_message(AppendMessage {
+                client_id: Some(client_id),
+                thread_id: thread.id,
+                turn_id: Some(turn.id),
+                role: Role::User,
+                origin: MessageOrigin::User,
+                delivered: false,
+                content: "Explain the result".into(),
+                attachments: Vec::new(),
+                agent_id: "gateway".into(),
+            })
+            .await
+            .expect("request");
+        assert_eq!(turn.attribution.client_id, Some(attributed_client_id));
+        let notice = append_platform_message(
+            &state,
+            PlatformMessage {
+                session_id,
+                thread_id: thread.id,
+                turn_id: Some(turn.id),
+                agent_id: "gateway".into(),
+                origin: MessageOrigin::Platform,
+                content: "The provider could not complete this response.".into(),
+            },
+        )
+        .await
+        .expect("notice");
+
+        assert_eq!(
+            notice.client_id, None,
+            "live notices have their own identity"
+        );
+        let rows = crate::service::ConversationService::new(
+            state.storage.clone(),
+            state.topic_store.clone(),
+        )
+        .get_thread_detail(thread.id)
+        .await
+        .expect("recorded transcript")
+        .messages;
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.client_id))
+                .collect::<Vec<_>>(),
+            [(request.id, Some(client_id)), (notice.id, None)],
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
