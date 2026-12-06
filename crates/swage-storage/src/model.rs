@@ -351,6 +351,9 @@ pub struct Session {
     pub agent_id: String,
     /// What opened the session. See [`SessionOrigin`].
     pub origin: SessionOrigin,
+    pub dispatch_bounds: SessionDispatchBounds,
+    /// The selection the delegated child was created with, where it made one.
+    pub delegated_selection: Option<crate::DelegatedSelection>,
     /// Host-managed opaque metadata associated with the session.
     ///
     /// This stays outside prompt and WebSocket transport surfaces unless a
@@ -370,6 +373,38 @@ pub struct Session {
     pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Dispatch authority stored with the session so each turn can resolve its
+/// current grants against every ancestor and the worker's own task.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionDispatchBounds {
+    /// Dispatching agents and tasks, ordered from outermost to innermost.
+    pub agent_ids: Vec<String>,
+    pub task_definition_ids: Vec<String>,
+    pub task_definition_id: Option<String>,
+    /// An explicitly empty list allows no tools. None adds no tool bound.
+    pub tools: Option<Vec<String>>,
+}
+
+impl SessionDispatchBounds {
+    /// Inherit the full lineage and tool limit, including the new dispatcher.
+    pub fn for_child(&self, dispatcher_id: &str) -> Self {
+        let mut inherited = self.clone();
+        inherited.agent_ids.push(dispatcher_id.to_owned());
+        if let Some(task_id) = inherited.task_definition_id.take() {
+            inherited.task_definition_ids.push(task_id);
+        }
+        inherited
+    }
+}
+
+/// Runtime records written atomically when a session opens.
+#[derive(Debug, Clone, Default)]
+pub struct SessionRuntime {
+    pub dispatch_bounds: SessionDispatchBounds,
+    pub delegated_selection: Option<crate::DelegatedSelection>,
 }
 
 /// A session as the recent-sessions list reads it: the row plus the

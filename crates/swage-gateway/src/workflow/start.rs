@@ -72,28 +72,15 @@ impl SessionRunBounds {
         state: &AppState,
         session: &swage_storage::Session,
     ) -> Result<Self, String> {
-        let metadata = session.metadata.as_ref();
-        let mut agent_ids =
-            crate::turn::dispatch_bound_agent_ids(metadata).map_err(|error| error.to_string())?;
-        agent_ids.push(session.agent_id.clone());
-        let mut task_definition_ids = crate::turn::dispatch_bound_task_definition_ids(metadata)
-            .map_err(|error| error.to_string())?;
-        if let Some(task_definition_id) = metadata
-            .and_then(|metadata| metadata.get("task_definition"))
-            .and_then(Value::as_str)
-        {
-            task_definition_ids.push(task_definition_id.to_string());
-        }
-        let workflow_call_tools =
-            crate::turn::workflow_call_tools(metadata).map_err(|error| error.to_string())?;
+        let bounds = session.dispatch_bounds.for_child(&session.agent_id);
         let worker_placement = crate::turn::reauthorise_session_worker_placement(state, session)
             .await
             .map_err(|error| error.to_string())?
             .map(super::worker_placement::store_worker_placement);
         Ok(Self {
-            agent_ids,
-            task_definition_ids,
-            workflow_call_tools,
+            agent_ids: bounds.agent_ids,
+            task_definition_ids: bounds.task_definition_ids,
+            workflow_call_tools: bounds.tools,
             worker_placement,
         })
     }

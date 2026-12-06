@@ -345,14 +345,17 @@ mod tests {
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
         let topic = storage.general_scope().await.expect("topic");
         let session = storage
-            .create_session(NewSession {
-                agent_id: "current-agent".into(),
-                metadata: Some(json!({
-                    "dispatch_bound_agent_ids": ["ancestor-agent"],
-                    "dispatch_bound_task_definition_ids": ["ancestor-task"]
-                })),
-                ..swage_storage::fixtures::new_session(topic.id)
-            })
+            .create_session_with_dispatch_bounds(
+                NewSession {
+                    agent_id: "current-agent".into(),
+                    ..swage_storage::fixtures::new_session(topic.id)
+                },
+                swage_storage::SessionDispatchBounds {
+                    agent_ids: vec!["ancestor-agent".into()],
+                    task_definition_ids: vec!["ancestor-task".into()],
+                    ..Default::default()
+                },
+            )
             .await
             .expect("session");
         let state = AppState::for_test(
