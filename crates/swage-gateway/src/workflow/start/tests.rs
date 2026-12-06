@@ -765,3 +765,87 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
     .await
     .expect("the parked run is cancelled");
 }
+
+/// A worker of a run composed by a session's workflow step runs under that
+/// session's preset, as a worker of the step's own run does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_composed_childs_workers_take_the_calling_sessions_preset() {
+    use swage_storage::SessionStore;
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (state, _provider) = crate::workflow::test_support::scripted_state(
+        &storage,
+        vec![crate::workflow::test_support::scripted_text_output(
+            "checked",
+        )],
+    );
+    let topic = storage.general_scope().await.expect("general");
+    let calling_session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    for (name, source) in [
+        (
+            "check",
+            "return { answer: await agent('check the reply') };",
+        ),
+        ("review", "return await workflow('check', {});"),
+    ] {
+        storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: topic.id,
+                name: name.into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: Default::default(),
+                authoring_session_id: None,
+            })
+            .await
+            .expect("workflow");
+    }
+    storage
+        .set_session_permission_preset(
+            calling_session.id,
+            swage_protocol::client::permission::PermissionPreset::ReadOnly,
+        )
+        .await
+        .unwrap();
+
+    let output = super::run_saved_workflow_for_slot(
+        state.clone(),
+        "review",
+        serde_json::json!({}),
+        std::time::Duration::from_secs(60),
+        Some(calling_session.id),
+        Some(topic.id),
+        None,
+    )
+    .await
+    .expect("the composed workflow completes");
+    assert_eq!(output, serde_json::json!({"answer": "checked"}));
+
+    let runs = storage.list_workflow_runs(topic.id).await.unwrap();
+    let child = runs
+        .iter()
+        .find(|run| run.parent_run_id.is_some())
+        .expect("the child run");
+    assert_eq!(child.dispatching_session_id, None);
+    let call = storage
+        .list_workflow_journal(child.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.kind == "agent_call")
+        .expect("the child's agent call");
+    let worker_id = call.result.as_ref().unwrap()["session_id"].clone();
+    let worker = storage
+        .get_session(serde_json::from_value(worker_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        worker.permission_preset,
+        Some(swage_protocol::client::permission::PermissionPreset::ReadOnly)
+    );
+}

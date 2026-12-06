@@ -381,14 +381,14 @@ async fn run_ephemeral_agent_call_with_admission(
         .get_workflow_run(run_id)
         .await
         .map_err(|error| error.to_string())?;
-    let (inherited_workflow_call_tools, run_models, dispatching_session_id) = run_models_and_tools
-        .map(|run| {
-            (
-                run.workflow_call_tools,
-                run.models,
-                run.dispatching_session_id,
-            )
-        })
+    let dispatching_session_id = match run_models_and_tools.as_ref() {
+        Some(run) => super::dispatching_session(state, run)
+            .await
+            .map_err(|error| error.to_string())?,
+        None => None,
+    };
+    let (inherited_workflow_call_tools, run_models) = run_models_and_tools
+        .map(|run| (run.workflow_call_tools, run.models))
         .unwrap_or_default();
     let inherited_model = run_models.inherited;
     let AgentCallAdmission {
@@ -652,9 +652,10 @@ async fn run_ephemeral_agent_call_with_admission(
                 })
                 .await
                 .map_err(|error| error.to_string())?;
-            // A worker of a run a session dispatched runs under the preset
-            // that session runs under now, not its own scope's default: a
-            // run holds no more authority than the session that started it.
+            // A worker of a run a session dispatched, directly or through
+            // the run it was composed from, runs under the preset that
+            // session runs under now, not its own scope's default: a run
+            // holds no more authority than the session that started it.
             if let Some(dispatching) = dispatching_session_id {
                 let dispatching = state
                     .storage

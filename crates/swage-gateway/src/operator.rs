@@ -287,7 +287,9 @@ async fn parent_session(
         SessionOrigin::Delegation { parent_session_id } => Ok(Some(*parent_session_id)),
         SessionOrigin::WorkflowWorker { run_id } => {
             match state.storage.get_workflow_run(*run_id).await? {
-                Some(run) => run_parent_session(state, &run).await,
+                Some(run) => crate::workflow::dispatching_session(state, &run)
+                    .await
+                    .map_err(Into::into),
                 None => Ok(None),
             }
         }
@@ -322,28 +324,6 @@ async fn parent_session(
     }
 }
 
-async fn run_parent_session(
-    state: &AppState,
-    run: &swage_storage::WorkflowRunRecord,
-) -> Result<Option<uuid::Uuid>, GatewayError> {
-    if run.dispatching_session_id.is_some() {
-        return Ok(run.dispatching_session_id);
-    }
-    // A run's parent is recorded when the run starts and names a run that
-    // already exists, so the chain ends.
-    let mut parent = run.parent_run_id;
-    while let Some(id) = parent {
-        let Some(record) = state.storage.get_workflow_run(id).await? else {
-            return Ok(None);
-        };
-        if record.dispatching_session_id.is_some() {
-            return Ok(record.dispatching_session_id);
-        }
-        parent = record.parent_run_id;
-    }
-    Ok(None)
-}
-
 async fn list_operator_runs(
     state: &AppState,
 ) -> Result<Vec<OperatorWorkflowRunSummary>, GatewayError> {
@@ -353,7 +333,7 @@ async fn list_operator_runs(
             if !matches!(run.state.as_str(), "running" | "parked") {
                 continue;
             }
-            let parent_session_id = run_parent_session(state, &run).await?;
+            let parent_session_id = crate::workflow::dispatching_session(state, &run).await?;
             let agent_id = if let Some(parent_id) = parent_session_id {
                 state
                     .storage
