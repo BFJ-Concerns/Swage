@@ -1541,6 +1541,13 @@
     },
     "CreateConversationBranchRequest": {
       "properties": {
+        "before": {
+          "description": "End the copied history immediately before the anchor message.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "from_message_id": {
           "format": "uuid",
           "type": "string"

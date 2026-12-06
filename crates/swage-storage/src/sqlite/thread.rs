@@ -389,6 +389,7 @@ impl ThreadStore for SqliteStorage {
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
+        before: bool,
     ) -> Result<ThreadBranch, StorageError> {
         let parent = self
             .get(parent_thread_id)
@@ -436,11 +437,11 @@ impl ThreadStore for SqliteStorage {
                         m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id)
                  FROM messages m
                  LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
-                 WHERE m.thread_id = ?1 AND m.position <= ?2
+                 WHERE m.thread_id = ?1 AND (m.position < ?2 OR (m.position = ?2 AND NOT ?3))
                  ORDER BY m.position ASC",
             )?;
             let rows = stmt.query_map(
-                params![parent_thread_id.to_string(), source_position],
+                params![parent_thread_id.to_string(), source_position, before],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
@@ -534,9 +535,10 @@ impl ThreadStore for SqliteStorage {
                             Box::new(StrError(error)),
                         )
                     })?;
-                    // A branch keeps recorded ancestor messages, but a turn
-                    // still executing belongs to the source thread alone.
-                    if !recorded_state.is_terminal() {
+                    // A live turn belongs to its source thread. An exclusive
+                    // cut keeps earlier input rows without copying the outcome
+                    // of a turn whose later messages remain on the source.
+                    if !recorded_state.is_terminal() || (before && !messages_before_branch_point) {
                         continue;
                     }
                     let ended_before_branch_point = messages_before_branch_point
@@ -1098,7 +1100,10 @@ mod tests {
             .await
             .unwrap();
 
-        let branch = storage.create_branch(parent.id, first.id).await.unwrap();
+        let branch = storage
+            .create_branch(parent.id, first.id, false)
+            .await
+            .unwrap();
         let copied = storage
             .list_messages_by_thread(branch.child_thread_id)
             .await
@@ -1113,6 +1118,23 @@ mod tests {
             .unwrap();
         assert_eq!(fetched.parent_thread_id, parent.id);
         assert_eq!(fetched.branched_from_message_id, first.id);
+
+        let before_first = storage
+            .create_branch(parent.id, first.id, true)
+            .await
+            .unwrap();
+        assert_eq!(before_first.branched_from_message_id, first.id);
+        assert!(
+            storage
+                .list_messages_by_thread(before_first.child_thread_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let original = storage.list_messages_by_thread(parent.id).await.unwrap();
+        assert_eq!(original.len(), 2);
+        assert_eq!(original[0].id, first.id);
+        assert_eq!(original[1].content, "world");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1150,7 +1172,10 @@ mod tests {
             .await
             .unwrap();
 
-        let branch = storage.create_branch(parent.id, reply.id).await.unwrap();
+        let branch = storage
+            .create_branch(parent.id, reply.id, false)
+            .await
+            .unwrap();
 
         let child_turns = storage
             .list_turns_by_thread(branch.child_thread_id)
@@ -1230,7 +1255,7 @@ mod tests {
             .unwrap();
 
         let branch = storage
-            .create_branch(parent.id, assistant_message.id)
+            .create_branch(parent.id, assistant_message.id, false)
             .await
             .unwrap();
         let child_turns = storage
@@ -1355,7 +1380,7 @@ mod tests {
             .find(|message| message.role == Role::Assistant)
             .unwrap();
         let branch = storage
-            .create_branch(parent.id, assistant.id)
+            .create_branch(parent.id, assistant.id, false)
             .await
             .unwrap();
         let child_turn = &storage
@@ -1438,7 +1463,7 @@ mod tests {
             .unwrap();
 
         let branch = storage
-            .create_branch(parent.id, assistant_message.id)
+            .create_branch(parent.id, assistant_message.id, false)
             .await
             .unwrap();
         let child_turn = storage
@@ -1530,7 +1555,7 @@ mod tests {
             .unwrap();
 
         let branch = storage
-            .create_branch(parent.id, user_message.id)
+            .create_branch(parent.id, user_message.id, false)
             .await
             .unwrap();
         let child_turns = storage
@@ -1595,8 +1620,14 @@ mod tests {
             .await
             .unwrap();
 
-        let branch_a = storage.create_branch(parent_a.id, msg_a.id).await.unwrap();
-        let branch_b = storage.create_branch(parent_b.id, msg_b.id).await.unwrap();
+        let branch_a = storage
+            .create_branch(parent_a.id, msg_a.id, false)
+            .await
+            .unwrap();
+        let branch_b = storage
+            .create_branch(parent_b.id, msg_b.id, false)
+            .await
+            .unwrap();
 
         let branches = storage.list_branches_by_session(session_id).await.unwrap();
         assert_eq!(branches.len(), 2);

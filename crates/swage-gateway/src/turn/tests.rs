@@ -12629,7 +12629,7 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         .expect("create parent tool call");
 
     let branch = storage
-        .create_branch(parent_thread.id, assistant_message.id)
+        .create_branch(parent_thread.id, assistant_message.id, false)
         .await
         .expect("create branch");
     let child_turn = storage

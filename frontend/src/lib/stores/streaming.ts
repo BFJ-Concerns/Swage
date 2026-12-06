@@ -58,6 +58,8 @@ export interface ConversationStreamState {
   /** Destination of the live reply; null denotes the root thread. */
   readonly threadId: string | null;
   readonly isStreaming: boolean;
+  /** The gateway accepted Stop for the turn whose ending is still pending. */
+  readonly stopRequested: boolean;
   readonly activeTurnGeneration: number;
   readonly streamedContent: string;
   readonly turnError: { code: string; message: string } | null;
@@ -130,6 +132,25 @@ const UNCONFIRMED_SEND = "The gateway has no record of this message after reconn
 
 // Cancellation records the stop decision without asserting completed effects.
 const CANCELLED_TOOL_RESULT = "tool call was cancelled when its turn was stopped";
+
+function settleToolCall(calls: ToolCallView[], end: Extract<ServerEvent, { type: "tool_end" }>): ToolCallView[] {
+  const settled = {
+    call_id: end.call_id,
+    tool: end.tool,
+    result: end.result,
+    status: end.status,
+    execution: end.execution,
+    duration_ms: end.duration_ms,
+    truncated: end.truncated,
+    total_bytes: end.total_bytes ?? null,
+    parent_call_id: end.parent_call_id ?? null,
+  };
+  if (calls.some((call) => call.call_id === end.call_id)) {
+    return calls.map((call) => call.call_id === end.call_id ? { ...call, ...settled } : call);
+  }
+  // A gate can settle a call before its start event.
+  return [...calls, { arguments: null, ...settled }];
+}
 
 function settleCancelledCall(call: ToolCallView): ToolCallView {
   const cancelled = call.status === null || (call.status === "cancelled" && call.result == null);
@@ -213,6 +234,8 @@ export function createStreamingStore(
 } {
   interface InternalStreamState {
     isStreamingStore: Writable<boolean>;
+    stopRequestedStore: Writable<boolean>;
+    stopRequestedState: { current: boolean };
     streamedContentStore: Writable<string>;
     turnErrorStore: Writable<{ code: string; message: string } | null>;
     turnStartedAtStore: Writable<string | null>;
@@ -244,6 +267,7 @@ export function createStreamingStore(
   const emptyStream: ConversationStreamState = {
     threadId: null,
     isStreaming: false,
+    stopRequested: false,
     activeTurnGeneration: 0,
     streamedContent: "",
     turnError: null,
@@ -258,6 +282,7 @@ export function createStreamingStore(
     const threadIdStore = writable<string | null>(null);
     const threadIdState = fromStore(threadIdStore);
     const isStreamingStore = writable(false);
+    const stopRequestedStore = writable(false);
     const streamedContentStore = writable("");
     const turnErrorStore = writable<{ code: string; message: string } | null>(null);
     const turnStartedAtStore = writable<string | null>(null);
@@ -266,6 +291,8 @@ export function createStreamingStore(
     const pendingApprovalsStore = writable<PendingApproval[]>([]);
     return {
       isStreamingStore,
+      stopRequestedStore,
+      stopRequestedState: fromStore(stopRequestedStore),
       streamedContentStore,
       turnErrorStore,
       turnStartedAtStore,
@@ -325,6 +352,7 @@ export function createStreamingStore(
     return {
       get threadId() { return stream.threadId; },
       get isStreaming() { return stream.isStreamingState.current || hasProcessingRequest(conversationId); },
+      get stopRequested() { return stream.stopRequestedState.current; },
       get activeTurnGeneration() { return stream.activeTurnGeneration; },
       get streamedContent() { return stream.streamedContentState.current; },
       get turnError() { return stream.turnErrorState.current; },
@@ -338,6 +366,7 @@ export function createStreamingStore(
 
   function setStreamActive(conversationId: string | null, stream: InternalStreamState, active: boolean): void {
     if (!active) {
+      stream.stopRequestedStore.set(false);
       stream.runningTurnId = null;
       stream.pendingRequest = undefined;
     }
@@ -358,6 +387,7 @@ export function createStreamingStore(
   }
 
   function clearLiveOutput(stream: InternalStreamState): void {
+    stream.stopRequestedStore.set(false);
     stream.streamedContentStore.set("");
     stream.turnStartedAtStore.set(null);
     stream.activeToolCallsStore.set([]);
@@ -542,48 +572,13 @@ export function createStreamingStore(
         }
 
         case "tool_end":
-          if (event.parent_call_id) {
-            // Sub-tool completion — update within the parent's sub_calls.
-            stream.activeToolCallsStore.update((activeToolCalls) =>
-              activeToolCalls.map((call) =>
-                call.call_id === event.parent_call_id
-                  ? {
-                      ...call,
-                      sub_calls: (call.sub_calls ?? []).map((sub) =>
-                        sub.call_id === event.call_id
-                          ? {
-                              ...sub,
-                              result: event.result,
-                              status: event.status,
-                              execution: event.execution,
-                              duration_ms: event.duration_ms,
-                              truncated: event.truncated,
-                              total_bytes: event.total_bytes ?? null,
-                            }
-                          : sub,
-                      ),
-                    }
-                  : call,
-              ),
-            );
-          } else {
-            // Top-level tool call finished — update the matching entry.
-            stream.activeToolCallsStore.update((activeToolCalls) =>
-              activeToolCalls.map((call) =>
-                call.call_id === event.call_id
-                  ? {
-                      ...call,
-                      result: event.result,
-                      status: event.status,
-                              execution: event.execution,
-                      duration_ms: event.duration_ms,
-                      truncated: event.truncated,
-                      total_bytes: event.total_bytes ?? null,
-                    }
-                  : call,
-              ),
-            );
-          }
+          stream.activeToolCallsStore.update((calls) =>
+            event.parent_call_id
+              ? calls.map((call) => call.call_id === event.parent_call_id
+                ? { ...call, sub_calls: settleToolCall(call.sub_calls ?? [], event) }
+                : call)
+              : settleToolCall(calls, event),
+          );
           break;
 
         case "turn_complete":
@@ -997,8 +992,14 @@ export function createStreamingStore(
 
     async cancelTurn(): Promise<void> {
       const conversationId = currentConversationId();
-      if (conversationId && (streams.get(conversationId)?.isStreamingState.current || hasProcessingRequest(conversationId))) {
-        await (options?.stopTurn ?? stopConversationTurn)(conversationId);
+      if (!conversationId) return;
+      const stream = streams.get(conversationId);
+      if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
+      const generation = stream?.activeTurnGeneration;
+      await (options?.stopTurn ?? stopConversationTurn)(conversationId);
+      // The ending and the next queued turn can both arrive before the HTTP response.
+      if (stream?.isStreamingState.current && stream.activeTurnGeneration === generation) {
+        stream.stopRequestedStore.set(true);
       }
     },
   };
@@ -1066,6 +1067,7 @@ export function withConversationAutoCreate(
       const stream = base.streamFor?.(conversationId) ?? {
         threadId: null,
         isStreaming: base.isStreaming,
+        stopRequested: false,
         activeTurnGeneration: base.activeTurnGeneration,
         streamedContent: base.streamedContent,
         turnError: base.turnError,

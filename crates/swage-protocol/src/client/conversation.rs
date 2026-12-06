@@ -232,6 +232,9 @@ pub struct ConversationBranchListResponse {
 pub struct CreateConversationBranchRequest {
     pub thread_id: Uuid,
     pub from_message_id: Uuid,
+    /// End the copied history immediately before the anchor message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

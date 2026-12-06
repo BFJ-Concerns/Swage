@@ -997,6 +997,7 @@ pub trait ThreadStore: Send + Sync {
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
+        before: bool,
     ) -> Result<ThreadBranch, StorageError>;
 
     /// List branch lineage rows for a session ordered by creation time.
@@ -3121,7 +3122,12 @@ mod tests {
         async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn create_branch(&self, _: Uuid, _: Uuid) -> Result<ThreadBranch, StorageError> {
+        async fn create_branch(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: bool,
+        ) -> Result<ThreadBranch, StorageError> {
             unimplemented!()
         }
         async fn list_branches_by_session(

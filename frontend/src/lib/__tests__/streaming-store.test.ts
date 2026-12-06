@@ -942,6 +942,16 @@ describe("cancelTurn", () => {
     await store.cancelTurn();
 
     expect(stopTurn).toHaveBeenCalledWith("test-conversation");
+    expect(store.streamFor("test-conversation").stopRequested).toBe(true);
+    store.handleServerEvent({
+      type: "queue_drained",
+      session_id: "test-conversation",
+      turn_id: "next-turn",
+      thread_id: "thread",
+      queued_ids: [],
+    });
+    expect(store.streamFor("test-conversation").stopRequested).toBe(false);
+    expect(store.isStreaming).toBe(true);
   });
 
   it("passes a refused stop to the caller and leaves the turn running", async () => {
@@ -1132,22 +1142,28 @@ describe("tool_end events", () => {
     expect(store.activeToolCalls[0].result).toBe("Permission denied");
   });
 
-  it("does not throw when tool_end arrives for an unknown call_id", () => {
+  it("shows a refusal that settled before any tool_start event", () => {
     const store = createStreamingStore();
     store.startTurn("question");
+    store.handleServerEvent({
+      type: "tool_end",
+      call_id: "refused-call",
+      tool: "read_file",
+      result: "Blocked by a hook",
+      status: "error",
+      execution: { outcome: "refused", stage: "not_started", completion: "not_run" },
+      duration_ms: 5,
+      truncated: false,
+      total_bytes: null,
+    });
 
-    expect(() =>
-      store.handleServerEvent({
-        type: "tool_end",
-        call_id: "unknown",
-        tool: "read_file",
-        result: "data",
-        status: "success",
-        duration_ms: 5,
-        truncated: false,
-        total_bytes: null,
-      }),
-    ).not.toThrow();
+    expect(store.activeToolCalls).toHaveLength(1);
+    expect(store.activeToolCalls[0]).toMatchObject({
+      call_id: "refused-call",
+      arguments: null,
+      execution: { completion: "not_run" },
+      result: "Blocked by a hook",
+    });
   });
 });
 

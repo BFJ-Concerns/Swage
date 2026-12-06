@@ -709,7 +709,11 @@ impl ConversationService {
 
         let branch = self
             .storage
-            .create_branch(req.thread_id, req.from_message_id)
+            .create_branch(
+                req.thread_id,
+                req.from_message_id,
+                req.before.unwrap_or(false),
+            )
             .await?;
 
         // The lineage is audit-trail material: a reader reconstructs where a
@@ -731,6 +735,7 @@ impl ConversationService {
                     "child_thread_id": branch.child_thread_id,
                     "parent_thread_id": branch.parent_thread_id,
                     "branched_from_message_id": branch.branched_from_message_id,
+                    "before": req.before.unwrap_or(false),
                 }),
             })
             .await?;
@@ -1098,6 +1103,7 @@ mod branch_tests {
                 CreateConversationBranchRequest {
                     thread_id: root.root_thread_id,
                     from_message_id: first,
+                    before: None,
                 },
             )
             .await
@@ -1171,6 +1177,7 @@ mod branch_tests {
                 CreateConversationBranchRequest {
                     thread_id: root.root_thread_id,
                     from_message_id: first,
+                    before: None,
                 },
             )
             .await

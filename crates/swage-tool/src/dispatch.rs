@@ -415,7 +415,8 @@ impl ToolDispatcher {
                     return Err(ToolError::ExecutionFailed {
                         name: tool_name.to_owned(),
                         message: format!("the call was vetoed by a hook: {reason}"),
-                    });
+                    }
+                    .before_execution());
                 }
             },
             None => (tool_name.to_owned(), params),
@@ -474,7 +475,8 @@ impl ToolDispatcher {
                         "rate limit exceeded; retry after {:.1}s",
                         retry_after.as_secs_f64()
                     ),
-                });
+                }
+                .before_execution());
             }
         }
 
@@ -562,7 +564,8 @@ impl ToolDispatcher {
                         "rate limit exceeded; retry after {:.1}s",
                         retry_after.as_secs_f64()
                     ),
-                });
+                }
+                .before_execution());
             }
         }
 
@@ -1197,7 +1200,7 @@ mod tests {
     // -- Rate limit gate ------------------------------------------------------
 
     #[tokio::test]
-    async fn dispatch_rate_limited_returns_execution_failed() {
+    async fn dispatch_rate_limit_refuses_before_execution() {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(EchoTool)).unwrap();
 
@@ -1232,10 +1235,11 @@ mod tests {
             .await
             .expect_err("second call should be rate-limited");
 
-        assert!(
-            matches!(err, ToolError::ExecutionFailed { .. }),
-            "rate-limited call should map to ExecutionFailed, got: {err:?}"
+        assert_eq!(
+            err.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused(),
         );
+        assert!(err.is_retriable());
         assert!(
             err.to_string().contains("rate limit"),
             "error message should mention rate limit: {err}"
@@ -1480,6 +1484,10 @@ mod tests {
             .await
             .expect_err("vetoed");
         assert!(vetoed.to_string().contains("not today"), "{vetoed}");
+        assert_eq!(
+            vetoed.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
         // A rewrite that reaches the approval gate is the call the gate
         // reports: the approval, and the approved dispatch, are of it.
         let gated = dispatcher
