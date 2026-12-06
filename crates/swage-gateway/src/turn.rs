@@ -1747,8 +1747,7 @@ mod output_scratch_regressions {
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.enabled = false;
         config.sandbox.allow_degraded_execution = true;
-        // Without the sandbox, a workspace session asks before each command;
-        // nobody answers here.
+        // Nobody answers here, so the session asks nothing.
         config.permission_preset =
             swage_protocol::client::permission::PermissionPreset::Unrestricted;
         config.runtime.tools.max_output_bytes = 4;

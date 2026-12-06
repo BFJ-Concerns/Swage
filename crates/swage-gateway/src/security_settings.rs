@@ -297,9 +297,7 @@ fn gated_tools_for(
 /// The tools a turn under `config` with `checks` in force asks about before
 /// each call, sorted, as a turn's dispatcher decides them
 /// (`swage_tool::dispatch::enforced_approvals`): those an approval entry
-/// names, bundles expanded, and those of `tools` the session policy reviews
-/// of its own — without the sandbox, every call that can change something.
-/// Only tools the grants reach are counted. The default preset concerns new
+/// names, bundles expanded. Only tools the grants reach are counted. The default preset concerns new
 /// sessions, while these approval checks also apply to existing Workspace
 /// sessions. The preset change has its own audit entry.
 fn gated_tools(
@@ -1852,11 +1850,11 @@ mod tests {
         );
     }
 
-    /// Without the sandbox a workspace session already asks before each
-    /// write, so an approval entry for the write tool moves no check, and
-    /// no tightening or relaxation of the prompts is recorded.
+    /// Turning the sandbox off relaxes the sandbox alone: it records no
+    /// movement of the approval prompts, and an approval entry saved without
+    /// the sandbox moves the prompts as it would with it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_entry_the_unsandboxed_review_covers_moves_no_prompt() {
+    async fn a_relaxed_sandbox_moves_no_approval_prompt() {
         let (state, storage, _root) =
             fixture_with_tools(vec![Arc::new(crate::tool::file_write::FileWriteTool)]).await;
         let overrides = |require_approval: Vec<RequireApprovalEntry>| SecurityOverrides {
@@ -1869,21 +1867,22 @@ mod tests {
         save_security_settings(&state, SettingsScope::Install, save(overrides(vec![])))
             .await
             .unwrap();
-        let before = security_summaries(&storage).await.len();
-        for list in [
-            vec![RequireApprovalEntry::Simple("file_write".into())],
-            vec![],
-        ] {
-            save_security_settings(&state, SettingsScope::Install, save(overrides(list)))
-                .await
-                .unwrap();
-        }
-        let later = security_summaries(&storage).await.split_off(before);
-        assert!(
-            later
-                .iter()
-                .all(|summary| !summary.contains("approval prompts")),
-            "{later:?}"
+        assert_eq!(
+            security_summaries(&storage).await,
+            ["security settings saved for the install: sandbox relaxed"]
+        );
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            save(overrides(vec![RequireApprovalEntry::Simple(
+                "file_write".into(),
+            )])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            security_summaries(&storage).await.last().map(String::as_str),
+            Some("security settings saved for the install: approval prompts tightened")
         );
     }
 
