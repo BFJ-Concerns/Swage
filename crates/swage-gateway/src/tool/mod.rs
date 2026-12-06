@@ -18,6 +18,7 @@ pub mod knowledge;
 pub mod material;
 pub mod memory;
 pub mod model_list;
+pub mod model_provider;
 pub mod nested_tool_runtime;
 pub mod plugin_settings;
 pub mod python_execute;
@@ -42,6 +43,37 @@ pub mod workspace;
 pub use swage_tool::dispatch::ToolDispatcher;
 pub use swage_tool::registry::ToolRegistry;
 pub use swage_tool::tool::Tool;
+
+/// How a call spoke of one field of a stored thing: left it out, set it to
+/// null, or gave a value. An update needs all three — an omitted field
+/// keeps its stored value, a null clears an optional one. As a request
+/// field it takes `#[serde(default)]`, which stands for the omission.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) enum Given<T> {
+    #[default]
+    Absent,
+    Cleared,
+    Value(T),
+}
+
+impl<T> Given<T> {
+    pub(crate) fn into_option(self) -> Option<T> {
+        match self {
+            Given::Value(value) => Some(value),
+            Given::Absent | Given::Cleared => None,
+        }
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Given<T> {
+    /// Serde calls this only for a field the call gave, so null is `Cleared`.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<T>::deserialize(deserializer)? {
+            Some(value) => Given::Value(value),
+            None => Given::Cleared,
+        })
+    }
+}
 
 /// Resolve the gateway-owned state required by host tools while preserving the
 /// caller's tool name and user-facing failure wording.

@@ -5,6 +5,7 @@ use swage_core::ScopeLocation;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
+use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::secret::{
     CreateSecretRequest, RotateSecretRequest, parse_secret_reference, prepare_secret_creation,
@@ -57,11 +58,6 @@ async fn write_config_atomically(path: &std::path::Path, body: &str) -> Result<(
         .await
         .map_err(|error| ApiError::validation(format!("failed to write config: {error}")))?
         .map_err(|error| ApiError::validation(format!("failed to write config: {error}")))
-}
-
-fn settings_audit_snapshot(settings: &SettingsResponse) -> Result<serde_json::Value, ApiError> {
-    serde_json::to_value(settings)
-        .map_err(|error| ApiError::validation(format!("failed to snapshot settings: {error}")))
 }
 
 pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiError> {
@@ -180,21 +176,154 @@ async fn validate_context_assembly(state: &AppState, name: &str) -> Result<(), A
     )))
 }
 
-/// Save the install's settings: write the configuration, then each pasted
-/// credential, then apply the result. A credential that cannot be stored
-/// leaves the configuration saved and is named in the error.
+/// The entity a change to the Settings document is recorded against: the
+/// whole document, or the one entity of a registered configuration resource
+/// that the change addressed. Its state before and after the change is the
+/// record's prior and new state.
+pub enum SettingsEntity<'a> {
+    /// The whole document, which the Settings page saves as one.
+    Document,
+    /// One model provider, by its id, with the models it serves.
+    ModelProvider(&'a str),
+}
+
+impl SettingsEntity<'_> {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Document => "settings",
+            Self::ModelProvider(_) => swage_tool::configuration::MODEL_PROVIDER.kind(),
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Document => "global",
+            Self::ModelProvider(id) => id,
+        }
+    }
+
+    /// The entity as a reading of the document holds it, or nothing where
+    /// the reading has no such entity. A reading never carries a credential,
+    /// only whether one is stored and where.
+    fn snapshot(&self, settings: &SettingsResponse) -> Result<Option<serde_json::Value>, ApiError> {
+        match self {
+            Self::Document => serde_json::to_value(settings).map(Some).map_err(|error| {
+                ApiError::validation(format!("failed to snapshot settings: {error}"))
+            }),
+            Self::ModelProvider(id) => Ok(settings.providers.get(*id).map(|provider| {
+                let models: std::collections::BTreeMap<_, _> = settings
+                    .models
+                    .iter()
+                    .filter(|(_, model)| model.provider_id == *id)
+                    .collect();
+                json!({
+                    "provider": provider,
+                    "models": models,
+                    "is_default_provider": settings.default_provider == *id,
+                    "default_model": models
+                        .contains_key(&settings.default_model)
+                        .then_some(&settings.default_model),
+                })
+            })),
+        }
+    }
+}
+
+/// What one edit of the Settings document did, in the settings surface's
+/// terms, for its record.
+pub struct SettingsEdit {
+    /// The operation, as `configuration_change` records name one.
+    pub action: &'static str,
+    /// One line naming each setting the edit changed and its new value.
+    pub summary: String,
+}
+
+/// The Settings document as it stands, in the form a save takes. No
+/// credential is pasted and no runtime section is given, so saving it back
+/// unedited leaves both as they are.
+fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
+    SaveSettingsRequest {
+        default_provider: settings.default_provider.clone(),
+        providers: settings
+            .providers
+            .iter()
+            .map(|(id, provider)| {
+                (
+                    id.clone(),
+                    SaveProviderSettings {
+                        display_name: provider.display_name.clone(),
+                        protocol: provider.protocol.clone(),
+                        worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
+                        base_url: provider.base_url.clone(),
+                        api_key_secret_ref: provider.api_key_secret_ref.clone(),
+                        api_key_env: provider.api_key_env.clone(),
+                        api_key: None,
+                        command: provider.command.clone(),
+                        adapter: provider.adapter.clone(),
+                        state_dir: provider.state_dir.clone(),
+                        plaintext_credentials: provider.plaintext_credentials,
+                    },
+                )
+            })
+            .collect(),
+        default_model: settings.default_model.clone(),
+        models: settings.models.clone().into_iter().collect(),
+        generation_presets: settings.generation_presets.clone(),
+        runtime: Default::default(),
+    }
+}
+
+/// Save the install's settings as the Settings page sends them: the whole
+/// document, replacing the one that stands.
 pub async fn save_settings(
     state: &AppState,
     request: SaveSettingsRequest,
 ) -> Result<SettingsResponse, ApiError> {
+    change_settings(
+        state,
+        ConfigChangeCaller::OPERATOR_HTTP,
+        SettingsEntity::Document,
+        |document| {
+            *document = request;
+            Ok(SettingsEdit {
+                action: "save_settings",
+                summary: "saved settings".into(),
+            })
+        },
+    )
+    .await
+}
+
+/// Change the install's settings: the one entry point for every surface
+/// that does, the Settings page and a granted tool alike.
+///
+/// `edit` receives the document as it stands, read under the configuration
+/// write lock, and changes what it addresses; a surface that addresses one
+/// setting therefore never carries the rest of the document, and cannot
+/// overwrite a change made since it last read. The edited document is then
+/// validated, written and applied exactly as a save of the whole is: the
+/// configuration first, then each pasted credential, a credential that
+/// cannot be stored leaving the configuration saved and being named in the
+/// error. A change to `entity` is recorded once, attributed to `caller`,
+/// with the entity's state before and after; an edit that leaves the entity
+/// as it was records nothing.
+pub async fn change_settings(
+    state: &AppState,
+    caller: ConfigChangeCaller<'_>,
+    entity: SettingsEntity<'_>,
+    edit: impl FnOnce(&mut SaveSettingsRequest) -> Result<SettingsEdit, ApiError>,
+) -> Result<SettingsResponse, ApiError> {
     // Serialise with every other writer of the configuration: settings
     // saves, security saves and permanent approvals.
     let _config_update = state.config_updates.lock().await;
+    let prior_settings = load_settings(state).await?;
+    let mut request = saved_document(&prior_settings);
+    let SettingsEdit { action, summary } = edit(&mut request)?;
     validate_settings_request(&request)?;
     if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
     }
-    let prior_settings = settings_audit_snapshot(&load_settings(state).await?)?;
+    let prior_state = entity.snapshot(&prior_settings)?;
     let SaveSettingsRequest {
         default_provider,
         providers: requested_providers,
@@ -384,20 +513,24 @@ pub async fn save_settings(
     state.replace_runtime(runtime_config, provider, tool_dispatcher);
     state.replace_voice_provider(voice_provider);
 
-    crate::config_change::record_config_change(
-        state,
-        crate::config_change::ConfigChange {
-            entity_kind: "settings",
-            entity_id: "global",
-            action: "save_settings",
-            source: "operator_http",
-            session_id: None,
-            summary: "saved settings",
-            prior_state: Some(prior_settings),
-            new_state: Some(settings_audit_snapshot(&response)?),
-        },
-    )
-    .await?;
+    let new_state = entity.snapshot(&response)?;
+    if new_state != prior_state {
+        let (source, session_id) = caller.audit_fields();
+        crate::config_change::record_config_change(
+            state,
+            crate::config_change::ConfigChange {
+                entity_kind: entity.kind(),
+                entity_id: entity.id(),
+                action,
+                source,
+                session_id,
+                summary: &summary,
+                prior_state,
+                new_state,
+            },
+        )
+        .await?;
+    }
     if !failed_credentials.is_empty() {
         return Err(ApiError::new(
             swage_protocol::client::error::ErrorCode::InternalError,
