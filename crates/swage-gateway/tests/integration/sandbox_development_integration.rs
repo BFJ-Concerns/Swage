@@ -1342,6 +1342,15 @@ async fn sandboxed_git_commits_are_signed_on_the_host_with_the_operators_key() {
     policy
         .environment
         .insert("HOME".into(), root.path().display().to_string());
+    // git writes the payload it signs with SSH to a file in `TMPDIR`. A turn's
+    // policy grants the gateway's `TMPDIR`; this hand-built one writes only
+    // `root`, so the command's temporary directory is placed there rather
+    // than left to wherever the test process's `TMPDIR` points.
+    let temporary = root.path().join("tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    policy
+        .environment
+        .insert("TMPDIR".into(), temporary.display().to_string());
     let mut sandbox = swage_sandbox::BubblewrapSandbox::new(
         policy,
         swage_sandbox::llm_handler::HostLlmHandler::new::<_, _, swage_core::CompletionResponse>(
