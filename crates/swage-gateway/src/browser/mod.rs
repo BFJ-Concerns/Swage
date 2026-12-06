@@ -883,20 +883,25 @@ impl BrowserTurn {
         if tool_name == "browser_type" {
             return Ok(None);
         }
-        self.with_existing_page(SiteDecisions::Keep, tool_name, BrowserActionKind::Read, async |page| {
-            page.page
-                .screenshot(
-                    CaptureScreenshotParams::builder()
-                        .format(CaptureScreenshotFormat::Jpeg)
-                        .quality(60)
-                        .build(),
-                )
-                .await
-                .map_err(browser_error(
-                    "browser",
-                    "failed to capture browser screenshot",
-                ))
-        })
+        self.with_existing_page(
+            SiteDecisions::Keep,
+            tool_name,
+            BrowserActionKind::Read,
+            async |page| {
+                page.page
+                    .screenshot(
+                        CaptureScreenshotParams::builder()
+                            .format(CaptureScreenshotFormat::Jpeg)
+                            .quality(60)
+                            .build(),
+                    )
+                    .await
+                    .map_err(browser_error(
+                        "browser",
+                        "failed to capture browser screenshot",
+                    ))
+            },
+        )
         .await
     }
 

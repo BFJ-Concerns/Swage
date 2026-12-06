@@ -885,14 +885,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         config.sandbox.enabled = false;
-        config
-            .runtime
-            .tools
-            .permissions
-            .require_approval
-            .push(swage_config::RequireApprovalEntry::Simple(
-                "file_write".into(),
-            ));
+        config.runtime.tools.permissions.require_approval.push(
+            swage_config::RequireApprovalEntry::Simple("file_write".into()),
+        );
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,

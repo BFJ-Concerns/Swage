@@ -1881,7 +1881,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            security_summaries(&storage).await.last().map(String::as_str),
+            security_summaries(&storage)
+                .await
+                .last()
+                .map(String::as_str),
             Some("security settings saved for the install: approval prompts tightened")
         );
     }
