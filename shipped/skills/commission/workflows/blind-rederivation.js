@@ -8,9 +8,28 @@
 // findings).
 
 export const meta = {
+  // The comparison role patterns match a character that survives JavaScript trim().
   modelRoles: {
-    "workflow.blind-rederivation.comparison.gpt": {"defaultModel": "openai:gpt-6.1-sol"},
-    "workflow.blind-rederivation.comparison.claude": {"defaultModel": "anthropic:claude-opus-5-5"},
+    "workflow.blind-rederivation.comparison.gpt": {
+      "defaultModel": "openai:gpt-6.1-sol",
+      "when": {
+        "type": "object",
+        "required": ["existing"],
+        "properties": {
+          "existing": { "type": "string", "pattern": "[^\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]" }
+        }
+      }
+    },
+    "workflow.blind-rederivation.comparison.claude": {
+      "defaultModel": "anthropic:claude-opus-5-5",
+      "when": {
+        "type": "object",
+        "required": ["existing"],
+        "properties": {
+          "existing": { "type": "string", "pattern": "[^\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]" }
+        }
+      }
+    },
     "workflow.blind-rederivation.designer.claude": {"defaultModel": "anthropic:claude-fable-5-1"}
   },
 };
