@@ -6,4 +6,12 @@ import type { QuestionSubject } from "./QuestionSubject";
 /**
  * A session's preset, or the confirmation a switch is waiting on.
  */
-export type PermissionPresetResponse = { "status": "current", preset: PermissionPreset, } | { "status": "confirmation_required", preset: PermissionPreset, approval_id: string, subject: QuestionSubject, offered: Array<AnswerScope>, };
+export type PermissionPresetResponse = { "status": "current", preset: PermissionPreset, } | { "status": "confirmation_required",
+/**
+ * The preset the session runs under while it waits.
+ */
+current_preset: PermissionPreset,
+/**
+ * The preset taking effect if the person confirms the switch.
+ */
+preset: PermissionPreset, approval_id: string, subject: QuestionSubject, offered: Array<AnswerScope>, prompt: string, };

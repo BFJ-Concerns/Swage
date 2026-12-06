@@ -4220,6 +4220,10 @@
               "format": "uuid",
               "type": "string"
             },
+            "current_preset": {
+              "$ref": "#/$defs/PermissionPreset",
+              "description": "The preset the session runs under while it waits."
+            },
             "offered": {
               "items": {
                 "$ref": "#/$defs/AnswerScope"
@@ -4227,7 +4231,11 @@
               "type": "array"
             },
             "preset": {
-              "$ref": "#/$defs/PermissionPreset"
+              "$ref": "#/$defs/PermissionPreset",
+              "description": "The preset taking effect if the person confirms the switch."
+            },
+            "prompt": {
+              "type": "string"
             },
             "status": {
               "const": "confirmation_required",
@@ -4239,10 +4247,12 @@
           },
           "required": [
             "status",
+            "current_preset",
             "preset",
             "approval_id",
             "subject",
-            "offered"
+            "offered",
+            "prompt"
           ],
           "type": "object"
         }

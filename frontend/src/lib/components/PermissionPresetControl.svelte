@@ -31,16 +31,15 @@
   };
 
   let preset = $state<PermissionPreset | null>(null);
-  let selected = $state<PermissionPreset>("workspace");
   let pending = $state<Extract<PermissionPresetResponse, { status: "confirmation_required" }> | null>(null);
   let error = $state<string | null>(null);
 
   function settle(response: PermissionPresetResponse): void {
     if (response.status === "current") {
       preset = response.preset;
-      selected = response.preset;
       pending = null;
     } else if (response.status === "confirmation_required") {
+      preset = response.current_preset;
       pending = response;
     }
   }
@@ -75,7 +74,6 @@
     const seed = untrack(() => initial);
     activeSessionId = id;
     preset = seed ?? null;
-    selected = seed ?? "workspace";
     pending = null;
     error = null;
     switching = false;
@@ -106,7 +104,6 @@
       if (isCurrent(id, version)) settle(response);
     } catch (err) {
       if (isCurrent(id, version)) {
-        selected = preset ?? selected;
         error = err instanceof Error ? err.message : "Could not switch the preset.";
         refreshAfterSwitch = true;
       }
@@ -126,9 +123,14 @@
   <span class="preset-label">Preset</span>
   <select
     aria-label="Permission preset"
-    bind:value={selected}
+    value={preset ?? "workspace"}
     disabled={preset === null || pending !== null}
-    onchange={() => { void request(selected); }}
+    onchange={(event) => {
+      const control = event.currentTarget;
+      const next = control.value as PermissionPreset;
+      control.value = preset ?? "workspace";
+      void request(next);
+    }}
   >
     {#each Object.entries(LABELS) as [value, label] (value)}
       <option {value}>{label}</option>
@@ -143,7 +145,7 @@
         approval_id: pending.approval_id,
         subject: pending.subject,
         offered: pending.offered,
-        prompt: "Unrestricted asks nothing and runs this session's commands without the sandbox. The session's grants still decide which tools it may call.",
+        prompt: pending.prompt,
         tool_name: null,
         tool_arguments: null,
       }}
