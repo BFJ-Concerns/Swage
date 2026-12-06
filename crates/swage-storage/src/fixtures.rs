@@ -60,6 +60,7 @@ pub fn session(topic_id: Uuid) -> Session {
         selected_model_id: None,
         active_workspace_attachment_id: None,
         archived_at: None,
+        permission_preset: None,
         created_at: now,
         updated_at: now,
     }

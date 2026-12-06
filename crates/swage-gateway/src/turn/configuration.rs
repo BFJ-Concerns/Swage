@@ -4,7 +4,7 @@ use super::{
     AgentConfig, AppState, GatewayError, Path, PathBuf, TrustedWorkspacePolicy, Uuid,
     load_trusted_workspace_policy,
 };
-use swage_config::HierarchyLevel;
+use swage_config::{HierarchyLevel, RequireApprovalEntry, model::RequireApprovalOptions};
 use swage_core::ScopeLocation;
 use swage_protocol::client::question::LocationAccess;
 
@@ -37,13 +37,19 @@ pub(crate) fn agent_call_scope(metadata: Option<&serde_json::Value>) -> Option<S
 
 /// Apply the workflow's tool allow-list as a final narrowing overlay.
 pub(crate) fn apply_workflow_call_tools(
-    mut config: swage_config::ResolvedConfig,
+    config: swage_config::ResolvedConfig,
     tools: Option<&[String]>,
 ) -> swage_config::ResolvedConfig {
-    if let Some(tools) = tools {
-        intersect_tool_permissions(&mut config, tools, Vec::new());
-    }
-    config
+    let Some(tools) = tools else {
+        return config;
+    };
+    let permissions = swage_config::model::ToolPermissionConfig {
+        allow: tools.to_vec(),
+        deny: Vec::new(),
+        bundles: Default::default(),
+        require_approval: Vec::new(),
+    };
+    apply_tool_permission_bound(config, &permissions)
 }
 
 pub(crate) async fn dispatch_bounds_for_turn(
@@ -137,7 +143,7 @@ pub(crate) async fn apply_dispatch_task_bounds(
                 ))
             })?;
             let mut bound = swage_config::ResolvedConfig::default();
-            bound.tools.permissions = permissions;
+            bound.runtime.tools.permissions = permissions;
             config = apply_dispatch_bound(config, &bound);
         }
     }
@@ -154,7 +160,7 @@ pub(crate) fn compaction_threshold(
 ) -> swage_agent::config::CompactionThreshold {
     use swage_agent::config::CompactionThreshold;
     use swage_protocol::client::settings::CompactionThresholdConfig;
-    match config.context.compaction_threshold {
+    match config.runtime.context.compaction_threshold {
         Some(CompactionThresholdConfig::Messages(count)) => {
             CompactionThreshold::MessageCount(count)
         }
@@ -174,8 +180,10 @@ pub(crate) fn build_agent_config_with_workspace(
         AgentConfig::new(agent_id).with_tool_root(&tool_root.path, allowed_paths, tool_root.source);
     agent_config.compaction_threshold = compaction_threshold(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
-    agent_config.max_identical_tool_failures = config.tools.max_identical_failures;
-    agent_config.question_timers = config.hitl.clone();
+    agent_config.max_identical_tool_failures = config.runtime.tools.max_identical_failures;
+    agent_config.message_lifetime_secs = config.runtime.communication.message_ttl_secs;
+    agent_config.question_timers = config.runtime.hitl.clone();
+    agent_config.permission_preset = config.permission_preset;
     if !config.default_model_id().is_empty() {
         agent_config.model_id = Some(config.default_model_id().to_string());
     }
@@ -452,8 +460,10 @@ pub(crate) fn apply_agent_definition(
             }
         }
     });
-    if let Some(overlay) = overlay {
-        intersect_tool_permissions(&mut config, &overlay.allow, overlay.deny);
+    if let Some(mut permissions) = overlay {
+        // Only file settings may set approval requirements for an agent.
+        permissions.require_approval.clear();
+        config = apply_tool_permission_bound(config, &permissions);
     }
 
     config.declared_skills = definition.skills.clone();
@@ -505,9 +515,7 @@ pub(crate) fn apply_task_definition(
                         definition.id
                     ))
                 })?;
-        let mut bound = swage_config::ResolvedConfig::default();
-        bound.tools.permissions = permissions;
-        config = apply_dispatch_bound(config, &bound);
+        config = apply_tool_permission_bound(config, &permissions);
     }
     if let Some(schema) = &definition.output_schema {
         config.output.schema = Some(schema.clone());
@@ -518,42 +526,11 @@ pub(crate) fn apply_task_definition(
     Ok(config)
 }
 
-/// Intersection, never expansion: the effective allow is what both the
-/// resolved config and the overlay permit ("*" on either side defers to the
-/// other), and every deny from either side stands. Shared by the
-/// agent-definition overlay and the dispatch bound — the one grant-narrowing
-/// semantics, applied wherever a narrower context confines a wider one.
-fn intersect_tool_permissions(
-    config: &mut swage_config::ResolvedConfig,
-    overlay_allow: &[String],
-    overlay_deny: Vec<String>,
-) {
-    let config_allows_all = config.tools.permissions.allow.iter().any(|t| t == "*");
-    let overlay_allows_all = overlay_allow.iter().any(|t| t == "*");
-    config.tools.permissions.allow = match (config_allows_all, overlay_allows_all) {
-        (_, true) => config.tools.permissions.allow.clone(),
-        (true, false) => overlay_allow.to_vec(),
-        (false, false) => config
-            .tools
-            .permissions
-            .allow
-            .iter()
-            .filter(|tool| overlay_allow.contains(tool))
-            .cloned()
-            .collect(),
-    };
-    for denied in overlay_deny {
-        if !config.tools.permissions.deny.contains(&denied) {
-            config.tools.permissions.deny.push(denied);
-        }
-    }
-}
-
 /// Expand an allow list to concrete tool names using the same config's own
 /// bundle definitions. `None` means the list allows everything ("*").
 fn expanded_names(
     names: impl IntoIterator<Item = String>,
-    bundles: &std::collections::HashMap<String, Vec<String>>,
+    bundles: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> std::collections::BTreeSet<String> {
     names
         .into_iter()
@@ -586,56 +563,53 @@ fn expanded_approval_entries(
                     swage_config::model::RequireApprovalEntry::Simple(_) => {
                         swage_config::model::RequireApprovalEntry::Simple(tool)
                     }
-                    swage_config::model::RequireApprovalEntry::WithOptions {
-                        timeout,
-                        timeout_policy,
-                        ..
-                    } => swage_config::model::RequireApprovalEntry::WithOptions {
-                        tool,
-                        timeout: *timeout,
-                        timeout_policy: timeout_policy.clone(),
-                    },
+                    swage_config::model::RequireApprovalEntry::WithOptions(
+                        swage_config::model::RequireApprovalOptions {
+                            timeout,
+                            timeout_policy,
+                            ..
+                        },
+                    ) => swage_config::model::RequireApprovalEntry::WithOptions(
+                        swage_config::model::RequireApprovalOptions {
+                            tool,
+                            timeout: *timeout,
+                            timeout_policy: timeout_policy.clone(),
+                        },
+                    ),
                 })
         })
         .collect()
 }
 
+/// What a turn's tools may do: the grants of `config`, bundles expanded,
+/// and the `approvals` its calls meet as its dispatcher enforces them
+/// (`ToolDispatcher::enforced_approvals`), written as approval entries are
+/// configured.
 pub(crate) fn effective_tool_permissions_record(
     config: &swage_config::ResolvedConfig,
+    approvals: &[swage_tool::permission::RequireApprovalEntry],
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
-    use swage_protocol::client::settings::{
-        ApprovalTimeoutPolicy, RequireApprovalEntry, RequireApprovalOptions,
-    };
-    let permissions = &config.tools.permissions;
+    let permissions = &config.runtime.tools.permissions;
     let allow = expanded_allow(permissions)
         .map(|tools| tools.into_iter().collect::<Vec<_>>())
         .unwrap_or_else(|| vec!["*".to_string()]);
-    let require_approval = expanded_approval_entries(permissions)
-        .into_iter()
-        .map(|entry| match entry {
-            swage_config::model::RequireApprovalEntry::Simple(tool) => {
-                RequireApprovalEntry::Simple(tool)
+    let approvals: Vec<_> = approvals
+        .iter()
+        .map(|entry| match (entry.timeout_secs, &entry.timeout_policy) {
+            (None, None) => RequireApprovalEntry::Simple(entry.tool_name.clone()),
+            (timeout, timeout_policy) => {
+                RequireApprovalEntry::WithOptions(RequireApprovalOptions {
+                    tool: entry.tool_name.clone(),
+                    timeout,
+                    timeout_policy: timeout_policy.clone(),
+                })
             }
-            swage_config::model::RequireApprovalEntry::WithOptions {
-                tool,
-                timeout,
-                timeout_policy,
-            } => RequireApprovalEntry::WithOptions(RequireApprovalOptions {
-                tool,
-                timeout,
-                timeout_policy: timeout_policy.map(|policy| match policy {
-                    swage_core::ApprovalTimeoutPolicy::Reject => ApprovalTimeoutPolicy::Reject,
-                    swage_core::ApprovalTimeoutPolicy::Interrupt => {
-                        ApprovalTimeoutPolicy::Interrupt
-                    }
-                }),
-            }),
         })
         .collect();
     swage_protocol::client::context::EffectiveToolPermissions {
         allow,
         deny: permissions.deny.clone(),
-        require_approval,
+        require_approval: approvals,
     }
 }
 
@@ -648,77 +622,64 @@ pub(crate) fn effective_tool_permissions_record(
 /// tool permissions are confined: the worker's instructions, model, and
 /// output contract are its own business.
 ///
-/// The intersection runs on EXPANDED allow sets, unlike the definition
-/// overlay's (which shares one bundle namespace with the config it overlays):
-/// a bundle name means whatever the config defining it says, so the same
-/// label on both sides is no licence — intersecting raw names would let a
-/// worker's wider bundle ride through under the dispatcher's narrower one.
+/// Each side expands grants using its own bundles before intersecting them.
+/// A label shared by both sides can grant different tools on each side.
 /// Concrete tool names are the only safe meeting point. The dispatcher's
 /// approval demands also stand on the worker: a tool the dispatching context
 /// could only use with approval must not run approval-free in a worker it
 /// dispatched.
 pub(crate) fn apply_dispatch_bound(
-    mut config: swage_config::ResolvedConfig,
+    config: swage_config::ResolvedConfig,
     bound: &swage_config::ResolvedConfig,
 ) -> swage_config::ResolvedConfig {
-    let worker_allow = expanded_allow(&config.tools.permissions);
-    let bound_allow = expanded_allow(&bound.tools.permissions);
-    let effective_allow = match (&worker_allow, &bound_allow) {
-        (_, None) => None,
-        (None, Some(bound_set)) => Some(bound_set.clone()),
-        (Some(worker_set), Some(bound_set)) => {
-            Some(worker_set.intersection(bound_set).cloned().collect())
-        }
-    };
-    config.tools.permissions.allow = match (worker_allow, bound_allow) {
-        // The bound allows everything: the worker's own grants stand, in
-        // their original form (its bundles keep expanding at check time).
-        (_, None) => config.tools.permissions.allow.clone(),
-        // An allow-all worker narrows to the dispatcher's concrete set.
-        (None, Some(bound_set)) => bound_set.into_iter().collect(),
-        (Some(worker_set), Some(bound_set)) => {
-            worker_set.intersection(&bound_set).cloned().collect()
-        }
-    };
-    for denied in bound.tools.permissions.deny.clone() {
-        if !config.tools.permissions.deny.contains(&denied) {
-            config.tools.permissions.deny.push(denied);
+    apply_tool_permission_bound(config, &bound.runtime.tools.permissions)
+}
+
+fn apply_tool_permission_bound(
+    mut config: swage_config::ResolvedConfig,
+    bound: &swage_config::model::ToolPermissionConfig,
+) -> swage_config::ResolvedConfig {
+    let worker = &mut config.runtime.tools.permissions;
+    if let Some(bound_allow) = expanded_allow(bound) {
+        let grants = match expanded_allow(worker) {
+            Some(worker_allow) => worker_allow.intersection(&bound_allow).cloned().collect(),
+            None => bound_allow,
+        };
+        worker.require_approval = expanded_approval_entries(worker)
+            .into_iter()
+            .filter(|entry| grants.contains(entry.tool_name()))
+            .collect();
+        worker.allow = grants.into_iter().collect();
+        // The retained entries are concrete tool names. A name that also
+        // labels a bundle must not add that bundle's grants back afterwards.
+        worker.bundles.clear();
+    }
+    for denied in &bound.deny {
+        if !worker.deny.contains(denied) {
+            worker.deny.push(denied.clone());
         }
     }
-    if let Some(ref effective_allow) = effective_allow {
-        config.tools.permissions.require_approval =
-            expanded_approval_entries(&config.tools.permissions)
-                .into_iter()
-                .filter(|entry| effective_allow.contains(entry.tool_name()))
-                .collect();
+    if bound.require_approval.is_empty() {
+        return config;
     }
-    let worker_approval_names: std::collections::BTreeSet<String> = config
-        .tools
-        .permissions
-        .require_approval
-        .iter()
-        .flat_map(|entry| {
-            let name = entry.tool_name().to_string();
-            match config.tools.permissions.bundles.get(&name) {
-                Some(tools) => tools.clone(),
-                None => vec![name],
-            }
-        })
-        .collect();
+    let worker_approval_names = expanded_names(
+        worker
+            .require_approval
+            .iter()
+            .map(|entry| entry.tool_name().to_owned()),
+        &worker.bundles,
+    );
     // Carried demands follow the worker's resulting allow set, not just this
     // bound's: an allow-all bound leaves an earlier bound's narrowing in
     // place, and a demand for a tool the worker cannot call is inert noise in
     // its recorded permissions.
-    let resulting_allow = expanded_allow(&config.tools.permissions);
+    let resulting_allow = expanded_allow(worker);
     let mut carried = std::collections::BTreeSet::new();
-    for entry in &bound.tools.permissions.require_approval {
+    for entry in &bound.require_approval {
         // Bound entries expand through the BOUND's own bundles, for the
         // same aliasing reason as the allow intersection. They carry as
         // plain demands — the worker's own approval defaults time them.
-        for concrete in expanded_names(
-            [entry.tool_name().to_string()],
-            &bound.tools.permissions.bundles,
-        ) {
+        for concrete in expanded_names([entry.tool_name().to_string()], &bound.bundles) {
             if resulting_allow
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&concrete))
@@ -728,7 +689,7 @@ pub(crate) fn apply_dispatch_bound(
             }
         }
     }
-    config.tools.permissions.require_approval.extend(
+    worker.require_approval.extend(
         carried
             .into_iter()
             .map(swage_config::model::RequireApprovalEntry::Simple),
@@ -918,7 +879,7 @@ mod tests {
             reserved.instructions
         );
         assert_eq!(
-            reserved.communication.message_ttl_secs, 73,
+            reserved.runtime.communication.message_ttl_secs, 73,
             "the reserved workflow worker must retain its topic configuration overlay"
         );
         assert_eq!(
@@ -951,7 +912,7 @@ mod tests {
             (
                 ScopeLocation::General,
                 "gateway",
-                running.communication.message_ttl_secs,
+                running.runtime.communication.message_ttl_secs,
             ),
             (topic.clone(), "reviewer", 73),
             (topic.clone(), RESERVED_WORKFLOW_AGENT_ID, 73),
@@ -964,7 +925,7 @@ mod tests {
                 "{scope:?}/{agent_id}: the global layer is the running configuration, not the file"
             );
             assert_eq!(
-                config.communication.message_ttl_secs, expected_ttl,
+                config.runtime.communication.message_ttl_secs, expected_ttl,
                 "{scope:?}/{agent_id}: the topic layer applies where the session has one"
             );
             assert!(
@@ -978,17 +939,17 @@ mod tests {
     #[test]
     fn every_inherited_dispatch_bound_keeps_narrowing_the_worker() {
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.allow = vec!["delegate".into(), "shell".into()];
+        worker.runtime.tools.permissions.allow = vec!["delegate".into(), "shell".into()];
 
         let mut upstream = swage_config::ResolvedConfig::default();
-        upstream.tools.permissions.allow = vec!["delegate".into()];
+        upstream.runtime.tools.permissions.allow = vec!["delegate".into()];
 
         let mut immediate_sender = swage_config::ResolvedConfig::default();
-        immediate_sender.tools.permissions.allow = vec!["delegate".into(), "shell".into()];
+        immediate_sender.runtime.tools.permissions.allow = vec!["delegate".into(), "shell".into()];
 
         let confined =
             apply_dispatch_bound(apply_dispatch_bound(worker, &upstream), &immediate_sender);
-        assert_eq!(confined.tools.permissions.allow, vec!["delegate"]);
+        assert_eq!(confined.runtime.tools.permissions.allow, vec!["delegate"]);
     }
 
     fn definition_with(
@@ -1060,7 +1021,7 @@ mod tests {
     #[test]
     fn permission_overlay_intersects_and_never_expands() {
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.permissions.allow = vec!["shell".into(), "knowledge_search".into()];
+        config.runtime.tools.permissions.allow = vec!["shell".into(), "knowledge_search".into()];
 
         let applied = apply_agent_definition(
             config,
@@ -1080,12 +1041,13 @@ mod tests {
         );
 
         assert_eq!(
-            applied.tools.permissions.allow,
+            applied.runtime.tools.permissions.allow,
             vec!["knowledge_search".to_string()],
             "intersection keeps only what both sides grant"
         );
         assert!(
             applied
+                .runtime
                 .tools
                 .permissions
                 .deny
@@ -1095,9 +1057,44 @@ mod tests {
     }
 
     #[test]
+    fn agent_overlay_retains_bundle_grants_and_approvals_without_reexpanding_them() {
+        use swage_tool::permission::{PermissionCheckResult, check_permission};
+
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.permissions.allow = vec!["commands".into()];
+        config.runtime.tools.permissions.bundles = [
+            ("commands".into(), vec!["shell".into()]),
+            ("shell".into(), vec!["file_write".into()]),
+        ]
+        .into();
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::model::RequireApprovalEntry::Simple(
+                "commands".into(),
+            )];
+        let applied = apply_agent_definition(
+            config,
+            &definition_with(
+                "",
+                None,
+                Some(serde_json::json!({"allow": ["shell"], "deny": [], "bundles": {}})),
+            ),
+        );
+        let permissions = super::super::build_permission_config(
+            &applied,
+            &swage_config::ResolvedConfig::default(),
+            &crate::question::SessionAnswers::default(),
+        );
+        assert!(matches!(
+            check_permission(&permissions, "shell"),
+            Ok(PermissionCheckResult::RequiresApproval { .. })
+        ));
+        assert!(check_permission(&permissions, "file_write").is_err());
+    }
+
+    #[test]
     fn task_definition_expands_bundles_and_carries_approval_without_expanding() {
         let mut config = swage_config::ResolvedConfig::default();
-        config.tools.permissions.allow = vec!["file_read".into(), "shell".into()];
+        config.runtime.tools.permissions.allow = vec!["file_read".into(), "shell".into()];
         let definition = swage_storage::TaskDefinition {
             id: "inspect".into(),
             instructions: "Inspect only.".into(),
@@ -1111,9 +1108,9 @@ mod tests {
             updated_at: chrono::Utc::now(),
         };
         let applied = apply_task_definition(config, &definition).unwrap();
-        assert_eq!(applied.tools.permissions.allow, vec!["file_read"]);
+        assert_eq!(applied.runtime.tools.permissions.allow, vec!["file_read"]);
         assert_eq!(
-            applied.tools.permissions.require_approval,
+            applied.runtime.tools.permissions.require_approval,
             vec![swage_config::model::RequireApprovalEntry::Simple(
                 "file_read".into()
             )]
@@ -1126,7 +1123,15 @@ mod tests {
     #[test]
     fn wildcard_config_narrows_to_the_overlay_allow() {
         let config = swage_config::ResolvedConfig::default();
-        assert!(config.tools.permissions.allow.iter().any(|t| t == "*"));
+        assert!(
+            config
+                .runtime
+                .tools
+                .permissions
+                .allow
+                .iter()
+                .any(|t| t == "*")
+        );
 
         let applied = apply_agent_definition(
             config,
@@ -1142,7 +1147,7 @@ mod tests {
         );
 
         assert_eq!(
-            applied.tools.permissions.allow,
+            applied.runtime.tools.permissions.allow,
             vec!["knowledge_search".to_string()],
             "an allow-all config defers to the definition's narrower grant"
         );
@@ -1151,23 +1156,24 @@ mod tests {
     #[test]
     fn dispatch_bound_intersects_allows_and_unions_denies() {
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.allow =
+        worker.runtime.tools.permissions.allow =
             vec!["shell".into(), "knowledge_search".into(), "schedule".into()];
-        worker.tools.permissions.deny = vec!["browser_navigate".into()];
+        worker.runtime.tools.permissions.deny = vec!["browser_navigate".into()];
 
         let mut bound = swage_config::ResolvedConfig::default();
-        bound.tools.permissions.allow = vec!["knowledge_search".into(), "web_fetch".into()];
-        bound.tools.permissions.deny = vec!["python_execute".into()];
+        bound.runtime.tools.permissions.allow = vec!["knowledge_search".into(), "web_fetch".into()];
+        bound.runtime.tools.permissions.deny = vec!["python_execute".into()];
 
         let confined = apply_dispatch_bound(worker, &bound);
 
         assert_eq!(
-            confined.tools.permissions.allow,
+            confined.runtime.tools.permissions.allow,
             vec!["knowledge_search".to_string()],
             "the worker keeps only what its dispatcher also holds"
         );
         assert!(
             confined
+                .runtime
                 .tools
                 .permissions
                 .deny
@@ -1177,6 +1183,7 @@ mod tests {
         );
         assert!(
             confined
+                .runtime
                 .tools
                 .permissions
                 .deny
@@ -1186,21 +1193,101 @@ mod tests {
         );
     }
 
+    /// The record of a turn whose dispatcher runs under `config`'s grants
+    /// and `policy`, with `tools` registered.
+    fn record(
+        config: &swage_config::ResolvedConfig,
+        policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+        tools: &[std::sync::Arc<dyn swage_tool::tool::Tool>],
+    ) -> serde_json::Value {
+        let grants = swage_tool::permission::PermissionConfig {
+            allow: config.runtime.tools.permissions.allow.clone(),
+            deny: config.runtime.tools.permissions.deny.clone(),
+            bundles: config
+                .runtime
+                .tools
+                .permissions
+                .bundles
+                .clone()
+                .into_iter()
+                .collect(),
+            require_approval: crate::turn::expand_require_approval_entries(config),
+        };
+        serde_json::to_value(effective_tool_permissions_record(
+            config,
+            &swage_tool::dispatch::enforced_approvals(&grants, policy.as_ref(), tools),
+        ))
+        .unwrap()
+    }
+
+    /// The record's approvals are the ones the turn's call policy enforces:
+    /// none where the preset asks nothing or questions are skipped, and
+    /// every acting tool where an attended workspace turn runs without the
+    /// sandbox.
+    #[test]
+    fn effective_permission_record_lists_the_approvals_the_session_policy_enforces() {
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.permissions.allow = vec!["shell".into(), "file_write".into()];
+        config.runtime.tools.permissions.deny = vec![];
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::model::RequireApprovalEntry::Simple(
+                "shell".into(),
+            )];
+        let tools: Vec<std::sync::Arc<dyn swage_tool::tool::Tool>> = vec![
+            std::sync::Arc::new(crate::test_support::NamedTool::new("shell")),
+            std::sync::Arc::new(crate::test_support::NamedTool::new("file_write")),
+        ];
+        let policy = |preset, skip_questions, sandboxed| TurnCallPolicy {
+            session: SessionPolicy {
+                preset,
+                sandbox_enabled: sandboxed,
+                skip_questions,
+                allow_unanswered_unattended: skip_questions,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed,
+        };
+        let approvals = |policy| record(&config, Some(policy), &tools)["require_approval"].clone();
+
+        assert_eq!(
+            approvals(policy(PermissionPreset::Workspace, false, true)),
+            serde_json::json!(["shell"])
+        );
+        assert_eq!(
+            approvals(policy(PermissionPreset::Unrestricted, false, false)),
+            serde_json::json!([]),
+            "unrestricted asks nothing, whatever is configured"
+        );
+        assert_eq!(
+            approvals(policy(PermissionPreset::Workspace, true, true)),
+            serde_json::json!([]),
+            "skipped questions suppress the configured approval"
+        );
+        assert_eq!(
+            approvals(policy(PermissionPreset::Workspace, false, false)),
+            serde_json::json!(["file_write", "shell"]),
+            "without the sandbox every acting tool is reviewed"
+        );
+    }
+
     #[test]
     fn effective_permission_record_includes_a_dispatchers_bound_deny() {
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.allow = vec!["shell".into(), "file_read".into()];
-        worker.tools.permissions.deny = vec![];
-        worker.tools.permissions.require_approval = vec![];
+        worker.runtime.tools.permissions.allow = vec!["shell".into(), "file_read".into()];
+        worker.runtime.tools.permissions.deny = vec![];
+        worker.runtime.tools.permissions.require_approval = vec![];
 
         let mut bound = swage_config::ResolvedConfig::default();
-        bound.tools.permissions.allow = vec!["delegate".into(), "file_read".into()];
-        bound.tools.permissions.deny = vec!["file_read".into()];
-        bound.tools.permissions.require_approval = vec![];
+        bound.runtime.tools.permissions.allow = vec!["delegate".into(), "file_read".into()];
+        bound.runtime.tools.permissions.deny = vec!["file_read".into()];
+        bound.runtime.tools.permissions.require_approval = vec![];
 
         let confined = apply_dispatch_bound(worker, &bound);
         assert_eq!(
-            serde_json::to_value(effective_tool_permissions_record(&confined)).unwrap(),
+            record(&confined, None, &[]),
             serde_json::json!({
                 "allow": ["file_read"],
                 "deny": ["file_read"],
@@ -1213,9 +1300,9 @@ mod tests {
     #[test]
     fn effective_permission_record_expands_bundle_labels_to_concrete_tools() {
         let mut confined = swage_config::ResolvedConfig::default();
-        confined.tools.permissions.allow = vec!["reading".into()];
-        confined.tools.permissions.deny = vec!["shell".into()];
-        confined.tools.permissions.bundles = std::collections::HashMap::from([
+        confined.runtime.tools.permissions.allow = vec!["reading".into(), "changes".into()];
+        confined.runtime.tools.permissions.deny = vec!["shell".into()];
+        confined.runtime.tools.permissions.bundles = std::collections::BTreeMap::from([
             (
                 "reading".to_string(),
                 vec!["knowledge_search".to_string(), "file_read".to_string()],
@@ -1225,21 +1312,22 @@ mod tests {
                 vec!["file_write".to_string(), "shell".to_string()],
             ),
         ]);
-        confined.tools.permissions.require_approval =
-            vec![swage_config::model::RequireApprovalEntry::WithOptions {
-                tool: "changes".into(),
-                timeout: Some(30),
-                timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
-            }];
+        confined.runtime.tools.permissions.require_approval =
+            vec![swage_config::model::RequireApprovalEntry::WithOptions(
+                swage_config::model::RequireApprovalOptions {
+                    tool: "changes".into(),
+                    timeout: Some(30),
+                    timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+                },
+            )];
 
         assert_eq!(
-            serde_json::to_value(effective_tool_permissions_record(&confined)).unwrap(),
+            record(&confined, None, &[]),
             serde_json::json!({
-                "allow": ["file_read", "knowledge_search"],
+                "allow": ["file_read", "file_write", "knowledge_search", "shell"],
                 "deny": ["shell"],
                 "require_approval": [
                     {"tool": "file_write", "timeout": 30, "timeout_policy": "interrupt"},
-                    {"tool": "shell", "timeout": 30, "timeout_policy": "interrupt"},
                 ],
             }),
             "bundle labels must not be required to interpret the record"
@@ -1253,38 +1341,39 @@ mod tests {
         // the worker its own wider definition under the dispatcher's
         // narrower one; the expanded intersection must not.
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.allow = vec!["safe".into()];
-        worker.tools.permissions.bundles =
-            std::collections::HashMap::from([("safe".to_string(), vec!["shell".to_string()])]);
+        worker.runtime.tools.permissions.allow = vec!["safe".into()];
+        worker.runtime.tools.permissions.bundles =
+            std::collections::BTreeMap::from([("safe".to_string(), vec!["shell".to_string()])]);
 
         let mut bound = swage_config::ResolvedConfig::default();
-        bound.tools.permissions.allow = vec!["safe".into()];
-        bound.tools.permissions.bundles =
-            std::collections::HashMap::from([("safe".to_string(), vec!["file_read".to_string()])]);
+        bound.runtime.tools.permissions.allow = vec!["safe".into()];
+        bound.runtime.tools.permissions.bundles =
+            std::collections::BTreeMap::from([("safe".to_string(), vec!["file_read".to_string()])]);
 
         let confined = apply_dispatch_bound(worker, &bound);
         assert!(
-            confined.tools.permissions.allow.is_empty(),
+            confined.runtime.tools.permissions.allow.is_empty(),
             "shell ∩ file_read is empty; the shared label must grant nothing: {:?}",
-            confined.tools.permissions.allow
+            confined.runtime.tools.permissions.allow
         );
     }
 
     #[test]
     fn the_dispatchers_approval_demands_stand_on_the_worker() {
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.allow = vec!["shell".into(), "file_read".into()];
-        worker.tools.permissions.require_approval = vec![];
+        worker.runtime.tools.permissions.allow = vec!["shell".into(), "file_read".into()];
+        worker.runtime.tools.permissions.require_approval = vec![];
 
         let mut bound = swage_config::ResolvedConfig::default();
-        bound.tools.permissions.allow = vec!["shell".into(), "file_read".into()];
-        bound.tools.permissions.require_approval =
+        bound.runtime.tools.permissions.allow = vec!["shell".into(), "file_read".into()];
+        bound.runtime.tools.permissions.require_approval =
             vec![swage_config::model::RequireApprovalEntry::Simple(
                 "shell".into(),
             )];
 
         let confined = apply_dispatch_bound(worker, &bound);
         let demanded: Vec<&str> = confined
+            .runtime
             .tools
             .permissions
             .require_approval
@@ -1296,10 +1385,18 @@ mod tests {
             "a tool the dispatcher gates behind approval must not run approval-free in its worker"
         );
         let permissions = swage_tool::permission::PermissionConfig {
-            allow: confined.tools.permissions.allow.clone(),
-            deny: confined.tools.permissions.deny.clone(),
-            bundles: confined.tools.permissions.bundles.clone(),
+            allow: confined.runtime.tools.permissions.allow.clone(),
+            deny: confined.runtime.tools.permissions.deny.clone(),
+            bundles: confined
+                .runtime
+                .tools
+                .permissions
+                .bundles
+                .clone()
+                .into_iter()
+                .collect(),
             require_approval: confined
+                .runtime
                 .tools
                 .permissions
                 .require_approval
@@ -1318,13 +1415,14 @@ mod tests {
 
         // Already-demanded tools are not duplicated.
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.require_approval =
+        worker.runtime.tools.permissions.require_approval =
             vec![swage_config::model::RequireApprovalEntry::Simple(
                 "shell".into(),
             )];
         let confined = apply_dispatch_bound(worker, &bound);
         assert_eq!(
             confined
+                .runtime
                 .tools
                 .permissions
                 .require_approval
@@ -1338,13 +1436,14 @@ mod tests {
     #[test]
     fn dispatch_bound_removes_approval_for_a_tool_outside_the_intersection() {
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.allow = vec!["shell".into()];
-        worker.tools.permissions.require_approval =
+        worker.runtime.tools.permissions.allow = vec!["shell".into()];
+        worker.runtime.tools.permissions.require_approval =
             vec![swage_config::model::RequireApprovalEntry::Simple(
                 "shell".into(),
             )];
         assert!(
             worker
+                .runtime
                 .tools
                 .permissions
                 .require_approval
@@ -1353,24 +1452,37 @@ mod tests {
         );
 
         let mut bound = swage_config::ResolvedConfig::default();
-        bound.tools.permissions.allow = vec!["knowledge_search".into()];
-        bound.tools.permissions.require_approval =
+        bound.runtime.tools.permissions.allow = vec!["knowledge_search".into()];
+        bound.runtime.tools.permissions.require_approval =
             vec![swage_config::model::RequireApprovalEntry::Simple(
                 "shell".into(),
             )];
 
         let confined = apply_dispatch_bound(worker, &bound);
-        assert!(confined.tools.permissions.allow.is_empty());
+        assert!(confined.runtime.tools.permissions.allow.is_empty());
         assert!(
-            confined.tools.permissions.require_approval.is_empty(),
+            confined
+                .runtime
+                .tools
+                .permissions
+                .require_approval
+                .is_empty(),
             "approval requirements may only decorate effective grants"
         );
 
         let permissions = swage_tool::permission::PermissionConfig {
-            allow: confined.tools.permissions.allow.clone(),
-            deny: confined.tools.permissions.deny.clone(),
-            bundles: confined.tools.permissions.bundles.clone(),
+            allow: confined.runtime.tools.permissions.allow.clone(),
+            deny: confined.runtime.tools.permissions.deny.clone(),
+            bundles: confined
+                .runtime
+                .tools
+                .permissions
+                .bundles
+                .clone()
+                .into_iter()
+                .collect(),
             require_approval: confined
+                .runtime
                 .tools
                 .permissions
                 .require_approval
@@ -1394,26 +1506,29 @@ mod tests {
     #[test]
     fn a_wildcard_dispatcher_leaves_the_workers_own_grants() {
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.allow = vec!["shell".into()];
+        worker.runtime.tools.permissions.allow = vec!["shell".into()];
 
         // The default config allows "*": a dispatcher with everything
         // confines nothing, and a worker never gains from the intersection.
         let bound = swage_config::ResolvedConfig::default();
         let confined = apply_dispatch_bound(worker, &bound);
-        assert_eq!(confined.tools.permissions.allow, vec!["shell".to_string()]);
+        assert_eq!(
+            confined.runtime.tools.permissions.allow,
+            vec!["shell".to_string()]
+        );
     }
 
     #[test]
     fn a_wildcard_dispatcher_leaves_the_workers_own_approval_demands() {
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.allow = vec!["shell".into()];
-        let worker_approvals = worker.tools.permissions.require_approval.clone();
+        worker.runtime.tools.permissions.allow = vec!["shell".into()];
+        let worker_approvals = worker.runtime.tools.permissions.require_approval.clone();
 
         let bound = swage_config::ResolvedConfig::default();
         let confined = apply_dispatch_bound(worker, &bound);
 
         assert_eq!(
-            confined.tools.permissions.require_approval,
+            confined.runtime.tools.permissions.require_approval,
             worker_approvals
         );
     }
@@ -1421,28 +1536,43 @@ mod tests {
     #[test]
     fn a_wildcard_dispatcher_carries_no_demand_for_a_tool_the_worker_cannot_call() {
         let mut worker = swage_config::ResolvedConfig::default();
-        worker.tools.permissions.allow = vec!["knowledge_search".into()];
-        worker.tools.permissions.require_approval = vec![];
+        worker.runtime.tools.permissions.allow = vec!["knowledge_search".into()];
+        worker.runtime.tools.permissions.require_approval = vec![];
 
         // The default bound allows everything and demands approval for the
         // high-risk tools; none of them is in the worker's allow set.
         let bound = swage_config::ResolvedConfig::default();
         let confined = apply_dispatch_bound(worker, &bound);
 
-        assert!(confined.tools.permissions.require_approval.is_empty());
+        assert!(
+            confined
+                .runtime
+                .tools
+                .permissions
+                .require_approval
+                .is_empty()
+        );
     }
 
     #[test]
     fn a_wildcard_worker_narrows_to_the_dispatchers_grants() {
         let worker = swage_config::ResolvedConfig::default();
-        assert!(worker.tools.permissions.allow.iter().any(|t| t == "*"));
+        assert!(
+            worker
+                .runtime
+                .tools
+                .permissions
+                .allow
+                .iter()
+                .any(|t| t == "*")
+        );
 
         let mut bound = swage_config::ResolvedConfig::default();
-        bound.tools.permissions.allow = vec!["knowledge_search".into()];
+        bound.runtime.tools.permissions.allow = vec!["knowledge_search".into()];
 
         let confined = apply_dispatch_bound(worker, &bound);
         assert_eq!(
-            confined.tools.permissions.allow,
+            confined.runtime.tools.permissions.allow,
             vec!["knowledge_search".to_string()],
             "an allow-all worker runs no wider than its dispatcher"
         );

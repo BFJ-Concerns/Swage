@@ -111,6 +111,8 @@ pub fn active_delegations() -> ActiveDelegations {
 
 /// Dependencies needed to instantiate and execute target agents for delegation.
 pub struct DelegationExecutor {
+    /// Retain the caller's session admission until child execution ends.
+    pub admission: Option<crate::delegation::AdmitDelegation>,
     /// The boundary supplied by the runner that built the child dispatcher.
     pub execution_isolation: Option<swage_storage::TurnIsolation>,
     pub storage: Arc<dyn Storage>,
@@ -135,6 +137,16 @@ pub struct DelegationExecutor {
     /// escalation machinery live above the agent runtime.
     pub snapshot_recorder: Option<Arc<dyn DelegationSnapshotRecorder>>,
 }
+
+pub type AdmitDelegation = Arc<
+    dyn Fn(
+            Uuid,
+            swage_protocol::client::permission::PermissionPreset,
+            tokio_util::sync::CancellationToken,
+        ) -> futures::future::BoxFuture<'static, Result<Box<dyn Send + Sync>, AgentError>>
+        + Send
+        + Sync,
+>;
 
 #[async_trait::async_trait]
 pub trait DelegationSnapshotRecorder: Send + Sync {
@@ -175,6 +187,9 @@ pub struct DelegatedChildContinuation {
 }
 
 pub struct DelegatedAssembly {
+    /// The dispatcher whose tools were offered during this assembly, when
+    /// the embedder binds it to the recorded child session.
+    pub tool_dispatcher: Option<ToolDispatcher>,
     pub messages: Vec<ChatMessage>,
     pub report: serde_json::Value,
 }
@@ -187,7 +202,8 @@ impl DelegationExecutor {
     /// from a turn; a fresh child records it as its origin. `topic_id` is the
     /// topic the child session should belong to (inherited from the parent
     /// session). `target_config` and `target_tool_dispatcher`
-    /// are resolved by the caller (gateway) from the config cascade.
+    /// are resolved by the caller from the config cascade. The assembled
+    /// child context can supply the dispatcher it bound to the child.
     /// `cancel_token` is a child token for this delegation: cancelling the
     /// parent turn cascades into the delegate, while delegate-specific cancel
     /// signals do not interrupt the parent turn directly.
@@ -267,6 +283,13 @@ impl DelegationExecutor {
                         session_runtime,
                     )
                     .await?;
+                let session = self
+                    .storage
+                    .initialise_session_permission_preset(
+                        session.id,
+                        target_config.permission_preset,
+                    )
+                    .await?;
                 let thread = ThreadStore::create(
                     self.storage.as_ref(),
                     NewThread {
@@ -277,6 +300,18 @@ impl DelegationExecutor {
                 .await?;
                 (session, thread)
             }
+        };
+
+        let _admission = match &self.admission {
+            Some(admit) => Some(
+                admit(
+                    session.id,
+                    target_config.permission_preset,
+                    cancel_token.clone(),
+                )
+                .await?,
+            ),
+            None => None,
         };
 
         // Annotate the delegate message with the child thread_id so the
@@ -355,6 +390,7 @@ impl DelegationExecutor {
             if let Err(error) = self
                 .storage
                 .append_message(swage_storage::model::AppendMessage {
+                    client_id: None,
                     thread_id: thread.id,
                     attachments: Vec::new(),
                     turn_id: Some(turn_id),
@@ -407,6 +443,7 @@ impl DelegationExecutor {
         let assembled_context = assembled.messages;
 
         // 4. Build agent config with schema override.
+        let message_lifetime_secs = target_config.message_lifetime_secs;
         let mut agent_config = target_config;
         agent_config.output_schema = delegation_output.schema;
         agent_config.max_output_retries = delegation_output.max_retries;
@@ -417,7 +454,7 @@ impl DelegationExecutor {
             .provider(self.provider.clone())
             .storage(self.storage.clone());
 
-        if let Some(dispatcher) = target_tool_dispatcher {
+        if let Some(dispatcher) = assembled.tool_dispatcher.or(target_tool_dispatcher) {
             builder = builder.tool_dispatcher(dispatcher);
         }
         if let Some(ref registry) = self.hook_registry {
@@ -530,6 +567,8 @@ impl DelegationExecutor {
         //    can come back to this child later and the record says which
         //    child answered.
         let send_result = |mut payload: serde_json::Value| NewAgentMessage {
+            topic_id: delegate_msg.topic_id,
+            lifetime_secs: message_lifetime_secs,
             sender_agent_id: delegate_msg.recipient_agent_id.clone(),
             recipient_agent_id: delegate_msg.sender_agent_id.clone(),
             kind: MessageKind::Result,
@@ -850,6 +889,7 @@ mod tests {
             delegated_history: Vec<ChatMessage>,
         ) -> Result<DelegatedAssembly, AgentError> {
             Ok(DelegatedAssembly {
+                tool_dispatcher: None,
                 messages: delegated_history,
                 report: serde_json::json!({}),
             })
@@ -892,6 +932,8 @@ mod tests {
         let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
         let delegate_message = router
             .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -904,6 +946,7 @@ mod tests {
             .await
             .expect("create delegate message");
         let executor = DelegationExecutor {
+            admission: None,
             execution_isolation: None,
             storage: storage_trait,
             provider: Arc::new(NeverCalledProvider),
@@ -974,6 +1017,8 @@ mod tests {
         let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
         let delegate_message = router
             .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -993,6 +1038,7 @@ mod tests {
             .await
             .expect("install write failure");
         let executor = DelegationExecutor {
+            admission: None,
             execution_isolation: None,
             storage: storage_trait,
             provider: Arc::new(NeverCalledProvider),

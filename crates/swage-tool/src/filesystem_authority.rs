@@ -1,8 +1,9 @@
 //! Filesystem authority from workspace attachments and scoped location answers.
 //! Paths are absolute, with existing components resolved on the execution host.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use swage_protocol::client::question::LocationAccess;
+use swage_protocol::client::{permission::PermissionPreset, question::LocationAccess};
 
 /// An attachment's declared access. Trust controls its grants. A read-only
 /// attachment also limits writes reached through another grant.
@@ -15,6 +16,11 @@ pub struct WorkspacePathAccess {
 }
 
 pub struct FilesystemAuthority<'a> {
+    /// Independent write grants of this consumer. A workspace lookup includes
+    /// its managed scratch root. A sandbox projection also includes its git
+    /// metadata, caches, temporary directory and output storage. These extra
+    /// mounts confer no authority on native tools or working-directory choices.
+    pub writable_roots: &'a [PathBuf],
     /// All current attachments, including the active workspace and untrusted
     /// attachments whose write restriction still applies.
     pub attachments: &'a [WorkspacePathAccess],
@@ -35,10 +41,48 @@ pub enum LocationDecision<'a> {
 }
 
 impl<'a> FilesystemAuthority<'a> {
-    /// A native retry uses the granting root for this call. A sandbox resolves
-    /// read and write at each named attachment and answer root before mounting
-    /// it, retaining the private masks between those roots. A write restriction
-    /// alone confers no read access. Baseline sandbox mounts are separate.
+    /// Compute the command's bind levels after collecting *all* independent
+    /// write roots (scratch, git metadata, caches, temp and output storage).
+    /// Replace the candidate write set with this projection. Keep private
+    /// masks, runtime read-only binds and substituted files in the mount plan.
+    ///
+    /// Resolve both levels at every change of authority. A read answer below
+    /// a writable root keeps the write. A read-only attachment can restrict
+    /// that root, a child within it, or an independent mount deeper inside it.
+    pub fn sandbox_mounts(&self, preset: PermissionPreset) -> BTreeMap<&'a Path, LocationAccess> {
+        let roots = self
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.is_trusted || !attachment.can_write)
+            .map(|attachment| attachment.path.as_path())
+            .chain(self.remembered.iter().map(|(path, _)| path.as_path()))
+            .chain(self.writable_roots.iter().map(PathBuf::as_path));
+        roots
+            .filter_map(|path| {
+                self.sandbox_access(path, preset)
+                    .map(|access| (path, access))
+            })
+            .collect()
+    }
+
+    /// Access at one mount point, including the command's working directory.
+    pub fn sandbox_access(&self, path: &Path, preset: PermissionPreset) -> Option<LocationAccess> {
+        let granted = |access| matches!(self.resolve(path, access), LocationDecision::Granted(_));
+        if preset.allows_changes() && granted(LocationAccess::Write) {
+            Some(LocationAccess::Write)
+        } else if granted(LocationAccess::Read) {
+            Some(LocationAccess::Read)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a previously opened root covers the request and its private boundary.
+    pub fn root_covers(root: &Path, target: &Path, private: Option<&Path>) -> bool {
+        target.starts_with(root) && private.is_none_or(|mask| root.starts_with(mask))
+    }
+
+    /// The root through which this consumer reaches the target for this access.
     pub fn resolve(&self, target: &Path, access: LocationAccess) -> LocationDecision<'a> {
         if access == LocationAccess::Write {
             let attachment = self
@@ -76,8 +120,8 @@ impl<'a> FilesystemAuthority<'a> {
             .map(|(root, _)| root.as_path());
         workspaces
             .chain(answers)
-            .filter(|root| target.starts_with(root))
-            .filter(|root| private.is_none_or(|mask| root.starts_with(mask)))
+            .chain(self.writable_roots.iter().map(PathBuf::as_path))
+            .filter(|root| Self::root_covers(root, target, private.map(PathBuf::as_path)))
             .max_by_key(|root| root.components().count())
             .map_or(LocationDecision::Unanswered, LocationDecision::Granted)
     }
@@ -88,6 +132,36 @@ mod tests {
     use super::*;
     use LocationAccess::{Read, Write};
     use LocationDecision::{Granted, ReadOnlyWorkspace, Unanswered};
+
+    #[test]
+    fn answers_and_attachment_limits_apply_to_the_complete_sandbox_write_set() {
+        let cache = Path::new("/build/cache");
+        let packages = cache.join("packages");
+        let reference = cache.join("reference");
+        let output = reference.join("output");
+        let authority = FilesystemAuthority {
+            writable_roots: &[cache.into(), output.clone()],
+            attachments: &[WorkspacePathAccess {
+                path: reference.clone(),
+                is_trusted: false,
+                can_read: true,
+                can_write: false,
+            }],
+            remembered: &[(packages.clone(), Read)],
+            masked_paths: &[],
+        };
+
+        let mounts = authority.sandbox_mounts(PermissionPreset::Workspace);
+        assert_eq!(mounts[packages.as_path()], Write);
+        assert_eq!(mounts[reference.as_path()], Read);
+        assert_eq!(mounts[output.as_path()], Read);
+        assert!(
+            authority
+                .sandbox_mounts(PermissionPreset::ReadOnly)
+                .values()
+                .all(|access| *access == Read)
+        );
+    }
 
     #[test]
     fn a_named_private_location_opens_within_the_workspace_level() {
@@ -103,6 +177,7 @@ mod tests {
         let answers = [(PathBuf::from("/work"), Write), (private.clone(), Write)];
         let masks = [private.clone()];
         let authority = FilesystemAuthority {
+            writable_roots: &[],
             attachments: &attachments,
             remembered: &answers[..1],
             masked_paths: &masks,

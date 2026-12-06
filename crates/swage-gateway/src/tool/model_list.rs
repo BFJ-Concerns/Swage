@@ -101,6 +101,10 @@ pub struct ModelListTool;
 
 #[async_trait]
 impl Tool for ModelListTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         MODEL_LIST_TOOL
     }

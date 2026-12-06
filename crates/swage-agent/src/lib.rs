@@ -22,6 +22,7 @@ pub mod mailbox;
 pub mod message;
 pub mod router;
 pub mod schema_contract;
+mod tool_questions;
 
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;

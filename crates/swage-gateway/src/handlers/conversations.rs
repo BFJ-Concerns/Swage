@@ -11,6 +11,7 @@ use axum::{
 use uuid::Uuid;
 
 use swage_core::GatewayError;
+use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
 use crate::{
     answer_masking::{
@@ -92,12 +93,35 @@ pub async fn get_conversation(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store);
+    let config = state.active_config();
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store)
+        .with_config(config, state.config_root);
     let detail = svc.get_conversation(id).await?;
     Ok(typed_response(
         state.storage.as_ref(),
         detail,
         mask_conversation_detail,
+    ))
+}
+
+/// `GET /api/conversations/:id/permission-preset` — the preset the
+/// conversation runs under.
+pub async fn get_permission_preset(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<PermissionPresetResponse>, ApiError> {
+    Ok(Json(crate::permission_preset::read(&state, id).await?))
+}
+
+/// `PUT /api/conversations/:id/permission-preset` — switch the preset, or
+/// answer with the confirmation the switch waits on.
+pub async fn switch_permission_preset(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<SwitchPermissionPresetRequest>,
+) -> Result<Json<PermissionPresetResponse>, ApiError> {
+    Ok(Json(
+        crate::permission_preset::switch(&state, id, request).await?,
     ))
 }
 

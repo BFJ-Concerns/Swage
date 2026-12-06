@@ -17,6 +17,11 @@ pub(crate) struct TrustedWorkspacePolicy {
     pub(crate) permissions: WorkspacePermissionSummary,
     pub(crate) active_workspace: Option<TrustedWorkspacePath>,
     pub(crate) attachments: Vec<TrustedWorkspacePath>,
+    /// Every attachment declared read-only, trusted or not. A sandbox mount
+    /// that writes over one holds it read-only, as the file tools refuse a
+    /// write there; a read answer holds nothing read-only.
+    pub(crate) read_only_limits: Vec<PathBuf>,
+    pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +35,7 @@ pub(crate) struct ResolvedWorkerDirectory {
 /// Inspect the topic's workspace attachments and derive which permission
 /// grants are in force. Storage failures degrade to "no grants" so that a
 /// transient lookup error never silently widens the policy.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn summarise_trusted_workspace_permissions(
     storage: &Arc<dyn swage_storage::store::Storage>,
     topic_id: Uuid,
@@ -97,29 +102,41 @@ pub(crate) async fn load_trusted_workspace_policy(
         }
     };
 
-    let mut policy = TrustedWorkspacePolicy::default();
-    let default_workspace_attachment_id = active_workspace_attachment_id.or_else(|| {
-        attachments
-            .iter()
-            .find(|access| access.attachment.is_default)
-            .map(|access| access.attachment.id)
-    });
+    TrustedWorkspacePolicy::from_attachments(attachments, active_workspace_attachment_id)
+}
 
-    for WorkspaceAttachmentAccess { attachment, grant } in attachments {
-        policy.permissions.has_read |= grant.is_trusted && grant.can_read;
-        policy.permissions.has_write |= grant.is_trusted && grant.can_write;
-        // Selecting a working folder does not grant access to an untrusted
-        // attachment. Every execution root follows the same trust gate.
-        if !grant.is_trusted || !(grant.can_read || grant.can_write) {
-            continue;
+impl TrustedWorkspacePolicy {
+    pub(super) fn from_attachments(
+        attachments: Vec<WorkspaceAttachmentAccess>,
+        active_workspace_attachment_id: Option<Uuid>,
+    ) -> Self {
+        let mut policy = Self::default();
+        let default_workspace_attachment_id = active_workspace_attachment_id.or_else(|| {
+            attachments
+                .iter()
+                .find(|access| access.attachment.is_default)
+                .map(|access| access.attachment.id)
+        });
+
+        for WorkspaceAttachmentAccess { attachment, grant } in attachments {
+            policy.permissions.has_read |= grant.is_trusted && grant.can_read;
+            policy.permissions.has_write |= grant.is_trusted && grant.can_write;
+            if !grant.can_write {
+                policy.read_only_limits.push(grant.path.clone());
+            }
+            // Selecting a working folder does not grant access to an untrusted
+            // attachment. Every execution root follows the same trust gate.
+            if !grant.is_trusted || !(grant.can_read || grant.can_write) {
+                continue;
+            }
+            if Some(attachment.id) == default_workspace_attachment_id {
+                policy.active_workspace = Some(grant);
+            } else {
+                policy.attachments.push(grant);
+            }
         }
-        if Some(attachment.id) == default_workspace_attachment_id {
-            policy.active_workspace = Some(grant);
-        } else {
-            policy.attachments.push(grant);
-        }
+        policy
     }
-    policy
 }
 
 /// Resolve a worker placement without widening the dispatching context's
@@ -342,46 +359,66 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
     Ok(())
 }
 
+/// The session's preset and the settings that relax its questions, as a
+/// turn under `config` applies them. Skipping permissions, in the turn's
+/// configuration or the gateway's, skips questions and nothing else: the
+/// grants still decide every call.
+pub(crate) fn session_policy(
+    config: &swage_config::ResolvedConfig,
+    startup_config: &swage_config::ResolvedConfig,
+) -> swage_tool::session_policy::SessionPolicy {
+    let skip_questions =
+        config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions;
+    swage_tool::session_policy::SessionPolicy {
+        preset: config.permission_preset,
+        sandbox_enabled: config.sandbox.enabled,
+        skip_questions,
+        allow_unanswered_unattended: skip_questions,
+    }
+}
+
 /// The permission configuration a turn's dispatcher runs under. A tool the
 /// person has already allowed for this session leaves the approval list, so
 /// its calls run without a question.
 pub(super) fn build_permission_config(
     config: &swage_config::ResolvedConfig,
-    startup_config: &swage_config::ResolvedConfig,
+    install_config: &swage_config::ResolvedConfig,
     answers: &crate::question::SessionAnswers,
 ) -> PermissionConfig {
-    // Top-level escape hatch: when permissions are disabled at the gateway,
-    // hand the dispatcher a fully open config. The framework remains intact
-    // so flipping the flag back restores normal enforcement.
-    if config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions {
-        return PermissionConfig {
-            allow: vec!["*".into()],
-            deny: Vec::new(),
-            bundles: std::collections::HashMap::new(),
-            require_approval: Vec::new(),
-        };
-    }
+    let policy = session_policy(config, install_config);
 
-    let mut deny = config.tools.permissions.deny.clone();
-    for entry in &startup_config.tools.permissions.deny {
+    let mut deny = config.runtime.tools.permissions.deny.clone();
+    for entry in &install_config.runtime.tools.permissions.deny {
         if !deny.contains(entry) {
             deny.push(entry.clone());
         }
     }
 
-    PermissionConfig {
-        allow: config.tools.permissions.allow.clone(),
+    let mut permissions = PermissionConfig {
+        allow: config.runtime.tools.permissions.allow.clone(),
         deny,
-        bundles: config.tools.permissions.bundles.clone(),
-        require_approval: expand_require_approval_entries(config)
+        bundles: config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .clone()
+            .into_iter()
+            .collect(),
+        require_approval: Vec::new(),
+    };
+    if policy.reviews_calls() {
+        permissions.require_approval = expand_require_approval_entries(config)
             .into_iter()
             .filter(|entry| {
-                !answers.cover(&QuestionSubject::ToolCall {
-                    tool: entry.tool_name.clone(),
-                })
+                swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()
+                    && !answers.cover(&QuestionSubject::ToolCall {
+                        tool: entry.tool_name.clone(),
+                    })
             })
-            .collect(),
+            .collect();
     }
+    permissions
 }
 
 pub(super) fn build_gateway_advertisement_filter(
@@ -434,6 +471,7 @@ pub(crate) fn expand_require_approval_entries(
     config: &swage_config::ResolvedConfig,
 ) -> Vec<ToolRequireApprovalEntry> {
     config
+        .runtime
         .tools
         .permissions
         .require_approval
@@ -450,11 +488,13 @@ pub(crate) fn expand_require_approval_entries(
                         timeout_policy: None,
                     }
                 }
-                swage_config::model::RequireApprovalEntry::WithOptions {
-                    tool,
-                    timeout,
-                    timeout_policy,
-                } => ToolRequireApprovalEntry {
+                swage_config::model::RequireApprovalEntry::WithOptions(
+                    swage_config::model::RequireApprovalOptions {
+                        tool,
+                        timeout,
+                        timeout_policy,
+                    },
+                ) => ToolRequireApprovalEntry {
                     tool_name: tool.clone(),
                     timeout_secs: *timeout,
                     timeout_policy: timeout_policy.clone(),
@@ -462,6 +502,7 @@ pub(crate) fn expand_require_approval_entries(
             };
 
             match config
+                .runtime
                 .tools
                 .permissions
                 .bundles

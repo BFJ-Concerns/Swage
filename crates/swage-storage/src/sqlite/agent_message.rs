@@ -76,7 +76,7 @@ fn parse_error(col: usize, msg: String) -> rusqlite::Error {
 // ---------------------------------------------------------------------------
 
 /// Column order: id, sender_agent_id, recipient_agent_id, kind, correlation_id,
-/// payload, status, failure_reason, created_at, delivered_at
+/// payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
 fn row_to_agent_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessage> {
     let id: String = row.get(0)?;
     let sender_agent_id: String = row.get(1)?;
@@ -89,6 +89,8 @@ fn row_to_agent_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessag
     let created_at_str: String = row.get(8)?;
     let delivered_at_str: Option<String> = row.get(9)?;
 
+    let topic: Option<String> = row.get(10)?;
+    let topic_id = topic.as_deref().map(parse_uuid).transpose()?;
     let id = parse_uuid(&id)?;
     let correlation_id = correlation_id_str.as_deref().map(parse_uuid).transpose()?;
     let payload = parse_json(&payload_str, 5)?;
@@ -103,6 +105,8 @@ fn row_to_agent_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessag
 
     Ok(AgentMessage {
         id,
+        topic_id,
+        expires_at_ms: Some(row.get(11)?),
         sender_agent_id,
         recipient_agent_id,
         kind,
@@ -131,9 +135,11 @@ impl AgentMessageStore for SqliteStorage {
         let payload_str = serde_json::to_string(&msg.payload)
             .map_err(|e| StorageError::QueryFailed(e.to_string()))?;
 
+        let now = Utc::now();
+        let expires_at_ms = msg.expires_at_ms(now)?;
+
         self.with_conn(move |conn| {
             let id = Uuid::new_v4();
-            let now = Utc::now();
             let now_str = now.to_rfc3339();
             let correlation_str = msg.correlation_id.map(|c| c.to_string());
             let kind_str = msg.kind.to_string();
@@ -141,8 +147,8 @@ impl AgentMessageStore for SqliteStorage {
             conn.execute(
                 "INSERT INTO agent_messages
                     (id, sender_agent_id, recipient_agent_id, kind, correlation_id,
-                     payload, status, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
+                     payload, status, created_at, topic_id, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?9)",
                 params![
                     id.to_string(),
                     &msg.sender_agent_id,
@@ -151,11 +157,15 @@ impl AgentMessageStore for SqliteStorage {
                     &correlation_str,
                     &payload_str,
                     &now_str,
+                    msg.topic_id.map(|topic| topic.to_string()),
+                    expires_at_ms,
                 ],
             )?;
 
             Ok(AgentMessage {
                 id,
+                topic_id: msg.topic_id,
+                expires_at_ms: Some(expires_at_ms),
                 sender_agent_id: msg.sender_agent_id,
                 recipient_agent_id: msg.recipient_agent_id,
                 kind: msg.kind,
@@ -174,7 +184,7 @@ impl AgentMessageStore for SqliteStorage {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
-                            payload, status, failure_reason, created_at, delivered_at
+                            payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
                      FROM agent_messages WHERE id = ?1",
             )?;
 
@@ -195,7 +205,7 @@ impl AgentMessageStore for SqliteStorage {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
-                            payload, status, failure_reason, created_at, delivered_at
+                            payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
                      FROM agent_messages
                      WHERE recipient_agent_id = ?1 AND status = 'pending'
                      ORDER BY created_at ASC",
@@ -265,7 +275,7 @@ impl AgentMessageStore for SqliteStorage {
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
-                        payload, status, failure_reason, created_at, delivered_at
+                        payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
                  FROM agent_messages
                  WHERE kind = 'delegate'
                    AND json_extract(payload, '$._thread_id') = ?1
@@ -287,7 +297,7 @@ impl AgentMessageStore for SqliteStorage {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, sender_agent_id, recipient_agent_id, kind, correlation_id,
-                            payload, status, failure_reason, created_at, delivered_at
+                            payload, status, failure_reason, created_at, delivered_at, topic_id, expires_at_ms
                      FROM agent_messages
                      WHERE correlation_id = ?1
                      ORDER BY created_at ASC",
@@ -304,24 +314,13 @@ impl AgentMessageStore for SqliteStorage {
         .await
     }
 
-    async fn expire_stale_messages(
-        &self,
-        max_age: std::time::Duration,
-    ) -> Result<u64, StorageError> {
+    async fn expire_due_messages(&self) -> Result<u64, StorageError> {
         self.with_conn(move |conn| {
-            // Intentional safe fallback: if max_age overflows chrono's Duration,
-            // Duration::MAX makes the cutoff saturate to DateTime::MIN — no
-            // messages match the predicate, so expiration is a no-op. This is
-            // preferable to panicking on an unreachable conversion error.
-            let chrono_age = chrono::Duration::from_std(max_age).unwrap_or(chrono::Duration::MAX);
-            let cutoff = Utc::now() - chrono_age;
-            let cutoff_str = cutoff.to_rfc3339();
-
             let rows = conn.execute(
                 "UPDATE agent_messages
                      SET status = 'failed', failure_reason = 'delivery timeout'
-                     WHERE status = 'pending' AND created_at < ?1",
-                params![&cutoff_str],
+                     WHERE status = 'pending' AND expires_at_ms <= ?1",
+                params![Utc::now().timestamp_millis()],
             )?;
 
             Ok(rows as u64)
@@ -345,6 +344,8 @@ mod tests {
 
     fn delegate_msg() -> NewAgentMessage {
         NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -360,6 +361,8 @@ mod tests {
         let storage = make_storage().await;
         let delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "parent".into(),
                 recipient_agent_id: "child".into(),
                 kind: MessageKind::Delegate,
@@ -395,6 +398,8 @@ mod tests {
         // the first.
         let later = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "parent".into(),
                 recipient_agent_id: "child".into(),
                 kind: MessageKind::Delegate,
@@ -458,6 +463,8 @@ mod tests {
         let m1 = storage.create_agent_message(delegate_msg()).await.unwrap();
         let m2 = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Shutdown,
@@ -468,6 +475,8 @@ mod tests {
             .unwrap();
         let _m3 = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-c".into(),
                 kind: MessageKind::Delegate,
@@ -546,6 +555,8 @@ mod tests {
         // Delegate (origin).
         let _delegate = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,
@@ -558,6 +569,8 @@ mod tests {
         // Result correlated to the delegate.
         let _result = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-b".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Result,
@@ -570,6 +583,8 @@ mod tests {
         // Cancel also correlated.
         let _cancel = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Cancel,
@@ -586,13 +601,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn expire_stale_messages_transitions_to_failed() {
         let storage = make_storage().await;
-        let _msg = storage.create_agent_message(delegate_msg()).await.unwrap();
-
-        // Zero-duration TTL forces immediate expiry.
-        let expired = storage
-            .expire_stale_messages(std::time::Duration::from_secs(0))
+        let _msg = storage
+            .create_agent_message(NewAgentMessage {
+                lifetime_secs: 0,
+                ..delegate_msg()
+            })
             .await
             .unwrap();
+
+        // Zero-duration TTL forces immediate expiry.
+        let expired = storage.expire_due_messages().await.unwrap();
         assert_eq!(expired, 1);
 
         let updated = storage.get_agent_message(_msg.id).await.unwrap().unwrap();
@@ -603,7 +621,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn expire_skips_already_delivered() {
         let storage = make_storage().await;
-        let msg = storage.create_agent_message(delegate_msg()).await.unwrap();
+        let msg = storage
+            .create_agent_message(NewAgentMessage {
+                lifetime_secs: 0,
+                ..delegate_msg()
+            })
+            .await
+            .unwrap();
 
         // Mark as delivered first.
         storage
@@ -612,10 +636,7 @@ mod tests {
             .unwrap();
 
         // Expiry should not affect delivered messages.
-        let expired = storage
-            .expire_stale_messages(std::time::Duration::from_secs(0))
-            .await
-            .unwrap();
+        let expired = storage.expire_due_messages().await.unwrap();
         assert_eq!(expired, 0);
     }
 
@@ -625,6 +646,8 @@ mod tests {
 
         let result = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-b".into(),
                 recipient_agent_id: "agent-a".into(),
                 kind: MessageKind::Result,
@@ -642,6 +665,8 @@ mod tests {
 
         let result = storage
             .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
                 sender_agent_id: "agent-a".into(),
                 recipient_agent_id: "agent-b".into(),
                 kind: MessageKind::Delegate,

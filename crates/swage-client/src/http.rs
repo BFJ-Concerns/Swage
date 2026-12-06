@@ -263,6 +263,21 @@ impl GatewayClient {
         self.parse_response(response, &url).await
     }
 
+    /// Fetches whether this machine can run the per-turn sandbox, as the
+    /// gateway found when it started.
+    pub async fn host_sandbox(
+        &self,
+    ) -> Result<swage_protocol::client::host::HostSandboxResponse, ClientError> {
+        let url = format!("{}/api/host/sandbox", self.base_url);
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| self.map_reqwest_error(e, &url))?;
+        self.parse_response(response, &url).await
+    }
+
     /// Fetches voice support for the current runtime.
     pub async fn voice_capabilities(&self) -> Result<VoiceCapabilitiesResponse, ClientError> {
         let url = format!("{}/api/voice/capabilities", self.base_url);
@@ -1259,6 +1274,7 @@ mod tests {
             "topic_id": topic_id,
             "agent_id": "gateway",
             "agent_display_name": "Swage default",
+            "permission_preset": "workspace",
             "created_at": "2025-01-01T00:00:00Z",
             "last_activity": "2025-01-01T01:00:00Z",
         });
@@ -1328,6 +1344,7 @@ mod tests {
             "topic_id": Uuid::new_v4(),
             "agent_id": "gateway",
             "agent_display_name": "Swage default",
+            "permission_preset": "workspace",
             "created_at": "2025-01-01T00:00:00Z",
             "last_activity": "2025-01-01T01:00:00Z",
             "root_thread_id": root_thread_id,

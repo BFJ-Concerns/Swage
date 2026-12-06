@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::support::{ProcessEnvGuard, scratch_tempdir};
+use crate::support::{ProcessEnvGuard, journey, scratch_tempdir};
 
 struct PlacementProvider;
 
@@ -274,9 +274,6 @@ async fn saved_workflow_runs_through_the_gateway_engine_and_persists_its_final_o
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shipped_research_sweep_runs_valid_arguments_through_each_staged_role() {
-    let root = scratch_tempdir();
-    let mut environment = ProcessEnvGuard::new();
-    environment.set_swage_home(root.path());
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     let provider = Arc::new(ResearchSweepProvider {
@@ -319,26 +316,35 @@ async fn shipped_research_sweep_runs_valid_arguments_through_each_staged_role() 
         .as_str()
         .unwrap();
     let started: Value = client.post(format!("{base}/api/workflow-scripts/{script_id}/runs")).json(&json!({"args":{"subject":"contract evidence","purpose":"prove the staged research contract"},"budget":null})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    let run_id = started["id"].as_str().unwrap();
-    let detail = tokio::time::timeout(Duration::from_secs(10), async {
+    let run_id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+    // Observe the durable state before exercising the detail route. Reading
+    // the full journal on each poll competes with the workers writing it.
+    let detail: Value = journey(async {
         loop {
-            let detail: Value = client
-                .get(format!("{base}/api/workflow-runs/{run_id}"))
-                .send()
+            let run = storage
+                .get_workflow_run(run_id)
                 .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if detail["run"]["state"] == "completed" {
-                break detail;
+                .expect("read research sweep run")
+                .expect("research sweep run exists");
+            if run.state != "running" {
+                assert_eq!(run.state, "completed", "research sweep run: {run:?}");
+                break;
             }
-            assert_ne!(detail["run"]["state"], "failed", "{detail:?}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        client
+            .get(format!("{base}/api/workflow-runs/{run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     })
-    .await
-    .unwrap();
+    .await;
+    assert_eq!(detail["run"]["state"], "completed");
     assert_eq!(
         detail["run"]["final_output"]["subject"],
         "contract evidence"
@@ -347,7 +353,7 @@ async fn shipped_research_sweep_runs_valid_arguments_through_each_staged_role() 
         detail["run"]["final_output"]["failed_sources"][0]["url"],
         "https://example.test/failed"
     );
-    let prompts = provider.stage_prompts.lock().unwrap();
+    let prompts = provider.stage_prompts.lock().unwrap().clone();
     assert!(
         prompts
             .iter()
@@ -399,12 +405,8 @@ async fn shipped_research_sweep_runs_valid_arguments_through_each_staged_role() 
             }
         }
     }
-    drop(prompts);
 
-    let journal = storage
-        .list_workflow_journal(run_id.parse().unwrap())
-        .await
-        .unwrap();
+    let journal = storage.list_workflow_journal(run_id).await.unwrap();
     let stage_contracts = [
         (
             "You are scoping a research sweep.",

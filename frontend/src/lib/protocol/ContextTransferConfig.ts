@@ -3,4 +3,26 @@ import type { ContextTransferField } from "./ContextTransferField";
 import type { ContextTransferMode } from "./ContextTransferMode";
 import type { ContextTransferTargetConfig } from "./ContextTransferTargetConfig";
 
-export type ContextTransferConfig = { mode: ContextTransferMode, allowed_fields: Array<ContextTransferField>, summary_budget?: number | null, targets: { [key in string]: ContextTransferTargetConfig }, };
+/**
+ * How much of a delegating agent's context reaches the agent it
+ * delegates to, with overrides for particular targets.
+ */
+export type ContextTransferConfig = {
+/**
+ * How much of the sender's context is forwarded: none, the message kinds in `allowed_fields`, or a summary.
+ */
+mode: ContextTransferMode,
+/**
+ * For explicit transfer: which kinds of message are forwarded.
+ */
+allowed_fields: Array<ContextTransferField>,
+/**
+ * For summary transfer: the length the summary is asked to keep to,
+ * in tokens. The summariser is told it as a word count; nothing cuts
+ * a summary that runs over.
+ */
+summary_budget?: number | null,
+/**
+ * Policies for particular target agents, by agent id.
+ */
+targets: { [key in string]: ContextTransferTargetConfig }, };

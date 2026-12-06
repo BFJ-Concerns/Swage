@@ -364,21 +364,22 @@ async fn fresh_topic_workflow_call_grants_a_role_through_its_call_scoped_tools()
     .expect("bare role workflow call");
 
     assert_eq!(result.output, Value::String("gathered".into()));
-    let requests = provider.requests.lock().expect("requests");
-    let advertised_tools = requests[0]
-        .tool_definitions
-        .iter()
-        .map(|definition| definition["name"].as_str().expect("tool name"))
-        .collect::<Vec<_>>();
-    assert_eq!(advertised_tools, vec!["knowledge_record", "web_search"]);
-    let context = requests[0]
-        .messages
-        .iter()
-        .map(swage_core::ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(context.contains("Record gathered source material in the knowledge base"));
-    drop(requests);
+    {
+        let requests = provider.requests.lock().expect("requests");
+        let advertised_tools = requests[0]
+            .tool_definitions
+            .iter()
+            .map(|definition| definition["name"].as_str().expect("tool name"))
+            .collect::<Vec<_>>();
+        assert_eq!(advertised_tools, vec!["knowledge_record", "web_search"]);
+        let context = requests[0]
+            .messages
+            .iter()
+            .map(swage_core::ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(context.contains("Record gathered source material in the knowledge base"));
+    }
 
     // The worker session carries its journalled call's identity, so its
     // knowledge captures dedup across an interrupted call's re-run.
@@ -420,7 +421,7 @@ async fn fresh_topic_workflow_call_grants_a_role_through_its_call_scoped_tools()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
-    let swage_home = crate::test_support::SwageHomeGuard::new();
+    let swage_home = tempfile::tempdir().expect("temporary gateway root");
     std::fs::create_dir_all(swage_home.path().join("assemblies"))
         .expect("create assemblies directory");
     std::fs::create_dir_all(swage_home.path().join("elements")).expect("create elements directory");
@@ -579,18 +580,34 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
                 .to_owned(),
         );
         report.as_object_mut().unwrap().remove("tool_scope");
-        if let Some(orientation) = report["elements"].as_array_mut().and_then(|elements| {
-            elements
-                .iter_mut()
-                .find(|element| element["name"] == "orientation")
-        }) {
-            let orientation = orientation.as_object_mut().unwrap();
-            orientation.remove("token_count");
-            let root = tool_roots.last().expect("effective tool root");
-            if let Some(Value::String(text)) = orientation.get_mut("full_text") {
-                *text = text.replace(root.as_str(), "<call tool root>");
-            }
-        }
+        let session = storage
+            .get_session(result.session_id.expect("session id"))
+            .await
+            .expect("read call session")
+            .expect("call session");
+        let started = format!(
+            "Session started: {}",
+            session.created_at.format("%Y-%m-%d %H:%M UTC")
+        );
+        let orientation = report["elements"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|element| element["name"] == "orientation")
+            .expect("orientation element");
+        let orientation = orientation.as_object_mut().unwrap();
+        orientation.remove("token_count");
+        let root = tool_roots.last().expect("effective tool root");
+        let text = orientation["full_text"].as_str().expect("orientation text");
+        assert!(text.lines().any(|line| line == started), "{text}");
+        orientation.insert(
+            "full_text".into(),
+            Value::String(text.replace(root.as_str(), "<call tool root>").replacen(
+                &started,
+                "Session started: <call session start>",
+                1,
+            )),
+        );
         // Each call reads the clock when it is composed, so the two calls'
         // times may differ by a second.
         if let Some(current_time) = report["elements"].as_array_mut().and_then(|elements| {
@@ -910,7 +927,7 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
 
     // The continued turn met its own history: the second provider request
     // carries the first exchange, not a fresh context.
-    let requests = provider.requests.lock().expect("requests");
+    let requests = provider.requests.lock().expect("requests").clone();
     assert_eq!(requests.len(), 3);
     assert!(
         requests[0]
@@ -1071,13 +1088,14 @@ async fn a_bare_worker_completes_with_dispatch_bounded_tools_and_an_agentless_jo
         .expect("session query")
         .expect("bare worker session");
     assert_eq!(session.agent_id, BARE_WORKFLOW_AGENT_ID);
-    let requests = provider.requests.lock().expect("requests");
-    assert_eq!(requests.len(), 1);
-    assert!(
-        requests[0].tool_definitions.is_empty(),
-        "shell must be absent because the dispatching lead does not grant it"
-    );
-    drop(requests);
+    {
+        let requests = provider.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].tool_definitions.is_empty(),
+            "shell must be absent because the dispatching lead does not grant it"
+        );
+    }
 
     storage
         .update_workflow_run_state(run.id, "running", None, None, None)
@@ -1301,9 +1319,12 @@ async fn workflow_dispatch_re_resolves_and_applies_named_tasks() {
             .into_iter()
             .collect(),
         },
-        tools: swage_config::ToolConfig {
-            permissions: swage_config::ToolPermissionConfig {
-                allow: vec!["shell".into()],
+        runtime: swage_protocol::client::runtime_settings::RuntimeSettings {
+            tools: swage_config::ToolConfig {
+                permissions: swage_config::ToolPermissionConfig {
+                    allow: vec!["shell".into()],
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ..Default::default()
@@ -1421,18 +1442,19 @@ async fn workflow_dispatch_re_resolves_and_applies_named_tasks() {
         second.output,
         serde_json::json!({"call_level_override":true})
     );
-    let requests = provider.requests.lock().expect("requests");
-    let edited = &requests[2];
-    let edited_text = edited
-        .messages
-        .iter()
-        .map(swage_core::ChatMessage::text_content)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(edited_text.contains("Edited workflow task instruction."));
-    assert!(!edited_text.contains("First workflow task instruction."));
-    assert_eq!(edited.model.as_deref(), Some("second-wire"));
-    drop(requests);
+    {
+        let requests = provider.requests.lock().expect("requests");
+        let edited = &requests[2];
+        let edited_text = edited
+            .messages
+            .iter()
+            .map(swage_core::ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(edited_text.contains("Edited workflow task instruction."));
+        assert!(!edited_text.contains("First workflow task instruction."));
+        assert_eq!(edited.model.as_deref(), Some("second-wire"));
+    }
 
     let missing = AgentCallRequest {
         task: Some("missing".into()),
@@ -1527,7 +1549,7 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
     }
     wait_for_worker_turn_cancelled(&storage).await;
     assert!(
-        state.active_turns.lock().await.is_empty(),
+        state.occupied_sessions().await.is_empty(),
         "timed-out worker must release its active-turn registration"
     );
 
@@ -1646,7 +1668,7 @@ async fn parent_cancellation_wins_over_a_configured_agent_call_timeout() {
     assert_eq!(provider.requests.lock().expect("requests").len(), 1);
     wait_for_worker_turn_cancelled(&storage).await;
     assert!(
-        state.active_turns.lock().await.is_empty(),
+        state.occupied_sessions().await.is_empty(),
         "cancelled worker must release its active-turn registration"
     );
 }
@@ -2037,22 +2059,24 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
         Some("fallback"),
         "the workflow projection must expose the model that served"
     );
-    let requests = provider.requests.lock().expect("requests");
-    assert_eq!(
-        requests.len(),
-        1,
-        "the unknown model must fail before a provider request"
-    );
-    assert_eq!(requests[0].model.as_deref(), Some("fallback-wire"));
-    assert_eq!(
-        requests[0]
-            .messages
-            .iter()
-            .filter(|message| message.text_content() == "answer")
-            .count(),
-        1,
-        "an unknown primary must pass the original prompt to its fallback exactly once"
-    );
+    {
+        let requests = provider.requests.lock().expect("requests");
+        assert_eq!(
+            requests.len(),
+            1,
+            "the unknown model must fail before a provider request"
+        );
+        assert_eq!(requests[0].model.as_deref(), Some("fallback-wire"));
+        assert_eq!(
+            requests[0]
+                .messages
+                .iter()
+                .filter(|message| message.text_content() == "answer")
+                .count(),
+            1,
+            "an unknown primary must pass the original prompt to its fallback exactly once"
+        );
+    }
 
     let (state, storage, provider, topic_id) = fallback_test_state(vec![
         vec![swage_core::StreamChunk::Error {
@@ -2127,23 +2151,25 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
         vec![1, 2],
         "the primary's round is attempt 1, the fallback's attempt 2"
     );
-    let requests = provider.requests.lock().expect("requests");
-    assert_eq!(
-        requests
-            .iter()
-            .map(|request| request.model.as_deref())
-            .collect::<Vec<_>>(),
-        vec![Some("pinned-wire"), Some("fallback-wire")]
-    );
-    assert_eq!(
-        requests[1]
-            .messages
-            .iter()
-            .filter(|message| message.text_content() == "answer")
-            .count(),
-        1,
-        "the fallback must reuse the primary prompt rather than append it again"
-    );
+    {
+        let requests = provider.requests.lock().expect("requests");
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.model.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("pinned-wire"), Some("fallback-wire")]
+        );
+        assert_eq!(
+            requests[1]
+                .messages
+                .iter()
+                .filter(|message| message.text_content() == "answer")
+                .count(),
+            1,
+            "the fallback must reuse the primary prompt rather than append it again"
+        );
+    }
 
     let (state, storage, provider, topic_id) = fallback_test_state(vec![vec![
         swage_core::StreamChunk::Delta {

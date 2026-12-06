@@ -117,7 +117,7 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
     // force_on from config so all events are delivered when the gateway is
     // running in development/debug mode without requiring explicit subscriptions.
     let subscription = Arc::new(Mutex::new(SubscriptionState::new(
-        state.active_config().observability.force_on,
+        state.active_config().runtime.observability.force_on,
     )));
 
     // Subscribe to the server-wide broadcast channel before spawning the
@@ -136,6 +136,7 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
         session_id,
         rx,
         bcast_rx,
+        Arc::clone(&subscription),
         Arc::clone(&state.storage) as Arc<dyn SecretStore>,
     ));
 
@@ -152,7 +153,16 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
     // Re-emit pending approvals scoped to this session only. Previous
     // implementation used list_pending_by_agent which leaked approvals from
     // other sessions sharing the same agent_id.
-    match state.storage.list_pending_by_session(session_id).await {
+    let pending = async {
+        let pending = state
+            .storage
+            .list_pending_by_session(session_id)
+            .await
+            .map_err(|error| crate::error::ApiError::internal(error.to_string()))?;
+        crate::question::deadline::pending_questions(&state, pending).await
+    }
+    .await;
+    match pending {
         Ok(pending) => {
             for approval in pending {
                 let event = ServerEvent::ApprovalRequired {
@@ -234,6 +244,7 @@ async fn forward_events<S>(
     session_id: Uuid,
     mut rx: mpsc::UnboundedReceiver<ServerEvent>,
     mut bcast_rx: broadcast::Receiver<ServerEvent>,
+    subscription: Arc<Mutex<SubscriptionState>>,
     store: Arc<dyn SecretStore>,
 ) where
     S: futures::Sink<Message> + Unpin,
@@ -245,7 +256,10 @@ async fn forward_events<S>(
             event = rx.recv() => {
                 match event {
                     None => break, // All senders dropped — turn and connection done.
-                    Some(event) => {
+                    Some(mut event) => {
+                        if !subscription.lock().await.prepare_for_delivery(&mut event) {
+                            continue;
+                        }
                         let is_shutdown = matches!(event, ServerEvent::Shutdown { .. });
                         let mut disconnected = false;
                         for event in held_back_stream(&mut streamed, event, &store.registered_secret_values()) {
@@ -352,6 +366,12 @@ pub(super) fn broadcast_event_matches_session(session_id: Uuid, event: &ServerEv
         | ServerEvent::QueuedMessageSent {
             session_id: target, ..
         }
+        | ServerEvent::RequestRecorded {
+            session_id: target, ..
+        }
+        | ServerEvent::MessagesRemoved {
+            session_id: target, ..
+        }
         | ServerEvent::QueueDrained {
             session_id: target, ..
         } => *target == session_id,
@@ -396,6 +416,7 @@ mod tests {
             Uuid::new_v4(),
             receiver,
             broadcast,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
             store_masking(&[secret]),
         ));
         sender
@@ -442,6 +463,7 @@ mod tests {
             Uuid::new_v4(),
             receiver,
             broadcast,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
             store_masking(&["verifier-canary-7F29"]),
         ));
         for content in ["the key is verifier-canary-", "7F29 and verif"] {
@@ -514,15 +536,11 @@ mod tests {
                     structured_output: None,
                 })
                 .unwrap();
-            state
-                .active_turns
-                .lock()
-                .await
-                .insert(session_id, Default::default());
+            state.occupy_session(session_id, Default::default()).await;
             crate::turn_queue::queue_input(&state, session_id, thread.id, TurnInput::text("next"))
                 .await
                 .unwrap();
-            state.active_turns.lock().await.remove(&session_id);
+            state.vacate_session(session_id).await;
             crate::turn_queue::drain_queue(&state, session_id)
                 .await
                 .unwrap();
@@ -532,6 +550,7 @@ mod tests {
                 session_id,
                 receiver,
                 broadcast,
+                Arc::new(Mutex::new(SubscriptionState::new(false))),
                 Arc::clone(&state.storage) as Arc<dyn SecretStore>,
             ));
             let mut events = Vec::new();

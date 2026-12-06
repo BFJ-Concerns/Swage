@@ -17,7 +17,7 @@ use super::{
     ChatMessage, GatewayDelegationHandler, GatewayError, SandboxGuard, ServerEvent, ToolDispatcher,
     TurnRequest, TurnState, Uuid, WorkflowAttemptResolution, build_approval_registrar,
     build_permission_config, mpsc, record_agent_call_attempt_before_execution,
-    record_effort_snapshot, record_output_limit_snapshot, record_terminal_state_and_release,
+    record_effort_snapshot, record_output_limit_snapshot, record_terminal_state,
     resolve_model_catalogue_entry, shutdown_sandbox_guard,
 };
 use swage_agent::OutboundMessage;
@@ -133,6 +133,7 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) compaction_focus: Option<String>,
     pub(super) event_tx: mpsc::UnboundedSender<AgentEvent>,
     pub(super) cancel_token: CancellationToken,
+    pub(super) admission: Arc<crate::session_authority::Admission>,
 }
 
 /// Start the runtime the turn executes on — the Codex app-server or the
@@ -164,6 +165,7 @@ pub(super) async fn launch_turn_runtime(
         compaction_focus,
         event_tx,
         cancel_token,
+        admission,
     } = launch;
     let handle = if is_codex_turn {
         let effort = requested_effort.map(|requested| {
@@ -195,7 +197,8 @@ pub(super) async fn launch_turn_runtime(
         .await?;
         let remembered_answers =
             crate::question::SessionAnswers::load(state, Some(session_id), None).await;
-        let permissions = build_permission_config(config, &state.config, &remembered_answers);
+        let permissions =
+            build_permission_config(config, &state.active_config(), &remembered_answers);
         let codex_request = crate::codex::CodexTurnRequest {
             session_id,
             thread_id,
@@ -212,7 +215,10 @@ pub(super) async fn launch_turn_runtime(
             cancellation: cancel_token,
         };
         let codex_state = state.clone();
-        tokio::spawn(async move { crate::codex::run_turn(codex_state, codex_request).await })
+        tokio::spawn(async move {
+            let _admission = admission;
+            crate::codex::run_turn(codex_state, codex_request).await
+        })
     } else {
         let provider = crate::startup::selected_model_provider(state, config).await;
         // The output limit is resolved once, here, against the effective
@@ -239,7 +245,7 @@ pub(super) async fn launch_turn_runtime(
                 state.clone(),
             )))
             .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
-            .context_transfer_config(config.communication.context_transfer.clone());
+            .context_transfer_config(config.runtime.communication.context_transfer.clone());
         if let Some(hook_registry) = state.hook_registry.clone() {
             agent_builder = agent_builder.hook_registry(hook_registry);
         }
@@ -267,13 +273,8 @@ pub(super) async fn launch_turn_runtime(
                     "failed to shut down turn sandbox after agent construction error",
                 )
                 .await;
-                record_terminal_state_and_release(
-                    state,
-                    session_id,
-                    prepared_turn_id,
-                    TurnState::Failed,
-                )
-                .await?;
+                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
+                    .await?;
                 return Err(GatewayError::WebSocketError(format!(
                     "agent construction failed: {error}"
                 )));
@@ -333,7 +334,10 @@ pub(super) async fn launch_turn_runtime(
             effort,
             cancellation_token: cancel_token,
         };
-        tokio::spawn(async move { agent.process_turn_streaming(turn_request, event_tx).await })
+        tokio::spawn(async move {
+            let _admission = admission;
+            agent.process_turn_streaming(turn_request, event_tx).await
+        })
     };
     Ok(handle)
 }

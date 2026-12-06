@@ -88,6 +88,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
             mask_payload(result, secrets);
         }
         ServerEvent::MessageAppended { message, .. }
+        | ServerEvent::RequestRecorded { message, .. }
         | ServerEvent::QueuedMessageSent { message, .. } => mask_message(message, secrets),
         ServerEvent::MessageQueued { queued, .. } => mask_queued_message(queued, secrets),
         ServerEvent::ContextAssembled { report, .. } => {
@@ -118,6 +119,8 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
             workflow::mask_entry(&mut event.entry, secrets)
         }
         ServerEvent::Error { message, .. }
+        | ServerEvent::TurnFailed { message, .. }
+        | ServerEvent::TurnInterrupted { message, .. }
         | ServerEvent::Shutdown { reason: message }
         | ServerEvent::ApprovalDecisionError { message, .. } => {
             mask_record_text(message, secrets);
@@ -147,7 +150,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                 QuestionSubject::ToolCall { tool } => mask_record_text(tool, secrets),
                 QuestionSubject::Location { path, .. } => mask_record_text(path, secrets),
                 QuestionSubject::Site { host } => mask_record_text(host, secrets),
-                QuestionSubject::Unsandboxed => false,
+                QuestionSubject::Unsandboxed | QuestionSubject::Unrestricted => false,
             };
             mask_optional_text(tool_name, secrets);
             mask_optional_payload(tool_arguments, secrets);
@@ -170,6 +173,8 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::SessionUpdated { .. }
         | ServerEvent::AgentDefinitionsChanged
         | ServerEvent::QueueDrained { .. }
+        | ServerEvent::MessagesRemoved { .. }
+        | ServerEvent::TurnStarted { .. }
         | ServerEvent::DelegationStarted { .. }
         | ServerEvent::DelegationCompleted { .. }
         | ServerEvent::Cancelled { .. }

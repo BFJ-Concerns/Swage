@@ -60,14 +60,12 @@ impl ApprovalWaiter {
 #[derive(Default)]
 pub(crate) struct SessionListeners {
     senders: Vec<mpsc::UnboundedSender<ServerEvent>>,
-    queue_started: Option<ServerEvent>,
+    turn_started: Option<ServerEvent>,
 }
 
 /// Shared application state available to all route handlers via axum's `State` extractor.
 ///
 /// All fields are wrapped in `Arc` so that cloning the state is cheap.
-/// The `active_turns` and `active_connections` fields use `Mutex` to allow
-/// concurrent modification from multiple handler tasks.
 #[derive(Clone)]
 pub struct AppState {
     #[cfg(feature = "test-fixtures")]
@@ -82,17 +80,15 @@ pub struct AppState {
     /// not included in the `Storage` supertrait — consumers that need topic
     /// operations import it independently.
     pub topic_store: Arc<dyn TopicStore>,
-    /// LLM provider for streaming message generation.
-    pub provider: Arc<dyn LlmProvider>,
     /// Hot-swapped voice provider for speech-to-text and text-to-speech.
     pub voice_provider: Arc<RwLock<Arc<dyn VoiceProvider>>>,
     /// Resolved configuration (server, provider, workspace, etc.).
     pub config: ResolvedConfig,
     /// Drained-turn relays keyed by turn, settled before releasing their session.
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
-    /// Maps session_id → CancellationToken for turns currently being processed.
-    /// Used by `cancel_turn` and by graceful shutdown to interrupt active work.
-    pub active_turns: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
+    /// The session claim held from the pending turn's creation through terminal delivery.
+    pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
+    pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub active_workflow_runs: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
     /// In-memory liveness evidence for workflow workers which have not yet
@@ -107,7 +103,7 @@ pub struct AppState {
     /// schema validation, execution, and leak detection for every tool call.
     pub tool_dispatcher: Arc<ToolDispatcher>,
     /// The browser process and profile outlive replaceable tool dispatchers.
-    pub(crate) browser_host: Arc<std::sync::OnceLock<Arc<crate::browser::BrowserHost>>>,
+    pub(crate) browser_runtime: Arc<crate::browser::lifecycle::BrowserRuntime>,
     /// Records the timestamp of the last significant gateway activity.
     ///
     /// Used by operator and presence surfaces to report how recently the
@@ -177,6 +173,10 @@ pub struct AppState {
     /// The token gate on a binding beyond loopback; open until startup reads
     /// the binding and the token (crate::access_gate).
     pub access_gate: crate::access_gate::SharedAccessGate,
+    /// Whether this machine can run the per-turn sandbox, probed once per
+    /// process on first read — at startup in a running gateway
+    /// (crate::host_sandbox).
+    pub host_sandbox_finding: Arc<std::sync::OnceLock<crate::host_sandbox::HostSandbox>>,
     /// What the gateway's own page presents on each WebSocket it opens,
     /// made anew for this run (crate::page_token).
     pub page_token: Arc<crate::page_token::PageToken>,
@@ -342,6 +342,12 @@ impl AppState {
                 }
             });
         }
+        let browser_runtime = Arc::new(crate::browser::lifecycle::BrowserRuntime::new(
+            crate::browser::BrowserConfig::from_tool_config(
+                &config.runtime.tools.browser,
+                &config_root,
+            ),
+        ));
         Self {
             #[cfg(feature = "test-fixtures")]
             test_root: None,
@@ -349,13 +355,13 @@ impl AppState {
             config_updates: Arc::new(AsyncMutex::new(())),
             storage: storage.clone(),
             topic_store,
-            provider: provider.clone(),
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
                 "voice is unavailable for the configured runtime",
             )))),
             config: config.clone(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
-            active_turns: Arc::new(AsyncMutex::new(HashMap::new())),
+            turn_ownership: Arc::default(),
+            session_authority: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             active_workflow_workers: Arc::new(AsyncMutex::new(HashMap::new())),
             active_connections: Arc::new(AsyncMutex::new(HashSet::new())),
@@ -385,11 +391,12 @@ impl AppState {
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
+            host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
             runtime_provider: Arc::new(RwLock::new(provider)),
             runtime_tool_dispatcher: Arc::new(RwLock::new(tool_dispatcher)),
-            browser_host: Arc::default(),
+            browser_runtime,
             codex_supervisor,
             worktree_host: Arc::new(crate::worktree::WorktreeHost::new(
                 crate::worktree::WorktreeConfig {
@@ -455,45 +462,62 @@ impl AppState {
     ) {
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
-        if let Some(event) = &session.queue_started {
+        if let Some(event) = &session.turn_started {
             let _ = sender.send(event.clone());
         }
         session.senders.push(sender);
     }
 
     /// Deliver an event to every connection open on the session. Keep the
-    /// queue start and listener registration under one lock so a late view
-    /// knows the thread before it receives live tokens.
+    /// turn start and listener registration under one lock so a reconnecting
+    /// view can identify its request before it receives live output.
     pub async fn send_to_session(&self, session_id: Uuid, event: &ServerEvent) {
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
         match event {
-            ServerEvent::QueueDrained { .. } => session.queue_started = Some(event.clone()),
+            ServerEvent::QueueDrained { .. } | ServerEvent::TurnStarted { .. } => {
+                session.turn_started = Some(event.clone());
+            }
             ServerEvent::TurnComplete { .. }
             | ServerEvent::OutputSchemaFailed { .. }
             | ServerEvent::Error { .. }
-            | ServerEvent::Cancelled {} => session.queue_started = None,
+            | ServerEvent::TurnFailed { .. }
+            | ServerEvent::TurnInterrupted { .. }
+            | ServerEvent::Cancelled { .. } => session.turn_started = None,
             _ => {}
         }
         session
             .senders
             .retain(|sender| sender.send(event.clone()).is_ok());
-        if session.senders.is_empty() && session.queue_started.is_none() {
+        if session.senders.is_empty() && session.turn_started.is_none() {
             listeners.remove(&session_id);
         }
     }
 
-    pub(crate) async fn finish_queued_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
+    pub(crate) async fn finish_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
         let mut listeners = self.session_listeners.lock().await;
         if let Some(session) = listeners.get_mut(&session_id)
-            && matches!(session.queue_started, Some(ServerEvent::QueueDrained { turn_id: active, .. }) if active == turn_id)
+            && matches!(session.turn_started,
+                Some(ServerEvent::QueueDrained { turn_id: active, .. }
+                    | ServerEvent::TurnStarted { turn_id: active, .. }) if active == turn_id)
         {
-            session.queue_started = None;
+            session.turn_started = None;
             session.senders.retain(|sender| !sender.is_closed());
             if session.senders.is_empty() {
                 listeners.remove(&session_id);
             }
         }
+    }
+
+    /// What this machine's sandbox probe found, probing on first read.
+    pub fn host_sandbox(&self) -> &crate::host_sandbox::HostSandbox {
+        self.host_sandbox_finding
+            .get_or_init(crate::host_sandbox::HostSandbox::probe)
+    }
+
+    #[doc(hidden)]
+    pub async fn browser_host_for_tests(&self) -> Option<Arc<crate::browser::BrowserHost>> {
+        self.browser_runtime.host().await
     }
 
     pub fn active_config(&self) -> ResolvedConfig {
@@ -537,8 +561,8 @@ impl AppState {
         provider: Arc<dyn LlmProvider>,
         tool_dispatcher: ToolDispatcher,
     ) {
-        let previous_communication = self.active_config().communication;
-        let next_communication = config.communication.clone();
+        let previous_communication = self.active_config().runtime.communication;
+        let next_communication = config.runtime.communication.clone();
         *self
             .runtime_config
             .write()
@@ -575,7 +599,7 @@ impl AppState {
     }
 
     pub fn start_agent_message_expiry(&self) {
-        self.replace_agent_message_expiry(self.active_config().communication);
+        self.replace_agent_message_expiry(self.active_config().runtime.communication);
     }
 
     pub fn stop_agent_message_expiry(&self) {
@@ -609,12 +633,10 @@ impl AppState {
     }
 
     fn replace_agent_message_expiry(&self, communication: CommunicationConfig) {
-        let ttl = std::time::Duration::from_secs(communication.message_ttl_secs);
         let interval = std::time::Duration::from_secs(communication.expiry_interval_secs);
         let shutdown = CancellationToken::new();
         let handle = swage_agent::expiry::spawn_expiry_task_until_cancelled(
             self.storage.clone(),
-            ttl,
             interval,
             shutdown.clone(),
         );

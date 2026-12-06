@@ -65,6 +65,15 @@ pub async fn run() -> Result<(), ClientError> {
                 println!("  Health:  {}", classify_presence(&presence));
                 println!("  Presence: {}", format_presence_summary(&presence));
             }
+            if let Some(notice) = client
+                .host_sandbox()
+                .await
+                .ok()
+                .as_ref()
+                .and_then(crate::host_sandbox::notice)
+            {
+                eprintln!("{notice}");
+            }
             Ok(())
         }
         Err(_) => {

@@ -52,8 +52,8 @@
       const label = SETTINGS_LABELS[lookup.slice(0, length).join(".")];
       if (label) {
         const identity = named ? [labelSegment(path[0]), path[1]]
-          : lookup[0] === "tool_runtime" && lookup[1] === "search" && length > 2
-            ? [SETTINGS_LABELS["tool_runtime.search"]] : [];
+          : lookup[0] === "tools" && lookup[1] === "search" && length > 2
+            ? [SETTINGS_LABELS["tools.search"]] : [];
         return [...identity, label, ...lookup.slice(length).map(labelSegment)].join(" › ");
       }
     }

@@ -1,0 +1,706 @@
+//! Runtime sections shared by the configuration cascade and Settings.
+//! A section saves through general Settings unless it declares
+//! `via scoped_security` after its panel. Scoped sections appear in the
+//! control schema and retain the scope and clear semantics of the Security API.
+//! A table shared by the two routes has one file and response member.
+//! Its `scoped_security { ... }` fields belong to Security. A
+//! `flatten { member: Group => GroupUpdate }` block exposes a group's fields
+//! in the same table and delegates saves to its general update type. Finish
+//! either declaration with `update Name / PartialName`. Shared section rules
+//! can refer to the fields present in the general update.
+
+#[cfg(test)]
+mod example;
+mod save;
+mod tool_settings;
+use save::{GeneralSettingsSave, declare_section};
+pub use tool_settings::{
+    BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PartialBrowserToolConfig,
+    PartialPythonExecuteToolConfig, PartialSearchProviderConfig, PartialToolPermissionConfig,
+    PartialToolPermissionUpdate, PythonExecuteToolConfig, PythonRuntimePolicy, SearchBackend,
+    SearchProviderConfig, ToolPermissionConfig, ToolPermissionUpdate,
+};
+
+use super::settings::{
+    ApprovalTimeoutPolicy, CompactionThresholdConfig, ContextTransferField, ContextTransferMode,
+};
+use super::settings_section::{SettingsField, SettingsFieldKind, SettingsProblem, SettingsSection};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use ts_rs::TS;
+
+macro_rules! runtime_settings {
+    ($(
+        $(#[$attr:meta])*
+        section $table:ident in $panel:literal $(via $route:ident)? as $section:ident / $partial:ident $fields:tt
+        $(flatten $group:tt)*
+        $(problems($value:ident) $rules:block)?
+        $(scoped_security $scoped:tt)? $(update $update:ident / $partial_update:ident)?
+    )+) => {
+        $(
+            declare_section! {
+                $(#[$attr])*
+                #[schemars(extend(
+                    "x-settings-panel" = $panel,
+                    "x-settings-save-route" = runtime_settings!(@route $($route)?)
+                ))]
+                section $table $(via $route)? as $section / $partial $fields
+                $(flatten $group)*
+                $(problems($value) $rules)?
+                $(scoped_security $scoped)? $(update $update / $partial_update)?
+            }
+        )+
+
+        // Flattened into both the running configuration and the Settings response.
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+        pub struct RuntimeSettings {
+            $(pub $table: $section,)+
+        }
+
+        /// The declared tables supplied by one configuration file.
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+        pub struct PartialRuntimeSettings {
+            $(pub $table: Option<$partial>,)+
+        }
+
+        impl From<RuntimeSettings> for PartialRuntimeSettings {
+            fn from(settings: RuntimeSettings) -> Self {
+                Self { $($table: Some(settings.$table.into()),)+ }
+            }
+        }
+
+        impl PartialRuntimeSettings {
+            pub fn overlay(self, child: Self) -> Self {
+                Self {
+                    $($table: match (self.$table, child.$table) {
+                        (Some(base), Some(child)) => Some(base.overlay(child)),
+                        (base, child) => child.or(base),
+                    },)+
+                }
+            }
+
+            pub fn resolve(self) -> RuntimeSettings {
+                RuntimeSettings { $($table: self.$table.unwrap_or_default().resolve(),)+ }
+            }
+        }
+
+        impl RuntimeSettings {
+            /// What every section refuses, each named `section.field`.
+            pub fn problems(&self) -> Vec<SettingsProblem> {
+                let mut problems = Vec::new();
+                $(problems.extend(
+                    SettingsSection::problems(&self.$table)
+                        .into_iter()
+                        .map(|problem| problem.under(stringify!($table))),
+                );)+
+                problems
+            }
+        }
+
+        /// Supply the declared section types to the configuration file walker.
+        #[macro_export]
+        macro_rules! with_runtime_settings_sections {
+            ($visit:ident) => {
+                $visit!($($crate::client::runtime_settings::$section),+)
+            };
+        }
+
+        runtime_settings!(@admit [] $(($table $section $($route)? $(update $update)?))+);
+    };
+
+    (@route) => { "general" };
+    (@route scoped_security) => { "scoped_security" };
+
+    // Only general sections become members of the closed save request.
+    (@admit [$($general:tt)*] ($table:ident $section:ident scoped_security) $($rest:tt)*) => {
+        runtime_settings!(@admit [$($general)*] $($rest)*);
+    };
+    (@admit [$($general:tt)*] ($table:ident $section:ident update $update:ident) $($rest:tt)*) => {
+        runtime_settings!(@admit [$($general)* ($table $section $update)] $($rest)*);
+    };
+    (@admit [$($general:tt)*] ($table:ident $section:ident) $($rest:tt)*) => {
+        runtime_settings!(@admit [$($general)* ($table $section $section)] $($rest)*);
+    };
+    (@admit [$(($table:ident $section:ident $accepted:ident))*]) => {
+        // Flattened into the install-wide save envelope.
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
+        #[serde(deny_unknown_fields)]
+        #[ts(optional_fields = nullable)]
+        pub struct RuntimeSettingsUpdate {
+            $(
+                #[schemars(default)]
+                pub $table: Option<$accepted>,
+            )*
+        }
+
+        impl RuntimeSettingsUpdate {
+            pub fn problems(&self) -> Vec<String> {
+                let mut problems = Vec::new();
+                $(if let Some(section) = &self.$table {
+                    problems.extend(section.problems().into_iter().map(|problem|
+                        format!("{}.{}: {}", stringify!($table), problem.field, problem.message)));
+                })*
+                problems
+            }
+
+            pub fn write_to(&self, file: &mut PartialRuntimeSettings) {
+                $(if let Some(value) = &self.$table {
+                    let layer = file.$table.get_or_insert_with(Default::default);
+                    GeneralSettingsSave::<$section>::write_to(value.clone(), layer);
+                })*
+            }
+
+            pub fn apply(self, running: &mut RuntimeSettings) {
+                $(if let Some(value) = self.$table {
+                    value.apply(&mut running.$table);
+                })*
+            }
+        }
+    };
+}
+
+/// The longest idle wait before a memory curation pass, in minutes: a week.
+pub const MAX_CURATOR_IDLE_MINUTES: u64 = 10_080;
+
+/// The longest archive delay a session list may be set to, in days.
+pub const MAX_ARCHIVE_AFTER_DAYS: u64 = 3650;
+
+/// A URI scheme as an image reference names it, without its colon: a letter,
+/// then letters, digits, `+`, `-` or `.`. The browser checks each entry
+/// against this pattern; [`is_uri_scheme`] is the same rule for the gateway.
+pub const ACCEPTED_SCHEME_PATTERN: &str = "^[A-Za-z][A-Za-z0-9+.-]*$";
+
+/// Whether `scheme` matches [`ACCEPTED_SCHEME_PATTERN`].
+pub fn is_uri_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+/// A compaction threshold is one table (`{ messages = N }` or
+/// `{ tokens = N }`): a layer that sets it replaces it whole.
+impl SettingsField for CompactionThresholdConfig {
+    const KIND: SettingsFieldKind = SettingsFieldKind::Table;
+    type Layer = Self;
+    fn into_layer(self) -> Self {
+        self
+    }
+    fn resolve(layer: Self, _: Self) -> Self {
+        layer
+    }
+}
+
+/// The runtime's own threshold when none is configured: 100 messages.
+impl Default for CompactionThresholdConfig {
+    fn default() -> Self {
+        Self::Messages(100)
+    }
+}
+
+crate::settings_section! {
+    /// What one model's tokens cost.
+    section "pricing.models" as ModelPricing / PartialModelPricing {
+        /// Price of a million input tokens, in microcents.
+        #[ts(type = "number")]
+        input_price_per_mtok: i64 = 0 => {
+            label: "Input price per million tokens",
+            levels: [Global],
+            at_least: 0,
+        },
+        /// Price of a million output tokens, in microcents.
+        #[ts(type = "number")]
+        output_price_per_mtok: i64 = 0 => {
+            label: "Output price per million tokens",
+            levels: [Global],
+            at_least: 0,
+        },
+    }
+}
+
+crate::settings_section! {
+    /// One kind of question's timer. A field left out is taken from the
+    /// timer for every kind.
+    section "hitl.kind" as QuestionTimerConfig / PartialQuestionTimerConfig {
+        /// Seconds this kind of question waits before its policy applies.
+        #[ts(as = "Option<u32>")]
+        timeout: Option<u64> = None => {
+            label: "Timeout",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            unit: "seconds",
+        },
+        /// What a timer that runs out does to the turn, for this kind.
+        timeout_policy: Option<ApprovalTimeoutPolicy> = None => {
+            label: "Timeout policy",
+            levels: [Global, Topic, Agent],
+        },
+    }
+}
+
+crate::settings_section! {
+    /// The context transfer policy for one target agent. A field left out
+    /// is taken from the policy for every target.
+    section "communication.context_transfer.targets" as ContextTransferTargetConfig / PartialContextTransferTargetConfig {
+        /// How much of the sender's context reaches this target.
+        mode: Option<ContextTransferMode> = None,
+        /// For explicit transfer: which kinds of message reach this target.
+        allowed_fields: Option<Vec<ContextTransferField>> = None,
+        /// For summary transfer: the length the summary is asked to keep to, in tokens.
+        summary_budget: Option<u32> = None,
+    }
+}
+
+crate::settings_section! {
+    /// How much of a delegating agent's context reaches the agent it
+    /// delegates to, with overrides for particular targets.
+    section "communication.context_transfer" as ContextTransferConfig / PartialContextTransferConfig {
+        /// How much of the sender's context is forwarded: none, the message kinds in `allowed_fields`, or a summary.
+        mode: ContextTransferMode = ContextTransferMode::None,
+        /// For explicit transfer: which kinds of message are forwarded.
+        allowed_fields: Vec<ContextTransferField> = Vec::new(),
+        /// For summary transfer: the length the summary is asked to keep to,
+        /// in tokens. The summariser is told it as a word count; nothing cuts
+        /// a summary that runs over.
+        summary_budget: Option<u32> = None,
+        /// Policies for particular target agents, by agent id.
+        targets: HashMap<String, ContextTransferTargetConfig> = HashMap::new(),
+    }
+    problems(section) {
+        let mut problems = transfer_policy_problems(
+            &section.mode,
+            &section.allowed_fields,
+            section.summary_budget,
+        );
+        for (name, target) in &section.targets {
+            let mode = target.mode.as_ref().unwrap_or(&section.mode);
+            let fields = target.allowed_fields.as_deref().unwrap_or(&[]);
+            problems.extend(
+                transfer_policy_problems(mode, fields, target.summary_budget)
+                    .into_iter()
+                    .map(|problem| problem.under(name).under("targets")),
+            );
+        }
+        problems
+    }
+}
+
+/// A transfer policy's fields must suit its mode: message kinds only for
+/// explicit transfer, a summary length (of at least one token) only for a
+/// summary.
+fn transfer_policy_problems(
+    mode: &ContextTransferMode,
+    allowed_fields: &[ContextTransferField],
+    summary_budget: Option<u32>,
+) -> Vec<SettingsProblem> {
+    let mut problems = Vec::new();
+    if *mode != ContextTransferMode::Explicit && !allowed_fields.is_empty() {
+        problems.push(SettingsProblem {
+            field: "allowed_fields".into(),
+            message: "allowed_fields is only valid when mode is explicit".into(),
+        });
+    }
+    match summary_budget {
+        Some(_) if *mode != ContextTransferMode::Summary => problems.push(SettingsProblem {
+            field: "summary_budget".into(),
+            message: "summary_budget is only valid when mode is summary".into(),
+        }),
+        Some(0) => problems.push(SettingsProblem {
+            field: "summary_budget".into(),
+            message: "summary_budget must be a positive integer".into(),
+        }),
+        _ => {}
+    }
+    problems
+}
+
+impl ContextTransferConfig {
+    /// The policy a delegation to `target` follows: the target's own fields,
+    /// each falling back to the policy for every target.
+    pub fn policy_for(
+        &self,
+        target: &str,
+    ) -> (&ContextTransferMode, &[ContextTransferField], Option<u32>) {
+        match self.targets.get(target) {
+            Some(policy) => (
+                policy.mode.as_ref().unwrap_or(&self.mode),
+                policy
+                    .allowed_fields
+                    .as_deref()
+                    .unwrap_or(&self.allowed_fields),
+                policy.summary_budget.or(self.summary_budget),
+            ),
+            None => (&self.mode, &self.allowed_fields, self.summary_budget),
+        }
+    }
+}
+
+impl PricingConfig {
+    /// The cost of a call in microcents, or `None` for a model with no price.
+    pub fn compute_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<i64> {
+        let pricing = self.models.get(model)?;
+        Some(
+            (input_tokens as i64) * pricing.input_price_per_mtok / 1_000_000
+                + (output_tokens as i64) * pricing.output_price_per_mtok / 1_000_000,
+        )
+    }
+}
+
+runtime_settings! {
+    /// The judging model: who answers for a request a session's grants do
+    /// not cover — alone in an unattended turn, and first in an attended one,
+    /// where the person takes the cases it is not sure of.
+    section judge in "automation" as JudgeConfig / PartialJudgeConfig {
+        /// The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.
+        model: String = String::new() => {
+            label: "Judge model",
+            levels: [Global],
+            input_label: "Judge model",
+        },
+    }
+    /// Memory curation for attended conversations.
+    section memory in "automation" as MemoryConfig / PartialMemoryConfig {
+        /// Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.
+        #[ts(type = "number")]
+        curator_idle_minutes: u64 = 10 => {
+            label: "Memory curation",
+            levels: [Global],
+            range: (1, MAX_CURATOR_IDLE_MINUTES),
+            input_label: "Curate memory after idle minutes",
+            quantity: "Memory curation idle minutes",
+        },
+    }
+
+    /// Admission policy for image references submitted with a turn.
+    section attachments in "automation" as AttachmentsConfig / PartialAttachmentsConfig {
+        /// Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.
+        #[schemars(length(min = 1), inner(regex(pattern = ACCEPTED_SCHEME_PATTERN)))]
+        accepted_schemes: Vec<String> = vec!["https".into(), "data".into()] => {
+            label: "Image reference schemes",
+            levels: [Global, Topic, Agent],
+            input_label: "Accepted image reference schemes",
+            item_rule: "a letter followed by letters, digits, +, - or . (without a colon)",
+        },
+    }
+    problems(section) {
+        let mut problems = Vec::new();
+        if section.accepted_schemes.is_empty() {
+            problems.push(SettingsProblem {
+                field: "accepted_schemes".into(),
+                message: "at least one image reference scheme is required".into(),
+            });
+        }
+        for scheme in &section.accepted_schemes {
+            if !is_uri_scheme(scheme) {
+                problems.push(SettingsProblem {
+                    field: "accepted_schemes".into(),
+                    message: format!("invalid URI scheme `{scheme}`: use a letter followed by letters, digits, +, - or . (without a colon)"),
+                });
+            }
+        }
+        problems
+    }
+
+    /// Model routes for voice, served by the default provider's endpoint. An
+    /// unset id leaves that capability unavailable; voice never falls back to
+    /// the default chat model.
+    section voice in "voice" as VoiceConfig / PartialVoiceConfig {
+        /// Model id sent with speech-to-text requests, such as whisper-1.
+        transcription_model: Option<String> = None => {
+            label: "Transcription model",
+            levels: [Global],
+            input_label: "Transcription model",
+        },
+        /// Model id sent with text-to-speech requests, such as tts-1.
+        speech_model: Option<String> = None => {
+            label: "Speech model",
+            levels: [Global],
+            input_label: "Speech model",
+        },
+    }
+    problems(section) {
+        [("transcription_model", &section.transcription_model), ("speech_model", &section.speech_model)]
+            .into_iter()
+            .filter(|(_, model)| model.as_deref().is_some_and(|model| model.trim().is_empty()))
+            .map(|(field, _)| SettingsProblem {
+                field: field.into(),
+                message: "a model id must not be blank; leave it unset to turn the capability off".into(),
+            })
+            .collect()
+    }
+
+    /// Live observability delivery. It has no Settings control; the file
+    /// sets it and a general save carries it unchanged.
+    section observability in "none" as ObservabilityConfig / PartialObservabilityConfig {
+        /// Every connection receives every observability channel without subscribing.
+        force_on: bool = false => {
+            label: "Observability for every connection",
+            levels: [Global],
+        },
+    }
+
+    /// How a turn's context is assembled and when it is compacted. A field
+    /// without a label has no Settings control: the file sets it and a
+    /// general save carries it unchanged.
+    section context in "automation" as ContextConfig / PartialContextConfig {
+        /// Name of the assembly that builds each turn's context; default is the built-in one.
+        #[schemars(length(min = 1))]
+        assembly: String = "default".into() => {
+            label: "Context assembly",
+            levels: [Global, Topic, Agent],
+            input_label: "Context assembly",
+        },
+        /// Named context assemblies registered as hidden alternatives to the
+        /// configured default. Selection records the chosen name locally.
+        #[serde(default)]
+        #[ts(optional, as = "Option<_>")]
+        alternatives: Vec<String> = Vec::new(),
+        /// Seconds context assembly may take before the turn stops waiting.
+        #[ts(type = "number")]
+        timeout: u64 = 5 => {
+            label: "Context assembly timeout",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            unit: "seconds",
+        },
+        /// Most tokens a turn's context may hold. Leave empty to use the model's limit.
+        #[ts(as = "Option<u32>")]
+        budget: Option<usize> = None => {
+            label: "Context token budget",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            input_label: "Context token budget",
+        },
+        /// When a turn's context is too large and the turn continues on a
+        /// successor: a message count or a token count. Unset, a turn compacts
+        /// once its thread holds more than 100 messages.
+        compaction_threshold: Option<CompactionThresholdConfig> = None,
+        /// The model entry (a catalogue name or alias) that reads the history
+        /// for where things went wrong when a session keeps hitting walls.
+        /// Unset, the session's own model reads it.
+        diagnosis_reader_model: Option<String> = None,
+        /// The model entry (a catalogue name or alias) that writes the diagnosis
+        /// a stalled session continues from, out of the readers' reports. Unset,
+        /// the session's own model writes it.
+        diagnosis_synthesis_model: Option<String> = None,
+    }
+    problems(section) {
+        let mut problems = Vec::new();
+        if section.assembly.trim().is_empty() {
+            problems.push(SettingsProblem {
+                field: "assembly".into(),
+                message: "a context assembly needs a name; default is the built-in one".into(),
+            });
+        }
+        if matches!(
+            section.compaction_threshold,
+            Some(CompactionThresholdConfig::Messages(0) | CompactionThresholdConfig::Tokens(0))
+        ) {
+            problems.push(SettingsProblem {
+                field: "compaction_threshold".into(),
+                message: "must be { messages = N } or { tokens = N } with N a positive integer".into(),
+            });
+        }
+        problems
+    }
+
+    /// Model prices, by model name, for the cost recorded with each call.
+    /// It has no Settings control; the file sets it and a general save
+    /// carries it unchanged.
+    section pricing in "none" as PricingConfig / PartialPricingConfig {
+        /// Prices by model name.
+        models: HashMap<String, ModelPricing> = HashMap::new() => {
+            label: "Model prices",
+            levels: [Global],
+        },
+    }
+
+    /// How long a question to the person waits for an answer.
+    ///
+    /// A question has no timer unless one is set: it waits until the person
+    /// answers it or the turn is stopped. `timeout` sets a timer for every
+    /// kind of question, and a table named for a kind (`[hitl.location]`,
+    /// say) sets one for that kind alone, field by field. A tool's own entry
+    /// in `require_approval` may set one for that tool's calls. The tables
+    /// for each kind are unlabelled: they have no Settings control, and a
+    /// general save carries them unchanged.
+    section hitl in "automation" as HitlConfig / PartialHitlConfig {
+        /// How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.
+        #[ts(as = "Option<u32>")]
+        timeout: Option<u64> = None => {
+            label: "Approval timeout",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            unit: "seconds",
+        },
+        /// What a timer that runs out does to the turn: reject the request and continue, or interrupt the turn.
+        timeout_policy: ApprovalTimeoutPolicy = ApprovalTimeoutPolicy::Reject => {
+            label: "Timeout policy",
+            levels: [Global, Topic, Agent],
+            input_label: "Approval timeout policy",
+        },
+        /// The timer for a question about a tool's call.
+        tool_call: Option<QuestionTimerConfig> = None,
+        /// The timer for a question about a location outside the granted ones.
+        location: Option<QuestionTimerConfig> = None,
+        /// The timer for a question about an unfamiliar site.
+        site: Option<QuestionTimerConfig> = None,
+        /// The timer for the question whether to run without the sandbox.
+        unsandboxed: Option<QuestionTimerConfig> = None,
+        /// The timer for switching to unrestricted.
+        unrestricted: Option<QuestionTimerConfig> = None,
+    }
+
+    /// Messaging between agents: what a delegation carries and how long a
+    /// message waits. It has no Settings control; the file sets it and a
+    /// general save carries it unchanged.
+    section communication in "none" as CommunicationConfig / PartialCommunicationConfig {
+        /// Context transfer policy, with overrides for particular targets.
+        context_transfer: ContextTransferConfig = ContextTransferConfig::default() => {
+            label: "Context transfer",
+            levels: [Global, Topic, Agent],
+        },
+        /// Seconds a pending message survives before it expires.
+        #[ts(type = "number")]
+        message_ttl_secs: u64 = 86_400 => {
+            label: "Message lifetime",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+        },
+        /// Seconds between checks for expired messages.
+        #[ts(type = "number")]
+        expiry_interval_secs: u64 = 60 => {
+            label: "Message expiry check interval",
+            levels: [Global],
+            at_least: 1,
+        },
+    }
+
+    /// How tools run and which of them an agent may call. The permission
+    /// rules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top
+    /// of this table and form `permissions` in Rust; `require_approval` is
+    /// saved through the Security settings. The tables `python_execute`,
+    /// `search` and `browser` overlay field by field. Settings edits
+    /// `search`, `allow`, `deny` and `bundles` with editors of their own, as
+    /// tables and rule lists the shared renderer has no control for; the
+    /// other fields have no Settings control, and a general save carries them
+    /// unchanged.
+    section tools in "automation" as ToolConfig / PartialToolConfig {
+        /// Identical failing calls permitted within one unattended turn.
+        max_identical_failures: u32 = 3,
+        /// Seconds a shell command may run before it is stopped.
+        #[ts(type = "number")]
+        shell_timeout_secs: u64 = 30,
+        /// Python execution, shared by python-backed features.
+        python_execute: PythonExecuteToolConfig = PythonExecuteToolConfig::default(),
+        /// Bytes of a tool's result kept before the rest is cut.
+        #[ts(type = "number")]
+        max_output_bytes: usize = 100_000,
+        /// The web search backend. Unset, web search is off.
+        search: Option<SearchProviderConfig> = None,
+        /// The gateway-hosted browser.
+        browser: BrowserToolConfig = BrowserToolConfig::default(),
+    }
+    flatten { permissions: ToolPermissionConfig => ToolPermissionUpdate }
+    problems(section) {
+        let mut problems = Vec::new();
+        if !(1..=MAX_IDENTICAL_FAILURES).contains(&section.max_identical_failures) {
+            problems.push(SettingsProblem {
+                field: "max_identical_failures".into(),
+                message: format!(
+                    "max_identical_failures must be between 1 and {MAX_IDENTICAL_FAILURES}, got {}",
+                    section.max_identical_failures
+                ),
+            });
+        }
+        for (field, value) in [
+            ("shell_timeout_secs", section.shell_timeout_secs),
+            ("max_output_bytes", section.max_output_bytes as u64),
+        ] {
+            if value == 0 {
+                problems.push(SettingsProblem {
+                    field: field.into(),
+                    message: format!("{field} must be at least 1, got 0"),
+                });
+            }
+        }
+        problems
+    }
+    update ToolConfigUpdate / PartialToolConfigUpdate
+
+    /// Session list housekeeping and delegation bounds.
+    section sessions in "automation" as SessionsConfig / PartialSessionsConfig {
+        /// Maximum child levels in a delegation chain, including cycles. Changes apply to new chains.
+        #[ts(type = "number")]
+        max_delegation_depth: u64 = 4 => {
+            label: "Delegation depth",
+            levels: [Global, Topic, Agent],
+            at_least: 1,
+            input_label: "Maximum delegation depth",
+        },
+        /// Days without a user or assistant message before a session leaves the recent list. Only a session with a turn executing stays; the next turn on an archived session brings it back, and nothing is cancelled.
+        #[ts(type = "number")]
+        archive_after_days: u64 = 7 => {
+            label: "Session archiving",
+            levels: [Global],
+            range: (1, MAX_ARCHIVE_AFTER_DAYS),
+            input_label: "Archive sessions after days",
+            quantity: "Archive delay",
+            unit: "days",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::settings::SaveSettingsRequest;
+    use serde_json::json;
+
+    #[test]
+    fn collecting_runtime_sections_keeps_the_save_envelope_closed() {
+        let mut body = json!({
+            "providers": {}, "default_provider": "", "models": {}, "default_model": "",
+            "memory": { "curator_idle_minutes": 15 }
+        });
+        let request: SaveSettingsRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(request.runtime.memory.unwrap().curator_idle_minutes, 15);
+        body["sandbox"] = json!({});
+        assert!(serde_json::from_value::<SaveSettingsRequest>(body).is_err());
+    }
+
+    #[test]
+    fn a_general_tools_save_keeps_the_approval_list_the_file_holds() {
+        use super::{PartialRuntimeSettings, RuntimeSettings, ToolConfig};
+
+        let mut tools = serde_json::to_value(ToolConfig::default()).unwrap();
+        tools.as_object_mut().unwrap().remove("require_approval");
+        tools["deny"] = json!(["shell"]);
+        tools["bundles"] = json!({"mine": ["file_read"]});
+        let save = |tools: &serde_json::Value| {
+            serde_json::from_value::<SaveSettingsRequest>(json!({
+                "providers": {}, "default_provider": "", "models": {}, "default_model": "",
+                "tools": tools,
+            }))
+        };
+        let request = save(&tools).unwrap();
+        let mut with_approvals = tools.clone();
+        with_approvals["require_approval"] = json!([]);
+        assert!(
+            save(&with_approvals).is_err(),
+            "approvals belong to Security"
+        );
+
+        let mut file: PartialRuntimeSettings =
+            serde_json::from_value(json!({"tools": {"require_approval": ["file_write"]}})).unwrap();
+        request.runtime.write_to(&mut file);
+        let mut running = RuntimeSettings::default();
+        running.tools.permissions.require_approval.clear();
+        request.runtime.apply(&mut running);
+        let written = serde_json::to_value(&file).unwrap();
+        assert_eq!(written["tools"]["require_approval"], json!(["file_write"]));
+        assert_eq!(written["tools"]["deny"], json!(["shell"]));
+        assert!(running.tools.permissions.require_approval.is_empty());
+        assert_eq!(running.tools.permissions.deny, ["shell"]);
+        assert_eq!(running.tools.permissions.bundles["mine"], ["file_read"]);
+    }
+}

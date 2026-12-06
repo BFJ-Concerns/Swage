@@ -14,7 +14,8 @@
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
-  import AutomationSettingsPanel, { MAX_ARCHIVE_AFTER_DAYS, MAX_CURATOR_IDLE_MINUTES, SUPPORTED_SEARCH_PROVIDERS, type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import { runtimeFieldRefusals, runtimeSettingsForSave } from "../runtime-settings";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -52,6 +53,9 @@
     | "account";
 
   interface Props {
+    active?: boolean;
+    // Keep the save and its draft mounted when the Settings route leaves.
+    retainDraft?: boolean;
     tab?: SettingsTabId;
     topicId?: string | null;
     topics?: Topic[];
@@ -64,6 +68,8 @@
   }
 
   let {
+    active = true,
+    retainDraft = $bindable(false),
     tab = "providers",
     topicId = null,
     topics = [],
@@ -81,8 +87,8 @@
   let saved = $state<SettingsResponse | null>(null);
   let savedRequest = $state("");
   let isPersisting = $state(false);
-  let saveFailed = $state(false);
-  const savedProviderIds = $derived(new Set(Object.keys(saved?.providers ?? {})));
+  let failedSave = $state<{ draft: string; message: string } | null>(null);
+  const saveFailed = $derived(failedSave !== null);
 
   const refusals = $derived(settings && saved ? fieldRefusals(settings, saved) : {});
   const pendingRequest = $derived(settings && saved ? JSON.stringify(saveRequest(settings, saved)) : "");
@@ -90,9 +96,15 @@
   // Tool bundles text that does not parse, held here so it outlives the
   // Automation page and counts toward what is not saved.
   let bundlesDraft = $state<string | null>(null);
+  // Preset metadata text that does not parse as JSON, by preset: held, like
+  // the bundles draft, so the save state counts it.
+  let metadataDrafts = $state<Record<string, string>>({});
+  // Provider base URL text the page refuses, by provider, held the same way.
+  let baseUrlDrafts = $state<Record<string, string>>({});
+  let providerCredentialRevisions = $state<Record<string, number>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
-  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null);
+  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
     if (!editsPending && !isPersisting) return;
@@ -100,11 +112,10 @@
     event.returnValue = "";
   }
 
-  // Closing Settings sends what is still waiting for the autosave timer.
-  let closed = false;
+  let destroyed = false;
   onDestroy(() => {
+    destroyed = true;
     if (editsPending && !isPersisting && !saveFailed) void persist();
-    closed = true;
   });
 
   let status = $state("");
@@ -136,7 +147,7 @@
     return nullableNumber(preset.max_tokens) == null
       && nullableNumber(preset.temperature) == null
       && (preset.stop_sequences ?? []).length === 0
-      && preset.metadata == null;
+      && preset.metadata === undefined;
   }
 
   // The gateway takes a token limit as an unsigned 32-bit whole number.
@@ -167,26 +178,25 @@
     return Number.isFinite(value) ? value : null;
   }
 
-  function wholeNumberAtLeastOne(value: number | null | undefined, max = Number.MAX_SAFE_INTEGER): boolean {
-    const number = nullableNumber(value);
-    return number != null && Number.isInteger(number) && number >= 1 && number <= max;
+  function presetWithSavedMetadata(id: string, preset: GenerationPresetConfig, last: SettingsResponse): GenerationPresetConfig {
+    if (!(id in metadataDrafts)) return preset;
+    return { ...preset, metadata: last.generation_presets[id]?.metadata };
   }
 
   // The values the page refuses to send, each with what it says beside its
   // field. A refused field is sent as it was last saved, so it never blocks
   // a save of anything else.
   function fieldRefusals(current: SettingsResponse, last: SettingsResponse): Partial<Record<RefusedField, string>> {
-    const found: Partial<Record<RefusedField, string>> = {};
-    if (!wholeNumberAtLeastOne(current.sessions.archive_after_days, MAX_ARCHIVE_AFTER_DAYS)) found.archive_after_days = `Archive delay must be a whole number of days from 1 to ${MAX_ARCHIVE_AFTER_DAYS}.`;
-    if (!wholeNumberAtLeastOne(current.sessions.max_delegation_depth)) found.max_delegation_depth = "Delegation depth must be a whole number of at least 1.";
-    if (!wholeNumberAtLeastOne(current.memory.curator_idle_minutes, MAX_CURATOR_IDLE_MINUTES)) found.curator_idle_minutes = `Memory curation idle minutes must be a whole number from 1 to ${MAX_CURATOR_IDLE_MINUTES}.`;
+    const found: Partial<Record<RefusedField, string>> = runtimeFieldRefusals(current);
     // A refused preset the gateway holds is sent as it holds it; one it does
     // not hold yet is left out of the save altogether.
     const held = (id: string) => Boolean(last.generation_presets[id]);
     const fate = (ids: string[], kept: boolean) => kept ? (ids.length === 1 ? "it stays as last saved" : "they stay as last saved") : (ids.length === 1 ? "it is not saved" : "they are not saved");
     const named = (ids: string[]) => `${ids.length === 1 ? "Preset" : "Presets"} ${ids.join(", ")}`;
     const presetRefusals: string[] = [];
-    const emptied = Object.entries(current.generation_presets).filter(([id, preset]) => id.trim() && presetEmptied(id, preset, last)).map(([id]) => id);
+    const emptied = Object.entries(current.generation_presets)
+      .filter(([id, preset]) => id.trim() && presetEmptied(id, presetWithSavedMetadata(id, preset, last), last))
+      .map(([id]) => id);
     for (const kept of [true, false]) {
       const ids = emptied.filter((id) => held(id) === kept);
       if (ids.length > 0) presetRefusals.push(`${named(ids)} ${ids.length === 1 ? "holds" : "hold"} no parameter, so ${fate(ids, kept)}: give ${ids.length === 1 ? "it" : "each"} one, or delete ${ids.length === 1 ? "it" : "them"}.`);
@@ -198,24 +208,18 @@
     }
     const waiting = Object.entries(current.models)
       .map(([id, model]) => [id, model.generation_preset] as const)
-      .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, current.generation_presets[binding], last) && !held(binding));
+      .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, presetWithSavedMetadata(binding, current.generation_presets[binding], last), last) && !held(binding));
     for (const [id, binding] of waiting) presetRefusals.push(`Model ${id} takes preset ${binding} once that preset saves.`);
     if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
-    const approvalTimeout = nullableNumber(current.hitl.timeout);
-    if (approvalTimeout != null && !wholeNumberAtLeastOne(approvalTimeout)) found.hitl_timeout = "Approval timeout must be a whole number of seconds, at least 1.";
-    if (!wholeNumberAtLeastOne(current.context.timeout)) found.context_timeout = "Context assembly timeout must be a whole number of seconds, at least 1.";
-    const budget = nullableNumber(current.context.budget);
-    if (budget != null && !wholeNumberAtLeastOne(budget)) found.context_budget = "Context token budget must be a whole number of at least 1; leave it empty to use the model limit.";
-    if (!current.context.assembly.trim()) found.context_assembly = "Context assembly needs a name; default is the built-in one.";
-    const search = current.tool_runtime.search;
-    if (search != null && (!search.provider_type.trim() || !search.base_url.trim())) found.search = "Search changes wait until both required fields are filled.";
-    else if (search != null && !SUPPORTED_SEARCH_PROVIDERS.includes(search.provider_type)) found.search_provider = `Search changes wait for a supported provider: ${SUPPORTED_SEARCH_PROVIDERS.join(", ")}.`;
+    const search = current.tools.search;
+    if (search != null && !search.base_url.trim()) found["tools.search"] = "Search changes wait until the base URL is filled.";
     return found;
   }
 
   function presetsForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["generation_presets"] {
     const presets: SettingsPayload["generation_presets"] = {};
-    for (const [id, preset] of Object.entries(current.generation_presets)) {
+    for (const [id, draft] of Object.entries(current.generation_presets)) {
+      const preset = presetWithSavedMetadata(id, draft, last);
       if (!presetRefused(id, preset, last)) {
         presets[id] = { ...preset, max_tokens: nullableNumber(preset.max_tokens), temperature: nullableNumber(preset.temperature) };
       } else if (last.generation_presets[id]) {
@@ -225,9 +229,9 @@
     return presets;
   }
 
-  // A model bound to a preset the save withholds keeps the binding it was
-  // last saved with until that preset saves, so a saved model never names a
-  // preset the gateway does not hold.
+  // A model bound to a preset the save withholds is sent with the binding it
+  // was last saved with, until the replacement saves. Deleting that saved
+  // preset clears its binding in the same request.
   function modelsForSave(current: SettingsResponse, last: SettingsResponse, presets: SettingsPayload["generation_presets"]): SettingsPayload["models"] {
     const models: SettingsPayload["models"] = {};
     for (const [id, model] of Object.entries(current.models)) {
@@ -236,8 +240,9 @@
         models[id] = model;
         continue;
       }
-      const lastBinding = last.models[id]?.generation_preset;
-      models[id] = { ...model, generation_preset: lastBinding && presets[lastBinding] ? lastBinding : null };
+      const previous = last.models[id]?.generation_preset;
+      const removed = previous && last.generation_presets[previous] && !presets[previous];
+      models[id] = { ...model, generation_preset: removed ? null : previous ?? null };
     }
     return models;
   }
@@ -253,7 +258,7 @@
         display_name: provider.display_name,
         protocol: provider.protocol,
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
-        base_url: provider.base_url,
+        base_url: id in baseUrlDrafts && last.providers[id] ? last.providers[id].base_url : provider.base_url,
         api_key_secret_ref: provider.api_key_secret_ref,
         api_key_env: provider.api_key_env,
         api_key: provider.api_key,
@@ -263,34 +268,13 @@
         plaintext_credentials: provider.plaintext_credentials,
       };
     }
-    const { require_approval: _securityOwned, ...grants } = current.tool_permissions;
     return JSON.parse(JSON.stringify({
       default_provider: current.default_provider,
       providers,
       default_model: current.default_model,
       models: modelsForSave(current, last, presets),
       generation_presets: presets,
-      tool_runtime: { ...current.tool_runtime, search: refused.search || refused.search_provider ? last.tool_runtime.search : current.tool_runtime.search },
-      tool_permissions: grants,
-      hitl: { ...current.hitl, timeout: refused.hitl_timeout ? last.hitl.timeout : nullableNumber(current.hitl.timeout) },
-      context: {
-        ...current.context,
-        assembly: refused.context_assembly ? last.context.assembly : current.context.assembly,
-        timeout: refused.context_timeout ? last.context.timeout : current.context.timeout,
-        budget: refused.context_budget ? last.context.budget : nullableNumber(current.context.budget),
-      },
-      pricing: current.pricing,
-      observability: current.observability,
-      communication: current.communication,
-      sessions: {
-        ...current.sessions,
-        archive_after_days: refused.archive_after_days ? last.sessions.archive_after_days : current.sessions.archive_after_days,
-        max_delegation_depth: refused.max_delegation_depth ? last.sessions.max_delegation_depth : current.sessions.max_delegation_depth,
-      },
-      memory: { ...current.memory, curator_idle_minutes: refused.curator_idle_minutes ? last.memory.curator_idle_minutes : current.memory.curator_idle_minutes },
-      judge: current.judge,
-      attachments: current.attachments,
-      voice: current.voice,
+      ...runtimeSettingsForSave(current, last, refused),
     } satisfies SettingsPayload)) as SettingsPayload;
   }
 
@@ -309,10 +293,11 @@
     if (!settings || !saved || isPersisting) return false;
     normaliseDefaultModel();
     const request = saveRequest(settings, saved);
+    const sentDraft = JSON.stringify(request);
     const archiveDelay = request.sessions?.archive_after_days;
     const archiveDelayChanged = archiveDelay !== saved.sessions.archive_after_days;
     isPersisting = true;
-    saveFailed = false;
+    failedSave = null;
     error = null;
     status = "";
     saveSucceeded = false;
@@ -330,6 +315,7 @@
           provider.api_key_secret_ref = answered.api_key_secret_ref;
           provider.has_credential = answered.has_credential;
         }
+        if (sent.api_key?.trim()) providerCredentialRevisions[id] = (providerCredentialRevisions[id] ?? 0) + 1;
         if (sent.api_key) sent.api_key = "";
         sent.api_key_secret_ref = answered.api_key_secret_ref;
       }
@@ -344,14 +330,16 @@
       saveSucceeded = true;
       return true;
     } catch (err) {
-      saveFailed = true;
-      error = err instanceof Error ? err.message : "Failed to save settings.";
+      failedSave = {
+        draft: sentDraft,
+        message: err instanceof Error ? err.message : "Failed to save settings.",
+      };
       return false;
     } finally {
       isPersisting = false;
-      // An edit typed while this save ran found it busy; send it now. A
-      // page already closed sends nothing more.
-      if (!closed && !saveFailed && settings && saved && JSON.stringify(saveRequest(settings, saved)) !== savedRequest) void persist();
+      // Build the next request after applying the answer, including any
+      // credential references the gateway just assigned.
+      if (!destroyed && !saveFailed && editsPending) void persist();
     }
   }
 
@@ -362,9 +350,9 @@
     const fresh = await fetchSettings();
     if (settings && saved) {
       settings.sandbox = fresh.sandbox;
-      settings.tool_permissions.require_approval = fresh.tool_permissions.require_approval;
+      settings.tools.require_approval = fresh.tools.require_approval;
       saved.sandbox = fresh.sandbox;
-      saved.tool_permissions.require_approval = fresh.tool_permissions.require_approval;
+      saved.tools.require_approval = fresh.tools.require_approval;
     }
     await onSettingsSaved?.();
   }
@@ -471,12 +459,23 @@
   const SAVE_STATE_TABS: ReadonlySet<SettingsTabId> = new Set(["providers", "generation", "automation", "voice"]);
   const showsSaveState = $derived(SAVE_STATE_TABS.has(tab));
 
-  // An edit saves itself once typing pauses; a save already running is
-  // followed by another when it succeeds. A failed save waits for an edit
-  // or Retry.
   $effect(() => {
-    const pending = pendingRequest;
-    if (!pending || pending === untrack(() => savedRequest)) return;
+    if (active) retainDraft = true;
+    if (isPersisting) return;
+    // Restoring the saved request makes a failed edit obsolete. An explicit
+    // save of the current settings can still fail, for example before a
+    // speech model check.
+    if (failedSave && failedSave.draft !== savedRequest && !editsPending) failedSave = null;
+    // A different draft can autosave. Retry can resend the failed draft.
+    const canAutosave = editsPending && pendingRequest !== failedSave?.draft;
+    if (!active) {
+      // Navigation hides the form. Keep its draft through the last write
+      // or until the person can recover a failed save.
+      if (canAutosave) void untrack(persist);
+      else if (!saveFailed) retainDraft = false;
+      return;
+    }
+    if (!canAutosave) return;
     const timer = window.setTimeout(() => void persist(), 650);
     return () => window.clearTimeout(timer);
   });
@@ -490,6 +489,23 @@
           </span>
 {/snippet}
 
+{#snippet errorNotice()}
+  {#if failedSave || (active && error)}
+    <div class="notice error" role="alert">
+      {#if failedSave}
+        <span>{active ? "" : "Settings changes could not be saved. "}{failedSave.message}</span>
+        <button type="button" class="notice-action" onclick={() => persist()}>Retry</button>
+      {:else}
+        <span>{error}</span>
+        <button type="button" class="notice-dismiss" onclick={() => (error = null)} aria-label="Dismiss">×</button>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#if !active}
+  {@render errorNotice()}
+{:else}
 <div class="settings-pane" aria-label="Settings">
   {#if isShellTab}
     {@const heading = TAB_TITLES[tab]}
@@ -521,15 +537,7 @@
       </div>
     {/if}
 
-    {#if error}
-      <div class="notice error" role="alert">
-        <span>{error}</span>
-        {#if saveFailed}
-          <button type="button" class="notice-action" onclick={() => persist()} disabled={isPersisting}>Retry</button>
-        {/if}
-        <button type="button" class="notice-dismiss" onclick={() => (error = null)} aria-label="Dismiss">×</button>
-      </div>
-    {/if}
+    {@render errorNotice()}
 
     {#if status}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
@@ -562,7 +570,7 @@
         <InformationalSettingsPanel {tab} />
       {:else if tab === "voice"}
         {#if settings}
-          <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} />
+          <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} />
         {/if}
       {:else if tab === "recovery"}
         <RecoverySettingsPanel />
@@ -593,15 +601,7 @@
       </div>
     </div>
 
-    {#if error}
-      <div class="notice error" role="alert">
-        <span>{error}</span>
-        {#if saveFailed}
-          <button type="button" class="notice-action" onclick={() => persist()} disabled={isPersisting}>Retry</button>
-        {/if}
-        <button type="button" class="notice-dismiss" onclick={() => (error = null)} aria-label="Dismiss">×</button>
-      </div>
-    {/if}
+    {@render errorNotice()}
 
     {#if status}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
@@ -623,13 +623,15 @@
       {#if tab === "providers"}
         <ProviderSettingsPanel
           bind:settings
-          {savedProviderIds}
+          savedProviders={saved?.providers ?? {}}
+          {providerCredentialRevisions}
           focusProvider={provider}
           {isPersisting}
           bind:error
+          bind:baseUrlDrafts
         />
       {:else if tab === "generation"}
-        <GenerationSettingsPanel bind:settings refusal={refusals.generation_presets} />
+        <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
       {:else if tab === "automation"}
         <ScheduleAutomationPanel {topicId} {topics} sessionId={null} />
         <section aria-label="Automation settings">
@@ -643,6 +645,7 @@
     </div>
   {/if}
 </div>
+{/if}
 
 <style>
   /* ---------------------------------------------------------------------------

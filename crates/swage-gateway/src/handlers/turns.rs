@@ -139,74 +139,54 @@ pub async fn submit_turn(
     .await
     .map_err(ApiError::from)?;
     // A message that arrives while a turn is running is held for the next
-    // turn, never refused. The persisted check comes first: REST
-    // submit creates a durable pending placeholder before the background
-    // worker registers `active_turns`, so every non-terminal persisted state
-    // counts as in-flight here.
-    let existing_turns = state
+    // turn, never refused, and so is one behind a standing queue. A turn
+    // started here holds the session from before its pending row exists.
+    // A pending turn recorded on the thread counts as running, whoever
+    // recorded it.
+    let thread_busy = state
         .storage
         .list_turns_by_thread(thread.id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let running_turn = existing_turns
+        .map_err(|error| ApiError::internal(error.to_string()))?
         .iter()
-        .find(|turn| !turn.state.is_terminal())
-        .map(|turn| turn.id);
-    let guard_held = state
-        .active_turns
-        .lock()
-        .await
-        .contains_key(&req.conversation_id);
+        .any(|turn| !turn.state.is_terminal());
     let queue_standing = crate::turn_queue::has_queued_input(&state, req.conversation_id).await?;
-    if running_turn.is_some() || guard_held || queue_standing {
-        let queued = crate::turn_queue::queue_input_with_model(
-            &state,
-            req.conversation_id,
-            thread.id,
-            crate::turn::TurnInput::with_attachments(req.message, req.attachments),
-            req.model,
-        )
-        .await?;
-        return Ok((
-            StatusCode::ACCEPTED,
-            typed_response(
-                state.storage.as_ref(),
-                SubmitTurnResponse {
-                    turn_id: running_turn,
-                    status: "queued".into(),
-                    queued: Some(queued),
-                },
-                mask_turn_submission,
-            ),
-        ));
-    }
-
-    // Create a placeholder turn in Pending state — visible to the poller
-    // immediately. The agent will create its own internal turn record during
-    // processing; the background turn loop reuses this pending turn so the REST
-    // poller and turn list see one stable lifecycle record.
-    let turn = state
-        .storage
-        .create_turn(NewTurn {
-            thread_id: thread.id,
-            agent_id: session.agent_id.clone(),
-            state: swage_storage::TurnState::Pending,
-            user_input: Some(req.message.clone()),
-            parent_turn_id: None,
-        })
-        .await;
-    let turn = match turn {
-        Ok(turn) => turn,
-        Err(swage_core::StorageError::ConstraintViolation(_)) => {
+    let claim = if queue_standing || thread_busy {
+        None
+    } else {
+        state
+            .turn_ownership
+            .session(req.conversation_id)
+            .claim()
+            .await
+    };
+    let created = match claim {
+        Some(claim) => state
+            .storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: session.agent_id.clone(),
+                state: swage_storage::TurnState::Pending,
+                user_input: Some(req.message.clone()),
+                parent_turn_id: None,
+            })
+            .await
+            .map(|turn| Some((turn, claim))),
+        None => Ok(None),
+    };
+    let (turn, claim) = match created {
+        Ok(Some(created)) => created,
+        // The thread's table holds a turn this gateway did not claim.
+        Ok(None) | Err(swage_core::StorageError::ConstraintViolation(_)) => {
             let queued = crate::turn_queue::queue_input_with_model(
                 &state,
                 req.conversation_id,
                 thread.id,
                 crate::turn::TurnInput::with_attachments(req.message, req.attachments),
                 req.model,
+                crate::turn_queue::QueueAttendance::Unattended,
             )
             .await?;
-            // The claim lost to a turn the table holds: name that turn.
             let running_turn = state
                 .storage
                 .list_turns_by_thread(thread.id)
@@ -230,6 +210,7 @@ pub async fn submit_turn(
         }
         Err(other) => return Err(ApiError::internal(other.to_string())),
     };
+    let owner = claim.start(turn.id, tokio_util::sync::CancellationToken::new());
 
     let turn_id = turn.id;
     let thread_id = thread.id;
@@ -264,23 +245,16 @@ pub async fn submit_turn(
             output_schema,
             None,
             None,
-            None,
-            Some(turn_id),
+            crate::turn::TurnAuthority::Owned(owner),
             crate::turn::TurnAttendance::Unattended,
             compaction_focus,
             model,
         )
         .await;
 
-        match result {
-            Ok(()) => {}
-            Err(e) => {
-                tracing::warn!(turn_id = %turn_id, error = %e, "async turn processing failed");
-                let _ = bg_state
-                    .storage
-                    .update_turn_state(turn_id, swage_storage::TurnState::Failed)
-                    .await;
-            }
+        // The coordinator has settled the turn's record and handed on its session.
+        if let Err(e) = result {
+            tracing::warn!(turn_id = %turn_id, error = %e, "async turn processing failed");
         }
     });
 

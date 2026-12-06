@@ -6,6 +6,9 @@ use super::{
 use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text};
 
 #[cfg(test)]
+mod branch_tests;
+
+#[cfg(test)]
 pub(super) async fn rebuild_thread_history_messages(
     storage: &dyn swage_storage::store::Storage,
     thread_id: Uuid,
@@ -66,7 +69,8 @@ async fn rebuild_thread_history(
     secret_values: Option<&[String]>,
     frame: &swage_core::DeliveredMaterialFrame,
 ) -> Result<Vec<ChatMessage>, GatewayError> {
-    let stored_history = storage.list_messages_by_thread(thread_id).await?;
+    let mut stored_history = storage.list_messages_by_thread(thread_id).await?;
+    stored_history.retain(|message| message.history == swage_storage::MessageHistory::Replay);
     let mut rebuilt = Vec::new();
     let mut replay_inserted_for_turn = HashSet::new();
 

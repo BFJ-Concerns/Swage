@@ -4,7 +4,6 @@
 //! manages sessions and threads, and processes messages through the LLM with
 //! tool dispatch, hooks, leak detection, and context compaction.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use uuid::Uuid;
@@ -912,15 +911,7 @@ mod approval_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejected_tool_approval_emits_settlement_log() {
-        use tracing_subscriber::{Registry, layer::SubscriberExt};
-
-        use crate::fixtures::MessageRecorder;
-
-        let recorder = MessageRecorder::default();
-        let messages = Arc::clone(&recorder.0);
-        let subscriber = Registry::default().with(recorder);
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("approval log recorder must be the crate test process subscriber");
+        use crate::fixtures::TraceRecorder;
 
         let registrar: ApprovalChannelRegistrar = Arc::new(|_approval_id, sender| {
             sender
@@ -935,8 +926,9 @@ mod approval_tests {
         let (agent, execution) = approval_fixture(registrar).await;
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let outcome = agent
-            .handle_approval_gate(
+        let recorder = TraceRecorder::default();
+        let outcome = recorder
+            .capture(agent.handle_approval_gate(
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -951,7 +943,7 @@ mod approval_tests {
                 &event_tx,
                 &tokio_util::sync::CancellationToken::new(),
                 &mut TurnApprovalScope::default(),
-            )
+            ))
             .await
             .expect("approval gate");
         assert!(matches!(
@@ -964,14 +956,10 @@ mod approval_tests {
         };
 
         assert!(
-            messages
-                .lock()
-                .expect("recorded log messages")
-                .iter()
-                .any(|event| {
-                    event.message == "tool approval rejected and settled"
-                        && event.approval_id.as_deref() == Some(approval_id.as_str())
-                }),
+            recorder.messages().iter().any(|event| {
+                event.message() == Some("tool approval rejected and settled")
+                    && event.fields.get("approval_id") == Some(&approval_id)
+            }),
             "human rejection must emit its settlement log"
         );
     }
@@ -1533,6 +1521,9 @@ mod compaction_caller_tests {
 #[derive(Debug, Default)]
 pub(crate) struct TurnApprovalScope {
     bypasses_permissions: bool,
+    /// A read-only session reaches nothing nobody has answered for, and asks
+    /// nobody.
+    refuses_reach: bool,
     unattended: bool,
     allowed: Vec<QuestionSubject>,
 }
@@ -1549,6 +1540,39 @@ impl TurnApprovalScope {
 
     fn bypass_permissions(&mut self) {
         self.bypasses_permissions = true;
+    }
+
+    fn refuse_reach(&mut self) {
+        self.refuses_reach = true;
+    }
+
+    /// The scope a turn of a session under `preset` starts with. Skipping
+    /// permissions relaxes asking as unrestricted does, but never opens a
+    /// read-only session.
+    fn for_preset(
+        allowed: Vec<QuestionSubject>,
+        preset: swage_protocol::client::permission::PermissionPreset,
+        skip_permissions: bool,
+        attended: bool,
+    ) -> Self {
+        use swage_protocol::client::permission::PermissionPreset;
+        let mut scope = Self::starting_with(allowed);
+        match preset {
+            PermissionPreset::ReadOnly => scope.refuse_reach(),
+            PermissionPreset::Unrestricted => scope.bypass_permissions(),
+            PermissionPreset::Workspace if skip_permissions => scope.bypass_permissions(),
+            PermissionPreset::Workspace => {}
+        }
+        if !attended && !scope.bypasses_permissions {
+            scope.mark_unattended();
+        }
+        scope
+    }
+
+    /// Whether `asked` is reached only because the session asks nothing,
+    /// with no answer covering it: such reach is recorded.
+    fn reached_unanswered(&self, asked: &QuestionSubject) -> bool {
+        self.bypasses_permissions && !self.allowed.iter().any(|allowed| allowed.covers(asked))
     }
 
     fn mark_unattended(&mut self) {
@@ -1601,6 +1625,7 @@ impl TurnApprovalScope {
             .into_iter()
             .collect();
         let authority = swage_tool::filesystem_authority::FilesystemAuthority {
+            writable_roots: &[],
             attachments: &[],
             remembered: &remembered,
             masked_paths: &masked_paths,
@@ -1765,19 +1790,19 @@ impl Agent {
             .update_state(thread_id, ThreadState::Processing)
             .await?;
 
-        let mut approval_scope =
-            TurnApprovalScope::starting_with(self.config.remembered_answers.clone());
-        // Permissions disabled at the gateway pre-approve every gate this
-        // turn. An unattended caller is narrower: review gates on granted
-        // calls (tool, hook) pass without a prompt, while a request beyond
-        // the grants (a location) goes to the judge instead of being waved
-        // through — see TurnApprovalScope. Neither changes dispatcher grant
-        // decisions.
-        if self.config.skip_permissions {
-            approval_scope.bypass_permissions();
-        } else if !self.config.approval_prompts_enabled {
-            approval_scope.mark_unattended();
-        }
+        // The session's preset, or permissions skipped at the gateway, may
+        // pre-approve every gate this turn; a read-only session refuses
+        // reach instead. An unattended caller is narrower: review gates on
+        // granted calls (tool, hook) pass without a prompt, while a request
+        // beyond the grants (a location) goes to the judge instead of being
+        // waved through — see TurnApprovalScope. None changes dispatcher
+        // grant decisions.
+        let mut approval_scope = TurnApprovalScope::for_preset(
+            self.config.remembered_answers.clone(),
+            self.config.permission_preset,
+            self.config.skip_permissions,
+            self.config.approval_prompts_enabled,
+        );
 
         let threshold_evaluation = crate::compaction::exceeds_threshold_with_model(
             &request.assembled_context,
@@ -2127,16 +2152,27 @@ impl Agent {
                         )
                     }
                     .await;
-                    let approval_timed_out =
-                        matches!(&dispatch_result, Err(AgentError::ApprovalTimedOut));
-                    let dispatch_result = match dispatch_result {
-                        Err(AgentError::ApprovalTimedOut) => (
-                            "Tool call rejected: approval timed out before execution".to_string(),
-                            true,
-                            "expired".to_string(),
-                        )
-                            .into(),
-                        result => result?,
+                    let (dispatch_result, interruption) = match dispatch_result {
+                        Err(error @ AgentError::ApprovalTimedOut) => (
+                            (
+                                "Tool call rejected: approval timed out before execution"
+                                    .to_owned(),
+                                true,
+                                "expired".to_owned(),
+                            )
+                                .into(),
+                            Some(error),
+                        ),
+                        Err(error @ AgentError::ToolQuestionTimedOut) => {
+                            let mut result: ToolDispatchResult =
+                                (error.to_string(), true, "expired".to_owned()).into();
+                            result.execution =
+                                swage_protocol::client::conversation::ToolExecution::cancelled(
+                                    true,
+                                );
+                            (result, Some(error))
+                        }
+                        result => (result?, None),
                     };
 
                     let duration_ms = start.elapsed().as_millis() as u64;
@@ -2228,8 +2264,8 @@ impl Agent {
                     });
                     tool_position += 1;
                     total_tool_calls += 1;
-                    if approval_timed_out {
-                        return Err(AgentError::ApprovalTimedOut);
+                    if let Some(error) = interruption {
+                        return Err(error);
                     }
 
                     if !self.config.approval_prompts_enabled && is_error {
@@ -2260,10 +2296,18 @@ impl Agent {
             .await;
             let tool_results = match tool_dispatch_result {
                 Ok(tool_results) => tool_results,
-                Err(AgentError::ApprovalTimedOut) => {
-                    self.persist_terminal_response(&execution, &accumulated)
-                        .await?;
-                    return Err(AgentError::ApprovalTimedOut);
+                Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut)) => {
+                    self.settle_interrupted_tool_calls(turn.id, &event_tx).await;
+                    if let Err(error) = self
+                        .persist_terminal_response(&execution, &accumulated)
+                        .await
+                    {
+                        let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                            turn_id: turn.id,
+                            reason: format!("partial response could not be persisted: {error}"),
+                        });
+                    }
+                    return Err(error);
                 }
                 Err(AgentError::Cancelled) => {
                     // This function owns the accumulated partial: no cancellation
@@ -2297,20 +2341,7 @@ impl Agent {
                     return Err(AgentError::Cancelled);
                 }
                 Err(error) => {
-                    if let Err(storage_error) = self
-                        .storage
-                        .settle_started_tool_calls(
-                            turn.id,
-                            swage_storage::store::INTERRUPTED_TOOL_RESULT,
-                            swage_storage::store::INTERRUPTED_TOOL_STATUS,
-                        )
-                        .await
-                    {
-                        let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                            turn_id: turn.id,
-                            reason: format!("failed turn's started tool calls could not be settled: {storage_error}"),
-                        });
-                    }
+                    self.settle_interrupted_tool_calls(turn.id, &event_tx).await;
                     self.record_failed_reply(
                         &execution,
                         &accumulated,
@@ -2514,6 +2545,7 @@ impl Agent {
         // 10. Persist assistant message.
         self.storage
             .append_message(swage_storage::model::AppendMessage {
+                client_id: None,
                 thread_id,
                 attachments: Vec::new(),
                 turn_id: Some(turn.id),
@@ -2531,6 +2563,7 @@ impl Agent {
             Some(Box::new(
                 self.storage
                     .append_message(swage_storage::model::AppendMessage {
+                        client_id: None,
                         thread_id,
                         turn_id: Some(turn.id),
                         role: Role::User,
@@ -2735,7 +2768,7 @@ impl Agent {
                         }
                         // A retry layer folds this into its attempt; reached
                         // here, it belongs to the attempt still open.
-                        Some(StreamChunk::ProviderRequestSent { request }) => {
+                        Some(StreamChunk::ProviderRequestSent { request, .. }) => {
                             if let Some(record) = active_attempt.as_mut() {
                                 record.request = Some(request);
                                 let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });
@@ -3045,61 +3078,146 @@ fn compact_tool_error_detail(message: &str) -> String {
 }
 
 impl Agent {
-    async fn race_tool_dispatch<F>(
+    #[allow(clippy::too_many_arguments)]
+    async fn race_tool_dispatch(
         &self,
-        dispatch_future: F,
+        dispatcher: &ToolDispatcher,
         call: &ToolCall,
+        action: &ToolCall,
         execution: &TurnExecutionContext,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
-        dispatch_started_at: std::time::Instant,
+        approval_scope: &mut TurnApprovalScope,
         ctx: &AgentToolContext,
-    ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError>
-    where
-        F: Future<Output = Result<ToolOutput, swage_core::ToolError>>,
-    {
-        tokio::pin!(dispatch_future);
-
-        tokio::select! {
-            result = &mut dispatch_future => Ok(result),
-            _ = cancel_token.cancelled() => {
-                let _ = self
-                    .storage
-                    .update_turn_state(execution.turn_id, TurnState::Cancelled)
-                    .await;
-                let _ = self
-                    .storage
-                    .update_state(execution.thread_id, ThreadState::Idle)
-                    .await;
-                let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(ctx.execution_started.load(std::sync::atomic::Ordering::SeqCst));
-                let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
-                if let Some(record_id) = ctx.tool_call_record_id {
-                    let model_result = swage_core::compact_tool_result_for_model_with_reference(
-                        swage_storage::store::CANCELLED_TOOL_RESULT, true,
-                        swage_core::tool_result_reference(&execution.turn_id.to_string(), &call.call_id),
-                    );
-                    if let Err(error) = self.storage.update_tool_call_result(
-                        record_id, swage_storage::store::CANCELLED_TOOL_RESULT, &model_result,
-                        swage_storage::store::CANCELLED_TOOL_STATUS, duration_ms as i64,
-                        false, None, Some(execution_outcome),
-                    ).await {
-                        let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                            turn_id: execution.turn_id,
-                            reason: format!("cancelled tool '{}' could not be settled: {error}", call.name),
-                        });
+        reviewed: bool,
+        dispatch_started_at: std::time::Instant,
+    ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
+        let (questions, mut requests) = crate::tool_questions::channel();
+        let mut ctx = ctx.clone();
+        ctx.questions = (!approval_scope.unattended && !approval_scope.bypasses_permissions)
+            .then_some(questions);
+        let dispatch = async {
+            if reviewed {
+                dispatcher
+                    .dispatch_approved(
+                        &action.name,
+                        action.arguments.clone(),
+                        &ctx,
+                        &self.config.agent_id,
+                    )
+                    .await
+            } else {
+                dispatcher
+                    .dispatch(
+                        &action.name,
+                        action.arguments.clone(),
+                        &ctx,
+                        &self.config.agent_id,
+                    )
+                    .await
+            }
+        };
+        tokio::pin!(dispatch);
+        loop {
+            tokio::select! {
+                result = &mut dispatch => return Ok(result),
+                _ = cancel_token.cancelled() => break,
+                Some(request) = requests.recv() => {
+                    match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
+                        Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
+                        result => result?,
                     }
                 }
-                let _ = event_tx.send(AgentEvent::ToolEnd {
-                    execution: Some(execution_outcome),
-                    call_id: call.call_id.clone(),
-                    tool_name: call.name.clone(),
-                    result: Value::String(swage_storage::store::CANCELLED_TOOL_RESULT.to_string()),
-                    status: "cancelled".to_string(),
-                    duration_ms: Some(duration_ms),
-                });
-                Err(AgentError::Cancelled)
             }
         }
+        let _ = self
+            .storage
+            .update_turn_state(execution.turn_id, TurnState::Cancelled)
+            .await;
+        let _ = self
+            .storage
+            .update_state(execution.thread_id, ThreadState::Idle)
+            .await;
+        let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
+            ctx.execution_started
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
+        if let Some(record_id) = ctx.tool_call_record_id {
+            let model_result = swage_core::compact_tool_result_for_model_with_reference(
+                swage_storage::store::CANCELLED_TOOL_RESULT,
+                true,
+                swage_core::tool_result_reference(&execution.turn_id.to_string(), &call.call_id),
+            );
+            if let Err(error) = self
+                .storage
+                .update_tool_call_result(
+                    record_id,
+                    swage_storage::store::CANCELLED_TOOL_RESULT,
+                    &model_result,
+                    swage_storage::store::CANCELLED_TOOL_STATUS,
+                    duration_ms as i64,
+                    false,
+                    None,
+                    Some(execution_outcome),
+                )
+                .await
+            {
+                let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                    turn_id: execution.turn_id,
+                    reason: format!(
+                        "cancelled tool '{}' could not be settled: {error}",
+                        call.name
+                    ),
+                });
+            }
+        }
+        let _ = event_tx.send(AgentEvent::ToolEnd {
+            execution: Some(execution_outcome),
+            call_id: call.call_id.clone(),
+            tool_name: call.name.clone(),
+            result: Value::String(swage_storage::store::CANCELLED_TOOL_RESULT.to_string()),
+            status: "cancelled".to_string(),
+            duration_ms: Some(duration_ms),
+        });
+        Err(AgentError::Cancelled)
+    }
+
+    /// Record reach the session allowed without a question, before it runs:
+    /// a location nobody answered for, reached because the session asks
+    /// nothing. A failed write refuses the request.
+    async fn record_unanswered_reach(
+        &self,
+        execution: &TurnExecutionContext,
+        call: &ToolCall,
+        subject: &QuestionSubject,
+    ) -> Result<(), AgentError> {
+        let reached = match subject {
+            QuestionSubject::Location { path, access } => format!("{access} {path}"),
+            other => format!("{other:?}"),
+        };
+        self.storage
+            .create_audit_event(swage_storage::NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(execution.session_id),
+                entity_kind: "turn".into(),
+                entity_id: execution.turn_id.to_string(),
+                event_kind: "reach_allowed_unanswered".into(),
+                summary: format!(
+                    "{} allowed to {reached} without a question, under the {} preset",
+                    call.name,
+                    self.config.permission_preset.describe()
+                ),
+                metadata: serde_json::json!({
+                    "tool": call.name,
+                    "call_id": call.call_id,
+                    "subject": subject,
+                    "preset": self.config.permission_preset,
+                    "skip_permissions": self.config.skip_permissions,
+                }),
+            })
+            .await?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3148,25 +3266,38 @@ impl Agent {
             .push(std::path::PathBuf::from(&path));
 
         if let Some(root) = approval_scope.location_root(&subject, within_private.as_deref()) {
+            if approval_scope.reached_unanswered(&subject) {
+                self.record_unanswered_reach(execution, action, &subject)
+                    .await?;
+            }
             // The call runs through the root that grants it, which opens no
             // private place the person has not answered for.
             let mut granted_ctx = ctx.clone();
             granted_ctx.allowed_paths.push(root);
-            let result = self
-                .dispatch_into_location(
+            return self
+                .dispatch_into_locations(
                     dispatcher,
                     call,
                     action,
                     execution,
                     event_tx,
                     cancel_token,
+                    approval_scope,
                     &granted_ctx,
                     skip_tool_permission_gate,
                     dispatch_started_at,
-                    ctx,
                 )
-                .await?;
-            return tool_dispatch_result(result);
+                .await;
+        }
+
+        if approval_scope.refuses_reach {
+            let result: ToolDispatchResult = (
+                crate::judge::read_only_location_feedback(&action.name, &path, access.as_str()),
+                true,
+                "refused".to_string(),
+            )
+                .into();
+            return Ok(result);
         }
 
         let reach = crate::judge::RequestedReach::Location {
@@ -3203,7 +3334,6 @@ impl Agent {
                     event_tx,
                     cancel_token,
                     approval_scope,
-                    ctx,
                     &approved_ctx,
                     prompt,
                     subject,
@@ -3233,24 +3363,24 @@ impl Agent {
                     .into();
                 return Ok(result);
             }
-            let result = self
-                .dispatch_into_location(
+            return self
+                .dispatch_into_locations(
                     dispatcher,
                     call,
                     action,
                     execution,
                     event_tx,
                     cancel_token,
+                    approval_scope,
                     &approved_ctx,
                     skip_tool_permission_gate,
                     dispatch_started_at,
-                    ctx,
                 )
-                .await?;
-            return tool_dispatch_result(result).map(|mut result| {
-                result.approval_note = Some(crate::judge::allowed_note(&reach, &judgement));
-                result
-            });
+                .await
+                .map(|mut result| {
+                    result.approval_note = Some(crate::judge::allowed_note(&reach, &judgement));
+                    result
+                });
         }
 
         self.ask_person_for_location(
@@ -3261,7 +3391,6 @@ impl Agent {
             event_tx,
             cancel_token,
             approval_scope,
-            ctx,
             &approved_ctx,
             prompt,
             subject,
@@ -3284,7 +3413,6 @@ impl Agent {
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
-        ctx: &AgentToolContext,
         approved_ctx: &AgentToolContext,
         prompt: String,
         subject: QuestionSubject,
@@ -3310,24 +3438,21 @@ impl Agent {
             )
             .await?
         {
-            ApprovalGateOutcome::Approved { scope } => {
-                let result = self
-                    .dispatch_into_location(
-                        dispatcher,
-                        call,
-                        action,
-                        execution,
-                        event_tx,
-                        cancel_token,
-                        approved_ctx,
-                        skip_tool_permission_gate,
-                        dispatch_started_at,
-                        ctx,
-                    )
-                    .await?;
-                tool_dispatch_result(result)
-                    .map(|result| crate::approval::with_user_approval_note(result, scope))
-            }
+            ApprovalGateOutcome::Approved { scope } => self
+                .dispatch_into_locations(
+                    dispatcher,
+                    call,
+                    action,
+                    execution,
+                    event_tx,
+                    cancel_token,
+                    approval_scope,
+                    approved_ctx,
+                    skip_tool_permission_gate,
+                    dispatch_started_at,
+                )
+                .await
+                .map(|result| crate::approval::with_user_approval_note(result, scope)),
             ApprovalGateOutcome::Rejected { feedback } => {
                 Ok((feedback, true, "rejected".to_string()).into())
             }
@@ -3339,11 +3464,13 @@ impl Agent {
         }
     }
 
-    /// Run the call with the requested location added to its context —
-    /// through the approved path when the tool gate was already passed,
-    /// through ordinary dispatch otherwise.
+    /// Run the call with the locations it has reached so far, and put each
+    /// further location it then asks for through the same gate: a call that
+    /// changes files in several places asks about each place in turn rather
+    /// than failing at the second. A location already in `reached_ctx` that
+    /// the call still asks for is not asked about again; its refusal stands.
     #[allow(clippy::too_many_arguments)]
-    async fn dispatch_into_location(
+    async fn dispatch_into_locations(
         &self,
         dispatcher: &ToolDispatcher,
         call: &ToolCall,
@@ -3351,43 +3478,64 @@ impl Agent {
         execution: &TurnExecutionContext,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
-        approved_ctx: &AgentToolContext,
+        approval_scope: &mut TurnApprovalScope,
+        reached_ctx: &AgentToolContext,
         skip_tool_permission_gate: bool,
         dispatch_started_at: std::time::Instant,
-        ctx: &AgentToolContext,
-    ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
-        if skip_tool_permission_gate {
-            self.race_tool_dispatch(
-                dispatcher.dispatch_approved(
-                    &action.name,
-                    action.arguments.clone(),
-                    approved_ctx,
-                    &self.config.agent_id,
-                ),
+    ) -> Result<ToolDispatchResult, AgentError> {
+        let result = self
+            .race_tool_dispatch(
+                dispatcher,
                 call,
+                action,
                 execution,
                 event_tx,
                 cancel_token,
+                approval_scope,
+                reached_ctx,
+                skip_tool_permission_gate,
                 dispatch_started_at,
-                ctx,
             )
-            .await
-        } else {
-            self.race_tool_dispatch(
-                dispatcher.dispatch(
-                    &action.name,
-                    action.arguments.clone(),
-                    approved_ctx,
-                    &self.config.agent_id,
-                ),
-                call,
-                execution,
-                event_tx,
-                cancel_token,
-                dispatch_started_at,
-                ctx,
-            )
-            .await
+            .await?;
+        match result {
+            Err(swage_core::ToolError::RequiresLocationApproval {
+                path,
+                access,
+                holds,
+                within_private,
+                timeout_secs,
+                timeout_policy,
+                ..
+            }) if !reached_ctx.allowed_paths.iter().any(|reached| {
+                use std::path::Path;
+                swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
+                    reached,
+                    Path::new(&path),
+                    within_private.as_deref().map(Path::new),
+                )
+            }) =>
+            {
+                Box::pin(self.handle_location_approval_and_dispatch(
+                    dispatcher,
+                    call,
+                    action,
+                    execution,
+                    event_tx,
+                    cancel_token,
+                    approval_scope,
+                    reached_ctx,
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                    skip_tool_permission_gate,
+                    dispatch_started_at,
+                ))
+                .await
+            }
+            result => tool_dispatch_result(result),
         }
     }
 
@@ -3527,18 +3675,16 @@ impl Agent {
         let dispatch_started_at = std::time::Instant::now();
         match self
             .race_tool_dispatch(
-                dispatcher.dispatch(
-                    &call.name,
-                    call.arguments.clone(),
-                    &ctx,
-                    &self.config.agent_id,
-                ),
+                dispatcher,
+                call,
                 call,
                 execution,
                 event_tx,
                 cancel_token,
-                dispatch_started_at,
+                approval_scope,
                 &ctx,
+                false,
+                dispatch_started_at,
             )
             .await?
         {
@@ -3572,18 +3718,16 @@ impl Agent {
                 if approval_scope.passes_review(&subject) {
                     match self
                         .race_tool_dispatch(
-                            dispatcher.dispatch_approved(
-                                &gated_name,
-                                gated_arguments.clone(),
-                                &ctx,
-                                &self.config.agent_id,
-                            ),
+                            dispatcher,
                             call,
+                            &gated_call,
                             execution,
                             event_tx,
                             cancel_token,
-                            dispatch_started_at,
+                            approval_scope,
                             &ctx,
+                            true,
+                            dispatch_started_at,
                         )
                         .await?
                     {
@@ -3618,6 +3762,18 @@ impl Agent {
                                 )
                                 .await;
                         }
+                        Err(swage_core::ToolError::RequiresDelegation { request }) => {
+                            return self
+                                .run_delegation(
+                                    *request,
+                                    call,
+                                    execution,
+                                    current_context,
+                                    event_tx,
+                                    cancel_token,
+                                )
+                                .await;
+                        }
                         Err(e) => {
                             return tool_dispatch_result(Err(e));
                         }
@@ -3644,18 +3800,16 @@ impl Agent {
                         // Re-dispatch skipping the permission check.
                         let result = match self
                             .race_tool_dispatch(
-                                dispatcher.dispatch_approved(
-                                    &gated_name,
-                                    gated_arguments.clone(),
-                                    &ctx,
-                                    &self.config.agent_id,
-                                ),
+                                dispatcher,
                                 call,
+                                &gated_call,
                                 execution,
                                 event_tx,
                                 cancel_token,
-                                dispatch_started_at,
+                                approval_scope,
                                 &ctx,
+                                true,
+                                dispatch_started_at,
                             )
                             .await?
                         {
@@ -3686,6 +3840,17 @@ impl Agent {
                                     timeout_policy,
                                     true,
                                     dispatch_started_at,
+                                )
+                                .await
+                            }
+                            Err(swage_core::ToolError::RequiresDelegation { request }) => {
+                                self.run_delegation(
+                                    *request,
+                                    call,
+                                    execution,
+                                    current_context,
+                                    event_tx,
+                                    cancel_token,
                                 )
                                 .await
                             }
@@ -3737,173 +3902,194 @@ impl Agent {
             }
             // --- Tool-as-delegation: the LLM invoked the delegate tool ---
             Err(swage_core::ToolError::RequiresDelegation { request }) => {
-                let swage_core::DelegationRequest {
-                    name: _,
-                    target_agent_id,
-                    task,
-                    task_definition,
-                    cwd,
-                    isolation,
-                    skills,
-                    child,
-                    composition,
-                    completion_mode,
-                } = *request;
-                let handler = match &self.delegation_handler {
-                    Some(h) => h.clone(),
-                    None => {
-                        return Ok((
-                            "delegation is not available — no delegation handler configured"
-                                .to_string(),
-                            true,
-                            "error".to_string(),
-                        )
-                            .into());
-                    }
-                };
-
-                let Some(topic_id) = execution.topic_id else {
-                    return Ok((
-                        "delegation is not available — topic context is missing".to_string(),
-                        true,
-                        "error".to_string(),
-                    )
-                        .into());
-                };
-
-                let transferred = crate::context_transfer::transfer_context_async(
-                    &self.context_transfer_config,
-                    &target_agent_id,
+                self.run_delegation(
+                    *request,
+                    call,
+                    execution,
                     current_context,
-                    Some(self.provider.as_ref()),
-                    self.config.model_id.as_deref(),
+                    event_tx,
+                    cancel_token,
                 )
-                .await;
-                let transferred_context = if transferred.messages.is_empty() {
-                    None
-                } else {
-                    serde_json::to_value(&transferred.messages).ok()
-                };
-
-                // Suspend the parent turn — durable state so restart recovery
-                // can find it and resume it. The mark is what selects the
-                // turn for resumption, so a delegation whose wait cannot be
-                // recorded is not started: the model is told, and the turn
-                // goes on as it was.
-                if let Err(error) = self
-                    .storage
-                    .update_turn_state(execution.turn_id, TurnState::Delegating)
-                    .await
-                {
-                    return Ok(ToolDispatchResult {
-                        content: format!(
-                            "delegation not started: the turn's wait could not be recorded ({error}); a restart could not resume it"
-                        ),
-                        is_error: true,
-                        status: "error".to_string(),
-                        approval_note: None,
-                        delivered: false,
-                        execution: swage_protocol::client::conversation::ToolExecution::refused(),
-                    });
-                }
-
-                // Emit DelegationStarted event so clients can track progress.
-                let _ = event_tx.send(AgentEvent::DelegationStarted {
-                    target_agent_id: target_agent_id.clone(),
-                    task: task.clone(),
-                });
-
-                // Run the delegation — this may take significant time.
-                let delegation_result = handler
-                    .handle_delegation(
-                        &target_agent_id,
-                        &task,
-                        task_definition.as_deref(),
-                        transferred_context,
-                        cwd,
-                        isolation,
-                        skills,
-                        child.as_deref(),
-                        *composition,
-                        &call.call_id,
-                        &self.config.agent_id,
-                        execution.turn_id,
-                        topic_id,
-                        cancel_token.clone(),
-                        completion_mode,
-                    )
-                    .await;
-
-                if !cancel_token.is_cancelled() {
-                    self.storage
-                        .update_turn_state(execution.turn_id, TurnState::Processing)
-                        .await?;
-                }
-
-                match delegation_result {
-                    Ok(crate::delegation::DelegationOutcome::Completed(result)) => {
-                        let incomplete_reason = result
-                            .get("incomplete_reason")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned);
-                        // A child that ended in error answers with `error`
-                        // in place of a response; one stopped answers with
-                        // the cancellation's own error.
-                        let child_error = result.get("error").and_then(Value::as_str);
-                        let _ = event_tx.send(AgentEvent::DelegationCompleted {
-                            incomplete_reason: incomplete_reason.clone(),
-                            target_agent_id: target_agent_id.clone(),
-                            success: incomplete_reason.is_none() && child_error.is_none(),
-                        });
-                        let result_str = serde_json::to_string(&result).unwrap_or_default();
-                        let mut delivered: ToolDispatchResult = match child_error {
-                            None => (result_str, false, "success".to_string()).into(),
-                            Some(error) if error == AgentError::Cancelled.to_string() => {
-                                let mut cancelled: ToolDispatchResult = (
-                                    result_str,
-                                    true,
-                                    swage_storage::store::CANCELLED_TOOL_STATUS.to_string(),
-                                )
-                                    .into();
-                                cancelled.execution =
-                                    swage_protocol::client::conversation::ToolExecution {
-                                        outcome:
-                                            swage_protocol::client::conversation::ToolOutcome::Cancelled,
-                                        stage: swage_protocol::client::conversation::ToolExecutionStage::Finished,
-                                        completion: swage_protocol::client::conversation::ToolCompletion::Confirmed,
-                                    };
-                                cancelled
-                            }
-                            Some(_) => {
-                                let mut failed: ToolDispatchResult =
-                                    (result_str, true, "error".to_string()).into();
-                                failed.execution =
-                                    swage_protocol::client::conversation::ToolExecution::failed();
-                                failed
-                            }
-                        };
-                        delivered.delivered = true;
-                        Ok(delivered)
-                    }
-                    Ok(crate::delegation::DelegationOutcome::Detached(detached)) => {
-                        // The delegate has started, not completed. The actual
-                        // child completion is represented by the durable Result
-                        // message correlated to delegate_message_id.
-                        let result_str =
-                            serde_json::to_string(&detached.tool_output()).unwrap_or_default();
-                        Ok((result_str, false, "success".to_string()).into())
-                    }
-                    Err(e) => {
-                        let _ = event_tx.send(AgentEvent::DelegationCompleted {
-                            incomplete_reason: None,
-                            target_agent_id: target_agent_id.clone(),
-                            success: false,
-                        });
-                        Ok((format!("delegation failed: {e}"), true, "error".to_string()).into())
-                    }
-                }
+                .await
             }
             Err(e) => tool_dispatch_result(Err(e)),
+        }
+    }
+
+    /// Run the delegation a `delegate` call asked for — whether the call ran
+    /// at once or after its question was answered — suspending the turn
+    /// while the child works.
+    async fn run_delegation(
+        &self,
+        request: swage_core::DelegationRequest,
+        call: &ToolCall,
+        execution: &TurnExecutionContext,
+        current_context: &[ChatMessage],
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+    ) -> Result<ToolDispatchResult, AgentError> {
+        let swage_core::DelegationRequest {
+            name: _,
+            target_agent_id,
+            task,
+            task_definition,
+            cwd,
+            isolation,
+            skills,
+            child,
+            composition,
+            completion_mode,
+        } = request;
+        let handler = match &self.delegation_handler {
+            Some(h) => h.clone(),
+            None => {
+                return Ok((
+                    "delegation is not available — no delegation handler configured".to_string(),
+                    true,
+                    "error".to_string(),
+                )
+                    .into());
+            }
+        };
+
+        let Some(topic_id) = execution.topic_id else {
+            return Ok((
+                "delegation is not available — topic context is missing".to_string(),
+                true,
+                "error".to_string(),
+            )
+                .into());
+        };
+
+        let transferred = crate::context_transfer::transfer_context_async(
+            &self.context_transfer_config,
+            &target_agent_id,
+            current_context,
+            Some(self.provider.as_ref()),
+            self.config.model_id.as_deref(),
+        )
+        .await;
+        let transferred_context = if transferred.messages.is_empty() {
+            None
+        } else {
+            serde_json::to_value(&transferred.messages).ok()
+        };
+
+        // Suspend the parent turn — durable state so restart recovery
+        // can find it and resume it. The mark is what selects the
+        // turn for resumption, so a delegation whose wait cannot be
+        // recorded is not started: the model is told, and the turn
+        // goes on as it was.
+        if let Err(error) = self
+            .storage
+            .update_turn_state(execution.turn_id, TurnState::Delegating)
+            .await
+        {
+            return Ok(ToolDispatchResult {
+                content: format!(
+                    "delegation not started: the turn's wait could not be recorded ({error}); a restart could not resume it"
+                ),
+                is_error: true,
+                status: "error".to_string(),
+                approval_note: None,
+                delivered: false,
+                execution: swage_protocol::client::conversation::ToolExecution::refused(),
+            });
+        }
+
+        // Emit DelegationStarted event so clients can track progress.
+        let _ = event_tx.send(AgentEvent::DelegationStarted {
+            target_agent_id: target_agent_id.clone(),
+            task: task.clone(),
+        });
+
+        // Run the delegation — this may take significant time.
+        let delegation_result = handler
+            .handle_delegation(
+                &target_agent_id,
+                &task,
+                task_definition.as_deref(),
+                transferred_context,
+                cwd,
+                isolation,
+                skills,
+                child.as_deref(),
+                *composition,
+                &call.call_id,
+                &self.config.agent_id,
+                execution.turn_id,
+                topic_id,
+                cancel_token.clone(),
+                completion_mode,
+            )
+            .await;
+
+        if !cancel_token.is_cancelled() {
+            self.storage
+                .update_turn_state(execution.turn_id, TurnState::Processing)
+                .await?;
+        }
+
+        match delegation_result {
+            Ok(crate::delegation::DelegationOutcome::Completed(result)) => {
+                let incomplete_reason = result
+                    .get("incomplete_reason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                // A child that ended in error answers with `error`
+                // in place of a response; one stopped answers with
+                // the cancellation's own error.
+                let child_error = result.get("error").and_then(Value::as_str);
+                let _ = event_tx.send(AgentEvent::DelegationCompleted {
+                    incomplete_reason: incomplete_reason.clone(),
+                    target_agent_id: target_agent_id.clone(),
+                    success: incomplete_reason.is_none() && child_error.is_none(),
+                });
+                let result_str = serde_json::to_string(&result).unwrap_or_default();
+                let mut delivered: ToolDispatchResult = match child_error {
+                    None => (result_str, false, "success".to_string()).into(),
+                    Some(error) if error == AgentError::Cancelled.to_string() => {
+                        let mut cancelled: ToolDispatchResult = (
+                            result_str,
+                            true,
+                            swage_storage::store::CANCELLED_TOOL_STATUS.to_string(),
+                        )
+                            .into();
+                        cancelled.execution = swage_protocol::client::conversation::ToolExecution {
+                            outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
+                            stage:
+                                swage_protocol::client::conversation::ToolExecutionStage::Finished,
+                            completion:
+                                swage_protocol::client::conversation::ToolCompletion::Confirmed,
+                        };
+                        cancelled
+                    }
+                    Some(_) => {
+                        let mut failed: ToolDispatchResult =
+                            (result_str, true, "error".to_string()).into();
+                        failed.execution =
+                            swage_protocol::client::conversation::ToolExecution::failed();
+                        failed
+                    }
+                };
+                delivered.delivered = true;
+                Ok(delivered)
+            }
+            Ok(crate::delegation::DelegationOutcome::Detached(detached)) => {
+                // The delegate has started, not completed. The actual
+                // child completion is represented by the durable Result
+                // message correlated to delegate_message_id.
+                let result_str = serde_json::to_string(&detached.tool_output()).unwrap_or_default();
+                Ok((result_str, false, "success".to_string()).into())
+            }
+            Err(e) => {
+                let _ = event_tx.send(AgentEvent::DelegationCompleted {
+                    incomplete_reason: None,
+                    target_agent_id: target_agent_id.clone(),
+                    success: false,
+                });
+                Ok((format!("delegation failed: {e}"), true, "error".to_string()).into())
+            }
         }
     }
 }
@@ -3992,12 +4178,13 @@ impl Agent {
     /// The timer a question of `kind` runs under: the one its asker set
     /// (a tool's own entry in `require_approval`, a hook's request), or else
     /// the turn's timer for that kind. `None` waits until answered.
-    fn question_timer(
+    pub(crate) fn question_timer(
         &self,
         kind: swage_protocol::client::question::QuestionKind,
         asker_timeout: Option<std::time::Duration>,
         asker_policy: Option<swage_core::ApprovalTimeoutPolicy>,
     ) -> Option<swage_core::QuestionTimer> {
+        use swage_config::QuestionTimers;
         let timers = &self.config.question_timers;
         let after = asker_timeout.or(timers.timer_for(kind).map(|timer| timer.after))?;
         Some(swage_core::QuestionTimer {
@@ -4367,6 +4554,29 @@ impl Agent {
     // Leak detection
     // -----------------------------------------------------------------------
 
+    /// Dispatch has unwound. The parent may already have a precise outcome,
+    /// while a nested call whose future was dropped can still lack a result.
+    async fn settle_interrupted_tool_calls(
+        &self,
+        turn_id: Uuid,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        if let Err(error) = self
+            .storage
+            .settle_started_tool_calls(
+                turn_id,
+                swage_storage::store::INTERRUPTED_TOOL_RESULT,
+                swage_storage::store::INTERRUPTED_TOOL_STATUS,
+            )
+            .await
+        {
+            let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                turn_id,
+                reason: format!("interrupted tool calls could not be settled: {error}"),
+            });
+        }
+    }
+
     /// Settle a failed turn that already streamed part of its reply.
     async fn record_failed_reply(
         &self,
@@ -4406,6 +4616,7 @@ impl Agent {
         }
         self.storage
             .append_message(swage_storage::model::AppendMessage {
+                client_id: None,
                 thread_id: execution.thread_id,
                 attachments: Vec::new(),
                 turn_id: Some(execution.turn_id),
@@ -4431,6 +4642,7 @@ impl Agent {
         if let Err(error) = self
             .storage
             .append_message(swage_storage::model::AppendMessage {
+                client_id: None,
                 thread_id,
                 attachments: Vec::new(),
                 turn_id: Some(turn_id),
@@ -4751,6 +4963,116 @@ mod judge_seam_tests {
         events[0].metadata.clone()
     }
 
+    /// Changes a file in each of two places outside the workspace, asking
+    /// for whichever its context does not yet grant, as the file tools do.
+    struct TwoPlaceWrite;
+
+    const FIRST_PLACE: &str = "/srv/one";
+    const SECOND_PLACE: &str = "/srv/two";
+
+    #[async_trait]
+    impl Tool for TwoPlaceWrite {
+        fn name(&self) -> &str {
+            "two_place_write"
+        }
+        fn description(&self) -> &str {
+            "writes in two places (test double)"
+        }
+        fn parameters(&self) -> Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            for place in [FIRST_PLACE, SECOND_PLACE] {
+                if !ctx
+                    .allowed_paths()
+                    .iter()
+                    .any(|granted| std::path::Path::new(place).starts_with(granted))
+                {
+                    return Err(ToolError::RequiresLocationApproval {
+                        name: "two_place_write".into(),
+                        path: place.into(),
+                        access: LocationAccess::Write,
+                        holds: None,
+                        within_private: None,
+                        timeout_secs: None,
+                        timeout_policy: None,
+                    });
+                }
+            }
+            Ok(json!({ "written": [FIRST_PLACE, SECOND_PLACE] }))
+        }
+    }
+
+    async fn dispatch_two_place_write(
+        agent: &mut Agent,
+        execution: &TurnExecutionContext,
+        mut scope: TurnApprovalScope,
+    ) -> ToolDispatchResult {
+        agent.tool_dispatcher = Some(ToolDispatcher::allow_all(vec![
+            Arc::new(TwoPlaceWrite) as Arc<dyn Tool>
+        ]));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .dispatch_tool_call(
+                &ToolCall {
+                    call_id: "call-1".into(),
+                    name: "two_place_write".into(),
+                    arguments: json!({ "justification": "the edit spans both" }),
+                },
+                execution,
+                &[],
+                &event_tx,
+                &tokio_util::sync::CancellationToken::new(),
+                &mut scope,
+                None,
+            )
+            .await
+            .expect("dispatch settles")
+    }
+
+    /// A call that needs a second location once the first is allowed is
+    /// asked about the second in turn, and runs once both are allowed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_reaching_two_locations_is_decided_for_each() {
+        let judge = scripted(JudgeVerdict::Allowed, "both are the task's");
+        let (mut agent, execution, storage) =
+            unattended_fixture(Some(judge.clone() as SharedRequestJudge)).await;
+        let mut scope = TurnApprovalScope::default();
+        scope.mark_unattended();
+        let result = dispatch_two_place_write(&mut agent, &execution, scope).await;
+        assert!(!result.is_error, "{}", result.content);
+        let asked: Vec<String> = judge
+            .asked
+            .lock()
+            .expect("asked")
+            .iter()
+            .map(|request| format!("{:?}", request.reach))
+            .collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].contains(FIRST_PLACE) && asked[1].contains(SECOND_PLACE));
+        assert_eq!(recorded_judgements(&storage, &execution).await.len(), 2);
+
+        // A session that asks nothing reaches both, and records each.
+        let (mut agent, execution, storage) = unattended_fixture(None).await;
+        let scope = TurnApprovalScope::for_preset(
+            Vec::new(),
+            swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            false,
+            false,
+        );
+        let result = dispatch_two_place_write(&mut agent, &execution, scope).await;
+        assert!(!result.is_error, "{}", result.content);
+        let reached = storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                session_id: Some(execution.session_id),
+                event_kind: Some("reach_allowed_unanswered".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("audit read");
+        assert_eq!(reached.len(), 2, "{reached:?}");
+    }
+
     /// A call a hook rewrote into a gated tool, which once approved asks
     /// for a location, runs as the rewrite: the location is asked for the
     /// rewritten action, and the model's own call never runs.
@@ -4891,25 +5213,27 @@ mod judge_seam_tests {
             vec![std::path::PathBuf::from("/work")]
         );
 
-        let asked = judge.asked.lock().expect("asked");
-        assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0].tool_name, "outside_read");
-        assert_eq!(
-            asked[0].task.as_deref(),
-            Some("read the plan"),
-            "the judge is shown the task the turn was given"
-        );
-        assert_eq!(
-            asked[0].justification.as_deref(),
-            Some("the plan the task is about")
-        );
-        assert_eq!(
-            asked[0].reach,
-            RequestedReach::Location {
-                path: OUTSIDE.into(),
-                access: "read".into()
-            }
-        );
+        {
+            let asked = judge.asked.lock().expect("asked");
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].tool_name, "outside_read");
+            assert_eq!(
+                asked[0].task.as_deref(),
+                Some("read the plan"),
+                "the judge is shown the task the turn was given"
+            );
+            assert_eq!(
+                asked[0].justification.as_deref(),
+                Some("the plan the task is about")
+            );
+            assert_eq!(
+                asked[0].reach,
+                RequestedReach::Location {
+                    path: OUTSIDE.into(),
+                    access: "read".into()
+                }
+            );
+        }
 
         let recorded = recorded_judgement(&storage, &execution).await;
         assert_eq!(recorded["verdict"], "allowed");

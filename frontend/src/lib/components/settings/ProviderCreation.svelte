@@ -4,7 +4,7 @@
 
   export type ProviderKind = "OpenAi" | "OpenAiResponses" | "Anthropic" | "Google" | "OpenRouter" | "OpenAiCompatible" | "Plugin" | "Codex";
   export type ProviderKindDefinition = { id: ProviderKind; label: string; description: string; protocol: ProviderProtocol };
-  /** An installed plugin's model provider adapter, as `<plugin>/<provider>`. */
+  /** An installed plugin's model provider adapter, by function or package. */
   export type ProviderAdapterChoice = { value: string; label: string };
   /** What an endpoint kind's form collects before the provider is added. */
   export type EndpointDraft = { name: string; baseUrl: string; adapter: string };
@@ -119,8 +119,6 @@
   .opt-anchor:hover:not(:disabled):not(.active) { background: var(--paper); }
   .opt-anchor:hover:not(:disabled):not(.active)::before { content: ""; position: absolute; inset: 0; background: var(--accent); transform: translate(var(--offset), var(--offset)); z-index: -1; mix-blend-mode: var(--shadow-blend); opacity: var(--shadow-opacity); pointer-events: none; }
   .opt-anchor:hover:not(:disabled) .anchor-mark { color: var(--accent); }
-  .opt-pick { gap: 8px; padding-left: 10px; }
-  .opt-pick .pick-mark { font-family: var(--font-mono); font-weight: 500; font-size: 13px; line-height: 1; color: var(--ink-orange); letter-spacing: 0; }
   .opt-pick.active .pick-mark, .opt-pick:hover:not(:disabled):not(.active) .pick-mark { color: inherit; }
   .opt-cancel { gap: 6px; border-color: transparent; color: var(--ink-soft); padding-left: 10px; padding-right: 10px; }
   .opt-cancel:hover:not(:disabled) { background: transparent; color: var(--ink-orange); }
@@ -131,13 +129,11 @@
   .add-row > .opt:nth-child(4) { animation-delay: 105ms; }
   .add-row > .opt:nth-child(5) { animation-delay: 140ms; }
   .add-row > .opt:nth-child(6) { animation-delay: 200ms; }
-  .text.search { max-width: 320px; }
-  .search-row, .opt-row { display: flex; gap: 8px; flex-wrap: wrap; }
   .compatible-form { flex-wrap: wrap; }
   .compatible-field { display: flex; flex-direction: column; gap: 4px; min-width: 220px; flex: 1; }
   .compatible-field .key { font-size: var(--font-meta); color: var(--ink-soft); }
   .field-help { font-family: var(--font-body); font-size: var(--font-label-sm); color: var(--ink-soft); }
-  .field-error { margin: 0; font-family: var(--font-mono); font-size: var(--font-label-sm); color: var(--error); min-height: 0; }
+  .field-error { min-height: 0; }
   .field-error:empty { display: none; }
   @keyframes chip-in { from { opacity: 0; transform: translateX(-6px); } to { opacity: 1; transform: translateX(0); } }
   @media (prefers-reduced-motion: reduce) { .add-row > .opt { animation: none; } }

@@ -6,7 +6,10 @@ use uuid::Uuid;
 
 use swage_core::{Role, StorageError};
 
-use crate::model::{AppendMessage, Message, MessageOrigin, NewMessage};
+use crate::model::{
+    AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage, QueuedInputAdmission,
+    QueuedMessageRefusal,
+};
 use crate::sqlite::SqliteStorage;
 use crate::store::MessageStore;
 
@@ -14,11 +17,9 @@ use crate::store::MessageStore;
 // Row mapping
 // ---------------------------------------------------------------------------
 
-/// Column order: id, thread_id, turn_id, role, content, position, agent_id,
-/// tool_call_id, tool_name, created_at, attachments, origin, delivered (13
-/// columns, matching every SELECT).
+/// Column order consumed by `row_to_message`.
 const MESSAGE_COLUMNS: &str = "id, thread_id, turn_id, role, content, position, agent_id,
-                        tool_call_id, tool_name, created_at, attachments, origin, delivered";
+                        tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id";
 
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let id: String = row.get(0)?;
@@ -28,11 +29,13 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let attachments: String = row.get(10)?;
     let origin: String = row.get(11)?;
     let delivered: bool = row.get(12)?;
+    let client_id: Option<String> = row.get(14)?;
 
     let role: String = row.get(3)?;
 
     Ok(Message {
         id: parse_uuid(&id)?,
+        client_id: client_id.as_deref().map(parse_uuid).transpose()?,
         thread_id: parse_uuid(&thread_id)?,
         turn_id: turn_id.as_deref().map(parse_uuid).transpose()?,
         role: Role::from_str(&role).map_err(|err| {
@@ -42,6 +45,11 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
             rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, err.into())
         })?,
         delivered,
+        history: if row.get::<_, bool>(13)? {
+            MessageHistory::TranscriptOnly
+        } else {
+            MessageHistory::Replay
+        },
         content: row.get(4)?,
         attachments: parse_attachments(&attachments)?,
         position: row.get(5)?,
@@ -116,12 +124,14 @@ impl MessageStore for SqliteStorage {
 
             Ok(Message {
                 id,
+                client_id: None,
                 thread_id: message.thread_id,
                 attachments: message.attachments,
                 turn_id: message.turn_id,
                 role: message.role,
                 origin: message.origin,
                 delivered: message.delivered,
+                history: MessageHistory::Replay,
                 content: message.content,
                 position: message.position,
                 agent_id: message.agent_id,
@@ -133,7 +143,11 @@ impl MessageStore for SqliteStorage {
         .await
     }
 
-    async fn append_message(&self, mut message: AppendMessage) -> Result<Message, StorageError> {
+    async fn append_message_with_history(
+        &self,
+        mut message: AppendMessage,
+        history: MessageHistory,
+    ) -> Result<Message, StorageError> {
         self.mask(&mut message.content);
         self.with_conn(|conn| {
             let id = Uuid::new_v4();
@@ -149,8 +163,8 @@ impl MessageStore for SqliteStorage {
 
             conn.execute(
                 "INSERT INTO messages
-                     (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     id.to_string(),
                     message.thread_id.to_string(),
@@ -165,17 +179,21 @@ impl MessageStore for SqliteStorage {
                     encode_attachments(&message.attachments)?,
                     message.origin.as_str(),
                     message.delivered,
+                    history == MessageHistory::TranscriptOnly,
+                    message.client_id.map(|id| id.to_string()),
                 ],
             )?;
 
             Ok(Message {
                 id,
+                client_id: message.client_id,
                 thread_id: message.thread_id,
                 attachments: message.attachments,
                 turn_id: message.turn_id,
                 role: message.role,
                 origin: message.origin,
                 delivered: message.delivered,
+                history,
                 content: message.content,
                 position,
                 agent_id: message.agent_id,
@@ -183,6 +201,196 @@ impl MessageStore for SqliteStorage {
                 tool_name: None,
                 created_at: now,
             })
+        })
+        .await
+    }
+
+    async fn settle_queued_input(
+        &self,
+        turn_id: Uuid,
+        admission: QueuedInputAdmission,
+    ) -> Result<(), StorageError> {
+        const AWAITING: &str = "turn_id = ?1 AND role = 'user' AND transcript_only = 1
+            AND id IN (SELECT message_id FROM turn_input_accounts
+                       WHERE batch_turn_id = ?1 AND outcome = 'awaiting')";
+        let mut admission = admission;
+        if let QueuedInputAdmission::Admitted(rows) = &mut admission {
+            for (_, content) in rows {
+                self.mask(content);
+            }
+        }
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let turn_id = turn_id.to_string();
+            let refused = matches!(
+                admission,
+                QueuedInputAdmission::Refused | QueuedInputAdmission::Discarded
+            );
+            match admission {
+                QueuedInputAdmission::Admitted(rows) => {
+                    for (id, content) in rows {
+                        let changed = tx.execute(
+                            &format!(
+                                "UPDATE messages SET content = ?2, transcript_only = 0
+                                 WHERE id = ?3 AND {AWAITING}"
+                            ),
+                            params![turn_id, content, id.to_string()],
+                        )?;
+                        if changed == 0 {
+                            continue;
+                        }
+                        tx.execute(
+                            "UPDATE messages SET content = ?2, transcript_only = 0,
+                                 branch_input_source_id = NULL
+                             WHERE branch_input_source_id = ?1",
+                            params![id.to_string(), content],
+                        )?;
+                        tx.execute(
+                            "UPDATE turn_input_accounts SET outcome = 'admitted'
+                             WHERE batch_turn_id = ?1 AND message_id = ?2 AND outcome = 'awaiting'",
+                            params![turn_id, id.to_string()],
+                        )?;
+                    }
+                }
+                QueuedInputAdmission::Refused => {
+                    tx.execute(
+                        &format!(
+                            "UPDATE messages SET attachments = '[]', branch_input_source_id = NULL
+                             WHERE ({AWAITING}) OR branch_input_source_id IN
+                                 (SELECT id FROM messages WHERE {AWAITING})"
+                        ),
+                        params![turn_id],
+                    )?;
+                }
+                QueuedInputAdmission::Discarded => {
+                    tx.execute(
+                        &format!("DELETE FROM messages WHERE {AWAITING}"),
+                        params![turn_id],
+                    )?;
+                }
+            }
+            if refused {
+                tx.execute(
+                    "UPDATE turn_input_accounts SET outcome = 'refused'
+                     WHERE batch_turn_id = ?1 AND outcome = 'awaiting'",
+                    params![turn_id],
+                )?;
+            }
+            tx.commit()
+        })
+        .await
+    }
+
+    async fn refuse_queued_message(
+        &self,
+        message_id: Uuid,
+        refusal: QueuedMessageRefusal,
+    ) -> Result<Option<Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let awaiting = tx
+                .query_row(
+                    "SELECT m.thread_id, m.turn_id, m.content, t.agent_id,
+                            json_extract(a.source, '$.attended'), m.origin IN ('workflow','schedule'), t.created_at
+                     FROM messages m JOIN turns t ON t.id = m.turn_id
+                     JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
+                     WHERE m.id = ?1 AND m.role = 'user' AND m.transcript_only = 1
+                       AND t.state IN ('pending', 'processing', 'awaiting_approval', 'delegating')",
+                    params![message_id.to_string()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, bool>(4)?,
+                            row.get::<_, bool>(5)?,
+                            row.get::<_, String>(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                thread_id,
+                draining_turn_id,
+                content,
+                agent_id,
+                attended,
+                automation_owned,
+                draining_created_at,
+            )) = awaiting
+            else {
+                return Ok(None);
+            };
+            let refused_turn_id = Uuid::new_v4();
+            // The refused message was asked before the turn it was split
+            // from runs, so its turn is created just before that one: the
+            // turn the rest of the batch runs stays the session's latest.
+            let created_at = (DateTime::parse_from_rfc3339(&draining_created_at)
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?
+                .with_timezone(&Utc)
+                - chrono::Duration::nanoseconds(1))
+            .to_rfc3339();
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, completed_at, parent_turn_id, attended, delivery_targets, automation_owned)
+                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, NULL, ?7, '[]', ?8)",
+                params![
+                    refused_turn_id.to_string(),
+                    thread_id,
+                    agent_id,
+                    content,
+                    created_at,
+                    now,
+                    attended,
+                    automation_owned,
+                ],
+            )?;
+            tx.execute(
+                "UPDATE turn_input_accounts SET outcome = 'refused', turn_id = ?2
+                 WHERE message_id = ?1 AND outcome = 'awaiting'",
+                params![message_id.to_string(), refused_turn_id.to_string()],
+            )?;
+            match refusal {
+                QueuedMessageRefusal::Kept => {
+                    tx.execute(
+                        "UPDATE messages SET turn_id = ?2, attachments = '[]' WHERE id = ?1",
+                        params![message_id.to_string(), refused_turn_id.to_string()],
+                    )?;
+                    tx.execute(
+                        "UPDATE messages SET attachments = '[]', branch_input_source_id = NULL
+                         WHERE branch_input_source_id = ?1",
+                        params![message_id.to_string()],
+                    )?
+                }
+                QueuedMessageRefusal::Discarded => tx.execute(
+                    "DELETE FROM messages WHERE id = ?1",
+                    params![message_id.to_string()],
+                )?,
+            };
+            // The draining turn's input is the texts still queued for it,
+            // joined as the drain joined them.
+            let remaining = {
+                let mut stmt = tx.prepare(
+                    "SELECT content FROM messages
+                     WHERE turn_id = ?1 AND role = 'user' AND transcript_only = 1
+                     ORDER BY position ASC",
+                )?;
+                let rows = stmt.query_map(params![draining_turn_id], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute(
+                "UPDATE turns SET user_input = ?2 WHERE id = ?1",
+                params![draining_turn_id, remaining.join("\n\n")],
+            )?;
+            tx.commit()?;
+            Ok(Some(refused_turn_id))
         })
         .await
     }
@@ -210,7 +418,7 @@ impl MessageStore for SqliteStorage {
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT m.id, m.thread_id, m.turn_id, m.role, m.content, m.position, m.agent_id,
-                        m.tool_call_id, m.tool_name, m.created_at, m.attachments, m.origin, m.delivered
+                        m.tool_call_id, m.tool_name, m.created_at, m.attachments, m.origin, m.delivered, m.transcript_only, m.client_id
                  FROM messages m
                  JOIN threads t ON m.thread_id = t.id
                  WHERE t.session_id = ?1
@@ -322,6 +530,7 @@ mod tests {
 
     fn append_msg(thread_id: Uuid, role: Role, content: &str) -> AppendMessage {
         AppendMessage {
+            client_id: None,
             thread_id,
             attachments: Vec::new(),
             turn_id: None,
@@ -385,6 +594,22 @@ mod tests {
             })
             .await;
         assert!(error.is_err(), "an unknown origin must not be stored");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transcript_only_input_keeps_its_author_and_replay_policy() {
+        let (storage, _, thread_id) = make_thread().await;
+        let input = append_msg(thread_id, Role::User, "read this document");
+
+        storage
+            .append_message_with_history(input, MessageHistory::TranscriptOnly)
+            .await
+            .unwrap();
+
+        let transcript = storage.list_messages_by_thread(thread_id).await.unwrap();
+        assert_eq!(transcript.len(), 1);
+        assert_eq!(transcript[0].origin, MessageOrigin::User);
+        assert_eq!(transcript[0].history, MessageHistory::TranscriptOnly);
     }
 
     // --- attachments ---
@@ -719,8 +944,8 @@ mod tests {
         let error = storage
             .with_conn(|conn| {
                 conn.execute(
-                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at)
-                     VALUES (?1, ?2, NULL, 'bogus', 'oops', 0, 'test-agent', NULL, NULL, ?3)",
+                    "INSERT INTO messages (id, thread_id, turn_id, role, origin, content, position, agent_id, tool_call_id, tool_name, created_at)
+                     VALUES (?1, ?2, NULL, 'bogus', 'user', 'oops', 0, 'test-agent', NULL, NULL, ?3)",
                     params![Uuid::new_v4().to_string(), thread_id.to_string(), now],
                 )?;
                 Ok(())
@@ -731,7 +956,8 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("messages.role must be one of system, user, assistant, tool")
+                .contains("CHECK constraint failed: role IN"),
+            "{error}"
         );
     }
 }

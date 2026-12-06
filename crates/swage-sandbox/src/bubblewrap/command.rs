@@ -25,6 +25,57 @@ pub fn find_bwrap() -> Result<PathBuf, SandboxError> {
     })
 }
 
+/// Whether this host can build the sandbox a turn runs in: bubblewrap on
+/// `PATH`, and able to create the namespaces and mounts the sandbox uses.
+/// The error says which failed, with bubblewrap's own account of a failed
+/// start, so a person can act on it.
+pub fn probe_host() -> Result<(), SandboxError> {
+    probe_with(&find_bwrap()?)
+}
+
+pub(crate) fn probe_with(bwrap: &Path) -> Result<(), SandboxError> {
+    let output = std::process::Command::new(bwrap)
+        .args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "true",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| SandboxError::Unavailable {
+            message: format!(
+                "bubblewrap at {} could not be run: {error}",
+                bwrap.display()
+            ),
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    Err(SandboxError::Unavailable {
+        message: if detail.is_empty() {
+            format!(
+                "bubblewrap at {} cannot start a sandbox here ({})",
+                bwrap.display(),
+                output.status
+            )
+        } else {
+            format!(
+                "bubblewrap at {} cannot start a sandbox here: {detail}",
+                bwrap.display()
+            )
+        },
+    })
+}
+
 /// Searches for an executable name across each directory in `$PATH`.
 ///
 /// Returns the first match found, or `None` if no match exists.
@@ -377,6 +428,35 @@ mod tests {
     // -----------------------------------------------------------------------
     // find_bwrap / find_on_path
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn probe_reports_a_bubblewrap_that_cannot_start_with_its_own_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("bwrap");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let error = probe_with(&fake).unwrap_err().to_string();
+        assert!(error.contains("cannot start a sandbox here"), "{error}");
+        assert!(
+            error.contains("No permissions to create new namespace"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn probe_accepts_a_bubblewrap_that_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("bwrap");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        probe_with(&fake).unwrap();
+    }
 
     #[test]
     fn find_on_path_returns_none_for_unknown_executable() {

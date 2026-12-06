@@ -6,126 +6,20 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
-use thiserror::Error;
 use uuid::Uuid;
 
-/// Role of a participant in a conversation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-    /// Tool result messages — produced by the execution layer after a tool invocation.
-    Tool,
-}
+use swage_protocol::provider::message::ProviderMessage;
+pub use swage_protocol::provider::message::{ContentPart, Role, RoleParseError, ToolReplayPart};
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("unknown chat role: {value}")]
-pub struct RoleParseError {
-    value: String,
-}
-
-impl RoleParseError {
-    fn new(value: impl Into<String>) -> Self {
-        Self {
-            value: value.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for Role {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
-        };
-        write!(f, "{s}")
-    }
-}
-
-impl FromStr for Role {
-    type Err = RoleParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "system" => Ok(Role::System),
-            "user" => Ok(Role::User),
-            "assistant" => Ok(Role::Assistant),
-            "tool" => Ok(Role::Tool),
-            other => Err(RoleParseError::new(other)),
-        }
-    }
-}
-
-/// A single piece of content within a message — text or image reference.
+/// A conversation message, with constructors for valid content and tool replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentPart {
-    /// Plain text content.
-    Text { text: String },
+#[serde(transparent)]
+pub struct ChatMessage(ProviderMessage);
 
-    /// Reference to an image by URL.
-    ///
-    /// An empty URL is representable but semantically invalid — providers
-    /// will reject it. Callers should validate before sending.
-    ImageUrl { url: String },
-}
-
-/// A single message in a conversation, potentially containing multimodal content.
-///
-/// The `content` field holds structured `ContentPart`s for text and image input.
-/// Tool replay is carried in a provider-neutral shape so adapters do not need
-/// to reverse-engineer another provider's wire blocks.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
-    /// Provider-independent message identifier.
-    id: Uuid,
-    /// Who sent the message.
-    role: Role,
-    /// Content parts — may be empty for messages that only carry tool calls.
-    content: Vec<ContentPart>,
-    /// When the message was created (UTC).
-    created_at: DateTime<Utc>,
-    /// Optional display name for the participant.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    /// Identifies which tool call this message responds to (Role::Tool messages).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<String>,
-    /// Tool calls requested by the assistant.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<crate::tool::ToolCall>>,
-    /// Provider-neutral replay of a tool-use round.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    tool_replay: Option<Vec<ToolReplayPart>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToolReplayPart {
-    Text {
-        text: String,
-    },
-    Reasoning {
-        content: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        details: Option<serde_json::Value>,
-    },
-    ToolCall {
-        call_id: String,
-        name: String,
-        arguments: serde_json::Value,
-    },
-    ToolResult {
-        call_id: String,
-        content: String,
-        #[serde(default, skip_serializing_if = "is_false")]
-        is_error: bool,
-    },
+impl AsRef<ProviderMessage> for ChatMessage {
+    fn as_ref(&self) -> &ProviderMessage {
+        &self.0
+    }
 }
 
 impl ChatMessage {
@@ -137,7 +31,7 @@ impl ChatMessage {
             !matches!(role, Role::Tool),
             "tool messages must be built with ChatMessage::tool_result"
         );
-        Self {
+        Self(ProviderMessage {
             id: Uuid::new_v4(),
             role,
             content: vec![ContentPart::Text {
@@ -148,7 +42,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: None,
             tool_replay: None,
-        }
+        })
     }
 
     /// Create a message with provider-neutral tool replay.
@@ -157,7 +51,7 @@ impl ChatMessage {
             matches!(role, Role::Assistant | Role::User),
             "tool replay is only valid for assistant and user messages"
         );
-        Self {
+        Self(ProviderMessage {
             id: Uuid::new_v4(),
             role,
             content: Vec::new(),
@@ -166,7 +60,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: None,
             tool_replay: Some(replay),
-        }
+        })
     }
 
     /// Create a new message from explicit content parts, with a generated UUID
@@ -178,7 +72,7 @@ impl ChatMessage {
             !matches!(role, Role::Tool),
             "tool messages must be built with ChatMessage::tool_result"
         );
-        Self {
+        Self(ProviderMessage {
             id: Uuid::new_v4(),
             role,
             content,
@@ -187,7 +81,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: None,
             tool_replay: None,
-        }
+        })
     }
 
     /// Create an assistant message that requests tool calls.
@@ -196,7 +90,7 @@ impl ChatMessage {
         tool_calls: Vec<crate::tool::ToolCall>,
     ) -> Self {
         let content = content.into();
-        Self {
+        Self(ProviderMessage {
             id: Uuid::new_v4(),
             role: Role::Assistant,
             content: if content.is_empty() {
@@ -209,12 +103,12 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: Some(tool_calls),
             tool_replay: None,
-        }
+        })
     }
 
     /// Create a tool-result message for a previously issued assistant tool call.
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
+        Self(ProviderMessage {
             id: Uuid::new_v4(),
             role: Role::Tool,
             content: vec![ContentPart::Text {
@@ -225,53 +119,53 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
             tool_replay: None,
-        }
+        })
     }
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
+        self.0.name = Some(name.into());
         self
     }
 
     pub fn id(&self) -> Uuid {
-        self.id
+        self.0.id
     }
 
     pub fn role(&self) -> Role {
-        self.role
+        self.0.role
     }
 
     pub fn content(&self) -> &[ContentPart] {
-        &self.content
+        &self.0.content
     }
 
     pub fn created_at(&self) -> DateTime<Utc> {
-        self.created_at
+        self.0.created_at
     }
 
     pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.0.name.as_deref()
     }
 
     pub fn tool_call_id(&self) -> Option<&str> {
-        self.tool_call_id.as_deref()
+        self.0.tool_call_id.as_deref()
     }
 
     pub fn tool_calls(&self) -> Option<&[crate::tool::ToolCall]> {
-        self.tool_calls.as_deref()
+        self.0.tool_calls.as_deref()
     }
 
     pub fn tool_replay(&self) -> Option<&[ToolReplayPart]> {
-        self.tool_replay.as_deref()
+        self.0.tool_replay.as_deref()
     }
 
     /// Whether this message carries a tool's result, in either stored shape:
     /// a tool-role message answering a call id, or the user-role message a
     /// tool round's results are replayed in.
     pub fn carries_tool_result(&self) -> bool {
-        self.role == Role::Tool
-            || self.tool_call_id.is_some()
-            || self.tool_replay.as_deref().is_some_and(|parts| {
+        self.0.role == Role::Tool
+            || self.0.tool_call_id.is_some()
+            || self.0.tool_replay.as_deref().is_some_and(|parts| {
                 parts
                     .iter()
                     .any(|part| matches!(part, ToolReplayPart::ToolResult { .. }))
@@ -283,11 +177,13 @@ impl ChatMessage {
     /// round.
     pub fn raised_call_ids(&self) -> impl Iterator<Item = &str> {
         let calls = self
+            .0
             .tool_calls
             .iter()
             .flatten()
             .map(|call| call.call_id.as_str());
         let replayed = self
+            .0
             .tool_replay
             .iter()
             .flatten()
@@ -302,8 +198,9 @@ impl ChatMessage {
     /// either stored shape. A tool-role message with no call id answers none
     /// it could be matched to.
     pub fn answered_call_ids(&self) -> impl Iterator<Item = &str> {
-        let answered = self.tool_call_id.as_deref().into_iter();
+        let answered = self.0.tool_call_id.as_deref().into_iter();
         let replayed = self
+            .0
             .tool_replay
             .iter()
             .flatten()
@@ -315,7 +212,8 @@ impl ChatMessage {
     }
 
     pub fn text_content(&self) -> String {
-        self.content
+        self.0
+            .content
             .iter()
             .filter_map(|part| match part {
                 ContentPart::Text { text } => Some(text.as_str()),
@@ -415,28 +313,6 @@ pub fn incomplete_tool_round(messages: &[ChatMessage]) -> Option<IncompleteToolR
     None
 }
 
-impl PartialEq for ChatMessage {
-    fn eq(&self, other: &Self) -> bool {
-        // Compare all fields including id and created_at for exact equality.
-        self.id == other.id
-            && self.role == other.role
-            && self.content == other.content
-            && self.created_at == other.created_at
-            && self.name == other.name
-            && self.tool_call_id == other.tool_call_id
-            && self.tool_calls == other.tool_calls
-            && self.tool_replay == other.tool_replay
-    }
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicates receive borrowed field values"
-)]
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
 /// Ensures tool-result messages (Role::Tool) always follow a corresponding
 /// tool-use message. Orphaned tool results — those whose `tool_call_id` does
 /// not match any `ToolCall.call_id` in preceding assistant messages — are
@@ -455,9 +331,9 @@ pub fn sanitize_tool_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
             // We handle both branches explicitly because the borrow checker
             // prevents mutating the set inside a closure that also borrows the
             // message for the Role::Tool check.
-            match message.role {
+            match message.0.role {
                 Role::Assistant => {
-                    if let Some(ref calls) = message.tool_calls {
+                    if let Some(ref calls) = message.0.tool_calls {
                         for call in calls {
                             issued_call_ids.insert(call.call_id.clone());
                         }
@@ -467,6 +343,7 @@ pub fn sanitize_tool_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
                 Role::Tool => {
                     // Keep only if the tool_call_id matches a previously issued call.
                     message
+                        .0
                         .tool_call_id
                         .as_ref()
                         .is_some_and(|id| issued_call_ids.contains(id))
@@ -536,26 +413,26 @@ mod tests {
     #[test]
     fn new_creates_text_message_with_id_and_timestamp() {
         let msg = ChatMessage::new(Role::User, "hello");
-        assert_eq!(msg.role, Role::User);
+        assert_eq!(msg.0.role, Role::User);
         assert_eq!(
-            msg.content,
+            msg.0.content,
             vec![ContentPart::Text {
                 text: "hello".into()
             }]
         );
         // id should be a non-nil UUID
-        assert_ne!(msg.id, Uuid::nil());
+        assert_ne!(msg.0.id, Uuid::nil());
         // created_at should be recent (within last 5 seconds)
-        let age = Utc::now() - msg.created_at;
+        let age = Utc::now() - msg.0.created_at;
         assert!(age.num_seconds() < 5);
     }
 
     #[test]
     fn new_has_no_optional_fields() {
         let msg = ChatMessage::new(Role::Assistant, "hi");
-        assert!(msg.name.is_none());
-        assert!(msg.tool_call_id.is_none());
-        assert!(msg.tool_calls.is_none());
+        assert!(msg.0.name.is_none());
+        assert!(msg.0.tool_call_id.is_none());
+        assert!(msg.0.tool_calls.is_none());
     }
 
     #[test]
@@ -569,9 +446,9 @@ mod tests {
             },
         ];
         let msg = ChatMessage::new_parts(Role::User, parts.clone());
-        assert_eq!(msg.content, parts);
-        assert_ne!(msg.id, Uuid::nil());
-        let age = Utc::now() - msg.created_at;
+        assert_eq!(msg.0.content, parts);
+        assert_ne!(msg.0.id, Uuid::nil());
+        let age = Utc::now() - msg.0.created_at;
         assert!(age.num_seconds() < 5);
     }
 
@@ -585,9 +462,9 @@ mod tests {
 
         let msg = ChatMessage::with_tool_replay(Role::Assistant, replay.clone());
 
-        assert_eq!(msg.role, Role::Assistant);
-        assert!(msg.content.is_empty());
-        assert_eq!(msg.tool_replay, Some(replay));
+        assert_eq!(msg.0.role, Role::Assistant);
+        assert!(msg.0.content.is_empty());
+        assert_eq!(msg.0.tool_replay, Some(replay));
     }
 
     // -- Serialisation round-trip ---------------------------------------------
@@ -632,18 +509,16 @@ mod tests {
                 },
             ],
         );
-        // Attach optional fields manually to test their round-trip.
-        let mut original = original;
-        original.name = Some("alice".into());
+        let original = original.with_name("alice");
 
         let json = serde_json::to_string(&original).unwrap();
         let restored: ChatMessage = serde_json::from_str(&json).unwrap();
 
-        assert_eq!(restored.role, Role::User);
-        assert_eq!(restored.content.len(), 2);
-        assert_eq!(restored.name, Some("alice".into()));
-        assert!(restored.tool_call_id.is_none());
-        assert!(restored.tool_calls.is_none());
+        assert_eq!(restored.role(), Role::User);
+        assert_eq!(restored.content().len(), 2);
+        assert_eq!(restored.name(), Some("alice"));
+        assert!(restored.tool_call_id().is_none());
+        assert!(restored.tool_calls().is_none());
     }
 
     #[test]
@@ -660,8 +535,8 @@ mod tests {
     #[test]
     fn chat_message_with_tool_calls_roundtrips() {
         let mut msg = ChatMessage::new(Role::Assistant, "");
-        msg.content = Vec::new();
-        msg.tool_calls = Some(vec![crate::tool::ToolCall {
+        msg.0.content = Vec::new();
+        msg.0.tool_calls = Some(vec![crate::tool::ToolCall {
             call_id: "call_abc".into(),
             name: "search".into(),
             arguments: serde_json::json!({"query": "rust"}),
@@ -670,7 +545,7 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         let restored: ChatMessage = serde_json::from_str(&json).unwrap();
 
-        let calls = restored.tool_calls.unwrap();
+        let calls = restored.tool_calls().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].call_id, "call_abc");
     }
@@ -709,8 +584,8 @@ mod tests {
         // JSON produced before tool_replay existed must still deserialise.
         let json = r#"{"id":"00000000-0000-0000-0000-000000000001","role":"user","content":[{"type":"text","text":"hi"}],"created_at":"2024-01-01T00:00:00Z"}"#;
         let msg: ChatMessage = serde_json::from_str(json).unwrap();
-        assert_eq!(msg.content, vec![ContentPart::Text { text: "hi".into() }]);
-        assert!(msg.tool_replay.is_none());
+        assert_eq!(msg.0.content, vec![ContentPart::Text { text: "hi".into() }]);
+        assert!(msg.0.tool_replay.is_none());
     }
 
     // -- sanitize_tool_messages -----------------------------------------------
@@ -725,7 +600,7 @@ mod tests {
 
         let sanitized = sanitize_tool_messages(messages);
         assert_eq!(sanitized.len(), 1);
-        assert_eq!(sanitized[0].role, Role::User);
+        assert_eq!(sanitized[0].role(), Role::User);
     }
 
     #[test]
@@ -742,7 +617,7 @@ mod tests {
 
         let sanitized = sanitize_tool_messages(vec![assistant_msg, tool_msg]);
         assert_eq!(sanitized.len(), 2);
-        assert_eq!(sanitized[1].role, Role::Tool);
+        assert_eq!(sanitized[1].role(), Role::Tool);
     }
 
     #[test]
@@ -789,8 +664,8 @@ mod tests {
 
         let sanitized = sanitize_tool_messages(vec![assistant_msg, valid_tool, orphaned_tool]);
         assert_eq!(sanitized.len(), 2);
-        assert_eq!(sanitized[0].role, Role::Assistant);
-        assert_eq!(sanitized[1].role, Role::Tool);
-        assert_eq!(sanitized[1].tool_call_id, Some("call_a".into()));
+        assert_eq!(sanitized[0].role(), Role::Assistant);
+        assert_eq!(sanitized[1].role(), Role::Tool);
+        assert_eq!(sanitized[1].tool_call_id(), Some("call_a"));
     }
 }

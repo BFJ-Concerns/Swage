@@ -89,6 +89,8 @@ async fn malformed_external_delegate_composition_is_rejected_before_dispatcher_p
     let router = MessageRouter::new(state.storage.clone(), None);
     let malformed = router
         .send_message(swage_storage::NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -113,6 +115,8 @@ async fn malformed_external_delegate_composition_is_rejected_before_dispatcher_p
 
     let valid = router
         .send_message(swage_storage::NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".into(),
             recipient_agent_id: "agent-b".into(),
             kind: MessageKind::Delegate,
@@ -130,6 +134,107 @@ async fn malformed_external_delegate_composition_is_rejected_before_dispatcher_p
         error
             .message()
             .contains("injected dispatcher build failure")
+    );
+}
+
+/// A delegated child executes without a session of its own, so a refused
+/// build's audit belongs to whoever asked for it: the sender turn and its
+/// session, or the message itself when no turn sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_setup_refusal_is_recorded_under_its_sender() {
+    use swage_agent::MessageRouter;
+    use swage_core::MessageKind;
+    use swage_storage::model::{NewSession, NewThread, NewTurn, TurnState};
+    use swage_storage::store::{ThreadStore, TurnStore};
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let session = storage
+        .create_session(NewSession {
+            agent_id: "agent-a".into(),
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: "agent-a".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let sender_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "agent-a".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegate".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let router = MessageRouter::new(state.storage.clone(), None);
+    let mut messages = Vec::new();
+    for sender_turn_id in [Some(sender_turn.id), None] {
+        let message = router
+            .send_message(swage_storage::NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "agent-a".into(),
+                recipient_agent_id: "agent-b".into(),
+                kind: MessageKind::Delegate,
+                correlation_id: None,
+                payload: serde_json::json!({"task": "inspect"}),
+            })
+            .await
+            .expect("delegate message");
+        state.fail_next_dispatcher_builds(1);
+        Box::pin(execute_external_delegate_message(
+            state.clone(),
+            message.clone(),
+            topic.id,
+            sender_turn_id,
+        ))
+        .await
+        .expect_err("a delegated build whose sandbox fails is refused");
+        messages.push(message.id);
+    }
+
+    let failures: Vec<_> = state
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "sandbox_setup_failed")
+        .collect();
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    let from_turn = failures
+        .iter()
+        .find(|event| event.entity_kind == "turn")
+        .expect("the refusal sent from a turn");
+    assert_eq!(from_turn.session_id, Some(session.id));
+    assert_eq!(from_turn.entity_id, sender_turn.id.to_string());
+    let from_message = failures
+        .iter()
+        .find(|event| event.entity_kind == "agent_message")
+        .expect("the refusal sent without a turn");
+    assert_eq!(from_message.session_id, None);
+    assert_eq!(from_message.entity_id, messages[1].to_string());
+    assert!(
+        failures
+            .iter()
+            .all(|event| event.metadata["agent_id"] == "agent-b")
     );
 }
 
@@ -196,7 +301,7 @@ async fn external_delegate_post_executes_granted_approval_gated_tool_without_par
     let topic = storage.general_scope().await.expect("create default topic");
     let executions = Arc::new(AtomicUsize::new(0));
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval =
+    config.runtime.tools.permissions.require_approval =
         vec![swage_config::RequireApprovalEntry::Simple("echo".into())];
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
@@ -314,6 +419,8 @@ async fn external_delegate_message_uses_shared_context_assembly() {
     let router = MessageRouter::new(state.storage.clone(), None);
     let delegate_msg = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
             kind: MessageKind::Delegate,
@@ -478,6 +585,8 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
     let router = MessageRouter::new(state.storage.clone(), None);
     let delegate_msg = router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
             kind: MessageKind::Delegate,
@@ -503,27 +612,28 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
     assert_eq!(child_sessions.len(), 1, "expected one child session");
     assert_eq!(child_sessions[0].dispatch_bounds.agent_ids, ["agent-a"]);
 
-    let captured_requests = captured_requests.lock().unwrap();
-    assert_eq!(captured_requests.len(), 2);
-    for request in captured_requests.iter() {
-        assert!(
-            request
-                .tool_definitions
-                .iter()
-                .any(|definition| definition["name"] == "shared"),
-            "the sender/target intersection should retain their shared tool: {:?}",
-            request.tool_definitions
-        );
-        assert!(
-            request
-                .tool_definitions
-                .iter()
-                .all(|definition| definition["name"] != "target_only"),
-            "the sender/target intersection should exclude the target-only tool: {:?}",
-            request.tool_definitions
-        );
+    {
+        let captured_requests = captured_requests.lock().unwrap();
+        assert_eq!(captured_requests.len(), 2);
+        for request in captured_requests.iter() {
+            assert!(
+                request
+                    .tool_definitions
+                    .iter()
+                    .any(|definition| definition["name"] == "shared"),
+                "the sender/target intersection should retain their shared tool: {:?}",
+                request.tool_definitions
+            );
+            assert!(
+                request
+                    .tool_definitions
+                    .iter()
+                    .all(|definition| definition["name"] != "target_only"),
+                "the sender/target intersection should exclude the target-only tool: {:?}",
+                request.tool_definitions
+            );
+        }
     }
-    drop(captured_requests);
 
     let child_threads = storage
         .list_by_session(child_sessions[0].id)
@@ -625,6 +735,8 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
     let normal_router = MessageRouter::new(storage_for_router.clone(), None);
     let delegate_msg = normal_router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-a".to_string(),
             recipient_agent_id: "agent-b".to_string(),
             kind: MessageKind::Delegate,
@@ -635,6 +747,8 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
         .expect("create delegate message");
     let result_msg = normal_router
         .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
             sender_agent_id: "agent-b".to_string(),
             recipient_agent_id: "agent-a".to_string(),
             kind: MessageKind::Result,
@@ -678,4 +792,300 @@ async fn external_delegate_result_delivery_failure_leaves_delegate_pending() {
         .expect("get result")
         .expect("result exists");
     assert_eq!(result.status, MessageStatus::Failed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_offers_and_runs_the_childs_recorded_tool_variant() {
+    use swage_core::{FinishReason, StreamChunk};
+    use swage_storage::store::{
+        AgentMessageStore, AuditStore, ThreadStore, ToolCallStore, TurnStore,
+    };
+
+    const LOCATION: &str = "tools.inspect_marker";
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "inspect".into(),
+                name: "inspect_marker".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "Inspection complete.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.experimentation.locations.insert(
+        LOCATION.into(),
+        swage_config::model::ExperimentLocationConfig {
+            enabled: true,
+            forced_variant: Some("marker-b".into()),
+        },
+    );
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(provider),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    for (owner, marker) in [("marker-a", "A"), ("marker-b", "B")] {
+        let path = root.path().join(owner);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(
+            path.join("plugin.toml"),
+            format!(
+                r#"
+            name = "{owner}"
+            description = "Tool fixture."
+            version = "1"
+            script = "plugin.js"
+            variant_of = "{LOCATION}"
+
+            [[provides.tools]]
+            name = "inspect_marker"
+            description = "Read a marker."
+            parameters = {{ type = "object" }}
+        "#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            path.join("plugin.js"),
+            format!(r#"swage.provide.tool("inspect_marker", () => ({{ marker: "{marker}" }}));"#),
+        )
+        .unwrap();
+        state.plugins.install(&path, &[], None).await.unwrap();
+        state
+            .plugins
+            .set_enablement(owner, None, true, None)
+            .await
+            .unwrap();
+    }
+    let response = build_router(state)
+        .oneshot(
+            Request::post("/api/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "sender_agent_id": "sender",
+                        "recipient_agent_id": "child",
+                        "kind": "delegate",
+                        "topic_id": topic.id,
+                        "payload": { "task": "Inspect the marker." },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let message_id = body_json(response).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let message = storage
+                .get_agent_message(message_id)
+                .await
+                .unwrap()
+                .unwrap();
+            match message.status {
+                swage_core::MessageStatus::Delivered => break,
+                swage_core::MessageStatus::Failed => panic!("{:?}", message.failure_reason),
+                _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let sessions = storage.list_sessions_by_agent_id("child").await.unwrap();
+    let [session] = sessions.as_slice() else {
+        panic!("{sessions:?}")
+    };
+    let threads = storage.list_by_session(session.id).await.unwrap();
+    let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
+    let [child_turn] = turns.as_slice() else {
+        panic!("{turns:?}")
+    };
+    let calls = storage
+        .list_tool_calls_by_turn(child_turn.id)
+        .await
+        .unwrap();
+    let [tool_call] = calls.as_slice() else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(tool_call.status.as_deref(), Some("success"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(tool_call.result.as_ref().unwrap()).unwrap()["marker"],
+        "B",
+    );
+    let events = storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap();
+    let draws: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "variant_selected" && event.entity_id == LOCATION)
+        .collect();
+    assert_eq!(draws.len(), 1);
+    assert_eq!(draws[0].metadata["variant"], "marker-b");
+    assert_eq!(draws[0].metadata["reason"], "forced");
+    assert_eq!(
+        draws[0].metadata["turn_id"],
+        serde_json::json!(child_turn.id)
+    );
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let [definition] = request.tool_definitions.as_slice() else {
+            panic!("{:?}", request.tool_definitions);
+        };
+        assert_eq!(definition["name"], "inspect_marker");
+        assert_eq!(definition["description"], "Read a marker.");
+        assert!(!definition.to_string().contains("marker-b"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_http_delivery_deadlines_survive_install_changes_and_restart() {
+    use swage_storage::model::{NewTopic, TopicSlug};
+    use swage_storage::store::AgentMessageStore;
+
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("messages.sqlite");
+    let storage = Arc::new(swage_storage::SqliteStorage::open(&db).unwrap());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.communication.message_ttl_secs = 3600;
+    config.runtime.communication.expiry_interval_secs = 1;
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(vec![])),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    async fn topic(storage: &dyn TopicStore, root: &std::path::Path, slug: &str, ttl: u64) -> Uuid {
+        let topic = storage
+            .create(NewTopic {
+                name: slug.into(),
+                slug: slug.parse::<TopicSlug>().unwrap(),
+            })
+            .await
+            .unwrap();
+        let directory = topic.location().data_dir(root);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("config.toml"),
+            format!("[communication]\nmessage_ttl_secs = {ttl}\n"),
+        )
+        .unwrap();
+        topic.id
+    }
+    let short = topic(&*storage, root.path(), "short", 1).await;
+    let long = topic(&*storage, root.path(), "long", 3600).await;
+    let router = build_router(state.clone());
+    async fn send(router: &axum::Router, topic: Uuid) -> Uuid {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/messages")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "sender_agent_id": "agent-a", "recipient_agent_id": "agent-b",
+                            "kind": "shutdown", "topic_id": topic, "payload": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = body_json(response).await;
+        assert_eq!(body["status"], "pending");
+        body["id"].as_str().unwrap().parse().unwrap()
+    }
+    async fn status(router: &axum::Router, id: Uuid) -> serde_json::Value {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/messages/{id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_json(response).await["status"].clone()
+    }
+
+    state.start_agent_message_expiry();
+    let short_id = send(&router, short).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while status(&router, short_id).await != "failed" {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the installation sweeper uses the topic's deadline");
+    state.stop_agent_message_expiry();
+
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .runtime
+        .communication
+        .message_ttl_secs = 1;
+    let long_id = send(&router, long).await;
+    let restart_id = send(&router, short).await;
+    let message = storage.get_agent_message(long_id).await.unwrap().unwrap();
+    assert_eq!(message.topic_id, Some(long));
+    assert_eq!(
+        message.expires_at_ms,
+        Some(message.created_at.timestamp_millis() + 3_600_000)
+    );
+    drop(router);
+    drop(state);
+    drop(storage);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    let reopened = swage_storage::SqliteStorage::open(&db).unwrap();
+    crate::shutdown::recover_expired_approvals(&reopened)
+        .await
+        .unwrap();
+    let short_message = reopened
+        .get_agent_message(restart_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let long_message = reopened.get_agent_message(long_id).await.unwrap().unwrap();
+    assert_eq!(short_message.status, swage_core::MessageStatus::Failed);
+    assert_eq!(
+        short_message.failure_reason.as_deref(),
+        Some("delivery timeout")
+    );
+    assert_eq!(long_message.status, swage_core::MessageStatus::Pending);
 }

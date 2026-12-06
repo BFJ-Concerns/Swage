@@ -9,7 +9,7 @@ use swage_storage::model::{NewThread, NewToolCall, NewTurn, TurnState};
 use swage_storage::store::{AuditStore, MessageStore, ThreadStore, ToolCallStore, TurnStore};
 use uuid::Uuid;
 
-use super::tests::{Package, call_for, fixture_with_package};
+use super::tests::{Package, call_for, fixture_with_package, remember_tool};
 use super::*;
 use swage_protocol::client::question::QuestionSubject;
 
@@ -71,8 +71,8 @@ impl crate::tool::Tool for EchoShell {
 
 async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::Fixture {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
-    config.tools.python_execute.require_sandbox = false;
+    config.runtime.tools.permissions.require_approval.clear();
+    config.sandbox.enabled = false;
     fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -85,6 +85,156 @@ async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::
         |_| async {},
     )
     .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
+    use crate::browser::{BrowserConfig, BrowserHost};
+    use swage_core::ToolError;
+    use swage_protocol::client::approval::ApprovalDecisionValue;
+    use swage_protocol::client::question::{AnswerScope, QuestionOwner};
+    use swage_storage::SessionStore;
+    use swage_tool::context::ToolContext;
+
+    // Exercise the browser's actual site decision through the reply
+    // dispatcher, without depending on a browser process or external site.
+    struct SiteProbe;
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for SiteProbe {
+        fn name(&self) -> &str {
+            "probe_site"
+        }
+        fn description(&self) -> &str {
+            "Check a browser destination."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn requires_device_execution(&self) -> bool {
+            true
+        }
+        fn effect(&self, _: &Value) -> swage_tool::session_policy::CallEffect {
+            swage_tool::session_policy::CallEffect::Observe
+        }
+        async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            let host = BrowserHost::new(BrowserConfig::from_tool_config(
+                &Default::default(),
+                ctx.working_directory(),
+            ));
+            let browser = crate::browser::BrowserTurn::new(
+                host,
+                ctx.session_id().into(),
+                &Default::default(),
+            );
+            let host = crate::tool::browser::decide_site(
+                &browser,
+                self.name(),
+                "https://example.org/",
+                ctx,
+            )
+            .await?;
+            Ok(json!({"host": host}))
+        }
+    }
+
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        Package {
+            name: "reply-sites",
+            manifest: r#"
+                name = "reply-sites"
+                version = "1.0.0"
+                description = "Check sites."
+                script = "plugin.js"
+                grants = ["tools"]
+                [[provides.reply_controls]]
+                name = "visit"
+                label = "Visit"
+            "#,
+            script: r#"swage.provide.replyControl("visit", async () => {
+                const result = await swage.callTool("probe_site", {});
+                return { message: result.host };
+            });"#,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    )
+    .await;
+    // Installing the plugin rebuilds the registry from built-in tools.
+    fixture
+        .state
+        .replace_tool_dispatcher(swage_tool::dispatch::ToolDispatcher::allow_all([Arc::new(
+            SiteProbe,
+        )
+            as Arc<dyn crate::tool::Tool>]));
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "visit", 1, None);
+    let mut pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let (id, owner, subject, _) = tokio::select! {
+        question = super::tests::next_question(&mut listened) => question,
+        result = &mut pressed => panic!("reply action ended before asking: {result:?}"),
+    };
+    let QuestionOwner::ReplyAction(action) = owner else {
+        panic!("{owner:?}")
+    };
+    assert_eq!(action.message_id, fixture.reply_id);
+    assert_eq!(
+        subject,
+        QuestionSubject::Site {
+            host: "example.org".into()
+        }
+    );
+    super::tests::answer_question(
+        &fixture,
+        id,
+        ApprovalDecisionValue::Approved,
+        AnswerScope::Session,
+    )
+    .await;
+    assert_eq!(pressed.await.unwrap().unwrap().message, "example.org");
+
+    let call = || call_for(&fixture, fixture.reply_id, "visit", 1, None);
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            invoke(&fixture.state, call())
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .message,
+        "example.org",
+    );
+
+    fixture
+        .storage
+        .set_session_permission_preset(
+            fixture.session_id,
+            swage_protocol::client::permission::PermissionPreset::Unrestricted,
+        )
+        .await
+        .unwrap();
+    let kept = fixture.storage.every_remembered_answer().await.unwrap();
+    fixture.storage.forget_answer(kept[0].id).await.unwrap();
+    assert_eq!(
+        invoke(&fixture.state, call()).await.unwrap().message,
+        "example.org"
+    );
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_kind == "reach_allowed_unanswered"
+                && event.entity_kind == "reply_action"
+                && event.metadata["owner"]["reply_action"]["message_id"]
+                    == fixture.reply_id.to_string())
+    );
 }
 
 /// A finished turn in `thread_id` with one stored call result.
@@ -169,7 +319,7 @@ async fn a_reply_action_reads_stored_results_of_the_reply_thread_only() {
     assert!(!error.to_string().contains("another thread's"));
 }
 
-/// `python_execute` without a sandbox. The tool is built before the
+/// `python_execute` on the host, as under a switched-off sandbox. The tool is built before the
 /// fixture's store exists; a reply action's children are recorded in the
 /// action's account, not in this store.
 fn python_tool() -> Arc<dyn crate::tool::Tool> {
@@ -180,12 +330,11 @@ fn python_tool() -> Arc<dyn crate::tool::Tool> {
 fn python_tool_within(timeout_secs: u64) -> Arc<dyn crate::tool::Tool> {
     let runtime =
         swage_python::PythonWorkerRuntime::new(swage_config::model::PythonExecuteToolConfig {
-            require_sandbox: false,
             timeout_secs,
             ..swage_config::model::PythonExecuteToolConfig::default()
         })
         .expect("Python worker runtime");
-    let pool = swage_python::WorkerPool::new(Arc::new(runtime)).expect("worker pool");
+    let pool = swage_python::WorkerPool::new(Arc::new(runtime), true).expect("worker pool");
     Arc::new(crate::tool::python_execute::PythonExecuteTool::new(
         Arc::clone(pool.runtime()),
         Arc::clone(&pool),
@@ -204,6 +353,8 @@ async fn a_python_program_run_from_a_reply_action_records_its_calls_with_the_act
         python_tool(),
     ])
     .await;
+    remember_tool(&fixture, "python_execute").await;
+    remember_tool(&fixture, "shell").await;
 
     let program = r#"print(swage.shell("echo from python")["output"])"#;
     let ran = invoke(
@@ -249,6 +400,8 @@ async fn a_python_program_run_from_a_reply_action_records_its_calls_with_the_act
 #[tokio::test(flavor = "multi_thread")]
 async fn a_python_program_asks_about_a_location_outside_the_session() {
     let fixture = tools_fixture(vec![python_tool()]).await;
+    remember_tool(&fixture, "python_execute").await;
+    remember_tool(&fixture, "file_write").await;
     let outside = tempfile::tempdir().unwrap();
     let destination = outside.path().join("scratch.txt");
     let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
@@ -297,12 +450,24 @@ const PERSISTENT_MANIFEST: &str = r#"
     [[provides.reply_controls]]
     name = "summarise"
     label = "Summarise"
+
+    [[provides.reply_controls]]
+    name = "second_summary"
+    label = "Summarise again"
 "#;
 
 const PERSISTENT_SCRIPT: &str = r#"
     swage.provide.replyControl("summarise", async ({ content }) => {
       const reply = await swage.complete({ messages: [{ role: "user", content }] });
       return { message: reply.content };
+    });
+    swage.provide.replyControl("second_summary", async ({ content }) => {
+      try {
+        await swage.complete({ messages: [{ role: "user", content }] });
+      } catch (error) {
+        return { message: error.name };
+      }
+      return { message: "second finished" };
     });
     swage.provide.replyControl("write_then_read", async ({ content }) => {
       let wrote = "no";
@@ -339,8 +504,8 @@ async fn persistent_fixture(config: swage_config::ResolvedConfig) -> super::test
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lapsed_question_under_the_interrupt_policy_interrupts_the_action() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.hitl.timeout = Some(1);
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    config.runtime.hitl.timeout = Some(1);
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let fixture = persistent_fixture(config).await;
 
     let error = invoke(
@@ -408,8 +573,8 @@ async fn recorded_completion(fixture: &super::tests::Fixture, action_outcome: &s
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lapsed_question_under_the_reject_policy_fails_only_its_call() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.hitl.timeout = Some(1);
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
+    config.runtime.hitl.timeout = Some(1);
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Reject;
     let fixture = persistent_fixture(config).await;
 
     let result = invoke(
@@ -488,6 +653,118 @@ async fn a_failed_reply_completion_is_recorded_with_its_action() {
     let completion = recorded_completion(&fixture, "failed").await;
     assert_eq!(completion["outcome"], "failed");
     assert_eq!(completion["error"]["kind"], "ProviderError");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_reply_completions_name_the_control_and_the_action() {
+    use swage_provider::{ProviderConfig, openai::OpenAiProvider};
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture
+        .state
+        .replace_provider(Arc::new(OpenAiProvider::from_config(
+            ProviderConfig::keyless(
+                "model",
+                format!("http://{}/v1", endpoint.local_addr().unwrap()),
+            ),
+        )));
+    let first = tokio::spawn({
+        let state = fixture.state.clone();
+        let call = call_for(&fixture, fixture.reply_id, "summarise", 1, None);
+        async move { invoke(&state, call).await }
+    });
+    let (connection, _) = timeout(Duration::from_secs(5), endpoint.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::spawn({
+        let state = fixture.state.clone();
+        let call = call_for(&fixture, fixture.reply_id, "second_summary", 1, None);
+        async move { invoke(&state, call).await }
+    });
+    let (first_start, second_start, attempt) = timeout(Duration::from_secs(5), async {
+        loop {
+            let events = fixture
+                .storage
+                .list_audit_events_by_session(fixture.session_id)
+                .await
+                .unwrap();
+            let started = |control: &str| {
+                events.iter().find(|event| {
+                    event.event_kind == "plugin_reply_control_started"
+                        && event.metadata["control"] == control
+                })
+            };
+            if let (Some(first), Some(second)) = (started("summarise"), started("second_summary")) {
+                let attempt = events
+                    .iter()
+                    .find(|event| event.event_kind == "plugin_completion_started");
+                break (
+                    first.metadata.clone(),
+                    second.metadata.clone(),
+                    attempt.map(|event| event.metadata.clone()),
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The running completion uses the captured provider. The queued control
+    // will catch a failure from the replacement when the isolate reaches it.
+    fixture.state.replace_provider(Arc::new(
+        crate::turn::tests::MockProvider::with_failing_completions(Vec::new()),
+    ));
+    use tokio::io::AsyncWriteExt;
+    let mut connection = connection;
+    connection
+        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    drop(connection);
+    assert!(
+        timeout(Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    let fallback = timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fallback.message, "ProviderError");
+
+    let attempt = attempt.expect("an in-flight completion has an account");
+    assert_eq!(attempt["function"], "summarise");
+    assert_eq!(attempt["invocation_id"], first_start["invocation_id"]);
+    let events = fixture
+        .storage
+        .list_audit_events_by_session(fixture.session_id)
+        .await
+        .unwrap();
+    for start in [first_start, second_start] {
+        let settled = events
+            .iter()
+            .find(|event| {
+                event.event_kind == "plugin_completion"
+                    && event.metadata["invocation_id"] == start["invocation_id"]
+            })
+            .expect("the completion is recorded against its action");
+        assert_eq!(settled.metadata["function"], start["control"]);
+        assert_eq!(settled.metadata["function_kind"], "reply_control");
+        assert_eq!(settled.metadata["outcome"], "failed");
+        if start["control"] == "summarise" {
+            assert_eq!(settled.metadata["call_id"], attempt["call_id"]);
+        }
+    }
 }
 
 /// The action and its account outlive the request that started it: with
@@ -596,18 +873,13 @@ const PATHS_SCRIPT: &str = r#"
     });
 "#;
 
-/// An answer the person remembered for the place holding Swage's own data
-/// opens what is beside the data, never the data itself: a reply action's
-/// read or write there, its own or a Python program's, is asked about the
-/// data's place, and a refusal reaches nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
+async fn reply_location_reach_follows_the_session_preset() {
+    use swage_protocol::client::permission::PermissionPreset;
     use swage_protocol::client::question::{LocationAccess, RememberedAnswer, RememberedFor};
-    use swage_storage::ApprovalStore;
+    use swage_storage::SessionStore;
 
-    let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
-    config.tools.python_execute.require_sandbox = false;
+    let config = swage_config::ResolvedConfig::default();
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -620,6 +892,146 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
         |_| async {},
     )
     .await;
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().canonicalize().unwrap().join("notes.txt");
+    std::fs::write(&file, "outside notes").unwrap();
+    let path = file.to_str().unwrap();
+    let subject = QuestionSubject::Location {
+        path: file.parent().unwrap().to_str().unwrap().to_owned(),
+        access: LocationAccess::Read,
+    };
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+
+    fixture
+        .storage
+        .set_session_permission_preset(fixture.session_id, PermissionPreset::ReadOnly)
+        .await
+        .unwrap();
+    let read = || {
+        invoke(
+            &fixture.state,
+            call_for(&fixture, fixture.reply_id, "read", 1, Some(path)),
+        )
+    };
+    let denied = tokio::select! {
+        result = read() => result.unwrap_err(),
+        question = super::tests::next_question(&mut listened) => {
+            panic!("read-only reply action asked about an unanswered location: {question:?}")
+        }
+    };
+    assert!(denied.to_string().contains("read-only session"), "{denied}");
+
+    let remembered = fixture
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: subject.clone(),
+                remembered_for: RememberedFor::Session {
+                    session_id: fixture.session_id,
+                },
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let read_result = tokio::select! {
+        result = read() => result.unwrap(),
+        question = super::tests::next_question(&mut listened) => {
+            panic!("reply action asked about a remembered location: {question:?}")
+        }
+    };
+    assert!(read_result.message.contains("outside notes"));
+    fixture.storage.forget_answer(remembered.id).await.unwrap();
+
+    fixture
+        .storage
+        .set_session_permission_preset(fixture.session_id, PermissionPreset::Unrestricted)
+        .await
+        .unwrap();
+    let program = format!("print(swage.read_file({path:?}))");
+    for (control, input) in [("read", path), ("run_python", program.as_str())] {
+        let result = tokio::select! {
+            result = invoke(&fixture.state, call_for(&fixture, fixture.reply_id, control, 1, Some(input))) => {
+                result.unwrap()
+            }
+            question = super::tests::next_question(&mut listened) => {
+                panic!("unrestricted reply action asked about a location: {question:?}")
+            }
+        };
+        assert!(
+            result.message.contains("outside notes"),
+            "{}",
+            result.message
+        );
+    }
+
+    let audit = fixture.storage.list_audit_events().await.unwrap();
+    let reaches: Vec<_> = audit
+        .iter()
+        .filter(|event| event.event_kind == "reach_allowed_unanswered")
+        .collect();
+    assert_eq!(reaches.len(), 2);
+    for event in &reaches {
+        assert_eq!(event.entity_kind, "reply_action");
+        assert_eq!(event.session_id, Some(fixture.session_id));
+        assert_eq!(
+            event.metadata["owner"]["reply_action"]["message_id"],
+            fixture.reply_id.to_string()
+        );
+        assert_eq!(event.metadata["tool"], "file_read");
+        assert_eq!(event.metadata["subject"], json!(subject));
+    }
+    assert_eq!(
+        reaches
+            .iter()
+            .filter(|event| event.metadata["parent_call_id"].is_null())
+            .count(),
+        1
+    );
+    let python_call = audit
+        .iter()
+        .find(|event| {
+            event.event_kind == "plugin_reply_control_call"
+                && event.metadata["tool"] == "python_execute"
+        })
+        .expect("the Python call is recorded");
+    assert!(
+        reaches
+            .iter()
+            .any(|event| event.metadata["parent_call_id"] == python_call.metadata["call_id"])
+    );
+}
+
+/// An answer the person remembered for the place holding Swage's own data
+/// opens what is beside the data, never the data itself: a reply action's
+/// read or write there, its own or a Python program's, is asked about the
+/// data's place, and a refusal reaches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
+    use swage_protocol::client::question::{LocationAccess, RememberedAnswer, RememberedFor};
+    use swage_storage::ApprovalStore;
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval.clear();
+    config.sandbox.enabled = false;
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-paths",
+            manifest: PATHS_MANIFEST,
+            script: PATHS_SCRIPT,
+            tools: vec![python_tool()],
+        },
+        |_| async {},
+    )
+    .await;
+    remember_tool(&fixture, "python_execute").await;
+    remember_tool(&fixture, "file_write").await;
     let data_root = fixture.state.config_root.canonicalize().unwrap();
     let parent = data_root.parent().unwrap().to_path_buf();
     std::fs::write(data_root.join("kept.txt"), "private").unwrap();
@@ -728,8 +1140,8 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_python_question_waits_beyond_the_program_time_limit() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
-    config.tools.python_execute.require_sandbox = false;
+    config.runtime.tools.permissions.require_approval.clear();
+    config.sandbox.enabled = false;
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -742,6 +1154,8 @@ async fn a_python_question_waits_beyond_the_program_time_limit() {
         |_| async {},
     )
     .await;
+    remember_tool(&fixture, "python_execute").await;
+    remember_tool(&fixture, "file_write").await;
     let outside = tempfile::tempdir().unwrap();
     let destination = outside.path().join("file.txt");
     let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
@@ -756,7 +1170,11 @@ async fn a_python_question_waits_beyond_the_program_time_limit() {
     let state = fixture.state.clone();
     let call = call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program));
     let pressed = tokio::spawn(async move { invoke(&state, call).await });
-    let (approval_id, _, _, _) = super::tests::next_question(&mut listened).await;
+    let (approval_id, _, subject, _) = super::tests::next_question(&mut listened).await;
+    assert!(
+        matches!(subject, QuestionSubject::Location { .. }),
+        "{subject:?}"
+    );
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     assert!(
         !pressed.is_finished(),
@@ -820,6 +1238,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
             .begin("reply-notes", Some(fixture.session_id))
             .unwrap(),
         &reply,
+        "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
     ));
@@ -845,6 +1264,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
                                 tool_name: Some("file_write".into()),
                                 tool_arguments: None,
                                 prompt: "Plugin reply-notes asks to run tool: file_write".into(),
+                                context: Some(json!({ "destination": "notes" })),
                                 timer: None,
                             },
                         )
@@ -879,6 +1299,11 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         .unwrap()
         .unwrap();
     assert_eq!(approval.state, swage_storage::ApprovalState::Expired);
+    assert!(approval.prompt.starts_with("Save to notes — "));
+    assert_eq!(
+        approval.context,
+        Some(json!({ "plugin": "reply-notes", "tool_question": { "destination": "notes" } }))
+    );
     let calls = action.take_calls();
     assert_eq!(calls.len(), 1);
     let call = serde_json::to_value(&calls[0]).unwrap();
@@ -906,10 +1331,10 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_ends_a_python_program_that_catches_its_failed_call() {
     let mut config = swage_config::ResolvedConfig::default();
-    config.tools.permissions.require_approval.clear();
-    config.tools.python_execute.require_sandbox = false;
-    config.hitl.timeout = Some(1);
-    config.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
+    config.runtime.tools.permissions.require_approval.clear();
+    config.sandbox.enabled = false;
+    config.runtime.hitl.timeout = Some(1);
+    config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
     let fixture = fixture_with_package(
         swage_storage::fixtures::FIXTURE_AGENT_ID,
         config,
@@ -995,6 +1420,11 @@ async fn shutdown_ends_an_action_waiting_on_an_untimed_question() {
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        question.prompt.starts_with("Write then read — "),
+        "{}",
+        question.prompt
+    );
     assert!(
         question.timeout_at.is_none(),
         "the question waits until answered"

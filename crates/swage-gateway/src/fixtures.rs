@@ -1,11 +1,19 @@
 //! Development-only gateway fixtures with owned filesystem state.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use swage_config::ResolvedConfig;
+use swage_core::{
+    CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
+    ToolCompletionResponse,
+};
 use swage_hook::HookRegistry;
 use swage_provider::LlmProvider;
 use swage_storage::{Storage, TopicStore};
+use tokio::sync::mpsc;
 
 use crate::{state::AppState, tool::ToolDispatcher};
 
@@ -31,6 +39,58 @@ impl AppState {
         );
         state.test_root = Some(root);
         state
+    }
+}
+
+/// Serves one receiver per streamed request so tests can hold a provider round
+/// open until a gateway event or state transition has been observed.
+pub struct ChannelProvider {
+    model_id: &'static str,
+    rounds: Mutex<VecDeque<mpsc::Receiver<StreamChunk>>>,
+}
+
+impl ChannelProvider {
+    pub fn new(model_id: &'static str, rounds: Vec<mpsc::Receiver<StreamChunk>>) -> Self {
+        Self {
+            model_id,
+            rounds: Mutex::new(rounds.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for ChannelProvider {
+    fn model_id(&self) -> &str {
+        self.model_id
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("receiver-fed test provider supports streaming")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("receiver-fed test provider supports streaming")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let round = self
+            .rounds
+            .lock()
+            .expect("provider rounds")
+            .pop_front()
+            .expect("missing receiver for provider round");
+        Box::pin(futures::stream::unfold(round, |mut round| async {
+            round.recv().await.map(|chunk| (chunk, round))
+        }))
     }
 }
 

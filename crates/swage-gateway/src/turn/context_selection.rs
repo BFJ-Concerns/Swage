@@ -38,10 +38,11 @@ pub(super) async fn select_context_assembly(
     // report and every model-facing surface stay function-named; the audit
     // record is the only place the variant id appears.
     let configured_assembly = call_override
-        .unwrap_or(&config.context.assembly)
+        .unwrap_or(&config.runtime.context.assembly)
         .trim()
         .to_owned();
     let assembly_variants = config
+        .runtime
         .context
         .alternatives
         .iter()
@@ -117,7 +118,7 @@ pub(super) fn execute_context_assembly(
     if is_default_context_assembly(assembly_name) {
         return swage_context::assembly::default_assembly_with_variables(
             elements,
-            &config.context,
+            &config.runtime.context,
             tokeniser,
             variables,
         );
@@ -135,7 +136,7 @@ pub(super) fn execute_context_assembly(
         assembly_name,
         source_path.as_deref(),
         elements,
-        &config.context,
+        &config.runtime.context,
         tokeniser,
         variables,
     )

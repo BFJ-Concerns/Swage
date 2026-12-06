@@ -27,7 +27,7 @@ export type Topic = TopicResponse & {
 };
 export type WorkspaceAttachment = WorkspaceAttachmentResponse;
 export type { ProviderProtocol } from "./protocol/ProviderProtocol";
-export type { ToolRuntimeSettings } from "./protocol/ToolRuntimeSettings";
+export type { ToolConfig } from "./protocol/ToolConfig";
 export type { PythonExecuteToolConfig } from "./protocol/PythonExecuteToolConfig";
 export type { SearchProviderConfig } from "./protocol/SearchProviderConfig";
 export type { PricingConfig } from "./protocol/PricingConfig";
@@ -38,7 +38,6 @@ export type { ContextTransferConfig } from "./protocol/ContextTransferConfig";
 export type { ContextTransferTargetConfig } from "./protocol/ContextTransferTargetConfig";
 export type { ContextTransferMode } from "./protocol/ContextTransferMode";
 export type { ContextTransferField } from "./protocol/ContextTransferField";
-export type { ToolPermissionConfig } from "./protocol/ToolPermissionConfig";
 export type { ApprovalTimeoutPolicy } from "./protocol/ApprovalTimeoutPolicy";
 export type { RequireApprovalEntry } from "./protocol/RequireApprovalEntry";
 export type { HitlConfig } from "./protocol/HitlConfig";
@@ -97,6 +96,7 @@ export type ProviderDiscoveryDraft = Omit<ProviderSettings, "has_credential" | "
 
 import type { ConversationSummary as WireConversationSummary } from "./protocol/ConversationSummary";
 import type { ConversationDetail as WireConversationDetail } from "./protocol/ConversationDetail";
+import type { PermissionPreset } from "./protocol/PermissionPreset";
 import type { ConversationResponse as WireConversationResponse } from "./protocol/ConversationResponse";
 import type { MessageView as WireMessageView } from "./protocol/MessageView";
 import type { MessageOrigin } from "./protocol/MessageOrigin";
@@ -115,9 +115,12 @@ export type { QueuedMessageView } from "./protocol/QueuedMessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "./protocol/QueuedMessageView";
 export type ConversationDetail = Omit<
   WireConversationDetail,
-  "messages" | "selected_model_id" | "root_thread_id" | "queued"
+  "messages" | "selected_model_id" | "root_thread_id" | "queued" | "permission_preset"
 > & {
   selected_model_id?: string | null;
+  // The preset the session runs under; a detail built locally for a
+  // just-created conversation learns it on the first fetch.
+  permission_preset?: PermissionPreset;
   // The thread the detail's messages belong to; a detail built locally for
   // a just-created conversation learns it on the first fetch.
   root_thread_id?: string;
@@ -149,12 +152,12 @@ export type ToolCallView = Omit<
 
 export type MessageView = Omit<
   WireMessageView,
-  "id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
+  "id" | "client_id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
 > & {
   // Absent on a message appended locally before the gateway has recorded
   // it; only a recorded message can be branched from.
   id?: string;
-  /** Identifies an optimistic send until the gateway records it. */
+  /** Identifies a submission on its originating client. */
   client_id?: string;
   thread_id?: string;
   turn_id?: string | null;
@@ -252,6 +255,11 @@ const serverEventKinds = {
   message_queued: true,
   queue_drained: true,
   queued_message_sent: true,
+  request_recorded: true,
+  turn_failed: true,
+  turn_started: true,
+  turn_interrupted: true,
+  messages_removed: true,
   message_appended: true,
 } satisfies Record<KnownServerEventType, true>;
 

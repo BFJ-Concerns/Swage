@@ -103,7 +103,13 @@ pub async fn served_delivered_material_frame(
     session_id: Uuid,
 ) -> swage_core::DeliveredMaterialFrame {
     let frames = delivered_material_frames();
-    match recorded_session_variant(state, LOCATION_DELIVERED_MATERIAL_FRAME, session_id).await {
+    match recorded_session_variant(
+        state.storage.as_ref(),
+        LOCATION_DELIVERED_MATERIAL_FRAME,
+        session_id,
+    )
+    .await
+    {
         Ok(Some(decision)) => value_of(&frames, &decision.variant),
         Ok(None) | Err(RecordUnavailable) => frames[0].1.clone(),
     }
@@ -243,18 +249,39 @@ pub async fn select_session_variant(
     session_id: Uuid,
     turn_id: Option<Uuid>,
 ) -> Result<VariantDecision, VariantSelectionError> {
+    select_stored_session_variant(
+        state.storage.as_ref(),
+        config,
+        location_id,
+        registered,
+        default,
+        session_id,
+        turn_id,
+    )
+    .await
+}
+
+pub(crate) async fn select_stored_session_variant(
+    storage: &dyn swage_storage::store::Storage,
+    config: &ExperimentationConfig,
+    location_id: &str,
+    registered: &[&str],
+    default: &str,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+) -> Result<VariantDecision, VariantSelectionError> {
     let fallback = || VariantDecision {
         variant: default.to_owned(),
         reason: SelectionReason::RecordUnavailable,
     };
-    match recorded_session_variant(state, location_id, session_id).await {
+    match recorded_session_variant(storage, location_id, session_id).await {
         Ok(Some(decision)) => return Ok(decision),
         Ok(None) => {}
         Err(RecordUnavailable) => return Ok(fallback()),
     }
     let decision = select_variant(config, location_id, registered, default, session_id)?;
     if let Err(error) =
-        record_selection(state, location_id, &decision, Some(session_id), turn_id).await
+        record_selection_in(storage, location_id, &decision, Some(session_id), turn_id).await
     {
         tracing::error!(%error, location_id, "session variant record unavailable; serving the default");
         return Ok(fallback());
@@ -267,12 +294,11 @@ struct RecordUnavailable;
 
 /// The choice a session recorded at a location, if it has made one.
 async fn recorded_session_variant(
-    state: &AppState,
+    storage: &dyn swage_storage::store::Storage,
     location_id: &str,
     session_id: Uuid,
 ) -> Result<Option<VariantDecision>, RecordUnavailable> {
-    let events = match state
-        .storage
+    let events = match storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
             session_id: Some(session_id),
             entity_kind: Some("experiment_location".to_owned()),
@@ -330,8 +356,24 @@ pub async fn record_selection(
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
 ) -> Result<(), swage_core::StorageError> {
-    state
-        .storage
+    record_selection_in(
+        state.storage.as_ref(),
+        location_id,
+        decision,
+        session_id,
+        turn_id,
+    )
+    .await
+}
+
+async fn record_selection_in(
+    storage: &dyn swage_storage::store::Storage,
+    location_id: &str,
+    decision: &VariantDecision,
+    session_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+) -> Result<(), swage_core::StorageError> {
+    storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: Uuid::new_v4().to_string(),
             session_id,

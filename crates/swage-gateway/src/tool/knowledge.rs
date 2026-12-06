@@ -164,6 +164,10 @@ pub struct KnowledgeSearchTool;
 
 #[async_trait]
 impl Tool for KnowledgeSearchTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         SEARCH_TOOL
     }
@@ -853,6 +857,10 @@ pub struct KnowledgeOrientTool;
 
 #[async_trait]
 impl Tool for KnowledgeOrientTool {
+    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+        swage_tool::session_policy::CallEffect::Observe
+    }
+
     fn name(&self) -> &str {
         ORIENT_TOOL
     }
@@ -1557,6 +1565,41 @@ mod tests {
                 Err(ToolError::InvalidParameters { .. })
             ));
         }
+    }
+
+    #[test]
+    fn a_read_only_session_can_read_orientation_cards() {
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_tool::{
+            permission::{PermissionCheckResult, PermissionConfig},
+            session_policy::{SessionPolicy, TurnAttendance},
+        };
+
+        let tool = KnowledgeOrientTool;
+        let grants = PermissionConfig {
+            allow: vec![tool.name().into()],
+            ..Default::default()
+        };
+        let policy = SessionPolicy {
+            preset: PermissionPreset::ReadOnly,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        };
+
+        assert_eq!(
+            policy
+                .check_call(
+                    &grants,
+                    &tool,
+                    &json!({}),
+                    TurnAttendance::Attended,
+                    true,
+                    |_| false
+                )
+                .unwrap(),
+            PermissionCheckResult::Allowed
+        );
     }
 
     #[test]

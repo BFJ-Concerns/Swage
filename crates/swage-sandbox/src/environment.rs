@@ -66,9 +66,9 @@ pub const PROXY_VARIABLES: &[&str] = &[
 /// through as a sandboxed one does, without reading a key.
 const SSH_AGENT_VARIABLE: &str = "SSH_AUTH_SOCK";
 
-/// What the operator's own programs on the host — their git credential
-/// helpers and signing programs — also need: the session bus and agents a
-/// keyring or a signing key is reached through.
+/// What a program on the host needs to reach the operator's keyring and
+/// signer — a git credential helper, a signing program, or a command that
+/// runs one: the session bus and agents they are reached through.
 const OPERATOR_SESSION_VARIABLES: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
@@ -82,13 +82,11 @@ const OPERATOR_SESSION_VARIABLES: &[&str] = &[
 pub enum CommandPlacement {
     /// Inside the sandbox, whose policy names what else it is given.
     Sandboxed,
-    /// On the host without the sandbox: the operator's proxy and SSH agent
-    /// too.
+    /// On the host without the sandbox — an agent's command where the
+    /// sandbox is off, or one of the operator's own programs the gateway
+    /// runs for an agent's request: the operator's proxy, SSH agent and
+    /// session too, so it reaches what their own programs reach.
     Host,
-    /// One of the operator's own programs the gateway runs on the host for
-    /// an agent's request: the proxy, the SSH agent and the operator's
-    /// session too.
-    OperatorProgram,
 }
 
 /// The install's pass-through names, `[sandbox] environment_passthrough`.
@@ -109,15 +107,15 @@ pub fn configure_environment_passthrough(names: Vec<String>) {
 pub fn constructed_environment(placement: CommandPlacement) -> Vec<(OsString, OsString)> {
     let proxy: &[&str] = match placement {
         CommandPlacement::Sandboxed => &[],
-        CommandPlacement::Host | CommandPlacement::OperatorProgram => PROXY_VARIABLES,
+        CommandPlacement::Host => PROXY_VARIABLES,
     };
     let ssh_agent: &[&str] = match placement {
         CommandPlacement::Sandboxed => &[],
-        CommandPlacement::Host | CommandPlacement::OperatorProgram => &[SSH_AGENT_VARIABLE],
+        CommandPlacement::Host => &[SSH_AGENT_VARIABLE],
     };
     let session: &[&str] = match placement {
-        CommandPlacement::OperatorProgram => OPERATOR_SESSION_VARIABLES,
-        CommandPlacement::Sandboxed | CommandPlacement::Host => &[],
+        CommandPlacement::Host => OPERATOR_SESSION_VARIABLES,
+        CommandPlacement::Sandboxed => &[],
     };
     let passthrough = PASSTHROUGH
         .read()
@@ -178,28 +176,46 @@ mod tests {
         }
     }
 
-    /// A command on the host reaches the operator's SSH agent, as a
-    /// sandboxed one is given it by its policy.
+    /// A command on the host reaches the operator's SSH agent and session —
+    /// the keyring and signer their own programs reach — where a sandboxed
+    /// one is given only what its policy names.
     #[test]
-    fn a_host_command_reaches_the_ssh_agent() {
+    fn a_host_command_reaches_the_operators_agent_and_session() {
         let _lock = crate::SANDBOX_TEST_ENV_LOCK.blocking_lock();
-        let previous = std::env::var_os(SSH_AGENT_VARIABLE);
+        let names = [
+            SSH_AGENT_VARIABLE,
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+        ];
+        let previous: Vec<_> = names.iter().map(std::env::var_os).collect();
         // SAFETY: tests that change the process environment hold the lock.
-        unsafe { std::env::set_var(SSH_AGENT_VARIABLE, "/run/user/1000/ssh-agent.socket") };
-        let has_agent = |placement| {
-            constructed_environment(placement)
-                .iter()
-                .any(|(name, _)| name == SSH_AGENT_VARIABLE)
-        };
-        let host = has_agent(CommandPlacement::Host);
-        let operator = has_agent(CommandPlacement::OperatorProgram);
         unsafe {
-            match previous {
-                Some(value) => std::env::set_var(SSH_AGENT_VARIABLE, value),
-                None => std::env::remove_var(SSH_AGENT_VARIABLE),
+            std::env::set_var(SSH_AGENT_VARIABLE, "/run/user/1000/ssh-agent.socket");
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus");
+            std::env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
+        }
+        let taken = |placement| {
+            let environment = constructed_environment(placement);
+            names
+                .iter()
+                .map(|name| environment.iter().any(|(taken, _)| taken == name))
+                .collect::<Vec<_>>()
+        };
+        let host = taken(CommandPlacement::Host);
+        let sandboxed = taken(CommandPlacement::Sandboxed);
+        unsafe {
+            for (name, value) in names.iter().zip(previous) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
             }
         }
-        assert!(host, "an unsandboxed command reaches the agent");
-        assert!(operator, "the operator's programs reach the agent");
+        assert_eq!(host, [true, true, true], "a host command reaches all three");
+        assert_eq!(
+            sandboxed,
+            [false, false, false],
+            "a sandboxed one is given none"
+        );
     }
 }

@@ -75,14 +75,13 @@ fn spawn_person_turn(
     thread_id: Option<Uuid>,
     input: turn::TurnInput,
     tx: mpsc::UnboundedSender<ServerEvent>,
-    subscription: Arc<Mutex<SubscriptionState>>,
 ) {
     let state = state.clone();
     tokio::spawn(async move {
         let queued_copy = input.clone();
         // The session owns the running turn. Its queue holds this message
         // for the selected thread, including a sibling of the running one.
-        let running = state.active_turns.lock().await.contains_key(&session_id);
+        let running = state.turn_ownership.session(session_id).is_held().await;
         let must_queue = if running {
             Ok(true)
         } else {
@@ -91,9 +90,19 @@ fn spawn_person_turn(
         let result = match must_queue {
             Ok(true) => Err(GatewayError::TurnInProgress { session_id }),
             Ok(false) => {
-                turn::process_person_turn(&state, session_id, thread_id, input, subscription).await
+                turn::process_person_turn(
+                    &state,
+                    session_id,
+                    thread_id,
+                    input,
+                    Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+                )
+                .await
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                crate::turn_queue::announce_turn_error(&state, session_id, None, &error).await;
+                return;
+            }
         };
         match result {
             Ok(()) => {}
@@ -123,14 +132,9 @@ fn spawn_person_turn(
                     });
                 }
             }
-            // How the turn ended reaches the view open on the session now,
-            // which may not be the connection that sent the message.
-            Err(e) => {
-                let (code, message) = classify_gateway_error(&e);
-                state
-                    .send_to_session(session_id, &ServerEvent::Error { code, message })
-                    .await;
-            }
+            // How the turn ended reached the views open on the session as
+            // the turn handed the session on.
+            Err(_) => {}
         }
     });
 }
@@ -265,7 +269,6 @@ pub(crate) async fn dispatch_client_message(
                             turn::TurnInput::with_attachments(turn_content, attachments)
                                 .with_client_id(client_id),
                             tx.clone(),
-                            Arc::clone(&subscription),
                         );
                     } else {
                         // Unknown skill — pass the original message through unchanged.
@@ -276,7 +279,6 @@ pub(crate) async fn dispatch_client_message(
                             turn::TurnInput::with_attachments(content, attachments)
                                 .with_client_id(client_id),
                             tx.clone(),
-                            Arc::clone(&subscription),
                         );
                     }
                 }
@@ -289,7 +291,6 @@ pub(crate) async fn dispatch_client_message(
                         turn::TurnInput::with_attachments(content, attachments)
                             .with_client_id(client_id),
                         tx.clone(),
-                        Arc::clone(&subscription),
                     );
                 }
             }
@@ -489,7 +490,7 @@ pub(crate) async fn dispatch_client_message(
 }
 
 /// Map a `GatewayError` to a (code, message) pair suitable for a client Error event.
-pub(super) fn classify_gateway_error(err: &swage_core::GatewayError) -> (String, String) {
+pub(crate) fn classify_gateway_error(err: &swage_core::GatewayError) -> (String, String) {
     use swage_core::GatewayError;
     match err {
         GatewayError::TurnInProgress { .. } => {

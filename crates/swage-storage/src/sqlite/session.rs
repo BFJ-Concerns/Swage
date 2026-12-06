@@ -13,6 +13,7 @@ use crate::model::{
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::SessionStore;
+use swage_protocol::client::permission::PermissionPreset;
 
 /// The session columns every read selects, in `row_to_session` order.
 /// Table-qualified so the activity join can add its own `created_at`.
@@ -20,7 +21,14 @@ const SESSION_COLUMNS: &str = "sessions.id, sessions.topic_id, sessions.agent_id
     sessions.metadata_json, sessions.selected_model_id, \
     sessions.active_workspace_attachment_id, sessions.created_at, sessions.updated_at, \
     sessions.origin_kind, sessions.origin_source_id, sessions.archived_at, \
-    sessions.dispatch_bounds_json, sessions.delegated_selection_json";
+    sessions.permission_preset, sessions.dispatch_bounds_json, sessions.delegated_selection_json";
+
+pub(super) fn preset_column(preset: PermissionPreset) -> String {
+    match serde_json::to_value(preset) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => unreachable!("a preset serialises as its name"),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -38,10 +46,11 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
     let origin_kind: String = row.get(8)?;
     let origin_source_id: Option<String> = row.get(9)?;
     let archived_at: Option<String> = row.get(10)?;
-    let dispatch_bounds = parse_json_column(&row.get::<_, String>(11)?, 11)?;
+    let permission_preset: Option<String> = row.get(11)?;
+    let dispatch_bounds = parse_json_column(&row.get::<_, String>(12)?, 12)?;
     let delegated_selection = row
-        .get::<_, Option<String>>(12)?
-        .map(|json| parse_json_column(&json, 12))
+        .get::<_, Option<String>>(13)?
+        .map(|json| parse_json_column(&json, 13))
         .transpose()?;
 
     let origin = SessionOrigin::from_columns(
@@ -68,6 +77,17 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
             .map(parse_uuid)
             .transpose()?,
         archived_at: archived_at.as_deref().map(parse_dt).transpose()?,
+        permission_preset: permission_preset
+            .map(|preset| {
+                serde_json::from_value(serde_json::Value::String(preset)).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        11,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()?,
         created_at: parse_dt(&created)?,
         updated_at: parse_dt(&updated)?,
     })
@@ -76,9 +96,9 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
 /// A session row joined with its message and turn activity.
 fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionActivity> {
     let session = row_to_session(row)?;
-    let last_activity: String = row.get(13)?;
-    let latest_message: Option<String> = row.get(14)?;
-    let has_interrupted_turn: bool = row.get(15)?;
+    let last_activity: String = row.get(14)?;
+    let latest_message: Option<String> = row.get(15)?;
+    let has_interrupted_turn: bool = row.get(16)?;
     let read_turn = |id_column: usize, state_column: usize| {
         row.get::<_, Option<String>>(id_column)?
             .map(|id| {
@@ -96,18 +116,18 @@ fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionA
             })
             .transpose()
     };
-    let has_processing_turn = row.get(18)?;
+    let has_processing_turn = row.get(19)?;
     Ok(SessionActivity {
-        latest_turn: read_turn(16, 17)?,
+        latest_turn: read_turn(17, 18)?,
         active_turn: if has_processing_turn {
-            read_turn(19, 20)?
+            read_turn(20, 21)?
         } else {
             None
         },
         has_processing_turn,
         last_activity: parse_dt(&last_activity)?,
         latest_message,
-        opening_message: row.get(21)?,
+        opening_message: row.get(22)?,
         has_interrupted_turn,
         session,
     })
@@ -584,6 +604,56 @@ impl SessionStore for SqliteStorage {
                 id: id.to_string(),
             });
         }
+        self.get_session(id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })
+    }
+
+    async fn set_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let stored = preset_column(preset);
+        let affected = self
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE sessions SET permission_preset = ?2 WHERE id = ?1",
+                    params![id.to_string(), stored],
+                )
+            })
+            .await?;
+        if affected == 0 {
+            return Err(StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            });
+        }
+        self.get_session(id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })
+    }
+
+    async fn initialise_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let stored = preset_column(preset);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET permission_preset = ?2 \
+                     WHERE id = ?1 AND permission_preset IS NULL",
+                params![id.to_string(), stored],
+            )
+        })
+        .await?;
         self.get_session(id)
             .await?
             .ok_or_else(|| StorageError::NotFound {
@@ -1195,6 +1265,30 @@ mod tests {
 
         let fetched = storage.get_session(session.id).await.unwrap().unwrap();
         assert_eq!(fetched.metadata, Some(metadata));
+    }
+
+    /// A first preset is written only where the session has none, so a
+    /// switch made meanwhile is never overwritten by a stale default.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initialising_a_preset_keeps_one_already_set() {
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let (storage, topic_id) = make_storage_with_topic().await;
+        let session = storage.create_session(new_session(topic_id)).await.unwrap();
+        let first = storage
+            .initialise_session_permission_preset(session.id, PermissionPreset::Workspace)
+            .await
+            .unwrap();
+        assert_eq!(first.permission_preset, Some(PermissionPreset::Workspace));
+        storage
+            .set_session_permission_preset(session.id, PermissionPreset::ReadOnly)
+            .await
+            .unwrap();
+        let again = storage
+            .initialise_session_permission_preset(session.id, PermissionPreset::Workspace)
+            .await
+            .unwrap();
+        assert_eq!(again.permission_preset, Some(PermissionPreset::ReadOnly));
     }
 
     #[tokio::test(flavor = "multi_thread")]

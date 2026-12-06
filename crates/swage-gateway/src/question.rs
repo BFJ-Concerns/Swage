@@ -7,6 +7,8 @@
 //! the route that takes an answer keeps it with [`remember_answer`], and a
 //! turn reads what applies to it with [`SessionAnswers::load`].
 
+pub(crate) mod deadline;
+
 use std::path::{Path, PathBuf};
 
 use swage_core::GatewayError;
@@ -52,41 +54,6 @@ pub(crate) fn session_question_place(
     }
 }
 
-/// The session a question was raised in.
-pub(crate) async fn question_session_id(
-    state: &AppState,
-    approval: &ApprovalRequest,
-) -> Result<Uuid, ApiError> {
-    owner_session_id(state.storage.as_ref(), &approval.owner)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .ok_or_else(|| ApiError::not_found("question's conversation", approval.id))
-}
-
-/// The session whose execution waits on a question: the turn's thread's, or
-/// the thread's of the reply a control acts on. `None` once that execution's
-/// record has gone.
-pub(crate) async fn owner_session_id(
-    storage: &dyn swage_storage::store::Storage,
-    owner: &QuestionOwner,
-) -> Result<Option<Uuid>, swage_core::StorageError> {
-    let thread_id = match owner {
-        QuestionOwner::Turn(turn_id) => {
-            storage.get_turn(*turn_id).await?.map(|turn| turn.thread_id)
-        }
-        QuestionOwner::ReplyAction(action) => storage
-            .get_message(action.message_id)
-            .await?
-            .map(|message| message.thread_id),
-    };
-    let Some(thread_id) = thread_id else {
-        return Ok(None);
-    };
-    Ok(swage_storage::store::ThreadStore::get(storage, thread_id)
-        .await?
-        .map(|thread| thread.session_id))
-}
-
 /// Keep the person's allowing answer to `approval` for the scope they
 /// chose. `Once` keeps nothing. The answer is kept as the question's own
 /// subject, so it covers what was asked, with the access that was asked.
@@ -98,7 +65,9 @@ pub(crate) async fn remember_answer(
     if scope.is_once() {
         return Ok(());
     }
-    let session_id = question_session_id(state, approval).await?;
+    let session_id = approval
+        .session_id
+        .ok_or_else(|| ApiError::not_found("question owner", approval.id))?;
     let place = question_place(state, session_id).await?;
     let Some(answer) = RememberedAnswer::given(approval.subject.clone(), scope, &place) else {
         return Err(ApiError::validation(
@@ -144,6 +113,7 @@ pub(crate) async fn remembered_location_root(
         .locations();
     let masked_paths: Vec<PathBuf> = within_private.map(Path::to_path_buf).into_iter().collect();
     let authority = swage_tool::filesystem_authority::FilesystemAuthority {
+        writable_roots: &[],
         attachments: &[],
         remembered: &remembered,
         masked_paths: &masked_paths,
@@ -163,13 +133,23 @@ pub(crate) async fn list_remembered_answers(
     remembered_answer_list(&state, |_| true).await
 }
 
-/// The answers remembered for one topic.
+/// The answers remembered for the topic and for its individual sessions.
 pub(crate) async fn list_topic_remembered_answers(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(topic_id): axum::extract::Path<Uuid>,
 ) -> Result<axum::Json<RememberedAnswerListResponse>, ApiError> {
-    remembered_answer_list(&state, |remembered_for| {
-        *remembered_for == RememberedFor::Topic { topic_id }
+    let sessions: std::collections::HashSet<_> = state
+        .storage
+        .list_by_topic(topic_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    remembered_answer_list(&state, |remembered_for| match remembered_for {
+        RememberedFor::Topic { topic_id: id } => *id == topic_id,
+        RememberedFor::Session { session_id } => sessions.contains(session_id),
+        RememberedFor::Everywhere => false,
     })
     .await
 }
@@ -195,25 +175,35 @@ async fn remembered_answer_list(
     Ok(axum::Json(RememberedAnswerListResponse { answers }))
 }
 
-/// Forget a remembered answer: what it allowed is asked about again from
-/// the next turn on. The store audits it.
+/// Forget a remembered answer and refresh the authorities that use it.
 pub(crate) async fn forget_remembered_answer(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    if state
+    let answer = state
         .storage
         .forget_answer(id)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
-    {
-        // A forgotten location leaves the turns' sandboxes from their next
-        // call.
-        state.sandbox_grants.changed();
-        Ok(axum::http::StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::not_found("remembered answer", id))
+        .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
+
+    match answer.subject {
+        QuestionSubject::Location { .. } => state.sandbox_grants.changed(),
+        QuestionSubject::Site { host } => {
+            if let Some(browser) = state.browser_runtime.host().await {
+                let session = match answer.remembered_for {
+                    RememberedFor::Session { session_id } => Some(session_id.to_string()),
+                    // Site questions offer session and install scopes.
+                    RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
+                };
+                browser.forget_site(&host, session.as_deref());
+            }
+        }
+        QuestionSubject::ToolCall { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Unrestricted => {}
     }
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// The remembered answers that apply to one session's questions, as read
@@ -294,9 +284,70 @@ impl SessionAnswers {
                 QuestionSubject::Location { path, access } => Some((PathBuf::from(path), *access)),
                 QuestionSubject::ToolCall { .. }
                 | QuestionSubject::Site { .. }
-                | QuestionSubject::Unsandboxed => None,
+                | QuestionSubject::Unsandboxed
+                | QuestionSubject::Unrestricted => None,
             })
             .collect()
+    }
+}
+
+/// Reach a session's preset allowed with nobody asked: a location or a site
+/// beyond the session's answers, reached by `tool` under an unrestricted
+/// session or one that skips questions.
+pub(crate) struct UnansweredReach<'a> {
+    pub(crate) session_id: Option<Uuid>,
+    pub(crate) owner: QuestionOwner,
+    pub(crate) tool: &'a str,
+    /// The call that made this one — a Python program's — where it was
+    /// made by another call.
+    pub(crate) parent_call_id: Option<&'a str>,
+    pub(crate) subject: &'a QuestionSubject,
+    /// What was reached, in the summary's words: "write /srv/notes",
+    /// "open example.org".
+    pub(crate) reached: String,
+    pub(crate) policy: &'a swage_tool::session_policy::SessionPolicy,
+}
+
+/// Record `reach` in the audit trail before it happens. A record that
+/// cannot be written allows nothing: `false` says the reach is refused.
+pub(crate) async fn record_unanswered_reach(
+    storage: &dyn swage_storage::Storage,
+    reach: UnansweredReach<'_>,
+) -> bool {
+    let (entity_kind, entity_id) = match reach.owner {
+        QuestionOwner::Turn(id) => ("turn", id),
+        QuestionOwner::ReplyAction(action) => ("reply_action", action.invocation_id),
+        QuestionOwner::Session(id) => ("session", id),
+    };
+    let recorded = storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: reach.session_id,
+            entity_kind: entity_kind.into(),
+            entity_id: entity_id.to_string(),
+            event_kind: "reach_allowed_unanswered".into(),
+            summary: format!(
+                "{} allowed to {} without a question, under the {} preset",
+                reach.tool,
+                reach.reached,
+                reach.policy.preset.describe()
+            ),
+            metadata: serde_json::json!({
+                "owner": reach.owner,
+                "tool": reach.tool,
+                "parent_call_id": reach.parent_call_id,
+                "subject": reach.subject,
+                "preset": reach.policy.preset,
+                "skip_questions": reach.policy.skip_questions,
+            }),
+        })
+        .await;
+    match recorded {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "cannot record reach allowed without a question; refusing it");
+            false
+        }
     }
 }
 
@@ -363,6 +414,34 @@ mod tests {
             )
             .await
             .unwrap();
+        let topic_session = storage
+            .create_session(swage_storage::fixtures::new_session(topic_id))
+            .await
+            .unwrap();
+        let session_answer = storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: read_of("/srv/session-notes"),
+                    remembered_for: RememberedFor::Session {
+                        session_id: topic_session.id,
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: read_of("/srv/general-notes"),
+                    remembered_for: RememberedFor::Session {
+                        session_id: session.id,
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
         let place = QuestionPlace {
             session_id: session.id,
             topic_id: None,
@@ -379,7 +458,7 @@ mod tests {
             .await
             .unwrap()
             .0;
-        assert_eq!(every.answers.len(), 2);
+        assert_eq!(every.answers.len(), 4);
         let topic = list_topic_remembered_answers(
             axum::extract::State(state.clone()),
             axum::extract::Path(topic_id),
@@ -387,14 +466,34 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(
-            topic
-                .answers
-                .iter()
-                .map(|entry| entry.subject.clone())
-                .collect::<Vec<_>>(),
-            [read_of("/srv/notes")]
-        );
+        assert_eq!(topic.answers.len(), 2);
+        assert!(topic.answers.iter().any(|entry| {
+            entry.subject == read_of("/srv/notes")
+                && entry.remembered_for == (RememberedFor::Topic { topic_id })
+        }));
+        assert!(topic.answers.iter().any(|entry| {
+            entry.id == session_answer.id
+                && entry.remembered_for
+                    == (RememberedFor::Session {
+                        session_id: topic_session.id,
+                    })
+        }));
+
+        forget_remembered_answer(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(session_answer.id),
+        )
+        .await
+        .unwrap();
+        let remaining = list_topic_remembered_answers(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(topic_id),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(remaining.answers.len(), 1);
+        assert_eq!(remaining.answers[0].subject, read_of("/srv/notes"));
 
         forget_remembered_answer(
             axum::extract::State(state.clone()),
