@@ -1208,6 +1208,20 @@ async fn coordinate_turn(
     )?;
     let model_name = config.default_model_id().to_string();
     let provider_route = crate::startup::selected_provider_route(&config);
+    let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
+        state,
+        &active_graph,
+        &crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            graph_revision: active_graph.revision,
+            provider: &hook_provider,
+            stop: Some(&cancel_token),
+        },
+    );
     let agent_handle = launch_turn_runtime(
         state,
         RuntimeLaunch {
@@ -1227,6 +1241,7 @@ async fn coordinate_turn(
             user_message: before_inbound.canonical_content.clone(),
             assembled_messages,
             compaction_summariser,
+            model_call_steps,
             agent_config,
             dispatcher,
             compaction_focus,

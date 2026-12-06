@@ -29,6 +29,9 @@ pub(crate) struct StepRecord<'a> {
     pub site: &'a str,
     pub implementation: Option<&'a str>,
     pub fallback: Option<&'a str>,
+    /// The value the step was given, where the record keeps it beside what
+    /// the step returned.
+    pub input: Option<&'a Value>,
 }
 
 /// Record one visit to a step. Registered secret values are masked in what
@@ -51,6 +54,7 @@ pub(crate) async fn record_step(
     };
     let mut metadata = json!({
         "turn_id": record.turn_id,
+        "input": record.input,
         "site": record.site,
         "revision": call.graph_revision,
         "step": call.step,
@@ -65,6 +69,7 @@ pub(crate) async fn record_step(
             swage_core::secret_masking::mask_json_strings(&mut metadata, &values);
         }
         Err(_) => {
+            metadata["input"] = Value::Null;
             metadata["fallback"] = Value::Null;
             metadata["failure"] = Value::Null;
             metadata["result"] = Value::Null;
@@ -149,6 +154,7 @@ impl StepRunner {
     ) -> Result<T, String> {
         let mut implementation = None;
         let mut fallback = None;
+        let given = input.clone();
         let value = match &call.step.filler {
             StepFiller::Plugin { name } => {
                 let draw = slot_variant(
@@ -202,6 +208,7 @@ impl StepRunner {
                 site: self.site,
                 implementation: implementation.as_deref(),
                 fallback: fallback.as_deref(),
+                input: Some(&given),
             },
             match &result {
                 Ok(_) => Ok(recorded.unwrap_or(Value::Null)),

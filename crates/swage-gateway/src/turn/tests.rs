@@ -30449,6 +30449,116 @@ async fn a_step_after_context_assembly_edits_what_the_model_call_receives() {
     assert_eq!(steps[0].metadata["outcome"], "completed");
 }
 
+/// A step after the model call edits the reply the turn shows and stores,
+/// and its visit records the reply as the model gave it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_after_the_model_call_edits_the_reply_the_turn_keeps() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, _captured_requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("reply-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"reply-steps\"\nversion = \"1\"\ndescription = \"Marks the reply as checked.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"mark_checked\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("mark_checked", (reply) => ({ ...reply, text: reply.text + " (checked)" }));"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("reply-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        body + 1,
+        TurnStep {
+            id: "mark_checked".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::After,
+            filler: StepFiller::Plugin {
+                name: "reply-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let thread = storage.list_by_session(session.id).await.unwrap()[0].clone();
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(
+        turns[0].assistant_response.as_deref(),
+        Some("answer (checked)")
+    );
+    let steps: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].metadata["site"], "model_call");
+    assert_eq!(steps[0].metadata["revision"], revision.revision);
+    assert_eq!(steps[0].metadata["outcome"], "completed");
+    assert_eq!(steps[0].metadata["input"]["text"], "answer");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_program_plugin_completes_on_the_turns_own_model() {
     use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};

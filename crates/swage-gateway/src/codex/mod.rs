@@ -5,12 +5,14 @@ use std::{path::Path, sync::Arc, time::Instant};
 
 use serde_json::{Value, json};
 use swage_agent::event::SchemaValidationError;
+use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
 use swage_agent::{
     AgentConfig, AgentError, AgentEvent, OutboundMessage, extraction::extract_json_values,
 };
 use swage_codex::{AppServerClient, ClientError, ContentItem, DynamicToolSpec, ToolCallResponse};
 use swage_core::{
-    ChatMessage, Effort, EffortCapability, EffortControl, ResolvedEffort, Role, StorageError,
+    ChatMessage, Effort, EffortCapability, EffortControl, FinishReason, ResolvedEffort, Role,
+    StorageError,
 };
 use swage_storage::{
     model::{AppendMessage, NewAuditEvent, NewToolCall, ThreadState, TurnState},
@@ -156,6 +158,9 @@ pub struct CodexTurnRequest {
     pub dispatcher: Arc<ToolDispatcher>,
     pub event_tx: mpsc::UnboundedSender<AgentEvent>,
     pub cancellation: CancellationToken,
+    /// The steps served after each completed round. While any are served the
+    /// round's text is held until they return.
+    pub model_call_steps: Option<Arc<dyn ModelCallSteps>>,
 }
 
 /// Codex's app-server accepts the documented named per-turn effort control
@@ -194,6 +199,21 @@ fn settle_provider_round(
         round,
         outcome,
     });
+}
+
+async fn settle_cancelled_turn(
+    state: &AppState,
+    request: &CodexTurnRequest,
+) -> Result<(), AgentError> {
+    state
+        .storage
+        .update_turn_state(request.turn_id, TurnState::Cancelled)
+        .await?;
+    state
+        .storage
+        .update_state(request.thread_id, ThreadState::Idle)
+        .await?;
+    Ok(())
 }
 
 pub async fn run_turn(
@@ -436,8 +456,7 @@ async fn run_turn_inner(
                     if let Some(turn_id) = codex_turn_id.as_deref() {
                         let _ = client.request("turn/interrupt", json!({"threadId":codex_thread_id,"turnId":turn_id})).await;
                     }
-                    state.storage.update_turn_state(request.turn_id, TurnState::Cancelled).await?;
-                    state.storage.update_state(request.thread_id, ThreadState::Idle).await?;
+                    settle_cancelled_turn(&state, &request).await?;
                     settle_provider_round(
                         &request,
                         round,
@@ -508,7 +527,9 @@ async fn run_turn_inner(
                         "item/agentMessage/delta" => {
                             if let Some(delta) = incoming.params.get("delta").and_then(Value::as_str) {
                                 response_text.push_str(delta);
-                                let _ = request.event_tx.send(AgentEvent::Token { content: delta.to_string() });
+                                if request.model_call_steps.is_none() {
+                                    let _ = request.event_tx.send(AgentEvent::Token { content: delta.to_string() });
+                                }
                             }
                         }
                         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -528,7 +549,9 @@ async fn run_turn_inner(
                                 && let Some(text) = item.get("text").and_then(Value::as_str)
                             {
                                 response_text = text.to_string();
-                                let _ = request.event_tx.send(AgentEvent::Token { content: text.to_string() });
+                                if request.model_call_steps.is_none() {
+                                    let _ = request.event_tx.send(AgentEvent::Token { content: text.to_string() });
+                                }
                             }
                             let _ = record_audit(&state.storage, request.session_id, request.turn_id, "codex_item", item.get("type").and_then(Value::as_str).unwrap_or("item"), json!({
                                 "codex_thread_id":codex_thread_id,
@@ -589,6 +612,31 @@ async fn run_turn_inner(
         while let Some(result) = tool_tasks.join_next().await {
             if let Err(error) = result {
                 tracing::warn!(%error, "Codex dynamic-tool dispatch task panicked");
+            }
+        }
+
+        if let Some(steps) = request.model_call_steps.as_ref() {
+            // The round's calls ran inside it, so the reply reaches the steps
+            // closed; Codex's own thread keeps the model's words.
+            let reply = ModelReply {
+                text: std::mem::take(&mut response_text),
+                tool_calls: Vec::new(),
+                finish_reason: FinishReason::Stop,
+            };
+            tokio::select! {
+                biased;
+                () = request.cancellation.cancelled() => {
+                    settle_cancelled_turn(&state, &request).await?;
+                    return Err(AgentError::Cancelled);
+                }
+                reply = steps.after(round, reply, ReplyCalls::Closed) => {
+                    response_text = reply.text;
+                }
+            }
+            if !response_text.is_empty() {
+                let _ = request.event_tx.send(AgentEvent::Token {
+                    content: response_text.clone(),
+                });
             }
         }
 
@@ -1136,6 +1184,7 @@ mod tests {
             false,
             AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
             CancellationToken::new(),
+            None,
         )
         .await
     }
@@ -1181,6 +1230,7 @@ mod tests {
             fail_audit_writes,
             agent_config,
             CancellationToken::new(),
+            None,
         )
         .await
     }
@@ -1210,6 +1260,7 @@ mod tests {
         fail_audit_writes: bool,
         agent_config: AgentConfig,
         cancellation: CancellationToken,
+        model_call_steps: Option<Arc<dyn ModelCallSteps>>,
     ) -> (
         Result<OutboundMessage, AgentError>,
         Vec<Value>,
@@ -1273,6 +1324,7 @@ mod tests {
             dispatcher: Arc::new(dispatcher),
             event_tx,
             cancellation,
+            model_call_steps,
         };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -1310,6 +1362,7 @@ mod tests {
             false,
             AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
             cancellation,
+            None,
         )
         .await;
         let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
@@ -1328,6 +1381,95 @@ mod tests {
             json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"done"}}),
             json!({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"fake-turn","status":"completed","error":null}}}),
         ]
+    }
+
+    /// Rewrites each reply's text to a fixed answer and records what it saw.
+    struct RewriteReply {
+        seen: std::sync::Mutex<Vec<(usize, ModelReply, ReplyCalls)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelCallSteps for RewriteReply {
+        async fn after(&self, round: usize, reply: ModelReply, calls: ReplyCalls) -> ModelReply {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((round, reply.clone(), calls));
+            ModelReply {
+                text: "{\"answer\":\"edited\"}".into(),
+                ..reply
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn steps_after_the_model_call_edit_a_codex_round_before_it_is_checked_or_shown() {
+        let scenario = json!({"keepOpen":true,"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                    {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"not "}},
+                    {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"json"}},
+                    {"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"fake-turn","status":"completed","error":null}}}
+                ]
+            }
+        ]});
+        let steps = Arc::new(RewriteReply {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let (result, _, storage, events) = run_scripted_turn_inner(
+            scenario,
+            ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
+            permissions(&[], &[]),
+            None,
+            false,
+            AgentConfig::new("gateway")
+                .with_workspace("/work", vec!["/work".into()])
+                .with_output_schema(
+                    json!({
+                        "type": "object",
+                        "properties": {"answer": {"type": "string"}},
+                        "required": ["answer"]
+                    }),
+                    0,
+                ),
+            CancellationToken::new(),
+            Some(steps.clone() as Arc<dyn ModelCallSteps>),
+        )
+        .await;
+        let result = result.expect("the edited reply satisfies the schema");
+
+        assert_eq!(result.response, "{\"answer\":\"edited\"}");
+        assert_eq!(result.structured_output, Some(json!({"answer": "edited"})));
+        let seen = steps.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, 1);
+        assert_eq!(seen[0].1.text, "not json");
+        assert_eq!(seen[0].2, ReplyCalls::Closed);
+        let tokens: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Token { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tokens,
+            ["{\"answer\":\"edited\"}"],
+            "the held round is sent once, as edited"
+        );
+        let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
+        let threads = storage.list_by_session(sessions[0].id).await.unwrap();
+        let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
+        assert_eq!(
+            turns[0].assistant_response.as_deref(),
+            Some("{\"answer\":\"edited\"}")
+        );
     }
 
     #[tokio::test]

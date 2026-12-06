@@ -1562,8 +1562,8 @@ failure.
 
 The turn graph is a versioned declaration of which implementation fills each
 slot in the turn pipeline. The gateway looks up `context_program`,
-`succession`, `tool_dispatch`, `curator` and `judge` at fixed points in the
-pipeline. Changing the order of the declared slots has no effect on when
+`succession`, `model_call`, `tool_dispatch`, `curator` and `judge` at fixed
+points in the pipeline. Changing the order of the declared slots has no effect on when
 they run. A slot's filler is `builtin` (the kernel's own implementation), `plugin` (an installed plugin
 that provides the slot with `swage.provide.slot(name, handler)`), or
 `workflow` (a saved workflow in the general scope, run with the step's
@@ -1584,7 +1584,7 @@ The live path must use unique step IDs and include each required slot once.
 |---|---|---|
 | `context_program` | Yes | Built-in or plugin |
 | `succession` | No | Built-in, plugin or saved workflow |
-| `tool_dispatch`, `judge` | Yes | Built-in |
+| `model_call`, `tool_dispatch`, `judge` | Yes | Built-in |
 | `curator` | No | Built-in |
 
 A named plugin must be serving and provide the slot. A named workflow must
@@ -1622,7 +1622,7 @@ request. After steps receive and return `SuccessionSummary` (`{ summary }`).
 An invalid or failed transform stops the pass and leaves the ordinary
 runtime compaction fallback available.
 
-Three other sites take added steps, each a plugin or a saved workflow:
+Four other sites take added steps, each a plugin or a saved workflow:
 
 - **Before and after `tool_dispatch`.** A before step receives the model's
   call as a `ToolCall` (`{ call_id, name, arguments }`) and returns the call
@@ -1639,6 +1639,19 @@ Three other sites take added steps, each a plugin or a saved workflow:
   context-program slot's message rules. A step that fails, or returns
   messages a provider would refuse, leaves the assembled messages in place.
   The context program has no before steps.
+- **After `model_call`.** An after step receives each round's reply as a
+  `ModelReply` (`{ text, tool_calls, finish_reason }`) and returns the reply
+  the turn goes on with: the text the person sees and the record keeps, and
+  the calls that run, each under the session's grants and approvals as if
+  the model had raised it. A step may drop, rewrite or add a call. Every
+  call needs a tool name and an ID unique in the reply, and
+  `finish_reason` may not change. While steps are served, a round's text is
+  held back until they return. On the Codex runtime the calls run inside
+  the round, so the reply arrives and returns with none, and Codex's own
+  thread keeps the model's words. A step that fails, or returns a reply
+  that breaks these rules, leaves the reply as it received it. The model
+  call has no before steps: the steps after `context_program` already
+  receive what it is sent.
 - **Before and after `curator`.** A before step receives a pass's brief
   as `CuratorInput` (`{ brief }`) and returns the brief the curator reads.
   If it fails, the pass fails and the conversation stays unread for the
@@ -1655,7 +1668,7 @@ run under that conversation's permission preset. A transform's host reads
 no secrets, because what it returns goes on to a
 tool, a model or the next step. The `turn_graph_step` audit events
 identify the captured graph revision, turn, site, step, implementation,
-outcome and result for every site. Ordinary and delegated turns use these
+outcome, the input the step received and its result for every site. Ordinary and delegated turns use these
 steps; succession steps run only when the turn's history is eligible.
 
 A plugin filling a slot runs in its isolate with the `model` grant's

@@ -1121,8 +1121,8 @@ Send `{"graph":{"steps":[...],"hooks":[...],"branches":[...]}}`.
 A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
 `{"kind":"plugin","name":"…"}` or `{"kind":"workflow","name":"…"}`.
 
-- The live path requires `context_program`, `tool_dispatch` and `judge` once
-  each. It may include `succession` and `curator` once. A graph without
+- The live path requires `context_program`, `model_call`, `tool_dispatch`
+  and `judge` once each. It may include `succession` and `curator` once. A graph without
   `curator` runs no idle curation pass, as `memory.curator = false` does. All slots take built-in
   fillers. Only `context_program` and `succession` take plugins, and only
   `succession` takes a saved general-scope workflow. A plugin must serve
@@ -1140,6 +1140,13 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     failed step leaves the result unchanged.
   - `context_program`, after: receives `{messages}` and returns the
     messages the model call is sent. A failed step leaves them unchanged.
+  - `model_call`, after: receives each round's `ModelReply`
+    `{text, tool_calls, finish_reason}` and returns the reply the turn
+    keeps and the calls that run, under the session's grants and
+    approvals. Call IDs must be non-empty and unique, and
+    `finish_reason` must not change. The round's text is held until the
+    steps return. On Codex the reply carries no calls in or out. A failed
+    or refused step leaves the reply unchanged. No before steps.
   - `curator`, before: receives `CuratorInput` `{brief}` and returns the
     brief. A failed step fails the pass.
   - `curator`, after: receives `CuratorOutput`
@@ -1147,7 +1154,8 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     `reply` may change. The curator's body is always built in.
 
   Each visit is recorded as a `turn_graph_step` audit event with the
-  revision, `site`, step, implementation and outcome. A step's host reads
+  revision, `site`, step, implementation, outcome and the input the step
+  received. A step's host reads
   no secrets. A slot filler's `swage.complete` with no model goes to the
   serving turn's model, a delegated agent's included. Workers of a
   workflow run that a session starts run under that session's

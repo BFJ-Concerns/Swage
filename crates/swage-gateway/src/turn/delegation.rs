@@ -552,12 +552,27 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 turn_id,
                 report: assembly_report,
             });
+        let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
+            &self.state,
+            &active_graph,
+            &crate::turn_graph::steps::StepTurn {
+                config: &self.config,
+                context: &slot_context,
+                topic_id: self.topic.id,
+                session_id: session.id,
+                turn_id,
+                graph_revision: active_graph.revision,
+                provider: &provider,
+                stop: Some(cancel_token),
+            },
+        );
         let session_id = session.id;
         Ok(DelegatedAssembly {
             tool_dispatcher: dispatcher,
             messages: output.messages,
             report,
             compaction_summariser,
+            model_call_steps,
             observe_end: (!end_hooks.is_empty()).then(|| {
                 Box::new(move |state| {
                     Box::pin(async move {

@@ -299,6 +299,7 @@ impl SummaryVisit {
                 site: self.site.as_str(),
                 implementation,
                 fallback,
+                input: None,
             },
             result.map_err(ToString::to_string),
         )

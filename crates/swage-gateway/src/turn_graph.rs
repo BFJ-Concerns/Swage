@@ -14,6 +14,7 @@
 //! boundary — never depends on a revision.
 
 pub mod execution;
+pub(crate) mod model_call;
 pub(crate) mod steps;
 pub(crate) mod tool_dispatch;
 
@@ -593,14 +594,15 @@ fn takes(slot: TurnSlot, filler: &StepFiller) -> bool {
 
 /// Whether the kernel's point for `slot` runs added steps at `position`:
 /// around the succession body, the curation pass and a tool call's
-/// dispatch, and after context assembly, where the messages the model call receives are
-/// final. Before assembly the kernel has only the turn's elements, which
-/// no step contract describes yet.
+/// dispatch, after context assembly, where the messages the model call
+/// receives are final, and after the model call, over its reply. Before
+/// assembly the kernel has only the turn's elements, and before the model
+/// call only a per-round request; no step contract describes either.
 fn takes_added_step(slot: TurnSlot, position: StepPosition) -> bool {
     match (slot, position) {
         (_, StepPosition::Body) => false,
         (TurnSlot::Succession | TurnSlot::ToolDispatch | TurnSlot::Curator, _) => true,
-        (TurnSlot::ContextProgram, StepPosition::After) => true,
+        (TurnSlot::ContextProgram | TurnSlot::ModelCall, StepPosition::After) => true,
         _ => false,
     }
 }
@@ -918,27 +920,25 @@ mod tests {
         }
     }
 
-    /// The succession step can be left off the live path; a step the
-    /// kernel cannot run a turn without cannot, and the record says which.
+    /// The succession and curator steps can be left off the live path; a
+    /// step the kernel cannot run a turn without cannot, and the record says
+    /// which.
     #[tokio::test(flavor = "multi_thread")]
-    async fn only_the_succession_step_can_be_removed() {
+    async fn only_the_succession_and_curator_steps_can_be_removed() {
         let dir = tempfile::tempdir().unwrap();
         let (graph, _, _) = service(dir.path()).await;
-        let mut without_context = TurnGraph::shipped();
-        without_context
-            .steps
-            .retain(|step| step.slot != TurnSlot::ContextProgram);
-        let refused = graph.propose(without_context, None).await.unwrap();
-        assert_eq!(refused.activation, RevisionActivation::Failed);
-        assert!(
-            refused
-                .failure
-                .as_deref()
-                .unwrap()
-                .contains("slot 'context_program' is not on the live path"),
-            "{refused:?}"
-        );
-        assert_eq!(graph.active().revision, 0);
+        for required in [TurnSlot::ContextProgram, TurnSlot::ModelCall] {
+            let mut without = TurnGraph::shipped();
+            without.steps.retain(|step| step.slot != required);
+            let refused = graph.propose(without, None).await.unwrap();
+            assert_eq!(refused.activation, RevisionActivation::Failed);
+            let expected = format!("slot '{}' is not on the live path", required.as_str());
+            assert!(
+                refused.failure.as_deref().unwrap().contains(&expected),
+                "{refused:?}"
+            );
+            assert_eq!(graph.active().revision, 0);
+        }
 
         let mut without_succession = TurnGraph::shipped();
         without_succession
@@ -956,6 +956,66 @@ mod tests {
                 .graph
                 .live_step(TurnSlot::Succession)
                 .is_none()
+        );
+    }
+
+    /// The model call takes steps after it and none before: the context
+    /// program's after steps already sit at that point.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_is_added_after_the_model_call_and_never_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (graph, _, plugins) = service(dir.path()).await;
+        write_plugin(
+            &dir.path().join("reply"),
+            "reply",
+            "[[provides.slots]]\nname = \"edit_reply\"",
+            r#"swage.provide.slot("edit_reply", (reply) => reply);"#,
+        );
+        plugins
+            .install(&dir.path().join("reply"), &[], None)
+            .await
+            .unwrap();
+        let with_step = |position| {
+            let mut proposed = TurnGraph::shipped();
+            let body = proposed
+                .steps
+                .iter()
+                .position(|step| step.slot == TurnSlot::ModelCall)
+                .unwrap();
+            proposed.steps.insert(
+                body + 1,
+                TurnStep {
+                    id: "edit_reply".into(),
+                    slot: TurnSlot::ModelCall,
+                    position,
+                    filler: StepFiller::Plugin {
+                        name: "reply".into(),
+                    },
+                },
+            );
+            proposed
+        };
+        let refused = graph
+            .propose(with_step(StepPosition::Before), None)
+            .await
+            .unwrap();
+        assert_eq!(refused.activation, RevisionActivation::Failed);
+        assert!(
+            refused
+                .failure
+                .as_deref()
+                .unwrap()
+                .contains("no added-step handler before 'model_call'"),
+            "{refused:?}"
+        );
+        let accepted = graph
+            .propose(with_step(StepPosition::After), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.activation,
+            RevisionActivation::Active,
+            "{accepted:?}"
         );
     }
 
