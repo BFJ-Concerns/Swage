@@ -1131,6 +1131,7 @@ async fn coordinate_turn(
     let dispatcher_build = match settle_turn_dispatcher(
         state,
         DispatcherSettlement {
+            admission: Arc::clone(&admission),
             tool_surface,
             config: &config,
             agent_config: &agent_config,

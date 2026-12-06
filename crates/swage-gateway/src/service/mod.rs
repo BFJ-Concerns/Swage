@@ -3,7 +3,7 @@ mod conversation;
 mod platform_message;
 mod session_variable;
 mod task_definition;
-mod topic;
+pub(crate) mod topic;
 mod workflow_script;
 mod workspace_attachment;
 

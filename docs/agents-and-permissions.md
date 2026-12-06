@@ -129,6 +129,23 @@ an empty list. Set approval requirements in the config files.
 Optional fields not shown above include `model_id`, `skills`,
 `output_schema`, and `output_max_retries`.
 
+## Configuration in conversation
+
+The shipped `configuration` bundle groups the configuration tools. The
+tools can also be granted individually in **Settings → Automation**.
+
+| Tool | What it reads or changes |
+|---|---|
+| `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
+| `model_provider` | The configured providers, their model catalogue and the defaults. It can select a default provider or model and set or clear a model's default reasoning effort. |
+| `topic` | The topics and their current settings. It can change a topic's name, description and tags. |
+| `security_settings` | The installation's or a topic's security checks and preset for new sessions. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
+| `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn. |
+
+Applied changes appear in configuration history with the prior and new
+values and the session that made the change. Provider credentials are
+managed in Settings.
+
 ## Effort
 
 Reasoning effort is expressed as a single provider-neutral vocabulary of seven

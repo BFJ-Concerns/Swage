@@ -133,6 +133,35 @@ fn settings_from_config(
     })
 }
 
+/// Provider information suitable for tool results and resource audit records.
+#[derive(Serialize)]
+pub(crate) struct ProviderOverview<'a> {
+    display_name: Option<&'a str>,
+    protocol: &'a swage_protocol::client::settings::ProviderProtocol,
+    base_url: Option<String>,
+    has_credential: bool,
+}
+
+pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview<'_> {
+    let base_url = provider
+        .base_url
+        .as_deref()
+        .and_then(|url| url::Url::parse(url).ok())
+        .map(|mut url| {
+            let _ = url.set_password(None);
+            let _ = url.set_username("");
+            url.set_query(None);
+            url.set_fragment(None);
+            url.into()
+        });
+    ProviderOverview {
+        display_name: provider.display_name.as_deref(),
+        protocol: &provider.protocol,
+        base_url,
+        has_credential: provider.has_credential,
+    }
+}
+
 /// A global save can name an assembly used only in a topic or agent scope.
 /// Accept it when any known hierarchy resolves it; turn-time resolution still
 /// chooses the assembly for the particular session's scope and agent.
@@ -203,8 +232,8 @@ impl SettingsEntity<'_> {
     }
 
     /// The entity as a reading of the document holds it, or nothing where
-    /// the reading has no such entity. A reading never carries a credential,
-    /// only whether one is stored and where.
+    /// the reading has no such entity. The provider overview records
+    /// credential presence and the address without URL authentication.
     fn snapshot(&self, settings: &SettingsResponse) -> Result<Option<serde_json::Value>, ApiError> {
         match self {
             Self::Document => serde_json::to_value(settings).map(Some).map_err(|error| {
@@ -217,12 +246,10 @@ impl SettingsEntity<'_> {
                     .filter(|(_, model)| model.provider_id == *id)
                     .collect();
                 json!({
-                    "provider": provider,
+                    "provider": provider_overview(provider),
                     "models": models,
-                    "is_default_provider": settings.default_provider == *id,
-                    "default_model": models
-                        .contains_key(&settings.default_model)
-                        .then_some(&settings.default_model),
+                    "default_provider": settings.default_provider,
+                    "default_model": settings.default_model,
                 })
             })),
         }

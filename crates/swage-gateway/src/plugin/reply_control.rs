@@ -596,6 +596,7 @@ impl ReplyControlHost {
         let build = crate::turn::build_gateway_dispatcher(
             state,
             crate::turn::GatewayDispatcherRequest {
+                admission: None,
                 tool_surface: None,
                 browser: Some(Arc::clone(browser)),
                 config,

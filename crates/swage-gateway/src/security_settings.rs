@@ -47,9 +47,11 @@ use swage_protocol::client::security_settings::{
 };
 use swage_protocol::client::settings::RequireApprovalEntry;
 
-use crate::config_change::{ConfigChange, record_config_change};
+use crate::config_change::{ConfigChange, ConfigChangeCaller, record_config_change};
 use crate::error::ApiError;
 use crate::state::AppState;
+
+const KIND: &str = swage_tool::configuration::SECURITY_SETTINGS.kind();
 
 /// Read a scope's security settings: effective, its own overrides, and what
 /// stands relaxed.
@@ -67,10 +69,11 @@ pub async fn save_security_settings(
     state: &AppState,
     scope: SettingsScope,
     request: SaveSecuritySettingsRequest,
+    caller: ConfigChangeCaller<'_>,
 ) -> Result<SecuritySettingsResponse, ApiError> {
-    let resolved = ResolvedScope::resolve(state, &scope).await?;
     validate_overrides(&scope, &request)?;
     let _config_update = state.config_updates.lock().await;
+    let resolved = ResolvedScope::resolve(state, &scope).await?;
     let prior = resolved.reading(state).await?;
 
     let file = resolved.file();
@@ -89,14 +92,15 @@ pub async fn save_security_settings(
     {
         return Ok(current.response);
     }
+    let (source, session_id) = caller.audit_fields();
     record_config_change(
         state,
         ConfigChange {
-            entity_kind: "security_settings",
+            entity_kind: KIND,
             entity_id: &resolved.entity_id(),
             action: "save_security_settings",
-            source: "operator_http",
-            session_id: None,
+            source,
+            session_id,
             summary: &format!(
                 "security settings saved for {}: {}",
                 resolved.describe(),
@@ -176,7 +180,7 @@ async fn record_file_change(state: &AppState, resolved: &ResolvedScope) -> Resul
     let recorded = state
         .storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
-            entity_kind: Some("security_settings".into()),
+            entity_kind: Some(KIND.into()),
             entity_id: Some(entity_id.clone()),
             limit: 1,
             ..Default::default()
@@ -216,7 +220,7 @@ async fn record_file_change(state: &AppState, resolved: &ResolvedScope) -> Resul
     record_config_change(
         state,
         ConfigChange {
-            entity_kind: "security_settings",
+            entity_kind: KIND,
             entity_id: &entity_id,
             action: "read_security_settings_file",
             source: "config_file",
@@ -1002,6 +1006,15 @@ mod tests {
     use swage_storage::{NewTopic, SqliteStorage, Storage};
 
     use super::*;
+
+    async fn save_security_settings(
+        state: &AppState,
+        scope: SettingsScope,
+        request: SaveSecuritySettingsRequest,
+    ) -> Result<SecuritySettingsResponse, ApiError> {
+        super::save_security_settings(state, scope, request, ConfigChangeCaller::OPERATOR_HTTP)
+            .await
+    }
 
     /// The agent ordinary sessions run as.
     const AGENT: &str = "gateway";

@@ -50,7 +50,7 @@ impl<'a> ConfigChangeCaller<'a> {
         })
     }
 
-    pub(crate) fn audit_fields(self) -> (&'a str, Option<Uuid>) {
+    pub(crate) fn audit_fields(&self) -> (&'a str, Option<Uuid>) {
         (self.source, self.session_id)
     }
 }

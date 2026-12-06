@@ -6,3 +6,99 @@
 //! (`session_authority::Admission::transition`).
 
 mod definition;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use swage_core::ToolError;
+use swage_protocol::client::permission::{PermissionPreset, PermissionPresetResponse};
+use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
+
+use crate::config_change::ConfigChangeCaller;
+use crate::permission_preset::{SwitchOrigin, read_session, session_preset, switch_from};
+
+pub struct SessionPermissionPresetTool;
+
+const NAME: &str = configuration::SESSION_PERMISSION_PRESET.kind();
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Read,
+    Switch { preset: PermissionPreset },
+}
+
+#[async_trait]
+impl super::Tool for SessionPermissionPresetTool {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn description(&self) -> &str {
+        definition::DESCRIPTION
+    }
+
+    fn parameters(&self) -> Value {
+        definition::parameters()
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    fn effect(&self, params: &Value) -> CallEffect {
+        if params["action"] == "read" {
+            CallEffect::Observe
+        } else {
+            CallEffect::Act
+        }
+    }
+
+    async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {
+        let request = serde_json::from_value(params)
+            .map_err(|error| super::invalid_configuration_call(NAME, error.to_string()))?;
+        let host = super::require_gateway_context(
+            context,
+            NAME,
+            "Session presets require a gateway session.",
+        )?;
+        let state = super::require_gateway_state(
+            context,
+            NAME,
+            "Session presets require a gateway session.",
+        )?;
+        let caller = ConfigChangeCaller::from_tool(NAME, context)?;
+        let (_, Some(session_id)) = caller.audit_fields() else {
+            unreachable!("a tool caller has a session id")
+        };
+        let result = match request {
+            Request::Read => {
+                let session = read_session(state, session_id)
+                    .await
+                    .map_err(|error| super::configuration_call_error(NAME, error))?;
+                session_preset(state, &session)
+                    .await
+                    .map(|preset| PermissionPresetResponse::Current { preset })
+                    .map_err(Into::into)
+            }
+            Request::Switch { preset } => {
+                let admission = host.admission().ok_or_else(|| {
+                    super::invalid_configuration_call(
+                        NAME,
+                        "A preset switch requires a running session turn.".into(),
+                    )
+                })?;
+                switch_from(
+                    state,
+                    session_id,
+                    preset,
+                    SwitchOrigin::Tool { caller, admission },
+                )
+                .await
+            }
+        };
+        result
+            .map(|preset| json!(preset))
+            .map_err(|error| super::configuration_call_error(NAME, error))
+    }
+}

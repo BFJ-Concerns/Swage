@@ -112,3 +112,25 @@ pub(crate) fn require_gateway_context<'ctx>(
             message: message.into(),
         })
 }
+
+fn invalid_configuration_call(name: &str, message: String) -> swage_core::ToolError {
+    swage_core::ToolError::InvalidParameters {
+        name: name.into(),
+        message,
+    }
+    .before_execution()
+}
+
+fn configuration_call_error(name: &str, error: crate::error::ApiError) -> swage_core::ToolError {
+    use swage_protocol::client::error::ErrorCode;
+
+    match error.code() {
+        ErrorCode::ValidationError | ErrorCode::NotFound | ErrorCode::Conflict => {
+            invalid_configuration_call(name, error.to_string())
+        }
+        _ => swage_core::ToolError::ExecutionFailed {
+            name: name.into(),
+            message: error.to_string(),
+        },
+    }
+}

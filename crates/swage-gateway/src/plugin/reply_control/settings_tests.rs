@@ -34,6 +34,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
             crate::turn::build_gateway_dispatcher(
                 state,
                 crate::turn::GatewayDispatcherRequest {
+                    admission: None,
                     tool_surface: None,
                     browser: None,
                     config: &config,
