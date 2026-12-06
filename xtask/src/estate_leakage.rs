@@ -34,7 +34,7 @@ fn check_denylist(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn scan_index(denylist: &str, root: &Path) -> Result<()> {
+fn scan_index(denylist: &str, directory: &Path) -> Result<()> {
     let terms: Vec<_> = denylist
         .lines()
         .map(str::trim)
@@ -44,10 +44,26 @@ fn scan_index(denylist: &str, root: &Path) -> Result<()> {
         return Err("estate denylist must contain non-empty terms without NUL bytes".into());
     }
 
+    // Git limits both index searches to the current directory. Resolve the
+    // root using Git's relative path so the repository name need not be UTF-8.
+    let top = Command::new("git")
+        .current_dir(directory)
+        .args(["rev-parse", "--show-cdup"])
+        .stderr(Stdio::null())
+        .output()?;
+    if !top.status.success() {
+        return Err(format!(
+            "git rev-parse could not find the repository root ({})",
+            top.status
+        )
+        .into());
+    }
+    let root = directory.join(std::str::from_utf8(&top.stdout)?.trim_end_matches('\n'));
+
     // Search the index so the check covers the content that would be published,
     // including staged additions and files marked binary or ignored on disk.
     let mut grep = Command::new("git")
-        .current_dir(root)
+        .current_dir(&root)
         .env("LC_ALL", "C")
         .args([
             "grep",
@@ -79,7 +95,7 @@ fn scan_index(denylist: &str, root: &Path) -> Result<()> {
     write_result?;
 
     let paths = Command::new("git")
-        .current_dir(root)
+        .current_dir(&root)
         .args(["ls-files", "--stage", "--full-name", "-z"])
         .output()?;
     if !paths.status.success() {
@@ -98,7 +114,7 @@ fn scan_index(denylist: &str, root: &Path) -> Result<()> {
         if contains_term(path, &terms) {
             withheld_paths.insert(path);
         } else if (content_matches.contains(path)
-            || symlink_target_matches(metadata, root, &terms)?)
+            || symlink_target_matches(metadata, &root, &terms)?)
             && reported_paths.insert(path)
         {
             details.push(format!("  {:?}", String::from_utf8_lossy(path)));
@@ -228,6 +244,20 @@ mod tests {
         repo.write("tracked.txt", "xtask.private+test");
         repo.write("untracked.txt", "xtask.private+test");
         scan_index("\nxtask.private+test\n", &repo.0).expect("clean index");
+    }
+
+    #[test]
+    fn checks_the_whole_index_from_a_subdirectory() {
+        let repo = Repository::new();
+        let subdirectory = repo.0.join("nested");
+        fs::create_dir(&subdirectory).expect("create nested directory");
+        repo.write("root.txt", "xtask.private+test");
+        repo.git(&["add", "--", "root.txt"]);
+
+        let error = scan_index("xtask.private+test", &subdirectory)
+            .expect_err("staged match at repository root should be refused")
+            .to_string();
+        assert!(error.contains("root.txt"), "{error}");
     }
 
     #[cfg(unix)]
