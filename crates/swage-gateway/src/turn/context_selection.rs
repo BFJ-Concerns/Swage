@@ -11,6 +11,123 @@ use super::{
     configuration_hierarchy, is_default_context_assembly,
 };
 
+use crate::plugin::slot::{PluginSlot, slot_for_plugin, slot_variant};
+use std::collections::BTreeMap;
+use swage_config::ResolvedConfig;
+use swage_context::report::AssemblyOutput;
+use swage_plugin::runtime::InvocationContext;
+use swage_protocol::client::turn_graph::{ContextProgramAccount, StepFiller, TurnSlot};
+use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+
+/// Settings for both the initial assembly and each assembly of a successor.
+pub(super) struct AssemblySettings<'a> {
+    pub config: &'a ResolvedConfig,
+    pub name: &'a str,
+    pub variables: &'a BTreeMap<String, String>,
+    pub tokeniser: &'a TiktokenTokeniser,
+    pub swage_root: &'a Path,
+    pub scope: &'a ScopeLocation,
+    pub agent_id: &'a str,
+}
+
+/// A visit borrows the elements for as long as its graph steps run. The same
+/// assembler serves the first pass and any successor under the captured turn.
+#[async_trait::async_trait]
+pub(super) trait TurnAssembler: Send {
+    async fn assemble(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput;
+}
+
+/// A turn's context program selection, retained when succession reassembles
+/// the context. Its account describes the assembly the turn will use.
+pub(super) struct ContextProgram<'a> {
+    settings: AssemblySettings<'a>,
+    plugin: Option<PluginSlot>,
+    selection_fallback: Option<String>,
+    attribution: CompletionAttribution,
+    pub(super) account: ContextProgramAccount,
+}
+
+impl<'a> ContextProgram<'a> {
+    pub(super) async fn select(
+        state: &AppState,
+        settings: AssemblySettings<'a>,
+        graph: &crate::turn_graph::ActiveGraph,
+        context: &InvocationContext,
+        topic_id: Uuid,
+        attribution: CompletionAttribution,
+    ) -> Self {
+        let filler = graph.graph.filler_for(TurnSlot::ContextProgram);
+        let (plugin, selection_fallback) = match &filler {
+            StepFiller::Plugin { name } => {
+                let draw = slot_variant(
+                    state,
+                    &settings.config.experimentation,
+                    TurnSlot::ContextProgram.as_str(),
+                    name,
+                    attribution.session_id,
+                    attribution.turn_id,
+                    Some(topic_id),
+                )
+                .await;
+                match slot_for_plugin(state, &draw.name, context, Some(topic_id)) {
+                    Ok(slot) => (Some(slot), draw.refusal),
+                    Err(reason) => (None, Some(super::after_reason(draw.refusal, reason))),
+                }
+            }
+            _ => (None, None),
+        };
+        Self {
+            settings,
+            plugin,
+            selection_fallback,
+            attribution,
+            account: ContextProgramAccount {
+                filler,
+                served: "builtin".into(),
+                fallback: None,
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TurnAssembler for ContextProgram<'_> {
+    async fn assemble(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput {
+        let settings = &self.settings;
+        let kernel = || settings.assemble_builtin(elements);
+        self.account.served = "builtin".into();
+        self.account.fallback.clone_from(&self.selection_fallback);
+        let Some(slot) = &self.plugin else {
+            return kernel();
+        };
+        match COMPLETION_ATTRIBUTION
+            .scope(
+                self.attribution,
+                slot.context_program(
+                    elements,
+                    settings.variables,
+                    settings.tokeniser,
+                    settings.name,
+                    &settings.config.runtime.context,
+                    &kernel,
+                ),
+            )
+            .await
+        {
+            Ok(output) => {
+                self.account.served = format!("plugin {}", slot.plugin);
+                output
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the context-program plugin failed; the kernel's assembly serves");
+                self.account.fallback =
+                    Some(super::after_reason(self.account.fallback.take(), error));
+                kernel()
+            }
+        }
+    }
+}
+
 pub(super) struct ContextChoices {
     pub(super) assembly_name: String,
     pub(super) working_norms_scaffold: swage_context::working_norms::WorkingNormsScaffold,
@@ -104,40 +221,33 @@ pub(super) async fn select_context_assembly(
     })
 }
 
-pub(super) fn execute_context_assembly(
-    assembly_name: &str,
-    config: &swage_config::ResolvedConfig,
-    elements: &[Box<dyn ContextElement>],
-    tokeniser: &TiktokenTokeniser,
-    swage_root: Option<&Path>,
-    scope: &ScopeLocation,
-    agent_id: &str,
-    variables: &std::collections::BTreeMap<String, String>,
-) -> swage_context::report::AssemblyOutput {
-    let assembly_name = assembly_name.trim();
-    if is_default_context_assembly(assembly_name) {
-        return swage_context::assembly::default_assembly_with_variables(
-            elements,
-            &config.runtime.context,
-            tokeniser,
-            variables,
-        );
-    }
+impl AssemblySettings<'_> {
+    fn assemble_builtin(&self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput {
+        let assembly_name = self.name.trim();
+        if is_default_context_assembly(assembly_name) {
+            return swage_context::assembly::default_assembly_with_variables(
+                elements,
+                &self.config.runtime.context,
+                self.tokeniser,
+                self.variables,
+            );
+        }
 
-    let search_levels = swage_root
-        .map(|root| configuration_hierarchy(root, scope, Some(agent_id)))
-        .unwrap_or_default();
-    let level_refs: Vec<(swage_config::HierarchyLevel, &Path)> = search_levels
-        .iter()
-        .map(|(level, path)| (level.clone(), path.as_path()))
-        .collect();
-    let source_path = swage_context::js_assembly::resolve_js_assembly(assembly_name, &level_refs);
-    swage_context::js_assembly::assemble_named(
-        assembly_name,
-        source_path.as_deref(),
-        elements,
-        &config.runtime.context,
-        tokeniser,
-        variables,
-    )
+        let search_levels =
+            configuration_hierarchy(self.swage_root, self.scope, Some(self.agent_id));
+        let level_refs: Vec<(swage_config::HierarchyLevel, &Path)> = search_levels
+            .iter()
+            .map(|(level, path)| (level.clone(), path.as_path()))
+            .collect();
+        let source_path =
+            swage_context::js_assembly::resolve_js_assembly(assembly_name, &level_refs);
+        swage_context::js_assembly::assemble_named(
+            assembly_name,
+            source_path.as_deref(),
+            elements,
+            &self.config.runtime.context,
+            self.tokeniser,
+            self.variables,
+        )
+    }
 }

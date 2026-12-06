@@ -1884,6 +1884,26 @@ pub struct PluginEnablementRecord {
     pub changed_at: DateTime<Utc>,
 }
 
+/// The declared name that may hold a grant on one installed revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSecretDeclaration {
+    pub plugin_name: String,
+    pub revision: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSecretGrant {
+    pub declaration: PluginSecretDeclaration,
+    pub secret_id: Uuid,
+}
+
+pub enum PluginSecretGrantChange {
+    Applied,
+    StaleRevision,
+    UnavailableSecret,
+}
+
 /// The values a person saved for one of a plugin's settings sections, and
 /// the plugin revision whose declaration they were checked against. The
 /// values are the section's fields by name, kept as the JSON object the
@@ -2651,6 +2671,22 @@ pub struct WorkflowRunWorkerPlacement {
     pub authority_context_id: Uuid,
 }
 
+/// Catalogue choices captured at launch and carried through workflow replay.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WorkflowRunModels {
+    pub roles: std::collections::BTreeMap<String, String>,
+    /// The scope supplying the catalogue when the run serves a graph step.
+    pub catalogue_scope: Option<WorkflowCatalogueScope>,
+    /// The calling turn's catalogue key when the run serves a graph step.
+    pub inherited: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkflowCatalogueScope {
+    pub topic_id: Uuid,
+    pub agent_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
     pub id: Uuid,
@@ -2673,6 +2709,7 @@ pub struct WorkflowRunRecord {
     pub source: Option<String>,
     pub source_hash: String,
     pub args: serde_json::Value,
+    pub models: WorkflowRunModels,
     pub budget: serde_json::Value,
     pub state: String,
     pub final_output: Option<serde_json::Value>,
@@ -2741,6 +2778,7 @@ pub struct NewWorkflowRun {
     pub source: Option<String>,
     pub source_hash: String,
     pub args: serde_json::Value,
+    pub models: WorkflowRunModels,
     pub budget: serde_json::Value,
     pub engine_version: String,
     /// See `WorkflowRunRecord::dispatch_bound_agent_ids`.

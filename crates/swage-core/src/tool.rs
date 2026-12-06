@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub use swage_protocol::provider::ToolCall;
+pub use swage_protocol::provider::{ToolCall, ToolResult};
 
 use crate::message::{ChatMessage, Role, ToolReplayPart};
 
@@ -23,20 +23,6 @@ pub struct ToolDefinition {
     pub description: String,
     /// JSON Schema for the tool's input parameters.
     pub input_schema: serde_json::Value,
-}
-
-/// The outcome of executing a tool call.
-///
-/// `is_error` distinguishes a tool that ran but produced an error message
-/// (e.g. command not found, permission denied) from one that succeeded.
-/// Both cases carry a `content` string the model can read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolResult {
-    /// Matches the `call_id` on the originating `ToolCall`.
-    pub call_id: String,
-    pub content: String,
-    /// True when the tool execution failed; false on success.
-    pub is_error: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

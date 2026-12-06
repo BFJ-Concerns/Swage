@@ -963,7 +963,11 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
         Some(refusal.to_string().as_str()),
         "a reload shows the error the open view was sent"
     );
-    assert!(refusal.to_string().contains("refuser: not this one"));
+    assert!(
+        refusal
+            .to_string()
+            .contains("message_inbound: not this one")
+    );
     assert!(state.occupied_sessions().await.is_empty());
 }
 
@@ -1117,7 +1121,7 @@ async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
         refused_turn
             .failure_message
             .as_deref()
-            .is_some_and(|message| message.contains("refuser: not this one")),
+            .is_some_and(|message| message.contains("message_inbound: not this one")),
         "{refused_turn:?}"
     );
     assert!(state.occupied_sessions().await.is_empty());
@@ -1216,7 +1220,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
         refused_run
             .error_message
             .as_deref()
-            .is_some_and(|message| message.contains("refuser: not this one")),
+            .is_some_and(|message| message.contains("message_inbound: not this one")),
         "{refused_run:?}"
     );
     let refused_turn = refused_run.turn_id.expect("the refused run names its turn");
@@ -1272,8 +1276,9 @@ async fn shared_inbound_hook_draws_once_and_keeps_its_ordered_position() {
     let install = |name, location: Option<&str>, mode, script| {
         let package = root.path().join(name);
         std::fs::create_dir_all(&package).unwrap();
-        let variant =
-            location.map_or_else(String::new, |location| format!("variant_of = {location:?}"));
+        let variant = location.map_or_else(String::new, |location| {
+            format!("variant_of = [{location:?}]")
+        });
         std::fs::write(
             package.join("plugin.toml"),
             format!(
@@ -3732,10 +3737,11 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Option<swage_storage::WorkflowRunRecord>, StorageError> {
         unimplemented!()
     }
-    async fn fail_workflow_journal_entry(
+    async fn fail_workflow_journal_entry_with_request(
         &self,
         _: Uuid,
         _: &str,
+        _: Option<serde_json::Value>,
     ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
         unimplemented!()
     }
@@ -6680,6 +6686,36 @@ impl PluginStore for MockStorage {
             "plugin enablement is not exercised in turn tests".to_owned(),
         ))
     }
+    async fn list_plugin_secret_grants(
+        &self,
+    ) -> Result<Vec<swage_storage::model::PluginSecretGrant>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn set_plugin_secret_grant(
+        &self,
+        _: &swage_storage::model::PluginSecretDeclaration,
+        _: Option<Uuid>,
+    ) -> Result<swage_storage::model::PluginSecretGrantChange, StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin secret grants require SQLite".into(),
+        ))
+    }
+    async fn plugin_secret_reference(
+        &self,
+        _: &swage_storage::model::PluginSecretDeclaration,
+        _: Option<Uuid>,
+    ) -> Result<Option<String>, StorageError> {
+        Ok(None)
+    }
+    async fn record_plugin_secret_delivery(
+        &self,
+        _: &swage_storage::model::PluginSecretDeclaration,
+        _: &swage_storage::model::SecretRecord,
+        _: NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     async fn save_plugin_settings(
         &self,
         _plugin_name: &str,
@@ -13545,15 +13581,38 @@ async fn assert_delegation_fails_before_child_creation(
     expected_error: &str,
     assertion_message: &str,
 ) {
+    assert_delegation_to_fails_before_child_creation(
+        state,
+        "agent-b",
+        root_turn_id,
+        topic_id,
+        task_definition_id,
+        request_id,
+        expected_error,
+        assertion_message,
+    )
+    .await;
+}
+
+async fn assert_delegation_to_fails_before_child_creation(
+    state: &AppState,
+    target_agent_id: &str,
+    root_turn_id: Uuid,
+    topic_id: Uuid,
+    task_definition_id: Option<&str>,
+    request_id: &str,
+    expected_error: &str,
+    assertion_message: &str,
+) {
     let child_count_before_failure = state
         .storage
-        .list_sessions_by_agent_id("agent-b")
+        .list_sessions_by_agent_id(target_agent_id)
         .await
         .expect("list child sessions before delegation failure")
         .len();
     let error = match GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            target_agent_id,
             "This must not start",
             task_definition_id,
             None,
@@ -13581,7 +13640,7 @@ async fn assert_delegation_fails_before_child_creation(
     assert_eq!(
         state
             .storage
-            .list_sessions_by_agent_id("agent-b")
+            .list_sessions_by_agent_id(target_agent_id)
             .await
             .expect("list child sessions after delegation failure")
             .len(),
@@ -13597,6 +13656,21 @@ async fn assert_delegation_fails_before_child_creation(
 async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "agent-b".into(),
+            topic_id: Some(topic.id),
+            display_name: "Agent B".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("register the delegated target");
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -13673,6 +13747,73 @@ async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
     assert_eq!(failure.entity_kind, "turn");
     assert_eq!(failure.entity_id, sender_turn.id.to_string());
     assert_eq!(failure.metadata["agent_id"], "agent-b");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegation_admits_only_a_visible_selectable_target_before_reading_its_files() {
+    let root = SwageHomeGuard::new();
+    // A directory beside the agents that a traversing name would reach. Its
+    // configuration is unreadable, so reading it would fail as a config error
+    // rather than as admission.
+    let outside = root.path().join("general/outside");
+    std::fs::create_dir_all(&outside).expect("create outside directory");
+    std::fs::write(outside.join("config.toml"), "not valid toml =").expect("write outside config");
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create sender session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create sender thread");
+    let root_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("Delegate".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create sender turn");
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+
+    for (target, refusal) in [
+        (
+            crate::memory::MEMORY_CURATOR_AGENT_ID,
+            "platform's own agent",
+        ),
+        ("../outside", "is not an agent id"),
+        ("unregistered", "no agent definition named 'unregistered'"),
+    ] {
+        assert_delegation_to_fails_before_child_creation(
+            &state,
+            target,
+            root_turn.id,
+            topic.id,
+            None,
+            &format!("delegate-to-{target}"),
+            refusal,
+            "a refused target never gets a child session",
+        )
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -14633,6 +14774,7 @@ async fn delegated_snapshot_loss_records_degradation_and_double_failure_escalate
 async fn completed_detached_result_reaches_parent_next_turn() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -14716,9 +14858,14 @@ async fn completed_detached_result_reaches_parent_next_turn() {
             .expect("delegate tool result should be stored"),
     )
     .expect("delegate tool result should be JSON");
-    assert_eq!(
-        detached_output["status"], "processing",
-        "the gated child is still awaiting its provider"
+    // The returned state was sampled when the delegate call returned.
+    // The child can still be preparing its turn at that point.
+    assert!(
+        matches!(
+            detached_output["status"].as_str(),
+            Some("pending" | "processing")
+        ),
+        "the delegate returned a nonterminal state: {detached_output}"
     );
     assert_eq!(detached_output["completion_mode"], "detach");
     assert!(
@@ -14774,6 +14921,11 @@ async fn completed_detached_result_reaches_parent_next_turn() {
         .await
         .expect("list child turns before release");
     assert_eq!(child_turns.len(), 1, "expected one child turn");
+    assert_eq!(
+        child_turns[0].state,
+        TurnState::Processing,
+        "the child is processing once its gated provider stream has started"
+    );
     assert!(
         state
             .storage
@@ -14857,6 +15009,7 @@ async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
         .expect("readable fixture");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -15851,6 +16004,8 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
     let fixture = tempfile::tempdir().expect("delegation fixture");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
     storage
         .upsert_task_definition(swage_storage::NewTaskDefinition {
             id: "delegation-only".into(),
@@ -16016,6 +16171,8 @@ async fn placed_delegate_keeps_exact_read_only_authority_when_delegating_again()
     std::fs::create_dir(&placed_workspace).expect("placed workspace");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
     let default_attachment = storage
         .create_workspace_attachment(NewWorkspaceAttachment {
             topic_id: topic.id,
@@ -16287,7 +16444,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         .join("worker-0");
     let wait_outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            "gateway",
             "Write only in an isolated worktree and wait",
             None,
             None,
@@ -16331,7 +16488,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     storage.require_result_working_directory();
     let outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            "gateway",
             "Write only in an isolated worktree",
             None,
             None,
@@ -16448,7 +16605,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     );
     let failed_outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
-            "agent-b",
+            "gateway",
             "Fail after isolated worktree placement",
             None,
             None,
@@ -16536,6 +16693,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
     };
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
     let session = storage
         .create_session(new_session(topic.id))
         .await
@@ -16619,7 +16777,8 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
         DelegationOutcome::Completed(_) => panic!("expected detached outcome"),
     };
 
-    tokio::time::timeout(std::time::Duration::from_secs(1), child_started.notified())
+    // The child session is available while the child prepares its turn.
+    tokio::time::timeout(std::time::Duration::from_secs(10), child_started.notified())
         .await
         .expect("detached child should enter provider stream");
     let worktree_owner_id = delegate_worktree_owner(parent_turn.id, "detached-placement-delegate");
@@ -20505,6 +20664,7 @@ async fn delegated_child_names_parent_selected_non_default_workspace() {
     let root = tempfile::tempdir().expect("root");
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("general scope");
+    register_test_agent(storage.as_ref(), "delegate").await;
     let other = root.path().join("other-workspace");
     let selected = root.path().join("selected-workspace");
     std::fs::create_dir_all(&other).expect("other workspace");
@@ -20988,7 +21148,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
     );
 
     let output = assembler
-        .assemble(&session, Uuid::new_v4(), vec![])
+        .assemble(&session, Uuid::new_v4(), vec![], &CancellationToken::new())
         .await
         .expect("assemble delegated context");
     let context = output
@@ -21035,7 +21195,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         .await
         .expect("update delegated session value through the session_values tool");
     let recomposed = assembler
-        .assemble(&session, Uuid::new_v4(), vec![])
+        .assemble(&session, Uuid::new_v4(), vec![], &CancellationToken::new())
         .await
         .expect("reassemble delegated context");
     let recomposed_context = recomposed
@@ -24647,6 +24807,163 @@ async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_pr
         error.contains(&format!("provider 'proxy-responses' at {responses_url}")),
         "the error names the configured provider and endpoint: {error}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boundary_hooks_default_to_the_session_model_on_the_reused_provider_chain() {
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
+    };
+    let (default_url, default_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let (scoped_url, scoped_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let session_id = session.id;
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .set_session_selected_model(session_id, Some("scoped".into()))
+        .await
+        .unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.models.default = "install".into();
+    for (key, model, base_url) in [
+        ("install", "install-model", default_url),
+        ("scoped", "scoped-model", scoped_url),
+    ] {
+        config.providers.entries.insert(
+            key.into(),
+            swage_config::ProviderEndpointConfig {
+                base_url: Some(base_url),
+                ..Default::default()
+            },
+        );
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: key.into(),
+                model_id: model.into(),
+                ..Default::default()
+            },
+        );
+    }
+    let storage_for_provider: Arc<dyn swage_storage::store::Storage> = storage.clone();
+    let secrets = crate::secret::SecretManager::new(storage_for_provider.clone());
+    let runtime = crate::startup::create_provider(&config, &secrets, &storage_for_provider).await;
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        runtime,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().join("home"),
+    );
+    let package = root.path().join("boundary-hooks");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        r#"
+        name = "boundary-hooks"
+        version = "1"
+        description = "Makes a completion at each boundary."
+        script = "plugin.js"
+        grants = ["model"]
+        [[provides.hooks]]
+        point = "turn_start"
+        mode = "observe"
+        [[provides.hooks]]
+        point = "turn_end"
+        mode = "observe"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("plugin.js"),
+        r#"
+        const complete = (content, model) =>
+            swage.complete({ messages: [{ role: "user", content }], model }).catch(() => {});
+        swage.provide.hook("turn_start", async () => {
+            await complete("start hook");
+            await complete("explicit model", "install-model");
+            return { action: "continue" };
+        });
+        swage.provide.hook("turn_end", async () => {
+            await complete("end hook");
+            return { action: "continue" };
+        });
+    "#,
+    )
+    .unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("boundary-hooks", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks = [HookPoint::TurnStart, HookPoint::TurnEnd]
+        .map(|point| HookAttachment {
+            plugin: "boundary-hooks".into(),
+            point,
+            mode: HookMode::Observe,
+            function: None,
+        })
+        .into();
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(revision.activation, RevisionActivation::Active);
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("conversation request"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let request_markers = |requests: &std::sync::Mutex<Vec<serde_json::Value>>, model| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| {
+                assert_eq!(body["model"], model, "{body}");
+                let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+                content.to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    let default = request_markers(&default_requests, "install-model");
+    let scoped = request_markers(&scoped_requests, "scoped-model");
+    assert_eq!(default.len(), 1, "installation endpoint: {default:?}");
+    assert!(default[0].contains("explicit model"), "{default:?}");
+    assert_eq!(scoped.len(), 3, "session endpoint: {scoped:?}");
+    for (content, expected) in scoped
+        .iter()
+        .zip(["start hook", "conversation request", "end hook"])
+    {
+        assert!(content.contains(expected), "{scoped:?}");
+    }
 }
 
 /// Records both request protocols at the same endpoint and rejects without retry.
@@ -29171,6 +29488,7 @@ async fn a_shadow_branch_is_absent_where_experimentation_is_off_for_its_location
         from: TurnSlot::Succession.as_str().into(),
         steps: vec![TurnStep {
             id: "trial-succession".into(),
+            position: swage_protocol::client::turn_graph::StepPosition::Body,
             slot: TurnSlot::Succession,
             filler: StepFiller::Builtin,
         }],
@@ -29298,7 +29616,7 @@ async fn an_installed_variant_of_a_slot_shadows_the_named_filler_through_the_dra
         .unwrap();
         root
     };
-    for (name, variant_of) in [("base", ""), ("alt", "variant_of = \"slot.succession\"")] {
+    for (name, variant_of) in [("base", ""), ("alt", "variant_of = [\"slot.succession\"]")] {
         state
             .plugins
             .install(&write(name, variant_of), &[], None)
@@ -29422,7 +29740,7 @@ async fn an_installed_variant_of_a_slot_shadows_the_named_filler_through_the_dra
     state
         .plugins
         .install(
-            &write("alt2", "variant_of = \"slot.succession\""),
+            &write("alt2", "variant_of = [\"slot.succession\"]"),
             &[],
             None,
         )
@@ -29593,7 +29911,7 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
     let alternate = root.path().join("alternate");
     std::fs::create_dir_all(&alternate).unwrap();
     std::fs::write(alternate.join("plugin.toml"),
-        "name = \"alternate-context\"\nversion = \"1\"\ndescription = \"Composes context.\"\nscript = \"plugin.js\"\ngrants = [\"context\"]\nvariant_of = \"slot.context_program\"\n[[provides.slots]]\nname = \"context_program\"\n").unwrap();
+        "name = \"alternate-context\"\nversion = \"1\"\ndescription = \"Composes context.\"\nscript = \"plugin.js\"\ngrants = [\"context\"]\nvariant_of = [\"slot.context_program\"]\n[[provides.slots]]\nname = \"context_program\"\n").unwrap();
     std::fs::write(
         alternate.join("plugin.js"),
         include_str!("../../../../shipped/plugins/context-program/plugin.js"),
@@ -29991,4 +30309,28 @@ mod reference_materials {
         );
         assert!(without.iter().all(|element| element.name() != "materials"));
     }
+}
+
+/// Register a global agent definition with nothing of its own, so a test can
+/// name `agent_id` as a delegation or workflow target: every caller-named
+/// agent must be a visible definition.
+pub(crate) async fn register_test_agent(
+    storage: &dyn swage_storage::store::Storage,
+    agent_id: &str,
+) {
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: agent_id.into(),
+            topic_id: None,
+            display_name: agent_id.into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("register the test agent's definition");
 }

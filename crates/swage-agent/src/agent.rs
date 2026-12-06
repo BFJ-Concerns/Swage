@@ -610,6 +610,8 @@ mod approval_tests {
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
+            compaction_summariser: None,
+            records_failure_explanation: false,
         };
         let execution = TurnExecutionContext {
             session_id: session.id,
@@ -1161,6 +1163,8 @@ mod approval_tests {
                 request_judge: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
+                compaction_summariser: None,
+                records_failure_explanation: false,
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
             let running = agent.process_turn_streaming(
@@ -1466,6 +1470,8 @@ mod compaction_caller_tests {
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
+            compaction_summariser: None,
+            records_failure_explanation: false,
         };
         let messages = ["a", "b", "c", "d"]
             .into_iter()
@@ -1678,6 +1684,16 @@ pub struct Agent {
 
     /// Context transfer policy applied when this agent delegates work.
     pub(crate) context_transfer_config: swage_config::ContextTransferConfig,
+
+    /// What writes the summary when this turn's context is compacted, when
+    /// the embedder serves summaries through its own step; otherwise the
+    /// turn's provider writes it.
+    pub(crate) compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
+    /// Whether this agent records why its turn failed. A delegated child
+    /// does: nothing else settles its turn. A conversation's turn does not:
+    /// the gateway records the explanation it shows the person, and a turn
+    /// keeps the first explanation recorded.
+    pub(crate) records_failure_explanation: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1822,6 +1838,7 @@ impl Agent {
                 compaction_focus.as_deref(),
                 self.config.model_id.as_deref(),
                 threshold_evaluation.native_breach,
+                self.compaction_summariser.as_deref(),
             )
             .await
             {
@@ -1835,7 +1852,8 @@ impl Agent {
                     context
                 }
                 Err(error) => {
-                    self.fail_turn_and_idle(turn.id, thread_id).await;
+                    self.fail_turn_and_idle(turn.id, thread_id, &error.to_string())
+                        .await;
                     let _ = event_tx.send(AgentEvent::Error {
                         message: error.to_string(),
                         provider_failure: false,
@@ -2349,6 +2367,7 @@ impl Agent {
                             message: error.to_string(),
                             provider_failure: false,
                         },
+                        &error.to_string(),
                         &event_tx,
                     )
                     .await;
@@ -2443,6 +2462,7 @@ impl Agent {
                             attempts: attempt,
                             errors: validation_errors,
                         },
+                        &AgentError::OutputSchemaFailed { attempts: attempt }.to_string(),
                         &event_tx,
                     )
                     .await;
@@ -2532,6 +2552,7 @@ impl Agent {
                         message: error.to_string(),
                         provider_failure: false,
                     },
+                    &error.to_string(),
                     &event_tx,
                 )
                 .await;
@@ -2797,7 +2818,10 @@ impl Agent {
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
                             ).await;
-                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id).await;
+                            let failure = AgentError::ProviderFailed(
+                                swage_core::ProviderError::StreamError(message.clone()),
+                            );
+                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string()).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
                                 round,
@@ -2815,13 +2839,14 @@ impl Agent {
                                     reason: format!("partial response could not be persisted: {error}"),
                                 });
                             }
-                            return Err(AgentError::ProviderFailed(
-                                swage_core::ProviderError::StreamError(message),
-                            ));
+                            return Err(failure);
                         }
                         Some(StreamChunk::ProviderAnomaly { message }) => {
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}")).await?;
-                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id).await;
+                            let failure = AgentError::ProviderFailed(
+                                swage_core::ProviderError::ProviderAnomaly(message.clone()),
+                            );
+                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string()).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
                                 round,
@@ -2833,9 +2858,7 @@ impl Agent {
                                 message: message.clone(),
                                 provider_failure: true,
                             });
-                            return Err(AgentError::ProviderFailed(
-                                swage_core::ProviderError::ProviderAnomaly(message),
-                            ));
+                            return Err(failure);
                         }
                         Some(StreamChunk::ToolUse { call_id, name, arguments }) if collect_tool_calls => {
                             tool_calls.push(ToolCall { call_id, name, arguments });
@@ -4491,7 +4514,18 @@ impl Agent {
     /// returns an [`OutboundMessage`] with token counts.
     ///
     /// Mark turn as Failed and thread as Idle — used on error recovery paths.
-    async fn fail_turn_and_idle(&self, turn_id: Uuid, thread_id: Uuid) {
+    /// Where this agent answers for its turn's explanation
+    /// (`records_failure_explanation`), `explanation` is recorded first, so
+    /// no reader finds the turn failed without why.
+    async fn fail_turn_and_idle(&self, turn_id: Uuid, thread_id: Uuid, explanation: &str) {
+        if self.records_failure_explanation
+            && let Err(error) = self
+                .storage
+                .record_turn_failure_message(turn_id, explanation)
+                .await
+        {
+            tracing::warn!(%turn_id, %error, "failed to record the turn's failure");
+        }
         let _ = self
             .storage
             .update_turn_state(turn_id, TurnState::Failed)
@@ -4583,10 +4617,11 @@ impl Agent {
         execution: &TurnExecutionContext,
         text: &str,
         failure: AgentEvent,
+        explanation: &str,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) {
         let persisted = self.persist_terminal_response(execution, text).await;
-        self.fail_turn_and_idle(execution.turn_id, execution.thread_id)
+        self.fail_turn_and_idle(execution.turn_id, execution.thread_id, explanation)
             .await;
         let _ = event_tx.send(failure);
         if let Err(error) = persisted {
@@ -4899,6 +4934,8 @@ mod judge_seam_tests {
             request_judge: judge,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
+            compaction_summariser: None,
+            records_failure_explanation: false,
         };
         let execution = TurnExecutionContext {
             session_id: session.id,

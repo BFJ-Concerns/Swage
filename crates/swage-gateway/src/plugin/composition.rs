@@ -52,6 +52,10 @@ impl PluginHost for CompositionHost {
             .map_err(|_| refusal("the assembly invocation has ended"))?
     }
 
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        self.parent.read_secret(name).await
+    }
+
     fn log(&self, message: &str) {
         self.parent.log(message);
     }

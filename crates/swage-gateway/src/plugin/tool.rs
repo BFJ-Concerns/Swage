@@ -29,6 +29,7 @@ use crate::tool::nested_tool_runtime::NestedToolRuntime;
 
 pub struct PluginTool {
     plugin: String,
+    revision: u32,
     declaration: ToolDeclaration,
     /// Whether the plugin holds the `tools` grant, so a call needs the
     /// turn's dispatcher to answer it.
@@ -39,12 +40,14 @@ pub struct PluginTool {
 impl PluginTool {
     pub fn new(
         plugin: String,
+        revision: u32,
         declaration: ToolDeclaration,
         calls_tools: bool,
         execution: super::Execution,
     ) -> Self {
         Self {
             plugin,
+            revision,
             declaration,
             calls_tools,
             execution,
@@ -174,7 +177,7 @@ impl Tool for PluginTool {
         let lifetime = Arc::new(
             state
                 .plugin_invocations
-                .begin(&self.plugin, ctx.session_id().parse().ok())
+                .begin(&self.plugin, self.revision, ctx.session_id().parse().ok())
                 .map_err(|error| failed(error.message))?,
         );
         let _stop_on_drop = lifetime.cancel_on_drop();
@@ -182,11 +185,13 @@ impl Tool for PluginTool {
             nested,
             state: state.clone(),
             lifetime: Arc::clone(&lifetime),
+            completion_config: gateway_ctx.plugin_completion_config().cloned(),
             caller: CompletionCaller {
                 kind: "tool",
                 name: self.name().to_owned(),
                 turn_id: ctx.turn_id(),
                 parent_call_id: Some(call_id.clone()),
+                default_model: None,
             },
         });
         let context = InvocationContext {
@@ -244,6 +249,7 @@ struct GatewayPluginHost {
     nested: Option<NestedToolRuntime>,
     state: crate::state::AppState,
     lifetime: Arc<InvocationLifetime>,
+    completion_config: Option<Arc<swage_config::ResolvedConfig>>,
     caller: CompletionCaller,
 }
 
@@ -274,14 +280,25 @@ impl PluginHost for GatewayPluginHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        completion::complete(
+        let config = self
+            .completion_config
+            .as_deref()
+            .ok_or_else(|| HostCallFailure {
+                name: "HostUnavailableError".to_owned(),
+                message: "the conversation's model configuration is unavailable".to_owned(),
+            })?;
+        completion::complete_for_conversation(
             &self.state,
+            config,
             &self.lifetime,
             &self.caller,
-            self.state.active_provider(),
             request,
         )
         .await
+    }
+
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        super::secrets::read_secret(&self.state.storage, &self.lifetime, name).await
     }
 
     fn log(&self, message: &str) {
@@ -454,6 +471,7 @@ mod tests {
         .expect("starts");
         let probe = PluginTool::new(
             "probe".into(),
+            1,
             manifest.provides.tools[0].clone(),
             true,
             super::super::Execution::Isolate(runtime),
@@ -595,6 +613,7 @@ mod tests {
         .unwrap();
         let tool = PluginTool::new(
             "probe".into(),
+            1,
             manifest.provides.tools[0].clone(),
             false,
             super::super::Execution::Isolate(runtime),
@@ -607,7 +626,8 @@ mod tests {
             state.secret_manager.clone(),
             storage.clone(),
             Some(state.clone()),
-        );
+        )
+        .with_plugin_completion_config(Arc::new(state.active_config()));
         let mut ctx = MockToolContext::new("agent-a", session_id.to_string());
         ctx.call_id = Some("call-compose".into());
         ctx.turn_id = Some(turn_id);
@@ -719,6 +739,7 @@ mod tests {
         .expect("starts");
         let probe = PluginTool::new(
             "probe".into(),
+            1,
             manifest.provides.tools[0].clone(),
             true,
             super::super::Execution::Isolate(runtime),

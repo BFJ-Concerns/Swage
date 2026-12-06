@@ -6,10 +6,13 @@
 //! (`swage_context::succession`). Assembly runs again over the successor's
 //! elements — the same named or built-in assembly as the first pass — so the
 //! report shows the successor exactly as the model received it, with the
-//! pass's record under `compaction_applied`. When the pass cannot run, the
-//! turn proceeds on the first assembly and the agent runtime's own compactor
-//! takes over as it always did; the report carries the failed attempt beside
-//! whatever that compactor then records.
+//! pass's record under `compaction_applied`. When the pass cannot run, or
+//! its successor is still over the threshold, the agent runtime's compactor
+//! reduces the context the model receives; the report carries a failed
+//! attempt beside whatever that compactor then records. While the captured
+//! revision carries the succession step, the compactor's summary is written
+//! through that step too, recorded under the same revision
+//! (`SuccessionOutcome::compaction_summariser`).
 //!
 //! A session that keeps hitting walls succeeds too, whatever its size: the
 //! agent's own recorded failures across the thread's recent turns
@@ -74,6 +77,7 @@ pub(super) struct SuccessionSite<'a> {
     pub diagnosis_providers: DiagnosisProviders<'a>,
     pub threshold: &'a CompactionThreshold,
     pub model: Option<&'a str>,
+    pub model_key: Option<&'a str>,
     /// The agent's shaping instructions for the summary, from the turn
     /// request.
     pub focus: Option<&'a str>,
@@ -89,6 +93,7 @@ pub(super) struct SuccessionSite<'a> {
     pub diagnosis_models: Result<DiagnosisModels, String>,
     /// What fills the succession slot under the active turn-graph revision.
     pub summariser: Summariser,
+    graph_visit: Option<&'a graph::SummaryVisit>,
     /// The branches shadowing the succession step this turn: each runs the
     /// same request beside the live one and is recorded, never served.
     pub shadows: Vec<Shadow>,
@@ -108,6 +113,7 @@ pub(crate) enum Summariser {
     Workflow {
         name: String,
         state: Box<AppState>,
+        topic_id: Option<Uuid>,
         /// The session the run is dispatched for, so the run's record names
         /// the turn it served.
         session_id: Option<Uuid>,
@@ -143,6 +149,14 @@ pub(crate) struct ShadowOutcome {
 }
 
 impl Summariser {
+    /// A plugin summariser serving `turn` as its step: see
+    /// [`crate::plugin::slot::PluginSlot::serve_turn`].
+    pub(super) fn serve_turn(&mut self, turn: &crate::plugin::slot::ServingTurn) {
+        if let Self::Plugin(slot) = self {
+            slot.serve_turn(turn);
+        }
+    }
+
     pub(super) fn use_provider(
         &mut self,
         state: &AppState,
@@ -157,69 +171,86 @@ impl Summariser {
     async fn succeed(
         &self,
         request: SuccessionRequest<'_>,
+        model_key: Option<&str>,
         instructions: &str,
         provider: &dyn LlmProvider,
         tokeniser: &TiktokenTokeniser,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<succession::Succession, succession::SuccessionError> {
+        succession::succeed_with(
+            request,
+            instructions,
+            |completion| self.complete(completion, model_key, provider, calls),
+            tokeniser,
+        )
+        .await
+    }
+
+    async fn complete(
+        &self,
+        completion: CompletionRequest,
+        model_key: Option<&str>,
+        provider: &dyn LlmProvider,
+        calls: &mut Vec<SuccessionCall>,
+    ) -> Result<String, SuccessionError> {
         match self {
-            Summariser::Builtin => {
-                succession::succeed(request, instructions, provider, tokeniser, calls).await
-            }
-            Summariser::Plugin(slot) => {
-                succession::succeed_with(
-                    request,
-                    instructions,
-                    |completion| async move { slot.summarise(completion, calls).await },
-                    tokeniser,
-                )
-                .await
-            }
-            Summariser::Workflow {
+            Self::Builtin => succession::complete_summary(provider, completion, calls).await,
+            Self::Plugin(slot) => slot.summarise(completion, calls).await,
+            Self::Workflow {
                 name,
                 state,
+                topic_id,
                 session_id,
             } => {
-                succession::succeed_with(
-                    request,
-                    instructions,
-                    |completion| async move {
-                        let input = serde_json::json!({
-                            "messages": completion
-                                .messages
-                                .iter()
-                                .map(|message| serde_json::json!({ "role": format!("{:?}", message.role()).to_lowercase(), "content": message.text_content() }))
-                                .collect::<Vec<_>>(),
-                            "model": completion.model,
-                        });
-                        // A saved run is a large future; boxed so the turn's
-                        // own stays small whatever fills the slot.
-                        let output = Box::pin(crate::workflow::run_saved_workflow_for_slot(
-                            (**state).clone(),
-                            name,
-                            input,
-                            std::time::Duration::from_secs(120),
-                            *session_id,
-                        ))
-                        .await
-                        .map_err(succession::SuccessionError::Summariser)?;
-                        output
-                            .get("summary")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                            .ok_or_else(|| {
-                                succession::SuccessionError::Summariser(format!(
-                                    "workflow '{name}' returned no summary"
-                                ))
-                            })
-                    },
-                    tokeniser,
-                )
-                .await
+                let mut input = succession::summary_request_record(&completion);
+                let fields = input.as_object_mut().expect("summary request is an object");
+                fields.retain(|name, _| name == "messages");
+                // The run's agents inherit the session's catalogue entry, the
+                // key the workflow engine resolves, not the provider-facing id.
+                fields.insert("model".into(), serde_json::json!(model_key));
+                let output =
+                    run_summary_workflow(state, name, input, *session_id, *topic_id, model_key)
+                        .await?;
+                summary_text(output)
             }
         }
     }
 }
+
+async fn run_summary_workflow(
+    state: &AppState,
+    name: &str,
+    input: serde_json::Value,
+    session_id: Option<Uuid>,
+    topic_id: Option<Uuid>,
+    model_key: Option<&str>,
+) -> Result<serde_json::Value, SuccessionError> {
+    Box::pin(crate::workflow::run_saved_workflow_for_slot(
+        state.clone(),
+        name,
+        input,
+        std::time::Duration::from_secs(120),
+        session_id,
+        topic_id,
+        model_key.map(str::to_owned),
+    ))
+    .await
+    .map_err(SuccessionError::Summariser)
+}
+
+fn summary_text(value: serde_json::Value) -> Result<String, SuccessionError> {
+    let summary: swage_protocol::plugin::isolate::SuccessionSummary = serde_json::from_value(value)
+        .map_err(|error| SuccessionError::Summariser(format!("invalid summary result: {error}")))?;
+    if summary.summary.trim().is_empty() {
+        return Err(SuccessionError::Summariser(
+            "the step returned no summary".into(),
+        ));
+    }
+    Ok(summary.summary)
+}
+
+mod graph;
+pub(super) use graph::{SuccessionOutcome, SuccessionTurn, apply_succession};
 
 /// The source of the instruction a conversation summary is written under.
 #[async_trait::async_trait]
@@ -381,7 +412,7 @@ pub(crate) fn diagnosis_models(
 
 /// Return `output` unchanged when the thread ran into no wall and the
 /// context is within the threshold; otherwise the successor's assembly,
-/// produced by `assemble` over the successor's elements, with the pass
+/// produced by `assembler` over the successor's elements, with the pass
 /// recorded in its report. A wall takes precedence; when its diagnosis
 /// cannot be written the failed attempt is recorded and the threshold
 /// decides as it would have.
@@ -389,7 +420,7 @@ pub(super) async fn succeed_over_threshold(
     site: SuccessionSite<'_>,
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
-    assemble: impl Fn(&[Box<dyn ContextElement>]) -> AssemblyOutput,
+    assembler: &mut dyn super::context_selection::TurnAssembler,
 ) -> AssemblyOutput {
     let mut output = output;
 
@@ -450,9 +481,10 @@ pub(super) async fn succeed_over_threshold(
                 return reassemble(
                     elements,
                     succession,
-                    &assemble,
+                    assembler,
                     std::mem::take(&mut output.report.compaction_applied),
-                );
+                )
+                .await;
             }
             Err(error) => {
                 tracing::warn!(%error, "degradation succession did not run");
@@ -510,16 +542,26 @@ pub(super) async fn succeed_over_threshold(
     let outcome = async {
         succession::split_point(&request())?;
         let instructions = selected_summary_instructions(&site).await?;
-        let live = site
-            .summariser
-            .succeed(
+        let live = if let Some(visit) = &site.graph_visit {
+            succession::succeed_with(
                 request(),
                 instructions,
-                site.provider,
+                |completion| visit.run(completion, &mut calls),
                 site.tokeniser,
-                &mut calls,
             )
-            .await;
+            .await
+        } else {
+            site.summariser
+                .succeed(
+                    request(),
+                    site.model_key,
+                    instructions,
+                    site.provider,
+                    site.tokeniser,
+                    &mut calls,
+                )
+                .await
+        };
         // A shadow runs the same request beside the live answer and is only
         // recorded: the turn serves what the live summariser answered, and
         // the record's calls are the live pass's.
@@ -529,6 +571,7 @@ pub(super) async fn succeed_over_threshold(
                     .summariser
                     .succeed(
                         request(),
+                        site.model_key,
                         instructions,
                         site.provider,
                         site.tokeniser,
@@ -553,9 +596,10 @@ pub(super) async fn succeed_over_threshold(
             reassemble(
                 elements,
                 succession,
-                &assemble,
+                assembler,
                 output.report.compaction_applied,
             )
+            .await
         }
         Err(error) => {
             tracing::warn!(%error, "succession did not run; the agent runtime compacts this turn instead");
@@ -600,10 +644,10 @@ fn carried_context(
 
 /// The successor's assembly: every element but history, the succession
 /// element, and the retained history, with the pass's record.
-fn reassemble(
+async fn reassemble(
     elements: Vec<Box<dyn ContextElement>>,
     succession: succession::Succession,
-    assemble: &impl Fn(&[Box<dyn ContextElement>]) -> AssemblyOutput,
+    assembler: &mut dyn super::context_selection::TurnAssembler,
     prior_records: Vec<CompactionRecord>,
 ) -> AssemblyOutput {
     let mut successor: Vec<Box<dyn ContextElement>> = elements
@@ -612,7 +656,7 @@ fn reassemble(
         .collect();
     successor.push(Box::new(succession.element));
     successor.push(Box::new(HistoryElement::new(succession.retained_history)));
-    let mut output = assemble(&successor);
+    let mut output = assembler.assemble(&successor).await;
     let mut records = prior_records;
     // This record separates the first assembly's decisions from those made
     // while assembling the successor, even when their names are identical.
@@ -1266,6 +1310,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[async_trait::async_trait]
+    impl<F> super::super::context_selection::TurnAssembler for F
+    where
+        F: FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput + Send,
+    {
+        async fn assemble(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput {
+            self(elements)
+        }
+    }
+
     /// A snapshot store holding one report, as a turn's earlier report would
     /// be read back.
     struct OneReport(Option<String>);
@@ -1625,7 +1679,7 @@ mod tests {
             .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
             .collect();
         let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(HistoryElement::new(history))];
-        let assemble = |elements: &[Box<dyn ContextElement>]| {
+        let mut assemble = |elements: &[Box<dyn ContextElement>]| {
             AssemblyOutput::new_unchecked(
                 elements
                     .iter()
@@ -1641,6 +1695,7 @@ mod tests {
                 diagnosis_providers: DiagnosisProviders::both(provider),
                 threshold: &threshold,
                 model: None,
+                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
@@ -1655,11 +1710,12 @@ mod tests {
                 diagnosis_models: Ok(DiagnosisModels::default()),
                 summary_instructions: instructions,
                 summariser: Summariser::Builtin,
+                graph_visit: None,
                 shadows: Vec::new(),
             },
             elements,
             output,
-            assemble,
+            &mut assemble,
         )
         .await
     }
@@ -1869,6 +1925,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
@@ -1879,6 +1936,7 @@ mod tests {
                 ..Default::default()
             }),
             summariser: Summariser::Builtin,
+            graph_visit: None,
             shadows: Vec::new(),
             summary_instructions: &AUTHORED_INSTRUCTIONS,
         };
@@ -2029,12 +2087,14 @@ mod tests {
                 diagnosis_providers: DiagnosisProviders::both(&provider),
                 threshold: &threshold,
                 model: None,
+                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
                 degradation: None,
                 diagnosis_models: Ok(DiagnosisModels::default()),
                 summariser: Summariser::Builtin,
+                graph_visit: None,
                 shadows: Vec::new(),
                 summary_instructions: &AUTHORED_INSTRUCTIONS,
             };
@@ -2080,7 +2140,7 @@ mod tests {
         let history: Vec<_> = (0..8)
             .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
             .collect();
-        let assemble = |elements: &[Box<dyn ContextElement>]| {
+        let mut assemble = |elements: &[Box<dyn ContextElement>]| {
             let mut report = swage_context::report::AssemblyReport::default();
             let history_len = elements
                 .iter()
@@ -2116,6 +2176,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
@@ -2129,6 +2190,7 @@ mod tests {
             }),
             diagnosis_models: Ok(DiagnosisModels::default()),
             summariser: Summariser::Builtin,
+            graph_visit: None,
             shadows: Vec::new(),
             summary_instructions: &AUTHORED_INSTRUCTIONS,
         };
@@ -2136,7 +2198,7 @@ mod tests {
             site,
             vec![Box::new(HistoryElement::new(history))],
             output,
-            assemble,
+            &mut assemble,
         )
         .await;
         let records = &result.report.compaction_applied;
@@ -2174,7 +2236,7 @@ mod tests {
             let history: Vec<_> = (0..8)
                 .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
                 .collect();
-            let assemble = |elements: &[Box<dyn ContextElement>]| {
+            let mut assemble = |elements: &[Box<dyn ContextElement>]| {
                 AssemblyOutput::new_unchecked(
                     elements
                         .iter()
@@ -2190,6 +2252,7 @@ mod tests {
                     diagnosis_providers: DiagnosisProviders::both(&provider),
                     threshold: &threshold,
                     model: None,
+                    model_key: None,
                     focus: None,
                     variables: &variables,
                     tokeniser: &tokeniser,
@@ -2203,12 +2266,13 @@ mod tests {
                     }),
                     diagnosis_models: Ok(DiagnosisModels::default()),
                     summariser: Summariser::Builtin,
+                    graph_visit: None,
                     shadows: Vec::new(),
                     summary_instructions: &AUTHORED_INSTRUCTIONS,
                 },
                 vec![Box::new(HistoryElement::new(history))],
                 output,
-                assemble,
+                &mut assemble,
             )
             .await;
             let records = &result.report.compaction_applied;
@@ -2265,7 +2329,7 @@ mod tests {
                 .collect();
             let elements: Vec<Box<dyn ContextElement>> =
                 vec![Box::new(HistoryElement::new(history))];
-            let assemble = |elements: &[Box<dyn ContextElement>]| {
+            let mut assemble = |elements: &[Box<dyn ContextElement>]| {
                 AssemblyOutput::new_unchecked(
                     elements
                         .iter()
@@ -2281,6 +2345,7 @@ mod tests {
                     diagnosis_providers: DiagnosisProviders::both(&provider),
                     threshold: &threshold,
                     model: None,
+                    model_key: None,
                     focus: None,
                     variables: &variables,
                     tokeniser: &tokeniser,
@@ -2295,11 +2360,12 @@ mod tests {
                     diagnosis_models: Ok(DiagnosisModels::default()),
                     summary_instructions: &AUTHORED_INSTRUCTIONS,
                     summariser: Summariser::Builtin,
+                    graph_visit: None,
                     shadows: Vec::new(),
                 },
                 elements,
                 output,
-                assemble,
+                &mut assemble,
             )
             .await;
             let records = &result.report.compaction_applied;
@@ -2530,7 +2596,7 @@ mod tests {
         let history: Vec<_> = (0..8)
             .map(|index| ChatMessage::new(Role::User, format!("message {index}")))
             .collect();
-        let assemble = |elements: &[Box<dyn ContextElement>]| {
+        let mut assemble = |elements: &[Box<dyn ContextElement>]| {
             AssemblyOutput::new_unchecked(
                 elements
                     .iter()
@@ -2547,12 +2613,14 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
             degradation: None,
             diagnosis_models: Ok(DiagnosisModels::default()),
             summariser: Summariser::Plugin(slot),
+            graph_visit: None,
             shadows: vec![Shadow {
                 branch: "trial".into(),
                 summariser: Summariser::Builtin,
@@ -2566,7 +2634,7 @@ mod tests {
             site,
             vec![Box::new(HistoryElement::new(history))],
             output,
-            assemble,
+            &mut assemble,
         )
         .await;
         let summary = result
