@@ -11,11 +11,9 @@ use uuid::Uuid;
 
 use super::resolution::{InlineWorkflowIdentity, resolve_workflow_by_name};
 use super::run_projection::run_wire;
-use super::start::start_run;
-use super::worker_placement::store_worker_placement;
+use super::start::{SessionRunBounds, start_run};
 
 use crate::state::AppState;
-use crate::turn::reauthorise_session_worker_placement;
 
 #[async_trait::async_trait]
 pub trait WorkflowLauncher: Send + Sync {
@@ -180,28 +178,7 @@ impl GatewayWorkflowLauncher {
         budget: Option<WorkflowBudget>,
         wait: bool,
     ) -> Result<Value, String> {
-        let mut dispatch_bound_agent_ids =
-            crate::turn::dispatch_bound_agent_ids(session.metadata.as_ref())
-                .map_err(|error| error.to_string())?;
-        dispatch_bound_agent_ids.push(session.agent_id.clone());
-        let mut dispatch_bound_task_definition_ids =
-            crate::turn::dispatch_bound_task_definition_ids(session.metadata.as_ref())
-                .map_err(|error| error.to_string())?;
-        if let Some(task_definition_id) = session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("task_definition"))
-            .and_then(Value::as_str)
-        {
-            dispatch_bound_task_definition_ids.push(task_definition_id.to_string());
-        }
-        let workflow_call_tools = crate::turn::workflow_call_tools(session.metadata.as_ref())
-            .map_err(|error| error.to_string())?;
-        let inherited_worker_placement =
-            reauthorise_session_worker_placement(&self.state, &session)
-                .await
-                .map_err(|error| error.to_string())?
-                .map(store_worker_placement);
+        let bounds = SessionRunBounds::of(&self.state, &session).await?;
         let run = start_run(
             self.state.clone(),
             session.topic_id,
@@ -215,13 +192,10 @@ impl GatewayWorkflowLauncher {
             budget.unwrap_or_default(),
             delivery_grant,
             carrying_skill.clone(),
-            // The run inherits every bound on the dispatching session, then
-            // adds that session's own agent. Each worker turn re-resolves the
-            // entire lineage before intersecting grants.
-            dispatch_bound_agent_ids,
-            dispatch_bound_task_definition_ids,
-            workflow_call_tools,
-            inherited_worker_placement,
+            bounds.agent_ids,
+            bounds.task_definition_ids,
+            bounds.workflow_call_tools,
+            bounds.worker_placement,
             None,
         )
         .await

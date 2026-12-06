@@ -482,7 +482,11 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             )
         };
         let output = assemble(&elements);
-        let (output, succession) = Box::pin(super::succession::apply_succession(
+        let super::succession::SuccessionOutcome {
+            output,
+            account: succession,
+            compaction_summariser,
+        } = Box::pin(super::succession::apply_succession(
             super::succession::SuccessionTurn {
                 state: &self.state,
                 graph: &active_graph,
@@ -495,6 +499,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 focus: None,
                 variables: &session_variables,
                 tokeniser: &tokeniser,
+                stop: Some(cancel_token),
             },
             elements,
             output,
@@ -536,6 +541,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             tool_dispatcher: dispatcher,
             messages: output.messages,
             report,
+            compaction_summariser,
             observe_end: (!end_hooks.is_empty()).then(|| {
                 Box::new(move |state| {
                     Box::pin(async move {

@@ -610,6 +610,7 @@ mod approval_tests {
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
+            compaction_summariser: None,
             records_failure_explanation: false,
         };
         let execution = TurnExecutionContext {
@@ -1162,6 +1163,7 @@ mod approval_tests {
                 request_judge: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
+                compaction_summariser: None,
                 records_failure_explanation: false,
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1468,6 +1470,7 @@ mod compaction_caller_tests {
             request_judge: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
+            compaction_summariser: None,
             records_failure_explanation: false,
         };
         let messages = ["a", "b", "c", "d"]
@@ -1682,6 +1685,10 @@ pub struct Agent {
     /// Context transfer policy applied when this agent delegates work.
     pub(crate) context_transfer_config: swage_config::ContextTransferConfig,
 
+    /// What writes the summary when this turn's context is compacted, when
+    /// the embedder serves summaries through its own step; otherwise the
+    /// turn's provider writes it.
+    pub(crate) compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
     /// Whether this agent records why its turn failed. A delegated child
     /// does: nothing else settles its turn. A conversation's turn does not:
     /// the gateway records the explanation it shows the person, and a turn
@@ -1831,6 +1838,7 @@ impl Agent {
                 compaction_focus.as_deref(),
                 self.config.model_id.as_deref(),
                 threshold_evaluation.native_breach,
+                self.compaction_summariser.as_deref(),
             )
             .await
             {
@@ -4926,6 +4934,7 @@ mod judge_seam_tests {
             request_judge: judge,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
+            compaction_summariser: None,
             records_failure_explanation: false,
         };
         let execution = TurnExecutionContext {

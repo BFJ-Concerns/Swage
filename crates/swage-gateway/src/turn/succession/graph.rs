@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use serde_json::{Value, json};
-use swage_config::ResolvedConfig;
+use swage_agent::compaction::{CompactionSummariser, SummaryAnswer};
+use swage_config::{ResolvedConfig, model::ExperimentationConfig};
 use swage_context::{
     element::ContextElement,
     report::AssemblyOutput,
@@ -20,6 +21,7 @@ use swage_provider::{
     attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution},
 };
 use swage_storage::NewAuditEvent;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
@@ -27,7 +29,10 @@ use super::{
     diagnosis_stage_provider, recent_degradation, run_summary_workflow, succeed_over_threshold,
     summary_text,
 };
-use crate::plugin::slot::{slot_for_plugin, slot_variant};
+use crate::plugin::{
+    invocation::cancelled,
+    slot::{ServingTurn, slot_for_plugin, slot_variant},
+};
 use crate::state::AppState;
 use crate::turn_graph::{
     ActiveGraph,
@@ -36,7 +41,7 @@ use crate::turn_graph::{
 
 pub(in crate::turn) struct SuccessionTurn<'a> {
     pub state: &'a AppState,
-    pub graph: &'a ActiveGraph,
+    pub graph: &'a Arc<ActiveGraph>,
     pub config: &'a ResolvedConfig,
     pub context: &'a InvocationContext,
     pub topic_id: Uuid,
@@ -46,6 +51,20 @@ pub(in crate::turn) struct SuccessionTurn<'a> {
     pub focus: Option<&'a str>,
     pub variables: &'a BTreeMap<String, String>,
     pub tokeniser: &'a TiktokenTokeniser,
+    /// The turn's Stop: it ends a visit to the step where it stands.
+    pub stop: Option<&'a CancellationToken>,
+}
+
+/// What the succession site leaves the turn: the assembly it runs on, the
+/// account of what served the step, and, while the captured revision carries
+/// the step, the summariser the agent runtime writes a compaction summary
+/// through, so that a successor still over the threshold is compacted by the
+/// same step, recorded under the same revision. A revision without the step
+/// leaves the runtime its own summary.
+pub(in crate::turn) struct SuccessionOutcome {
+    pub output: AssemblyOutput,
+    pub account: SuccessionAccount,
+    pub compaction_summariser: Option<Arc<dyn CompactionSummariser>>,
 }
 
 pub(in crate::turn) async fn apply_succession(
@@ -53,14 +72,15 @@ pub(in crate::turn) async fn apply_succession(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assemble: impl FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput,
-) -> (AssemblyOutput, SuccessionAccount) {
+) -> SuccessionOutcome {
     let Some(step) = turn.graph.graph.live_step(TurnSlot::Succession) else {
-        return (
+        return SuccessionOutcome {
             output,
-            SuccessionAccount::Removed {
+            account: SuccessionAccount::Removed {
                 removed: RemovedStep,
             },
-        );
+            compaction_summariser: None,
+        };
     };
     let filler = step.filler.clone();
     let provider = crate::startup::conversation_completion_provider(turn.state, turn.config).await;
@@ -74,7 +94,16 @@ pub(in crate::turn) async fn apply_succession(
         Some(turn.turn_id),
     ))
     .await;
+    let serving = ServingTurn {
+        turn_id: turn.turn_id,
+        topic_id: turn.topic_id,
+        graph_revision: turn.graph.revision,
+        default_model: Some(turn.config.default_model_id().to_owned())
+            .filter(|model| !model.is_empty()),
+        stop: turn.stop.cloned(),
+    };
     summariser.use_provider(turn.state, &provider);
+    summariser.serve_turn(&serving);
     let summariser_name = summariser.describe();
     let mut shadows = Vec::new();
     let mut degradation = None;
@@ -114,6 +143,22 @@ pub(in crate::turn) async fn apply_succession(
         )
         .await;
     }
+    let model_key = Some(turn.config.models.default.as_str()).filter(|key| !key.is_empty());
+    let visit = SummaryVisit {
+        state: turn.state.clone(),
+        graph: Arc::clone(turn.graph),
+        experimentation: turn.config.experimentation.clone(),
+        context: turn.context.clone(),
+        topic_id: turn.topic_id,
+        session_id: turn.session_id,
+        turn_id: turn.turn_id,
+        provider: Arc::clone(&provider),
+        summariser: summariser.clone(),
+        fallback: fallback.clone(),
+        model_key: model_key.map(str::to_owned),
+        site: SummarySite::Succession,
+        serving,
+    };
     let instructions = SessionSummaryInstructions {
         state: turn.state,
         config: &turn.config.experimentation,
@@ -128,18 +173,14 @@ pub(in crate::turn) async fn apply_succession(
         },
         threshold: &crate::turn::compaction_threshold(turn.config),
         model: Some(turn.config.default_model_id()).filter(|model| !model.is_empty()),
-        model_key: Some(turn.config.models.default.as_str()).filter(|key| !key.is_empty()),
+        model_key,
         focus: turn.focus,
         variables: turn.variables,
         tokeniser: turn.tokeniser,
         degradation,
         diagnosis_models,
         summariser,
-        graph_visit: Some(SummaryVisit {
-            turn: &turn,
-            provider: &provider,
-            fallback: fallback.as_deref(),
-        }),
+        graph_visit: Some(&visit),
         shadows,
         summary_instructions: &instructions,
     };
@@ -161,43 +202,81 @@ pub(in crate::turn) async fn apply_succession(
                 .iter()
                 .any(|call| call.stage == swage_protocol::client::context::SuccessionStage::Summary)
     });
-    (
+    SuccessionOutcome {
         output,
-        SuccessionAccount::Configured {
+        account: SuccessionAccount::Configured {
             filler,
             summariser: summariser_name,
             served,
             fallback,
             summary_failed,
         },
-    )
-}
-
-pub(super) struct SummaryVisit<'a> {
-    turn: &'a SuccessionTurn<'a>,
-    provider: &'a Arc<dyn LlmProvider>,
-    fallback: Option<&'a str>,
-}
-
-impl SummaryVisit<'_> {
-    fn catalogue_key(&self) -> Option<&str> {
-        let key = self.turn.config.models.default.as_str();
-        (!key.is_empty()).then_some(key)
+        compaction_summariser: Some(Arc::new(SummaryVisit {
+            site: SummarySite::Compaction,
+            ..visit
+        })),
     }
+}
 
+/// Which of the turn's summaries a visit to the succession step writes: the
+/// successor's, or the agent runtime's when a context is still over the
+/// threshold as the model is about to receive it.
+#[derive(Clone, Copy)]
+enum SummarySite {
+    Succession,
+    Compaction,
+}
+
+impl SummarySite {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Succession => "succession",
+            Self::Compaction => "compaction",
+        }
+    }
+}
+
+/// One turn's visits to its captured succession step: the revision, the
+/// filler drawn for the body and what the step's records are kept under.
+/// Owned, so the agent runtime can hold it for the turn.
+pub(super) struct SummaryVisit {
+    state: AppState,
+    graph: Arc<ActiveGraph>,
+    experimentation: ExperimentationConfig,
+    context: InvocationContext,
+    topic_id: Uuid,
+    session_id: Uuid,
+    turn_id: Uuid,
+    provider: Arc<dyn LlmProvider>,
+    summariser: Summariser,
+    fallback: Option<String>,
+    /// The session's catalogue entry, which a workflow filler's agents inherit.
+    model_key: Option<String>,
+    site: SummarySite,
+    serving: ServingTurn,
+}
+
+impl SummaryVisit {
     pub(super) async fn run(
         &self,
-        body: &Summariser,
         request: CompletionRequest,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
         let mut executor = SummaryExecutor {
             visit: self,
-            body,
             model: request.model.clone(),
             calls,
         };
-        match self.turn.graph.execute_slot(&mut executor, request).await? {
+        // Stop ends the visit where it stands: a provider call is dropped, a
+        // plugin's host calls are interrupted and a saved run is cancelled.
+        let outcome = tokio::select! {
+            biased;
+            () = cancelled(self.serving.stop.as_ref()) => {
+                return Err(SuccessionError::Summariser("the turn was stopped".into()));
+            }
+            outcome = self.graph.execute_slot(&mut executor, request) => outcome?,
+        };
+        match outcome {
             SlotOutcome::Served(summary) => Ok(summary),
             SlotOutcome::Removed(_) => Err(SuccessionError::Summariser(
                 "the captured graph has no succession step".into(),
@@ -212,14 +291,14 @@ impl SummaryVisit<'_> {
         fallback: Option<&str>,
         result: Result<Value, &SuccessionError>,
     ) {
-        let turn = self.turn;
         let outcome = if result.is_ok() {
             "completed"
         } else {
             "failed"
         };
         let mut metadata = json!({
-            "turn_id": turn.turn_id,
+            "turn_id": self.turn_id,
+            "site": self.site.as_str(),
             "revision": call.graph_revision,
             "step": call.step,
             "implementation": implementation,
@@ -228,7 +307,7 @@ impl SummaryVisit<'_> {
             "failure": result.as_ref().err().map(ToString::to_string),
             "result": result.ok(),
         });
-        match crate::turn::registered_secret_values(&turn.state.secret_manager).await {
+        match crate::turn::registered_secret_values(&self.state.secret_manager).await {
             Ok(values) => {
                 swage_core::secret_masking::mask_json_strings(&mut metadata, &values);
             }
@@ -238,12 +317,12 @@ impl SummaryVisit<'_> {
                 metadata["result"] = Value::Null;
             }
         }
-        if let Err(error) = turn
+        if let Err(error) = self
             .state
             .storage
             .create_audit_event(NewAuditEvent {
                 id: Uuid::new_v4().to_string(),
-                session_id: Some(turn.session_id),
+                session_id: Some(self.session_id),
                 entity_kind: "turn_graph".into(),
                 entity_id: call.step.id.clone(),
                 event_kind: "turn_graph_step".into(),
@@ -257,9 +336,26 @@ impl SummaryVisit<'_> {
     }
 }
 
+#[async_trait::async_trait]
+impl CompactionSummariser for SummaryVisit {
+    async fn summarise(&self, request: CompletionRequest) -> SummaryAnswer {
+        let mut calls = Vec::new();
+        let summary = COMPLETION_ATTRIBUTION
+            .scope(
+                CompletionAttribution {
+                    session_id: self.session_id,
+                    turn_id: Some(self.turn_id),
+                },
+                self.run(request, &mut calls),
+            )
+            .await
+            .map_err(|error| error.to_string());
+        SummaryAnswer { summary, calls }
+    }
+}
+
 struct SummaryExecutor<'a> {
-    visit: &'a SummaryVisit<'a>,
-    body: &'a Summariser,
+    visit: &'a SummaryVisit,
     model: Option<String>,
     calls: &'a mut Vec<SuccessionCall>,
 }
@@ -272,26 +368,32 @@ impl SummaryExecutor<'_> {
         decode: impl FnOnce(Value) -> Result<T, SuccessionError>,
         account: impl FnOnce(&T) -> Value,
     ) -> Result<T, SuccessionError> {
-        let turn = self.visit.turn;
+        let visit = self.visit;
         let mut implementation = None;
         let mut fallback = None;
         let value = match &call.step.filler {
             StepFiller::Plugin { name } => {
                 let draw = slot_variant(
-                    turn.state,
-                    &turn.config.experimentation,
+                    &visit.state,
+                    &visit.experimentation,
                     call.step.function_name(),
                     name,
-                    turn.session_id,
-                    Some(turn.turn_id),
-                    Some(turn.topic_id),
+                    visit.session_id,
+                    Some(visit.turn_id),
+                    Some(visit.topic_id),
                 )
                 .await;
                 fallback = draw.refusal;
-                match slot_for_plugin(turn.state, &draw.name, turn.context, Some(turn.topic_id)) {
+                match slot_for_plugin(
+                    &visit.state,
+                    &draw.name,
+                    &visit.context,
+                    Some(visit.topic_id),
+                ) {
                     Ok(mut slot) => {
                         implementation = Some(format!("plugin {}", slot.plugin));
-                        slot.use_provider(turn.state, self.visit.provider);
+                        slot.use_provider(&visit.state, &visit.provider);
+                        slot.serve_turn(&visit.serving);
                         slot.transform_summary(
                             call.step.function_name(),
                             &input,
@@ -306,12 +408,12 @@ impl SummaryExecutor<'_> {
             StepFiller::Workflow { name } => {
                 implementation = Some(format!("workflow {name}"));
                 run_summary_workflow(
-                    turn.state,
+                    &visit.state,
                     name,
                     input,
-                    Some(turn.session_id),
-                    Some(turn.topic_id),
-                    self.visit.catalogue_key(),
+                    Some(visit.session_id),
+                    Some(visit.topic_id),
+                    visit.model_key.as_deref(),
                 )
                 .await
             }
@@ -348,7 +450,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
     ) -> Result<Self::Input, Self::Error> {
         let mut value = succession::summary_request_record(&input);
         let input_model = match &call.step.filler {
-            StepFiller::Workflow { .. } => self.visit.catalogue_key().map(str::to_owned),
+            StepFiller::Workflow { .. } => self.visit.model_key.clone(),
             _ => input.model.clone(),
         };
         value["model"] = json!(input_model);
@@ -397,20 +499,21 @@ impl SlotExecutor for SummaryExecutor<'_> {
         call: StepInvocation<'_>,
         input: Self::Input,
     ) -> Result<Self::Output, Self::Error> {
-        let result = self
-            .body
+        let visit = self.visit;
+        let result = visit
+            .summariser
             .complete(
                 input,
-                self.visit.catalogue_key(),
-                self.visit.provider.as_ref(),
+                visit.model_key.as_deref(),
+                visit.provider.as_ref(),
                 self.calls,
             )
             .await;
-        self.visit
+        visit
             .record_step(
                 call,
-                Some(&self.body.describe()),
-                self.visit.fallback,
+                Some(&visit.summariser.describe()),
+                visit.fallback.as_deref(),
                 result.as_ref().map(|summary| json!({ "summary": summary })),
             )
             .await;

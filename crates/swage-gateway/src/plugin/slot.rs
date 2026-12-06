@@ -235,10 +235,13 @@ pub struct PluginSlot {
     /// Who records a termination of the isolate while it serves: given
     /// what it was serving and the reason.
     terminations: Option<TerminationRecorder>,
-    hook_scope: Option<Arc<HookScope>>,
+    turn_scope: Option<Arc<TurnScope>>,
 }
 
-struct HookScope {
+/// The turn an attached hook or a graph step's slot serves: its completions
+/// are attributed to the turn and default to the turn's model, and the
+/// turn's Stop ends its host calls. A hook also carries its variant location.
+struct TurnScope {
     location: Option<String>,
     topic_id: Option<Uuid>,
     turn_id: Option<Uuid>,
@@ -260,6 +263,17 @@ enum SlotHostSource {
 /// Records that a slot's isolate was terminated: what it was serving, and
 /// why.
 pub type TerminationRecorder = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// The turn a graph step's slot serves; see [`PluginSlot::serve_turn`].
+#[derive(Clone)]
+pub(crate) struct ServingTurn {
+    pub turn_id: Uuid,
+    pub topic_id: Uuid,
+    pub graph_revision: u32,
+    /// The provider-facing model a completion that names none is sent to.
+    pub default_model: Option<String>,
+    pub stop: Option<tokio_util::sync::CancellationToken>,
+}
 
 /// What a hook decided about an event.
 #[derive(Debug, Clone, PartialEq)]
@@ -284,7 +298,7 @@ impl PluginSlot {
             host: SlotHostSource::Test(host),
             context,
             terminations: None,
-            hook_scope: None,
+            turn_scope: None,
         }
     }
 
@@ -319,7 +333,7 @@ impl PluginSlot {
     ) -> Result<Arc<SlotHost>, PluginError> {
         let session_id = self.context.session_id.parse().ok();
         let turn_id = self
-            .hook_scope
+            .turn_scope
             .as_ref()
             .and_then(|scope| scope.turn_id)
             .or_else(|| {
@@ -328,7 +342,7 @@ impl PluginSlot {
                     .and_then(|attribution| attribution.turn_id)
             });
         let stop = self
-            .hook_scope
+            .turn_scope
             .as_ref()
             .and_then(|scope| scope.stop.clone());
         let lifetime = state
@@ -345,11 +359,23 @@ impl PluginSlot {
                 turn_id,
                 parent_call_id: None,
                 default_model: self
-                    .hook_scope
+                    .turn_scope
                     .as_ref()
                     .and_then(|scope| scope.default_model.clone()),
             },
         }))
+    }
+
+    /// This slot as a step of `turn`, under its captured graph revision.
+    pub(crate) fn serve_turn(&mut self, turn: &ServingTurn) {
+        self.turn_scope = Some(Arc::new(TurnScope {
+            location: None,
+            topic_id: Some(turn.topic_id),
+            turn_id: Some(turn.turn_id),
+            default_model: turn.default_model.clone(),
+            graph_revision: turn.graph_revision,
+            stop: turn.stop.clone(),
+        }));
     }
 
     /// This slot, with each termination of its isolate recorded by
@@ -668,7 +694,7 @@ impl PluginSlot {
     }
 
     fn hook_label<'a>(&'a self, point: &'a str) -> &'a str {
-        self.hook_scope
+        self.turn_scope
             .as_ref()
             .and_then(|hook| hook.location.as_deref())
             .unwrap_or(point)
@@ -679,7 +705,7 @@ impl PluginSlot {
     pub async fn hook(&self, point: &str, mode: HookMode, event: Value) -> HookAction {
         let result = match &self.host {
             SlotHostSource::Gateway { state, provider } => {
-                if let Some(hook) = &self.hook_scope {
+                if let Some(hook) = &self.turn_scope {
                     // Admission checks live enablement. The graph's captured
                     // runtime and revision still govern the admitted call.
                     let serving = state
@@ -705,7 +731,7 @@ impl PluginSlot {
                 match self.gateway_host(state, provider, "hook", self.hook_label(point)) {
                     Ok(host) => {
                         let stop = self
-                            .hook_scope
+                            .turn_scope
                             .as_ref()
                             .and_then(|scope| scope.stop.as_ref());
                         let result = tokio::select! {
@@ -1042,7 +1068,7 @@ pub(crate) async fn hooks_for_turn(
                 binding.runtime,
             );
             slot.use_provider(state, provider);
-            slot.hook_scope = Some(Arc::new(HookScope {
+            slot.turn_scope = Some(Arc::new(TurnScope {
                 location,
                 topic_id,
                 turn_id,
@@ -1246,7 +1272,7 @@ fn isolate_slot(
         },
         context: context.clone(),
         terminations: Some(recorder),
-        hook_scope: None,
+        turn_scope: None,
     }
 }
 
