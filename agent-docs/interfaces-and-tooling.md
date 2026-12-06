@@ -1140,10 +1140,18 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     failed step leaves the result unchanged.
   - `context_program`, after: receives `{messages}` and returns the
     messages the model call is sent. A failed step leaves them unchanged.
+  - `curator`, before: receives `CuratorInput` `{brief}` and returns the
+    brief. A failed step fails the pass.
+  - `curator`, after: receives `CuratorOutput`
+    `{curator_session_id, turn_id, reply, entries_written}`, and only
+    `reply` may change. The curator's body is always built in.
 
   Each visit is recorded as a `turn_graph_step` audit event with the
   revision, `site`, step, implementation and outcome. A step's host reads
-  no secrets.
+  no secrets. A slot filler's `swage.complete` with no model goes to the
+  serving turn's model, a delegated agent's included. Workers of a
+  workflow run that a session starts run under that session's
+  permission preset.
 - A hook is `{point, plugin, mode}`. Points are `message_inbound`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.

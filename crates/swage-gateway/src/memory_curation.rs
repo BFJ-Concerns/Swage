@@ -378,6 +378,25 @@ async fn run_curator_turn(
         &brief,
     )
     .await?;
+    let steps = CuratorSteps::for_pass(state, curator_session_id, turn_id).await?;
+    let brief = match &steps {
+        Some(steps) => steps.before(brief).await,
+        None => Ok(brief),
+    };
+    let brief = match brief {
+        Ok(brief) => brief,
+        Err(error) => {
+            crate::turn::turn_release::settle_failed_turn(
+                state,
+                curator_session_id,
+                turn_id,
+                &error,
+                None,
+            )
+            .await;
+            return Err(error);
+        }
+    };
     let input = crate::turn::TurnInput::text(brief).with_origin(MessageOrigin::Platform);
     // The curator's session belongs to the conversation's topic, so the
     // draw follows that topic's experimentation switches and pins. A topic
@@ -438,12 +457,152 @@ async fn run_curator_turn(
                 })
         })
         .collect();
-    Ok(CurationPass {
+    let pass = CurationPass {
         curator_session_id,
         turn_id,
         reply,
         entries_written,
+    };
+    Ok(match &steps {
+        Some(steps) => steps.after(pass).await,
+        None => pass,
     })
+}
+
+/// The serving revision's steps around a curation pass. The pass itself is
+/// always the curator definition's turn: memory is written by that
+/// definition alone, so no other filler takes the curator's body. A before
+/// step receives the brief as `CuratorInput` and returns the brief the
+/// curator reads; one that fails fails the pass, leaving the stretch unread.
+/// An after step receives the pass as `CuratorOutput` and returns the reply;
+/// the session, turn and pages written are the host's record and cannot
+/// change, and one that fails leaves the reply as the curator gave it.
+struct CuratorSteps {
+    graph: std::sync::Arc<crate::turn_graph::ActiveGraph>,
+    runner: crate::turn_graph::steps::StepRunner,
+}
+
+impl CuratorSteps {
+    async fn for_pass(
+        state: &AppState,
+        curator_session_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<Option<Self>, GatewayError> {
+        use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
+        let graph = state.turn_graph.active();
+        if !graph
+            .graph
+            .steps
+            .iter()
+            .any(|step| step.slot == TurnSlot::Curator && step.position != StepPosition::Body)
+        {
+            return Ok(None);
+        }
+        let session = state.storage.get_session(curator_session_id).await?.ok_or(
+            GatewayError::ConversationNotFound {
+                id: curator_session_id,
+            },
+        )?;
+        let config = curator_session_config(state, curator_session_id).await?;
+        let provider = crate::startup::conversation_completion_provider(state, &config).await;
+        let context = crate::plugin::slot::slot_context(
+            Some(curator_session_id),
+            MEMORY_CURATOR_AGENT_ID,
+            &state.config_root,
+        );
+        let runner = crate::turn_graph::steps::StepRunner::for_turn(
+            state,
+            TurnSlot::Curator.as_str(),
+            &crate::turn_graph::steps::StepTurn {
+                config: &config,
+                context: &context,
+                topic_id: session.topic_id,
+                session_id: curator_session_id,
+                turn_id,
+                graph_revision: graph.revision,
+                provider: &provider,
+                stop: None,
+            },
+        );
+        Ok(Some(Self { graph, runner }))
+    }
+
+    fn steps(
+        &self,
+        position: swage_protocol::client::turn_graph::StepPosition,
+    ) -> impl Iterator<Item = crate::turn_graph::execution::StepInvocation<'_>> {
+        self.graph
+            .graph
+            .steps_at(
+                swage_protocol::client::turn_graph::TurnSlot::Curator,
+                position,
+            )
+            .map(|step| crate::turn_graph::execution::StepInvocation {
+                graph_revision: self.graph.revision,
+                step,
+            })
+    }
+
+    async fn before(&self, mut brief: String) -> Result<String, GatewayError> {
+        use swage_protocol::plugin::isolate::CuratorInput;
+        for call in self.steps(swage_protocol::client::turn_graph::StepPosition::Before) {
+            let input = serde_json::to_value(CuratorInput { brief }).expect("curator input");
+            brief = self
+                .runner
+                .transform(call, input, |value| {
+                    let input: CuratorInput =
+                        serde_json::from_value(value).map_err(|error| error.to_string())?;
+                    if input.brief.trim().is_empty() {
+                        return Err("the step returned an empty brief".into());
+                    }
+                    Ok(input.brief)
+                })
+                .await
+                .map_err(GatewayError::ValidationError)?;
+        }
+        Ok(brief)
+    }
+
+    async fn after(&self, mut pass: CurationPass) -> CurationPass {
+        use swage_protocol::plugin::isolate::CuratorOutput;
+        let entries: Vec<String> = pass
+            .entries_written
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for call in self.steps(swage_protocol::client::turn_graph::StepPosition::After) {
+            let input = serde_json::to_value(CuratorOutput {
+                curator_session_id: pass.curator_session_id,
+                turn_id: pass.turn_id,
+                reply: pass.reply.clone(),
+                entries_written: entries.clone(),
+            })
+            .expect("curator output");
+            let edited = self
+                .runner
+                .transform(call, input, |value| {
+                    let output: CuratorOutput =
+                        serde_json::from_value(value).map_err(|error| error.to_string())?;
+                    if output.curator_session_id != pass.curator_session_id
+                        || output.turn_id != pass.turn_id
+                        || output.entries_written != entries
+                    {
+                        return Err(
+                            "the step changed the pass's session, turn or pages written".into()
+                        );
+                    }
+                    Ok(output.reply)
+                })
+                .await;
+            match edited {
+                Ok(reply) => pass.reply = reply,
+                Err(error) => {
+                    tracing::warn!(%error, "a step after the curation pass failed; its reply stands");
+                }
+            }
+        }
+        pass
+    }
 }
 
 async fn record_pass(
@@ -1152,6 +1311,108 @@ mod tests {
             due(state.clone()).await.is_empty(),
             "removed from the graph"
         );
+    }
+
+    /// Steps around the curation pass: one before it frames the brief the
+    /// curator reads, one after it edits the reply, and the pages written
+    /// stay the host's record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn steps_around_a_pass_frame_its_brief_and_edit_its_reply() {
+        use swage_protocol::client::turn_graph::{
+            RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(
+            write_then_reply(
+                "general/profile",
+                "Who the operator is.",
+                "Prefers British spelling (instruction, Settings).",
+                "Updated your profile.",
+            ),
+            root.path(),
+        )
+        .await;
+        let topic = storage.general_scope().await.unwrap();
+        let plugin = root.path().join("curation-steps");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            "name = \"curation-steps\"\nversion = \"1\"\ndescription = \"Frames curation.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"frame\"\n[[provides.slots]]\nname = \"sign\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("plugin.js"),
+            r#"
+            swage.provide.slot("frame", ({ brief }) => ({ brief: "FRAMED " + brief }));
+            swage.provide.slot("sign", (pass) => ({ ...pass, reply: pass.reply + " (signed)" }));
+            "#,
+        )
+        .unwrap();
+        state.plugins.install(&plugin, &[], None).await.unwrap();
+        state
+            .plugins
+            .set_enablement("curation-steps", None, true, None)
+            .await
+            .unwrap();
+        let mut graph = TurnGraph::shipped();
+        for step in &mut graph.steps {
+            step.filler = StepFiller::Builtin;
+        }
+        let body = graph
+            .steps
+            .iter()
+            .position(|step| step.slot == TurnSlot::Curator)
+            .unwrap();
+        let step = |id: &str, position| TurnStep {
+            id: id.into(),
+            slot: TurnSlot::Curator,
+            position,
+            filler: StepFiller::Plugin {
+                name: "curation-steps".into(),
+            },
+        };
+        graph
+            .steps
+            .insert(body + 1, step("sign", StepPosition::After));
+        graph
+            .steps
+            .insert(body, step("frame", StepPosition::Before));
+        let revision = state.turn_graph.propose(graph, None).await.unwrap();
+        assert_eq!(
+            revision.activation,
+            RevisionActivation::Active,
+            "{:?}",
+            revision.failure
+        );
+
+        let pass = apply_instruction(&state, topic.id, "Remember that I prefer British spelling.")
+            .await
+            .expect("instruction pass");
+        assert_eq!(pass.reply, "Updated your profile. (signed)");
+        assert_eq!(pass.entries_written[0].to_string(), "general/profile");
+        let thread = storage
+            .list_by_session(pass.curator_session_id)
+            .await
+            .unwrap()
+            .remove(0);
+        let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.contains("FRAMED ")),
+            "the curator read the framed brief"
+        );
+        let steps: Vec<_> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "turn_graph_step")
+            .collect();
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert!(steps.iter().all(|event| event.metadata["site"] == "curator"
+            && event.metadata["revision"] == revision.revision
+            && event.metadata["turn_id"] == json!(pass.turn_id)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

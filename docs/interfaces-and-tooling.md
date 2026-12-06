@@ -1622,7 +1622,7 @@ request. After steps receive and return `SuccessionSummary` (`{ summary }`).
 An invalid or failed transform stops the pass and leaves the ordinary
 runtime compaction fallback available.
 
-Two other sites take added steps, each a plugin or a saved workflow:
+Three other sites take added steps, each a plugin or a saved workflow:
 
 - **Before and after `tool_dispatch`.** A before step receives the model's
   call as a `ToolCall` (`{ call_id, name, arguments }`) and returns the call
@@ -1639,8 +1639,20 @@ Two other sites take added steps, each a plugin or a saved workflow:
   context-program slot's message rules. A step that fails, or returns
   messages a provider would refuse, leaves the assembled messages in place.
   The context program has no before steps.
+- **Before and after `curator`.** A before step receives a pass's brief
+  as `CuratorInput` (`{ brief }`) and returns the brief the curator reads.
+  If it fails, the pass fails and the conversation stays unread for the
+  next pass. An after step receives the pass as `CuratorOutput`
+  (`{ curator_session_id, turn_id, reply, entries_written }`) and returns
+  the reply. A step may change only `reply`. If an after step fails, the
+  curator's reply stands. The pass itself is always the curator
+  definition's own turn, because that definition alone writes memory.
 
-A transform's host reads no secrets, because what it returns goes on to a
+A slot's filler completes on the serving turn's own provider and model,
+including a delegated agent's, when its `swage.complete` names no model.
+A saved workflow's workers, in a step or in any run a conversation starts,
+run under that conversation's permission preset. A transform's host reads
+no secrets, because what it returns goes on to a
 tool, a model or the next step. The `turn_graph_step` audit events
 identify the captured graph revision, turn, site, step, implementation,
 outcome and result for every site. Ordinary and delegated turns use these

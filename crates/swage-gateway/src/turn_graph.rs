@@ -592,14 +592,14 @@ fn takes(slot: TurnSlot, filler: &StepFiller) -> bool {
 }
 
 /// Whether the kernel's point for `slot` runs added steps at `position`:
-/// around the succession body, before and after a tool call's dispatch, and
-/// after context assembly, where the messages the model call receives are
+/// around the succession body, the curation pass and a tool call's
+/// dispatch, and after context assembly, where the messages the model call receives are
 /// final. Before assembly the kernel has only the turn's elements, which
 /// no step contract describes yet.
 fn takes_added_step(slot: TurnSlot, position: StepPosition) -> bool {
     match (slot, position) {
         (_, StepPosition::Body) => false,
-        (TurnSlot::Succession | TurnSlot::ToolDispatch, _) => true,
+        (TurnSlot::Succession | TurnSlot::ToolDispatch | TurnSlot::Curator, _) => true,
         (TurnSlot::ContextProgram, StepPosition::After) => true,
         _ => false,
     }
