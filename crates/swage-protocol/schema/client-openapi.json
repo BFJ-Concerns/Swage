@@ -1830,10 +1830,6 @@
               "null"
             ]
           },
-          "is_trusted": {
-            "default": false,
-            "type": "boolean"
-          },
           "label": {
             "type": [
               "string",

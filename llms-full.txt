@@ -1138,8 +1138,8 @@ match.
 # First session
 
 After the gateway is running and a provider is configured (README), a
-first session needs nothing else. A topic, an attached workspace and trust
-in it are optional — they give agents their own memory, file access and
+first session needs nothing else. A topic and an attached workspace are
+optional — they give agents their own memory, file access and
 project guidance, but a conversation can start without any of them.
 
 Configure a provider and choose its default model through
@@ -1211,13 +1211,14 @@ with a body send JSON.
 The path must exist on the gateway host and is canonicalised. Use an
 absolute path. The attach request also accepts `label`, `set_as_default`
 (default false), `active_session_id` (a session in the same topic),
-`permissions` (default `["read"]`; use `["read","write"]` to allow writes),
-and `is_trusted` (default false). Set `set_as_default: true` to make the
-attachment the topic's default.
+and `permissions` (default `["read"]`; use `["read","write"]` to allow
+writes). Set `set_as_default: true` to make the attachment the topic's
+default.
 
-Trust enables the configured grants and workspace guidance for later
-turns. An untrusted attachment grants no file access and contributes no
-`AGENTS.md`. A read-only attachment still blocks writes where it governs
+Attaching a folder trusts it: its configured grants and workspace
+guidance apply from the next turn. Revoking trust takes the folder away
+from the topic's agents — an untrusted attachment grants no file access
+and contributes no `AGENTS.md` — until it is trusted again. A read-only attachment still blocks writes where it governs
 the path. A deeper trusted writable attachment can grant writes inside
 its own root. Revocation keeps the access mode and attachment. Detach
 clears active references to it. Later turns use the remaining default

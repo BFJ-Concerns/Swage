@@ -1116,7 +1116,6 @@ mod topic_type_tests {
             set_as_default: false,
             active_session_id: None,
             permissions: vec!["read".to_string()],
-            is_trusted: false,
         };
         let json: serde_json::Value = serde_json::to_value(&workspace).unwrap();
         assert_eq!(json["path"], "/new/path");

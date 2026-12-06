@@ -359,7 +359,8 @@ describe("TopicSettingsPage", () => {
 
     expect(document.body.textContent).toContain("Source");
     expect(document.body.textContent).toContain("/work/source");
-    expect(document.body.textContent).toContain("Trusted workspace content can supply instructions");
+    expect(document.body.textContent).toContain("Attaching a folder trusts it");
+    expect(document.body.textContent).toContain("Revoking trust takes the folder away from them, files and instructions both");
     expect(document.body.textContent).toContain("Revoke trust");
     expect(document.body.textContent).toContain("Detach");
     expect(document.body.textContent).not.toContain("Providers");
@@ -367,7 +368,7 @@ describe("TopicSettingsPage", () => {
 
   it("attaches a workspace from settings and reloads the displayed attachments", async () => {
     vi.mocked(topicsApi.attachTopicWorkspace).mockResolvedValue({
-      id: "workspace-2", topic_id: "topic-1", label: "New source", path: "/work/new", canonical_path: "/work/new", is_missing: false, permissions: ["read"], is_trusted: false, is_default: false, created_at: "2026-05-26T10:00:00Z",
+      id: "workspace-2", topic_id: "topic-1", label: "New source", path: "/work/new", canonical_path: "/work/new", is_missing: false, permissions: ["read"], is_trusted: true, is_default: false, created_at: "2026-05-26T10:00:00Z",
     });
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
@@ -376,7 +377,7 @@ describe("TopicSettingsPage", () => {
     inputs[0].dispatchEvent(new Event("input", { bubbles: true }));
     document.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushUi();
-    expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", { path: "/work/new", label: undefined, permissions: ["read", "write"], is_trusted: false, set_as_default: false });
+    expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", { path: "/work/new", label: undefined, permissions: ["read", "write"], set_as_default: false });
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
   });
 
@@ -388,14 +389,13 @@ describe("TopicSettingsPage", () => {
     path.value = "/work/first";
     path.dispatchEvent(new Event("input", { bubbles: true }));
     const checkboxes = document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(checkboxes).toHaveLength(1);
     expect(checkboxes[0].checked).toBe(true);
-    expect(checkboxes[1].checked).toBe(false);
     checkboxes[0].click();
-    checkboxes[1].click();
     document.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", {
-      path: "/work/first", label: undefined, permissions: ["read"], is_trusted: true, set_as_default: true,
+      path: "/work/first", label: undefined, permissions: ["read"], set_as_default: true,
     });
   });
 
@@ -415,7 +415,7 @@ describe("TopicSettingsPage", () => {
     expect(topicsApi.attachTopicWorkspace).not.toHaveBeenCalled();
   });
 
-  it("resets the access and trust choices once a workspace is attached", async () => {
+  it("resets the access choice once a workspace is attached", async () => {
     vi.mocked(topicsApi.attachTopicWorkspace).mockResolvedValue({
       id: "workspace-2", topic_id: "topic-1", label: "Second", path: "/work/second", canonical_path: "/work/second", is_missing: false, permissions: ["read"], is_trusted: true, is_default: false, created_at: "2026-05-26T10:00:00Z",
     });
@@ -426,13 +426,11 @@ describe("TopicSettingsPage", () => {
     path.dispatchEvent(new Event("input", { bubbles: true }));
     const checkboxes = document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
     checkboxes[0].click();
-    checkboxes[1].click();
     document.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushUi();
-    expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", expect.objectContaining({ permissions: ["read"], is_trusted: true }));
+    expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", expect.objectContaining({ permissions: ["read"] }));
     const after = document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
     expect(after[0].checked).toBe(true);
-    expect(after[1].checked).toBe(false);
   });
 
   it("revokes trust through the workspace mutation API and reloads", async () => {
