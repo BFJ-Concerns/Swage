@@ -57,6 +57,27 @@ use swage_protocol::client::question::{
     AnswerScope, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
 };
 
+/// How long a test waits for something another task does before it calls
+/// the wait a hang. It bounds a hang, not a speed: a test asserts on what
+/// it waited for, never on how quickly it came, and a heavily loaded host
+/// must never reach this bound.
+pub(crate) const HANG_BOUND: Duration = Duration::from_secs(30);
+
+/// Read `observe` until it reports what the test waits for, and return
+/// that; `None` once [`HANG_BOUND`] has passed without it.
+pub(crate) async fn observe_until<T>(mut observe: impl AsyncFnMut() -> Option<T>) -> Option<T> {
+    let deadline = tokio::time::Instant::now() + HANG_BOUND;
+    loop {
+        if let Some(observed) = observe().await {
+            return Some(observed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Keep an allowing answer in the test store, as the decision route does.
 async fn remember_for_test(
     state: &AppState,
@@ -14718,7 +14739,7 @@ async fn completed_detached_result_reaches_parent_next_turn() {
     .await
     .expect("detached parent turn should complete before child release");
 
-    tokio::time::timeout(std::time::Duration::from_secs(1), child_started.notified())
+    tokio::time::timeout(HANG_BOUND, child_started.notified())
         .await
         .expect("detached child provider stream should have started");
 
@@ -14831,18 +14852,16 @@ async fn completed_detached_result_reaches_parent_next_turn() {
 
     child_release.notify_one();
 
-    let mut result_messages = Vec::new();
-    for _ in 0..20 {
-        result_messages = state
+    let result_messages = observe_until(async || {
+        let messages = state
             .storage
             .list_by_correlation(delegate_message_id)
             .await
             .expect("list correlated messages after release");
-        if !result_messages.is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+        (!messages.is_empty()).then_some(messages)
+    })
+    .await
+    .unwrap_or_default();
 
     assert_eq!(result_messages.len(), 1, "expected one result message");
     let result_message = &result_messages[0];
@@ -16428,29 +16447,30 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         owner_id.to_string()
     );
 
-    let mut result_messages = Vec::new();
-    for _ in 0..20 {
-        result_messages = storage
+    // The detached child records its result, or parks on an approval it
+    // must not need, on its own task: wait for whichever comes first.
+    let result_messages = observe_until(async || {
+        let messages = storage
             .list_by_correlation(detached.delegate_message_id)
             .await
             .expect("list delegated result messages");
-        if !storage.list_approvals().await.unwrap().is_empty()
-            || result_messages
+        (!storage.list_approvals().await.unwrap().is_empty()
+            || messages
                 .iter()
-                .any(|message| message.kind == swage_core::MessageKind::Result)
-        {
-            let result = result_messages
-                .iter()
-                .find(|message| message.kind == swage_core::MessageKind::Result)
-                .expect("the first observable detached result");
-            assert_eq!(
-                result.payload["working_directory"],
-                worktree.to_string_lossy().as_ref(),
-                "a parent waking on the first durable result must receive its placement"
-            );
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                .any(|message| message.kind == swage_core::MessageKind::Result))
+        .then_some(messages)
+    })
+    .await
+    .unwrap_or_default();
+    if let Some(first) = result_messages
+        .iter()
+        .find(|message| message.kind == swage_core::MessageKind::Result)
+    {
+        assert_eq!(
+            first.payload["working_directory"],
+            worktree.to_string_lossy().as_ref(),
+            "a parent waking on the first durable result must receive its placement"
+        );
     }
     assert!(
         storage.list_approvals().await.unwrap().is_empty(),
@@ -16472,12 +16492,11 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         worktree.to_string_lossy().as_ref(),
         "the durable completion reports the real provisioned directory"
     );
-    for _ in 0..20 {
-        if !state.worktree_host.list_owner(owner_id).await.is_empty() && worktree.exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    observe_until(async || {
+        (!state.worktree_host.list_owner(owner_id).await.is_empty() && worktree.exists())
+            .then_some(())
+    })
+    .await;
     assert_eq!(
         state.worktree_host.list_owner(owner_id).await.len(),
         1,
@@ -16525,20 +16544,18 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         .expect("failing delegate resolved placement")
         .to_string();
 
-    let mut failed_results = Vec::new();
-    for _ in 0..20 {
-        failed_results = storage
+    let failed_results = observe_until(async || {
+        let messages = storage
             .list_by_correlation(failed_detached.delegate_message_id)
             .await
             .expect("list failing delegated result messages");
-        if failed_results
+        messages
             .iter()
             .any(|message| message.kind == swage_core::MessageKind::Result)
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+            .then_some(messages)
+    })
+    .await
+    .unwrap_or_default();
     let failed_result = failed_results
         .iter()
         .find(|message| {
