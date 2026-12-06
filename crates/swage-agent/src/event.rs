@@ -106,6 +106,7 @@ pub enum AgentEvent {
 
     /// A tool call has finished.
     ToolEnd {
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
         call_id: String,
         tool_name: String,
@@ -305,6 +306,7 @@ mod tests {
     #[test]
     fn test_tool_end_constructible() {
         let event = AgentEvent::ToolEnd {
+            admitted_as: None,
             execution: None,
             call_id: "call-1".to_string(),
             tool_name: "bash".to_string(),
@@ -334,6 +336,7 @@ mod tests {
     #[test]
     fn test_tool_end_no_duration() {
         let event = AgentEvent::ToolEnd {
+            admitted_as: None,
             execution: None,
             call_id: "call-2".to_string(),
             tool_name: "read_file".to_string(),
@@ -416,6 +419,7 @@ mod tests {
         })
         .unwrap();
         tx.send(AgentEvent::ToolEnd {
+            admitted_as: None,
             execution: None,
             call_id: "c".to_string(),
             tool_name: "t".to_string(),

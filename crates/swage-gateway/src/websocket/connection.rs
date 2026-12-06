@@ -421,6 +421,7 @@ mod tests {
         ));
         sender
             .send(ServerEvent::ToolEnd {
+                admitted_as: None,
                 execution: None,
                 call_id: "call-1".into(),
                 tool: "shell".into(),

@@ -47,7 +47,6 @@ export interface SurfacesStore {
     description: string,
     tags?: string[],
   ): Promise<void>;
-  entryName(entryId: string): string | null;
   // Write a module: append one (moduleId null), or replace one's source
   // against the revision the editor opened with. Resolves to null when the
   // write landed, or to the module as it now stands when the save was
@@ -217,14 +216,6 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     async saveToLibrary(surfaceId, name, description, tags = []): Promise<void> {
       await surfacesApi.saveSurfaceToLibrary(surfaceId, { name, description, tags });
       await refreshLibrary();
-    },
-
-    entryName(entryId: string): string | null {
-      // The recorded origin is an id; the loaded catalogue gives it a name.
-      // An entry deleted since the seeding resolves to nothing, and the
-      // caller shows the bare id rather than losing the lineage.
-      const entry = libraryState.current.find((candidate) => candidate.id === entryId);
-      return entry ? entry.name : null;
     },
 
     async writeModule(

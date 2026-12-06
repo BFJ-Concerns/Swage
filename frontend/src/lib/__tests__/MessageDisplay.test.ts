@@ -23,6 +23,11 @@ vi.mock("../api/turns", () => ({
   fetchTurnContext: vi.fn(),
 }));
 
+vi.mock("../api/plugins", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../api/plugins")>(),
+  listReplyControls: vi.fn(async () => []),
+}));
+
 import { fetchTurnContext } from "../api/turns";
 import MessageDisplay from "../components/MessageDisplay.svelte";
 import { renderedStyles } from "./rendered-styles";
@@ -80,7 +85,7 @@ function makeAssistantMessage(
 
 function makeConversationStore(
   messages: MessageView[],
-  branchFrom?: (messageId: string) => Promise<void>,
+  branchFrom?: NonNullable<ConversationStore["branchFrom"]>,
 ): ConversationStore {
   const detail: ConversationDetail = {
     id: "conv-1",
@@ -446,7 +451,7 @@ describe("turn context inspector trigger", () => {
       effective_tool_permissions: undefined,
       provider_visible: undefined,
       duration: { secs: 0, nanos: 1 },
-    }, running: false }));
+    }, running: false, isolation: null }));
     const store = makeConversationStore([
       makeAssistantMessage(
         "First recorded response",
@@ -1246,7 +1251,7 @@ describe("branching from a message", () => {
   });
 
   it("offers a branch action on every recorded message and none on a pending one", async () => {
-    const branchFrom = vi.fn(async () => {});
+    const branchFrom = vi.fn(async () => "branch-1");
     const recorded = { ...makeAssistantMessage("recorded"), id: "msg-9" };
     const pending: MessageView = {
       role: "user",
@@ -1269,6 +1274,72 @@ describe("branching from a message", () => {
     actions[0].click();
 
     await vi.waitFor(() => expect(branchFrom).toHaveBeenCalledWith("msg-9"));
+  });
+
+  it("sends an edited request only after opening the branch", async () => {
+    const original: MessageView = {
+      id: "original",
+      role: "user",
+      content: "First draft",
+      timestamp: "2026-03-20T10:00:00Z",
+      attachments: [{ kind: "image_url", url: "/attachment" }],
+    };
+    const startTurn = vi.fn();
+    let activeThreadId: string | null = null;
+    const branchFrom = vi.fn(async () => {
+      expect(startTurn).not.toHaveBeenCalled();
+      activeThreadId = "edited";
+      return activeThreadId;
+    });
+    const store = makeConversationStore([original], branchFrom);
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store: { ...store, get activeThreadId() { return activeThreadId; } },
+        streamingStore: { ...makeStreamingStore(), startTurn },
+      },
+    });
+
+    flushSync();
+    [...document.querySelectorAll("button")].find((button) => button.textContent === "Edit message")!.click();
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("Edit message"));
+    const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')!;
+    field.value = "Revised question";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    [...document.querySelectorAll("button")].find((button) => button.textContent === "Send edited message")!.click();
+
+    await vi.waitFor(() => expect(startTurn).toHaveBeenCalledWith(
+      "Revised question", undefined, undefined, undefined, original.attachments,
+    ));
+    expect(branchFrom).toHaveBeenCalledWith("original", true);
+    expect(original.content).toBe("First draft");
+  });
+
+  it("asks again from the first input of a streamed reply's turn before its row is fetched", async () => {
+    const first: MessageView = {
+      id: "input-a", role: "user", content: "First",
+      timestamp: "2026-03-20T10:00:00Z", turn_id: "turn",
+    };
+    const second: MessageView = {
+      ...first, id: "input-b", content: "Second", timestamp: "2026-03-20T10:00:01Z",
+    };
+    const reply = makeAssistantMessage("Original answer", undefined, undefined, "completed", "turn");
+    const branchFrom = vi.fn(async () => "retry");
+    const startTurn = vi.fn();
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store: { ...makeConversationStore([first, second, reply], branchFrom), activeThreadId: "retry" },
+        streamingStore: { ...makeStreamingStore(), startTurn },
+      },
+    });
+
+    [...document.querySelectorAll("button")].find((button) => button.textContent === "Ask again")!.click();
+
+    await vi.waitFor(() => expect(startTurn).toHaveBeenCalledWith("First\n\nSecond"));
+    expect(branchFrom).toHaveBeenCalledWith("input-a", true);
+    expect(reply.content).toBe("Original answer");
   });
 
   it("labels a message by who wrote it, never by the role that carried it", () => {

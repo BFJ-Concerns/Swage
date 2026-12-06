@@ -351,6 +351,9 @@ pub struct Session {
     pub agent_id: String,
     /// What opened the session. See [`SessionOrigin`].
     pub origin: SessionOrigin,
+    pub dispatch_bounds: SessionDispatchBounds,
+    /// The selection the delegated child was created with, where it made one.
+    pub delegated_selection: Option<crate::DelegatedSelection>,
     /// Host-managed opaque metadata associated with the session.
     ///
     /// This stays outside prompt and WebSocket transport surfaces unless a
@@ -370,6 +373,38 @@ pub struct Session {
     pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Dispatch authority stored with the session so each turn can resolve its
+/// current grants against every ancestor and the worker's own task.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionDispatchBounds {
+    /// Dispatching agents and tasks, ordered from outermost to innermost.
+    pub agent_ids: Vec<String>,
+    pub task_definition_ids: Vec<String>,
+    pub task_definition_id: Option<String>,
+    /// An explicitly empty list allows no tools. None adds no tool bound.
+    pub tools: Option<Vec<String>>,
+}
+
+impl SessionDispatchBounds {
+    /// Inherit the full lineage and tool limit, including the new dispatcher.
+    pub fn for_child(&self, dispatcher_id: &str) -> Self {
+        let mut inherited = self.clone();
+        inherited.agent_ids.push(dispatcher_id.to_owned());
+        if let Some(task_id) = inherited.task_definition_id.take() {
+            inherited.task_definition_ids.push(task_id);
+        }
+        inherited
+    }
+}
+
+/// Runtime records written atomically when a session opens.
+#[derive(Debug, Clone, Default)]
+pub struct SessionRuntime {
+    pub dispatch_bounds: SessionDispatchBounds,
+    pub delegated_selection: Option<crate::DelegatedSelection>,
 }
 
 /// A session as the recent-sessions list reads it: the row plus the
@@ -1629,6 +1664,8 @@ pub struct Message {
 /// A tool call within a turn — persisted for conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     pub execution: Option<swage_protocol::client::conversation::ToolExecution>,
     pub id: Uuid,
     pub turn_id: Uuid,
@@ -2671,6 +2708,22 @@ pub struct WorkflowRunWorkerPlacement {
     pub authority_context_id: Uuid,
 }
 
+/// Catalogue choices captured at launch and carried through workflow replay.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WorkflowRunModels {
+    pub roles: std::collections::BTreeMap<String, String>,
+    /// The scope supplying the catalogue when the run serves a graph step.
+    pub catalogue_scope: Option<WorkflowCatalogueScope>,
+    /// The calling turn's catalogue key when the run serves a graph step.
+    pub inherited: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkflowCatalogueScope {
+    pub topic_id: Uuid,
+    pub agent_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
     pub id: Uuid,
@@ -2693,6 +2746,7 @@ pub struct WorkflowRunRecord {
     pub source: Option<String>,
     pub source_hash: String,
     pub args: serde_json::Value,
+    pub models: WorkflowRunModels,
     pub budget: serde_json::Value,
     pub state: String,
     pub final_output: Option<serde_json::Value>,
@@ -2761,6 +2815,7 @@ pub struct NewWorkflowRun {
     pub source: Option<String>,
     pub source_hash: String,
     pub args: serde_json::Value,
+    pub models: WorkflowRunModels,
     pub budget: serde_json::Value,
     pub engine_version: String,
     /// See `WorkflowRunRecord::dispatch_bound_agent_ids`.
@@ -2959,6 +3014,7 @@ mod tests {
         let turn_id = Uuid::new_v4();
         let now = Utc::now();
         let record = ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id,
             turn_id,
@@ -3002,6 +3058,7 @@ mod tests {
     #[test]
     fn tool_call_record_serialises_with_none_fields() {
         let record = ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id: Uuid::new_v4(),
             turn_id: Uuid::new_v4(),
@@ -3065,6 +3122,7 @@ mod tests {
     fn tool_call_record_carries_parent_call_id() {
         let parent_id = "toolu_parent".to_string();
         let record = ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id: Uuid::new_v4(),
             turn_id: Uuid::new_v4(),

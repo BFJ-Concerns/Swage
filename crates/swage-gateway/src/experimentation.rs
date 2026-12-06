@@ -151,31 +151,7 @@ fn value_of<T: Clone>(variants: &[(&str, T)], name: &str) -> T {
         .clone()
 }
 
-/// Why the selected variant was selected. Recorded verbatim; the reasons are
-/// the audit trail's vocabulary, so they name situations, not code paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SelectionReason {
-    /// Experimentation is off (globally or for this location); the default
-    /// serves.
-    Disabled,
-    /// The draw could not be recorded, so the default serves — an
-    /// unrecorded variant never shapes behaviour.
-    RecordUnavailable,
-    /// The operator pinned this variant for the location.
-    Forced,
-    /// Drawn from the registered variants.
-    Drawn,
-    /// Nothing to choose between — no alternative variants are registered.
-    DefaultOnly,
-}
-
-/// The outcome of one variant selection.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct VariantDecision {
-    pub variant: String,
-    pub reason: SelectionReason,
-}
+pub use swage_storage::{SelectionReason, VariantDecision};
 
 /// A forced variant names no candidate registered at its choice point.
 #[derive(Debug, thiserror::Error)]

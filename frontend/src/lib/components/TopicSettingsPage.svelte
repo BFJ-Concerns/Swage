@@ -67,7 +67,6 @@
   let workspacePath = $state("");
   let workspaceLabel = $state("");
   let workspaceCanWrite = $state(true);
-  let workspaceIsTrusted = $state(false);
   let isMutating = $state(false);
   // The surface library and this topic's defaults from it, with the tags
   // that narrow the catalogue for the topic's sessions.
@@ -280,13 +279,11 @@
         path: workspacePath.trim(),
         label: workspaceLabel.trim() || undefined,
         permissions: workspaceCanWrite ? ["read", "write"] : ["read"],
-        is_trusted: workspaceIsTrusted,
         set_as_default: workspaces.length === 0,
       });
       workspacePath = "";
       workspaceLabel = "";
       workspaceCanWrite = true;
-      workspaceIsTrusted = false;
       await loadTopicSettings();
     } catch (err) {
       error = err instanceof Error ? err.message : "Failed to attach workspace.";
@@ -407,7 +404,7 @@
     {:else if tab === "workspaces"}
       <section class="shell-section">
         <h2 class="shell-section-title">Workspaces</h2>
-        <p class="workspace-note">Trusted workspace content can supply instructions to agents working in this topic.</p>
+        <p class="workspace-note">Attaching a folder trusts it: agents in this topic work in its files and follow its instruction files. Revoking trust takes the folder away from them, files and instructions both, until you trust it again.</p>
         <form class="workspace-form" onsubmit={(event) => { event.preventDefault(); void attachWorkspace(); }}>
           <label>
             Repository folder
@@ -417,7 +414,7 @@
             Label <span>(optional)</span>
             <input bind:value={workspaceLabel} placeholder="Repository name" disabled={isMutating} />
           </label>
-          <WorkspaceAccessOptions bind:canWrite={workspaceCanWrite} bind:isTrusted={workspaceIsTrusted} disabled={isMutating} />
+          <WorkspaceAccessOptions bind:canWrite={workspaceCanWrite} disabled={isMutating} />
           <button type="submit" disabled={isMutating || !worktopicsLoaded || !workspacePath.trim()}>
             {isMutating ? "Saving…" : "Attach workspace"}
           </button>

@@ -34,16 +34,41 @@
 
   // A call is in-progress when it is live and has no result yet.
   const isInProgress = $derived(isLive && toolCall.status === null);
-  // Rejected and expired approvals are terminal failed calls; the tool did not run.
-  const isFailed = $derived(
-    toolCall.status === "error" || toolCall.status === "rejected" || toolCall.status === "expired",
+  const didNotRun = $derived(
+    toolCall.execution
+      ? toolCall.execution.completion === "not_run"
+      : ["blocked", "expired", "refused", "rejected"].includes(toolCall.status ?? ""),
   );
+  const outcomeText = $derived.by(() => {
+    const execution = toolCall.execution;
+    if (toolCall.status === "expired" && didNotRun) return "Approval expired. The call did not run.";
+    if (toolCall.status === "rejected" && didNotRun) return "Approval denied. The call did not run.";
+    if (didNotRun) {
+      if (execution?.outcome === "cancelled") return "Cancelled before the call ran.";
+      if (execution?.outcome === "refused" || toolCall.status === "blocked" || toolCall.status === "refused") {
+        return "Call refused. It did not run.";
+      }
+      return "The call did not run.";
+    }
+    if (execution?.outcome === "rejected" && execution.completion === "confirmed") {
+      return "The call ran and its result was rejected.";
+    }
+    if (toolCall.status === "cancelled" || execution?.outcome === "cancelled") {
+      return "Call cancelled. Completion unconfirmed.";
+    }
+    if (execution?.completion === "unknown") return "Call completion unconfirmed.";
+    return toolCall.status === "error" ? "Call failed." : null;
+  });
+  const isFailed = $derived(outcomeText !== null);
+  const displayedTool = $derived(toolCall.admitted_as?.tool ?? toolCall.tool);
+  const displayedArguments = $derived(toolCall.admitted_as ? toolCall.admitted_as.arguments : toolCall.arguments);
+  const argumentSummary = $derived(argsSummary(displayedArguments, toolCall.admitted_as ? null : toolCall.summary));
   const childIncomplete = $derived(
-    toolCall.tool === "delegate" && toolCall.status === "success" &&
+    displayedTool === "delegate" && toolCall.status === "success" &&
     toolCall.result !== null && typeof toolCall.result === "object" &&
     "incomplete_reason" in toolCall.result && typeof toolCall.result.incomplete_reason === "string",
   );
-  const isSuccessful = $derived(toolCall.status === "success" && !childIncomplete);
+  const isSuccessful = $derived(toolCall.status === "success" && !childIncomplete && !isFailed);
 
   // Accept only complete objects/arrays, even when quoted through several layers.
   function embeddedStructure(text: string): object | undefined {
@@ -121,10 +146,13 @@
     return value == null ? "" : JSON.stringify(value, null, 2);
   }
 
-  const resultText = $derived(readableResult(toolCall.result));
+  const detail = $derived(readableResult(toolCall.result));
+  const resultText = $derived(
+    didNotRun ? detail.replace(/^The operation may have run; completion is unconfirmed\.\s*/i, "") : detail,
+  );
   const rawResult = $derived(JSON.stringify(toolCall.result, null, 2));
   const hasEnvelope = $derived(
-    resultText !== (typeof toolCall.result === "string" ? toolCall.result : rawResult),
+    detail !== (typeof toolCall.result === "string" ? toolCall.result : rawResult),
   );
   const resultLink = $derived.by(() => {
     let result = toolCall.result;
@@ -167,16 +195,11 @@
   // ---- Helpers --------------------------------------------------------------
 
   /**
-   * One-line headline for the call. The platform derives it from the tool's
-   * own display hints and sends it on the wire, so a new tool renders
-   * sensibly here without this component learning its name; a call without
-   * one falls back to the generic first key=value pair.
+   * Summarise the displayed arguments. The hint describes the raised call.
+   * Rewritten calls use the same fallback as calls without a hint.
    */
-  function argsSummary(call: ToolCallView): string {
-    if (typeof call.summary === "string" && call.summary.length > 0) {
-      return call.summary;
-    }
-    const args = call.arguments;
+  function argsSummary(args: unknown, hint?: string | null): string {
+    if (hint) return hint;
     if (Array.isArray(args)) {
       return args.length > 0 ? `[${args.length} items]` : "";
     }
@@ -225,10 +248,10 @@
       <span class="status-icon error-icon" aria-hidden="true">✗</span>
     {/if}
 
-    <span class="tool-name">{toolCall.tool}</span>
+    <span class="tool-name">{displayedTool}</span>
 
-    {#if argsSummary(toolCall)}
-      <span class="args-summary">{argsSummary(toolCall)}</span>
+    {#if argumentSummary}
+      <span class="args-summary">{argumentSummary}</span>
     {/if}
 
     {#if isInProgress}
@@ -245,8 +268,8 @@
 
   {#if childIncomplete}
     <p role="status">Child response incomplete</p>
-  {:else if toolCall.status === "expired"}
-    <p role="status">Approval expired. Retry the operation.</p>
+  {:else if outcomeText}
+    <p role="status">{outcomeText}</p>
   {/if}
 
   <!-- ---- Result block: only shown once the call has completed ---- -->
@@ -292,10 +315,18 @@
     {/if}
   {/if}
 
-  <details class="tool-arguments">
-    <summary>Arguments</summary>
-    <pre class="argument-content">{JSON.stringify(toolCall.arguments, null, 2)}</pre>
-  </details>
+  {#if toolCall.admitted_as || toolCall.arguments !== null}
+    <details class="tool-arguments">
+      <summary>{toolCall.admitted_as ? "Arguments sent for execution" : "Arguments"}</summary>
+      <pre class="argument-content">{JSON.stringify(displayedArguments, null, 2)}</pre>
+    </details>
+  {/if}
+  {#if toolCall.admitted_as && toolCall.arguments !== null}
+    <details>
+      <summary>Original request for {toolCall.tool}</summary>
+      <pre class="argument-content">{JSON.stringify(toolCall.arguments, null, 2)}</pre>
+    </details>
+  {/if}
 
   <!-- ---- Sub-calls: tools invoked within this call (e.g. from python_execute) ---- -->
   {#if toolCall.sub_calls && toolCall.sub_calls.length > 0}

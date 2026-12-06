@@ -11,11 +11,9 @@ use uuid::Uuid;
 
 use super::resolution::{InlineWorkflowIdentity, resolve_workflow_by_name};
 use super::run_projection::run_wire;
-use super::start::start_run;
-use super::worker_placement::store_worker_placement;
+use super::start::{SessionRunBounds, start_run};
 
 use crate::state::AppState;
-use crate::turn::reauthorise_session_worker_placement;
 
 #[async_trait::async_trait]
 pub trait WorkflowLauncher: Send + Sync {
@@ -83,6 +81,7 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             .ok_or_else(|| format!("workflow script {name:?} was not found"))?;
         self.start_for_session(
             session,
+            &skills,
             script.script_version_id,
             script.inline_identity(),
             script.source,
@@ -112,18 +111,18 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("session {session_id} was not found"))?;
-        let task = swage_workflow::script_meta(source)
-            .map_err(|error| format!("inline workflow has invalid metadata: {error}"))?
-            .task;
+        let meta = swage_workflow::script_meta(source)
+            .map_err(|error| format!("inline workflow has invalid metadata: {error}"))?;
         self.start_for_session(
             session,
+            &[],
             None,
             None,
             source.to_owned(),
             None,
             None,
-            None,
-            task,
+            meta.argument_schema,
+            meta.task,
             args,
             budget,
             wait,
@@ -133,9 +132,41 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
 }
 
 impl GatewayWorkflowLauncher {
+    /// A workflow a skill carries runs with that skill active in the
+    /// conversation that started it, activated as a person's or the model's
+    /// own activation is. Returns the skill's name when this start activated
+    /// it. A failed activation leaves the run going and is logged.
+    async fn activate_carrying_skill(
+        &self,
+        session_id: Uuid,
+        skill: &str,
+        available_skills: &[swage_config::skill::SkillDefinition],
+    ) -> Option<String> {
+        let tokeniser = swage_context::tokeniser::TiktokenTokeniser::new(
+            self.state.active_config().default_model_id(),
+        );
+        match crate::skill::SkillManager::activate(
+            session_id,
+            skill,
+            available_skills,
+            self.state.storage.as_ref(),
+            &tokeniser,
+        )
+        .await
+        {
+            Ok(crate::skill::SkillActivationResult::Activated { name, .. }) => Some(name),
+            Ok(crate::skill::SkillActivationResult::AlreadyActive) => None,
+            Err(error) => {
+                tracing::warn!(%session_id, skill, error = ?error, "could not activate the skill that carries a started workflow");
+                None
+            }
+        }
+    }
+
     async fn start_for_session(
         &self,
         session: swage_storage::Session,
+        available_skills: &[swage_config::skill::SkillDefinition],
         script_version_id: Option<Uuid>,
         inline_identity: Option<InlineWorkflowIdentity>,
         source: String,
@@ -147,28 +178,7 @@ impl GatewayWorkflowLauncher {
         budget: Option<WorkflowBudget>,
         wait: bool,
     ) -> Result<Value, String> {
-        let mut dispatch_bound_agent_ids =
-            crate::turn::dispatch_bound_agent_ids(session.metadata.as_ref())
-                .map_err(|error| error.to_string())?;
-        dispatch_bound_agent_ids.push(session.agent_id.clone());
-        let mut dispatch_bound_task_definition_ids =
-            crate::turn::dispatch_bound_task_definition_ids(session.metadata.as_ref())
-                .map_err(|error| error.to_string())?;
-        if let Some(task_definition_id) = session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("task_definition"))
-            .and_then(Value::as_str)
-        {
-            dispatch_bound_task_definition_ids.push(task_definition_id.to_string());
-        }
-        let workflow_call_tools = crate::turn::workflow_call_tools(session.metadata.as_ref())
-            .map_err(|error| error.to_string())?;
-        let inherited_worker_placement =
-            reauthorise_session_worker_placement(&self.state, &session)
-                .await
-                .map_err(|error| error.to_string())?
-                .map(store_worker_placement);
+        let bounds = SessionRunBounds::of(&self.state, &session).await?;
         let run = start_run(
             self.state.clone(),
             session.topic_id,
@@ -181,17 +191,22 @@ impl GatewayWorkflowLauncher {
             args,
             budget.unwrap_or_default(),
             delivery_grant,
-            carrying_skill,
-            // The run inherits every bound on the dispatching session, then
-            // adds that session's own agent. Each worker turn re-resolves the
-            // entire lineage before intersecting grants.
-            dispatch_bound_agent_ids,
-            dispatch_bound_task_definition_ids,
-            workflow_call_tools,
-            inherited_worker_placement,
+            carrying_skill.clone(),
+            bounds.agent_ids,
+            bounds.task_definition_ids,
+            bounds.workflow_call_tools,
+            bounds.worker_placement,
+            None,
         )
         .await
         .map_err(|error| error.message().to_owned())?;
+        let activated_skill = match carrying_skill {
+            Some(skill) => {
+                self.activate_carrying_skill(session.id, &skill, available_skills)
+                    .await
+            }
+            None => None,
+        };
         if wait {
             // A run still going when the wait ends is returned below as it
             // stands, `running`, with its id and page: the run goes on, and the
@@ -239,6 +254,7 @@ impl GatewayWorkflowLauncher {
             run,
             workers_dispatched,
             status_as_of,
+            activated_skill,
         })
         .map_err(|error| error.to_string())
     }

@@ -1,3 +1,4 @@
+mod estate_leakage;
 mod tracker_tags;
 
 use std::{
@@ -10,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use estate_leakage::{check_configured_estate_leakage, check_estate_leakage};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tracker_tags::check_tracker_tags;
@@ -53,6 +55,7 @@ fn run() -> Result<()> {
         Some("check") => check(),
         Some("check-gate") => check_gate(),
         Some("check-tracker-tags") => check_tracker_tags(),
+        Some("check-estate-leakage") => check_estate_leakage(),
         Some("check-design-tokens") => check_frontend_design_tokens(),
         Some("clippy") => clippy(),
         Some("test") => test(),
@@ -772,7 +775,8 @@ fn check_tracked_local_state() -> Result<()> {
     run_command(
         "Checking for tracked local state",
         command("scripts/check-tracked-local-state.sh", []),
-    )
+    )?;
+    check_configured_estate_leakage()
 }
 
 /// Product workflows are compile-time embedded, but their source is still a
@@ -1579,7 +1583,7 @@ fn option_value(arg: &str) -> &str {
 
 fn print_help() {
     println!(
-        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-design-tokens\n  clippy\n  test\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
+        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
     );
 }
 

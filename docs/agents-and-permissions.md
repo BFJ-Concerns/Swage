@@ -233,6 +233,12 @@ definitions alongside global ones. In either case, a definition in the
 selected scope hides a global definition with the same id.
 The `agent_id` field when creating a conversation selects
 the default or a visible authored definition; other choices are refused.
+The same rule governs every other place a caller names an agent to run: a
+delegation from a conversation, a delegate message sent to
+`POST /api/messages`, and a workflow's `agent()` call or held worker that
+names an agent. A name that is not an agent id, not visible in the scope, or
+the memory curator is refused before the agent's files are read. A workflow
+call that names no agent runs the workflow's own bare worker.
 
 ## Operator guidance (`AGENTS.md`)
 
@@ -305,8 +311,10 @@ reviewed and confined.
   asks before the agent reaches a location outside its workspace or opens a
   site the browser has not been allowed, including one a page redirects
   to or a form submits to. The page's request proceeds once you allow it.
-  Where the sandbox is off, each call that can change something — a command,
-  Python, a file edit or a browser action — asks first.
+  Turning the sandbox off in Security changes only the sandbox: commands
+  then run unconfined, and nothing more asks than with it on. A turn meant
+  to run sandboxed that runs without it — the sandbox could not start —
+  asks before each call that can change something.
 - **Read-only** refuses every call that would change something — file edits,
   commands, browser actions — and any location outside the workspace or new
   site. Calls that only read, browsing allowed sites included, still run.
@@ -423,8 +431,8 @@ After applying all bounds, the gateway records the effective `allow`,
 `require_approval` and retains the names and patterns in `deny`. The
 `require_approval` list shows which calls the turn reviews under its
 session preset. It is empty under unrestricted or with questions skipped.
-In an unsandboxed workspace session it lists every tool that can change
-something. The gateway attaches the record to the delegated assembly
+Where a workspace turn meant to run sandboxed runs without the sandbox, it
+lists every tool that can change something. The gateway attaches the record to the delegated assembly
 report and emits it in the `ContextAssembled` event.
 It is not injected into the child's model context — enforcement is handled at
 the dispatch and permission seam (`check_permission`), not via prompt text.

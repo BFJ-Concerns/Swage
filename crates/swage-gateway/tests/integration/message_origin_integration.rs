@@ -127,6 +127,7 @@ async fn wait_for_delivery(client: &reqwest::Client, address: std::net::SocketAd
 async fn a_delegated_brief_is_recorded_and_projected_as_the_delegations() {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
+    crate::support::register_agent(storage.as_ref(), "agent-b").await;
     let state = live_state(&storage, vec![text_round("child answer")]);
     let (address, _server) = start_live_server(build_router(state)).await;
     let client = reqwest::Client::new();

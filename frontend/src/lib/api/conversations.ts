@@ -91,17 +91,19 @@ export async function listBranches(conversationId: string): Promise<Conversation
 }
 
 /**
- * Branch `threadId` at `fromMessageId`: the new thread carries the messages
- * up to that one and diverges after it.
+ * Branch `threadId` at `fromMessageId`. The child diverges after the
+ * anchor by default. Pass `before` to end its inherited history before it.
  */
 export async function createBranch(
   conversationId: string,
   threadId: string,
   fromMessageId: string,
+  before = false,
 ): Promise<ConversationBranch> {
   return generated.createConversationBranch(conversationId, {
     thread_id: threadId,
     from_message_id: fromMessageId,
+    ...(before ? { before } : {}),
   });
 }
 

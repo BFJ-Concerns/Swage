@@ -6,10 +6,13 @@
 //! (`swage_context::succession`). Assembly runs again over the successor's
 //! elements — the same named or built-in assembly as the first pass — so the
 //! report shows the successor exactly as the model received it, with the
-//! pass's record under `compaction_applied`. When the pass cannot run, the
-//! turn proceeds on the first assembly and the agent runtime's own compactor
-//! takes over as it always did; the report carries the failed attempt beside
-//! whatever that compactor then records.
+//! pass's record under `compaction_applied`. When the pass cannot run, or
+//! its successor is still over the threshold, the agent runtime's compactor
+//! reduces the context the model receives; the report carries a failed
+//! attempt beside whatever that compactor then records. While the captured
+//! revision carries the succession step, the compactor's summary is written
+//! through that step too, recorded under the same revision
+//! (`SuccessionOutcome::compaction_summariser`).
 //!
 //! A session that keeps hitting walls succeeds too, whatever its size: the
 //! agent's own recorded failures across the thread's recent turns
@@ -74,6 +77,7 @@ pub(super) struct SuccessionSite<'a> {
     pub diagnosis_providers: DiagnosisProviders<'a>,
     pub threshold: &'a CompactionThreshold,
     pub model: Option<&'a str>,
+    pub model_key: Option<&'a str>,
     /// The agent's shaping instructions for the summary, from the turn
     /// request.
     pub focus: Option<&'a str>,
@@ -89,7 +93,7 @@ pub(super) struct SuccessionSite<'a> {
     pub diagnosis_models: Result<DiagnosisModels, String>,
     /// What fills the succession slot under the active turn-graph revision.
     pub summariser: Summariser,
-    graph_visit: Option<graph::SummaryVisit<'a>>,
+    graph_visit: Option<&'a graph::SummaryVisit>,
     /// The branches shadowing the succession step this turn: each runs the
     /// same request beside the live one and is recorded, never served.
     pub shadows: Vec<Shadow>,
@@ -109,6 +113,7 @@ pub(crate) enum Summariser {
     Workflow {
         name: String,
         state: Box<AppState>,
+        topic_id: Option<Uuid>,
         /// The session the run is dispatched for, so the run's record names
         /// the turn it served.
         session_id: Option<Uuid>,
@@ -144,6 +149,14 @@ pub(crate) struct ShadowOutcome {
 }
 
 impl Summariser {
+    /// A plugin summariser serving `turn` as its step: see
+    /// [`crate::plugin::slot::PluginSlot::serve_turn`].
+    pub(super) fn serve_turn(&mut self, turn: &crate::plugin::slot::ServingTurn) {
+        if let Self::Plugin(slot) = self {
+            slot.serve_turn(turn);
+        }
+    }
+
     pub(super) fn use_provider(
         &mut self,
         state: &AppState,
@@ -158,6 +171,7 @@ impl Summariser {
     async fn succeed(
         &self,
         request: SuccessionRequest<'_>,
+        model_key: Option<&str>,
         instructions: &str,
         provider: &dyn LlmProvider,
         tokeniser: &TiktokenTokeniser,
@@ -166,7 +180,7 @@ impl Summariser {
         succession::succeed_with(
             request,
             instructions,
-            |completion| self.complete(completion, provider, calls),
+            |completion| self.complete(completion, model_key, provider, calls),
             tokeniser,
         )
         .await
@@ -175,6 +189,7 @@ impl Summariser {
     async fn complete(
         &self,
         completion: CompletionRequest,
+        model_key: Option<&str>,
         provider: &dyn LlmProvider,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
@@ -184,14 +199,18 @@ impl Summariser {
             Self::Workflow {
                 name,
                 state,
+                topic_id,
                 session_id,
             } => {
                 let mut input = succession::summary_request_record(&completion);
-                input
-                    .as_object_mut()
-                    .expect("summary request is an object")
-                    .retain(|name, _| matches!(name.as_str(), "messages" | "model"));
-                let output = run_summary_workflow(state, name, input, *session_id).await?;
+                let fields = input.as_object_mut().expect("summary request is an object");
+                fields.retain(|name, _| name == "messages");
+                // The run's agents inherit the session's catalogue entry, the
+                // key the workflow engine resolves, not the provider-facing id.
+                fields.insert("model".into(), serde_json::json!(model_key));
+                let output =
+                    run_summary_workflow(state, name, input, *session_id, *topic_id, model_key)
+                        .await?;
                 summary_text(output)
             }
         }
@@ -203,6 +222,8 @@ async fn run_summary_workflow(
     name: &str,
     input: serde_json::Value,
     session_id: Option<Uuid>,
+    topic_id: Option<Uuid>,
+    model_key: Option<&str>,
 ) -> Result<serde_json::Value, SuccessionError> {
     Box::pin(crate::workflow::run_saved_workflow_for_slot(
         state.clone(),
@@ -210,6 +231,8 @@ async fn run_summary_workflow(
         input,
         std::time::Duration::from_secs(120),
         session_id,
+        topic_id,
+        model_key.map(str::to_owned),
     ))
     .await
     .map_err(SuccessionError::Summariser)
@@ -227,7 +250,7 @@ fn summary_text(value: serde_json::Value) -> Result<String, SuccessionError> {
 }
 
 mod graph;
-pub(super) use graph::{SuccessionTurn, apply_succession};
+pub(super) use graph::{SuccessionOutcome, SuccessionTurn, apply_succession};
 
 /// The source of the instruction a conversation summary is written under.
 #[async_trait::async_trait]
@@ -522,7 +545,7 @@ pub(super) async fn succeed_over_threshold(
             succession::succeed_with(
                 request(),
                 instructions,
-                |completion| visit.run(&site.summariser, completion, &mut calls),
+                |completion| visit.run(completion, &mut calls),
                 site.tokeniser,
             )
             .await
@@ -530,6 +553,7 @@ pub(super) async fn succeed_over_threshold(
             site.summariser
                 .succeed(
                     request(),
+                    site.model_key,
                     instructions,
                     site.provider,
                     site.tokeniser,
@@ -546,6 +570,7 @@ pub(super) async fn succeed_over_threshold(
                     .summariser
                     .succeed(
                         request(),
+                        site.model_key,
                         instructions,
                         site.provider,
                         site.tokeniser,
@@ -1658,6 +1683,7 @@ mod tests {
                 diagnosis_providers: DiagnosisProviders::both(provider),
                 threshold: &threshold,
                 model: None,
+                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
@@ -1887,6 +1913,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
@@ -2048,6 +2075,7 @@ mod tests {
                 diagnosis_providers: DiagnosisProviders::both(&provider),
                 threshold: &threshold,
                 model: None,
+                model_key: None,
                 focus: None,
                 variables: &variables,
                 tokeniser: &tokeniser,
@@ -2136,6 +2164,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,
@@ -2211,6 +2240,7 @@ mod tests {
                     diagnosis_providers: DiagnosisProviders::both(&provider),
                     threshold: &threshold,
                     model: None,
+                    model_key: None,
                     focus: None,
                     variables: &variables,
                     tokeniser: &tokeniser,
@@ -2303,6 +2333,7 @@ mod tests {
                     diagnosis_providers: DiagnosisProviders::both(&provider),
                     threshold: &threshold,
                     model: None,
+                    model_key: None,
                     focus: None,
                     variables: &variables,
                     tokeniser: &tokeniser,
@@ -2570,6 +2601,7 @@ mod tests {
             diagnosis_providers: DiagnosisProviders::both(&provider),
             threshold: &threshold,
             model: None,
+            model_key: None,
             focus: None,
             variables: &variables,
             tokeniser: &tokeniser,

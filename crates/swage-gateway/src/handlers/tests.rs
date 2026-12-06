@@ -3,10 +3,11 @@
 
 use std::sync::Arc;
 
-use swage_provider::LlmProvider;
 use swage_storage::store::TopicStore;
 
-use super::test_support::{spawn_live_server, wait_for_terminal_message_status};
+use super::test_support::{
+    make_router_with_provider_and_config, serve_test_router, wait_for_terminal_message_status,
+};
 use crate::turn::tests::{MockProvider, MockStorage};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -31,8 +32,21 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         },
     ]));
     let storage = Arc::new(MockStorage::new());
-    let (base_url, server, storage) =
-        spawn_live_server(provider as Arc<dyn LlmProvider>, storage).await;
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.entries.insert(
+        "anthropic".into(),
+        swage_config::ProviderEndpointConfig::default(),
+    );
+    config.models.entries.insert(
+        "test-model".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "anthropic".into(),
+            model_id: "test-model-upstream".into(),
+            ..Default::default()
+        },
+    );
+    let (router, storage) = make_router_with_provider_and_config(provider, storage, config);
+    let (base_url, server, storage) = serve_test_router(router, storage).await;
 
     let client = GatewayClient::new(&base_url);
     let http = reqwest::Client::new();
@@ -74,7 +88,8 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         .await
         .expect("model discovery response matches protocol");
     assert_eq!(discovery.provider_id, "anthropic");
-    assert!(!discovery.models.is_empty());
+    assert_eq!(discovery.models.len(), 1);
+    assert_eq!(discovery.models[0].id, "test-model-upstream");
 
     let restart = http
         .get(format!("{base_url}/api/settings/restart-required"))
@@ -162,13 +177,21 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         "async REST path should surface one turn record"
     );
     assert_eq!(turn_rows[0].turn_id, turn_id);
+    assert!(
+        context.execution_isolation.is_some(),
+        "the turn's record says whether it ran sandboxed"
+    );
+    assert_eq!(
+        context.execution_isolation,
+        turn_rows[0].execution_isolation
+    );
 
     let default_topic = storage.general_scope().await.expect("get default topic");
     let sent_message = client
         .send_agent_message_in_topic(
             default_topic.id,
             "agent-a",
-            "agent-b",
+            "gateway",
             "delegate",
             None,
             serde_json::json!({ "task": "summarise" }),

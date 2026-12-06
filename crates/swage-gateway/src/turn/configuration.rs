@@ -8,13 +8,6 @@ use swage_config::{HierarchyLevel, RequireApprovalEntry, model::RequireApprovalO
 use swage_core::ScopeLocation;
 use swage_protocol::client::question::LocationAccess;
 
-/// Host-only session metadata carrying every agent context whose effective
-/// grants bound a worker. The lineage is ordered outermost to innermost and is
-/// re-resolved at every turn, so nested dispatch cannot shed an inherited
-/// bound and suspension cannot freeze authority.
-pub(crate) const DISPATCH_BOUND_METADATA_KEY: &str = "dispatch_bound_agent_ids";
-pub(crate) const DISPATCH_BOUND_TASK_METADATA_KEY: &str = "dispatch_bound_task_definition_ids";
-pub(crate) const WORKFLOW_CALL_TOOLS_METADATA_KEY: &str = "workflow_call_tools";
 /// Children this session has delegated to under a caller-chosen name, so a
 /// later delegate call naming one comes back to it instead of opening a new
 /// child. Keyed by name; each entry records the child's agent, session, and
@@ -42,108 +35,27 @@ pub(crate) fn agent_call_scope(metadata: Option<&serde_json::Value>) -> Option<S
         .map(str::to_string)
 }
 
-pub(crate) fn dispatch_bound_agent_ids(
-    metadata: Option<&serde_json::Value>,
-) -> Result<Vec<String>, GatewayError> {
-    let Some(value) = metadata.and_then(|metadata| metadata.get(DISPATCH_BOUND_METADATA_KEY))
-    else {
-        return Ok(Vec::new());
-    };
-    let values = value.as_array().ok_or_else(|| {
-        GatewayError::ConfigError(format!(
-            "session metadata field {DISPATCH_BOUND_METADATA_KEY:?} must be an array"
-        ))
-    })?;
-    values
-        .iter()
-        .map(|value| {
-            value.as_str().map(str::to_string).ok_or_else(|| {
-                GatewayError::ConfigError(format!(
-                    "session metadata field {DISPATCH_BOUND_METADATA_KEY:?} must contain only agent ids"
-                ))
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn dispatch_bound_metadata(agent_ids: &[String]) -> Option<serde_json::Value> {
-    (!agent_ids.is_empty()).then(|| {
-        serde_json::json!({
-            DISPATCH_BOUND_METADATA_KEY: agent_ids,
-        })
-    })
-}
-
-pub(crate) fn dispatch_bound_task_definition_ids(
-    metadata: Option<&serde_json::Value>,
-) -> Result<Vec<String>, GatewayError> {
-    let Some(value) = metadata.and_then(|metadata| metadata.get(DISPATCH_BOUND_TASK_METADATA_KEY))
-    else {
-        return Ok(Vec::new());
-    };
-    let values = value.as_array().ok_or_else(|| {
-        GatewayError::ConfigError(format!(
-            "session metadata field {DISPATCH_BOUND_TASK_METADATA_KEY:?} must be an array"
-        ))
-    })?;
-    values
-        .iter()
-        .map(|value| {
-            value.as_str().map(str::to_string).ok_or_else(|| {
-                GatewayError::ConfigError(format!(
-                    "session metadata field {DISPATCH_BOUND_TASK_METADATA_KEY:?} must contain only task definition ids"
-                ))
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn add_dispatch_bound_task_definition_ids(
-    metadata: &mut serde_json::Value,
-    task_definition_ids: &[String],
-) {
-    if !task_definition_ids.is_empty() {
-        metadata[DISPATCH_BOUND_TASK_METADATA_KEY] = serde_json::json!(task_definition_ids);
-    }
-}
-
-/// Apply a workflow call's journalled tool allow-list as a final narrowing
-/// overlay. The list rides the worker session so continuations retain the
-/// same authority and every turn recomputes the intersection.
+/// Apply the workflow's tool allow-list as a final narrowing overlay.
 pub(crate) fn apply_workflow_call_tools(
     config: swage_config::ResolvedConfig,
-    metadata: Option<&serde_json::Value>,
-) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    let Some(tools) = workflow_call_tools(metadata)? else {
-        return Ok(config);
+    tools: Option<&[String]>,
+) -> swage_config::ResolvedConfig {
+    let Some(tools) = tools else {
+        return config;
     };
     let permissions = swage_config::model::ToolPermissionConfig {
-        allow: tools,
+        allow: tools.to_vec(),
         deny: Vec::new(),
         bundles: Default::default(),
         require_approval: Vec::new(),
     };
-    Ok(apply_tool_permission_bound(config, &permissions))
+    apply_tool_permission_bound(config, &permissions)
 }
 
-pub(crate) fn workflow_call_tools(
-    metadata: Option<&serde_json::Value>,
-) -> Result<Option<Vec<String>>, GatewayError> {
-    metadata
-        .and_then(|metadata| metadata.get(WORKFLOW_CALL_TOOLS_METADATA_KEY))
-        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
-        .transpose()
-        .map_err(|error| {
-        GatewayError::ConfigError(format!(
-            "session metadata field {WORKFLOW_CALL_TOOLS_METADATA_KEY:?} must be an array of tool names: {error}"
-        ))
-    })
-}
-
-pub(crate) async fn dispatch_bound_agent_ids_for_turn(
+pub(crate) async fn dispatch_bounds_for_turn(
     state: &AppState,
     turn_id: Uuid,
-) -> Result<Vec<String>, GatewayError> {
+) -> Result<swage_storage::SessionDispatchBounds, GatewayError> {
     let turn = state.storage.get_turn(turn_id).await?.ok_or_else(|| {
         GatewayError::ConfigError(format!(
             "cannot resolve dispatch bounds: sender turn {turn_id} was not found"
@@ -167,50 +79,7 @@ pub(crate) async fn dispatch_bound_agent_ids_for_turn(
                 thread.session_id
             ))
         })?;
-    dispatch_bound_agent_ids(session.metadata.as_ref())
-}
-
-/// Return every task permission overlay that bounds a child dispatched by
-/// this turn. The sender's own task joins the lineage inherited from its
-/// dispatchers; definitions themselves remain live and are resolved at the
-/// descendant's next start.
-pub(crate) async fn dispatch_bound_task_definition_ids_for_turn(
-    state: &AppState,
-    turn_id: Uuid,
-) -> Result<Vec<String>, GatewayError> {
-    let turn = state.storage.get_turn(turn_id).await?.ok_or_else(|| {
-        GatewayError::ConfigError(format!(
-            "cannot resolve dispatch bounds: sender turn {turn_id} was not found"
-        ))
-    })?;
-    let thread = swage_storage::store::ThreadStore::get(state.storage.as_ref(), turn.thread_id)
-        .await?
-        .ok_or_else(|| {
-            GatewayError::ConfigError(format!(
-                "cannot resolve dispatch bounds: sender thread {} was not found",
-                turn.thread_id
-            ))
-        })?;
-    let session = state
-        .storage
-        .get_session(thread.session_id)
-        .await?
-        .ok_or_else(|| {
-            GatewayError::ConfigError(format!(
-                "cannot resolve dispatch bounds: sender session {} was not found",
-                thread.session_id
-            ))
-        })?;
-    let mut task_definition_ids = dispatch_bound_task_definition_ids(session.metadata.as_ref())?;
-    if let Some(task_definition_id) = session
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("task_definition"))
-        .and_then(serde_json::Value::as_str)
-    {
-        task_definition_ids.push(task_definition_id.to_string());
-    }
-    Ok(task_definition_ids)
+    Ok(session.dispatch_bounds)
 }
 
 pub(crate) async fn apply_dispatch_bounds(
@@ -514,6 +383,73 @@ pub(crate) fn load_session_config(
     agent_id: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
     load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)
+}
+
+/// The configuration an agent runs under in a topic: its file layers
+/// ([`load_session_config`]) with its durable agent definition, when one
+/// exists, applied on top — instructions appended, its model preference
+/// filling an unselected default, its permission overlay narrowing grants.
+/// Every entry point that runs an agent by id reads it here, so a session, a
+/// delegation from a conversation and one sent through the messages API
+/// select the same model and provider for the same agent.
+///
+/// A definition that fails to resolve falls open to the file configuration:
+/// a broken definition must not brick the agent. A present but invalid scope
+/// file still fails.
+pub(crate) async fn load_agent_config(
+    state: &AppState,
+    scope: &ScopeLocation,
+    agent_id: &str,
+    topic_id: Uuid,
+) -> Result<swage_config::ResolvedConfig, GatewayError> {
+    let config = load_session_config(state, scope, agent_id)?;
+    match crate::service::resolve_effective_agent_definition(
+        state.storage.as_ref(),
+        agent_id,
+        topic_id,
+    )
+    .await
+    {
+        Ok(Some(definition)) => Ok(apply_agent_definition(config, &definition.definition)),
+        Ok(None) => Ok(config),
+        Err(error) => {
+            tracing::warn!(
+                agent_id,
+                %error,
+                "failed to resolve the agent definition; using file config alone"
+            );
+            Ok(config)
+        }
+    }
+}
+
+/// Model settings shared by workflow admission and the turn it dispatches.
+pub(crate) struct WorkflowModelCatalogue {
+    models: swage_config::ModelCatalogConfig,
+    providers: swage_config::ProviderCatalogConfig,
+    generation: swage_config::model::GenerationConfig,
+}
+
+impl WorkflowModelCatalogue {
+    pub(crate) fn capture(config: &swage_config::ResolvedConfig) -> Self {
+        Self {
+            models: config.models.clone(),
+            providers: config.providers.clone(),
+            generation: config.generation.clone(),
+        }
+    }
+
+    pub(crate) fn apply(self, config: &mut swage_config::ResolvedConfig) {
+        config.models = self.models;
+        config.providers = self.providers;
+        config.generation = self.generation;
+    }
+}
+
+pub(crate) struct WorkflowTurnModel {
+    pub(crate) catalogue: WorkflowModelCatalogue,
+    pub(crate) key: Option<String>,
+    pub(crate) source: &'static str,
 }
 
 /// Resolve the configuration a turn runs under: the running configuration —
@@ -832,35 +768,28 @@ pub(crate) fn resolve_model_catalogue_entry<'a>(
     models: &'a swage_config::ModelCatalogConfig,
     selected_model_id: &str,
 ) -> Option<(&'a str, &'a swage_config::ModelEndpointConfig)> {
-    models
-        .entries
-        .get_key_value(selected_model_id)
-        .map(|(model_id, model)| (model_id.as_str(), model))
-        .or_else(|| {
-            models
-                .entries
-                .iter()
-                .find(|(_, model)| model.aliases.iter().any(|alias| alias == selected_model_id))
-                .map(|(model_id, model)| (model_id.as_str(), model))
-        })
+    models.lookup(selected_model_id).ok().flatten()
 }
 
 pub(crate) fn resolve_requested_turn_model(
     config: &swage_config::ResolvedConfig,
     requested_model: &str,
 ) -> Result<String, GatewayError> {
-    resolve_model_catalogue_entry(&config.models, requested_model)
-        .map(|(model_id, _)| model_id.to_string())
-        .ok_or_else(|| {
-            let available = config
-                .models
-                .entries
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
+    config
+        .models
+        .lookup(requested_model)
+        .map_err(|_| {
             GatewayError::ValidationError(format!(
-                "unknown model '{requested_model}'; available models: {available}"
+                "ambiguous model alias '{requested_model}'; choose a catalogue key"
+            ))
+        })?
+        .map(|(key, _)| key.to_owned())
+        .ok_or_else(|| {
+            let mut available: Vec<_> = config.models.entries.keys().map(String::as_str).collect();
+            available.sort_unstable();
+            GatewayError::ValidationError(format!(
+                "unknown model '{requested_model}'; available models: {}",
+                available.join(", ")
             ))
         })
 }
@@ -1065,17 +994,6 @@ mod tests {
                 config.instructions
             );
         }
-    }
-
-    #[test]
-    fn dispatch_bound_metadata_preserves_the_full_lineage() {
-        let lineage = vec!["lead".to_string(), "worker-b".to_string()];
-        let metadata = dispatch_bound_metadata(&lineage).expect("non-empty lineage");
-
-        assert_eq!(
-            dispatch_bound_agent_ids(Some(&metadata)).expect("valid metadata"),
-            lineage
-        );
     }
 
     #[test]
@@ -1410,8 +1328,8 @@ mod tests {
         );
         assert_eq!(
             approvals(policy(PermissionPreset::Workspace, false, false)),
-            serde_json::json!(["file_write", "shell"]),
-            "without the sandbox every acting tool is reviewed"
+            serde_json::json!(["shell"]),
+            "a relaxed sandbox adds no review"
         );
     }
 

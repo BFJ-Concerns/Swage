@@ -54,6 +54,8 @@ pub fn session(topic_id: Uuid) -> Session {
         topic_id,
         agent_id: FIXTURE_AGENT_ID.to_string(),
         origin: SessionOrigin::Direct,
+        dispatch_bounds: Default::default(),
+        delegated_selection: None,
         metadata: None,
         selected_model_id: None,
         active_workspace_attachment_id: None,
@@ -68,6 +70,7 @@ pub fn session(topic_id: Uuid) -> Session {
 /// source hash, null args, an empty budget, and nothing bound or inherited.
 pub fn new_workflow_run(topic_id: Uuid) -> NewWorkflowRun {
     NewWorkflowRun {
+        models: Default::default(),
         topic_id,
         parent_run_id: None,
         parent_seq: None,

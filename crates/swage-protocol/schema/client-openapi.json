@@ -1554,6 +1554,13 @@
       },
       "CreateConversationBranchRequest": {
         "properties": {
+          "before": {
+            "description": "End the copied history immediately before the anchor message.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "from_message_id": {
             "format": "uuid",
             "type": "string"
@@ -1829,10 +1836,6 @@
               "string",
               "null"
             ]
-          },
-          "is_trusted": {
-            "default": false,
-            "type": "boolean"
           },
           "label": {
             "type": [
@@ -4233,6 +4236,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "current_preset": {
+                "$ref": "#/components/schemas/PermissionPreset",
+                "description": "The preset the session runs under while it waits."
+              },
               "offered": {
                 "items": {
                   "$ref": "#/components/schemas/AnswerScope"
@@ -4240,7 +4247,11 @@
                 "type": "array"
               },
               "preset": {
-                "$ref": "#/components/schemas/PermissionPreset"
+                "$ref": "#/components/schemas/PermissionPreset",
+                "description": "The preset taking effect if the person confirms the switch."
+              },
+              "prompt": {
+                "type": "string"
               },
               "status": {
                 "const": "confirmation_required",
@@ -4252,10 +4263,12 @@
             },
             "required": [
               "status",
+              "current_preset",
               "preset",
               "approval_id",
               "subject",
-              "offered"
+              "offered",
+              "prompt"
             ],
             "type": "object"
           }
@@ -7302,6 +7315,16 @@
           {
             "description": "A tool call has finished. Contains the result and execution metadata.",
             "properties": {
+              "admitted_as": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ToolInvocation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "call_id": {
                 "type": "string"
               },
@@ -9576,6 +9599,16 @@
       },
       "ToolCallView": {
         "properties": {
+          "admitted_as": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ToolInvocation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "arguments": true,
           "call_id": {
             "type": "string"
@@ -9851,6 +9884,20 @@
         ],
         "type": "string"
       },
+      "ToolInvocation": {
+        "description": "A tool call by its content: the tool named and the arguments given.\n\nIt carries no call ID. A call is identified by the ID the model raised it\nunder, which stays the call's own through every rewrite and approval, so\nan invocation is always read beside the record or event holding that ID.\n\nA carrier of a call — its stored record, its view, the event that ends it\n— holds one in a field named `admitted_as`: the invocation the dispatcher\nhanded to execution in place of the raised call, where a hook replaced\nthe call's tool or arguments and the replacement passed every gate. The\nfield is absent where the call was handed over as raised and where\nnothing was handed over; [`ToolExecution`] says which, and how far the\nwork got. The arguments are the ones the gates checked, before any secret\nthey refer to is resolved, and a carrier masks and bounds them as it does\nthe raised call's arguments.",
+        "properties": {
+          "arguments": true,
+          "tool": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool",
+          "arguments"
+        ],
+        "type": "object"
+      },
       "ToolOutcome": {
         "description": "What the dispatcher established about a call, independently of its payload.",
         "enum": [
@@ -10044,6 +10091,17 @@
       },
       "TurnContextResponse": {
         "properties": {
+          "execution_isolation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnIsolationView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the turn's commands ran sandboxed, as the turn recorded when\nits tools were set up; absent until then."
+          },
           "report": {
             "$ref": "#/components/schemas/AssemblyReport"
           },
@@ -12373,6 +12431,9 @@
             },
             "type": "array"
           },
+          "models": {
+            "$ref": "#/components/schemas/WorkflowRunModelBindings"
+          },
           "script_id": {
             "format": "uuid",
             "type": [
@@ -12445,6 +12506,7 @@
           "source_hash",
           "state",
           "args",
+          "models",
           "budget",
           "interruptions",
           "created_at"
@@ -13001,9 +13063,52 @@
         ],
         "type": "object"
       },
+      "WorkflowRunModelBindings": {
+        "description": "Catalogue keys recorded when the workflow was admitted.",
+        "properties": {
+          "catalogue_agent_id": {
+            "description": "The calling agent whose catalogue layers apply to a graph-invoked run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "catalogue_topic_id": {
+            "description": "The calling topic supplying the catalogue for a graph-invoked run.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inherited": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roles": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "roles"
+        ],
+        "type": "object"
+      },
       "WorkflowRunStartResult": {
         "description": "A run's observed state when its start request returns.",
         "properties": {
+          "activated_skill": {
+            "description": "The skill that carries this workflow, activated in the conversation\nthat started it. Absent when no skill carries the workflow or the\nskill was already active.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "args": true,
           "budget": {
             "$ref": "#/components/schemas/WorkflowBudget"
@@ -13060,6 +13165,9 @@
               "$ref": "#/components/schemas/WorkflowRunInterruption"
             },
             "type": "array"
+          },
+          "models": {
+            "$ref": "#/components/schemas/WorkflowRunModelBindings"
           },
           "script_id": {
             "format": "uuid",
@@ -13150,6 +13258,7 @@
           "source_hash",
           "state",
           "args",
+          "models",
           "budget",
           "interruptions",
           "created_at",

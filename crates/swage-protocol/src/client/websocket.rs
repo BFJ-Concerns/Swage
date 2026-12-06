@@ -106,6 +106,8 @@ pub enum ServerEvent {
     /// A tool call has finished. Contains the result and execution metadata.
     ToolEnd {
         #[serde(skip_serializing_if = "Option::is_none")]
+        admitted_as: Option<super::conversation::ToolInvocation>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         execution: Option<super::conversation::ToolExecution>,
         call_id: String,

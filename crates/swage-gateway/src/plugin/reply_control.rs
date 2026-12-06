@@ -870,7 +870,8 @@ mod tests {
     }
 
     /// A conversation whose session runs as `agent_id` under `config` with
-    /// its sandbox off, with `package` installed and enabled.
+    /// its sandbox off and `file_write` on its approval list, so a write
+    /// asks the person, with `package` installed and enabled.
     pub(super) async fn fixture_with_package<F, Fut>(
         agent_id: &str,
         mut config: swage_config::ResolvedConfig,
@@ -884,6 +885,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         config.sandbox.enabled = false;
+        config.runtime.tools.permissions.require_approval.push(
+            swage_config::RequireApprovalEntry::Simple("file_write".into()),
+        );
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,

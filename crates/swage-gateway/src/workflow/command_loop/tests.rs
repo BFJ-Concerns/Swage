@@ -9,7 +9,7 @@ use swage_protocol::client::workflow::{
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowScript, SqliteStorage, Storage,
-    TopicStore, WorkflowStore,
+    TopicStore, WorkflowJournalRecord, WorkflowStore,
 };
 use swage_workflow::{
     AgentCallRequest, AgentCallResult, AwaitEventRequest, GateRequest, HeldWorkerOpen, HoldRequest,
@@ -1099,17 +1099,19 @@ async fn invalid_inline_agent_prompt_fails_after_journalling_valid_work() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn fresh_author_errors_fail_before_agent_or_workflow_intents() {
-    for (source, forbidden_kind, expected_error) in [
+async fn fresh_author_errors_fail_without_starting_a_worker_or_child() {
+    for (source, call_kind, expected_error, expected_statuses) in [
         (
             r#"await agent("bad schema", { schema: { type: 7 } });"#,
             "agent_call",
             "agent schema is invalid",
+            [].as_slice(),
         ),
         (
             r#"await workflow("missing workflow", {});"#,
             "workflow_call",
             "workflow script \"missing workflow\" was not found",
+            ["failed"].as_slice(),
         ),
     ] {
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
@@ -1126,7 +1128,7 @@ async fn fresh_author_errors_fail_before_agent_or_workflow_intents() {
         let (script, _) = storage
             .create_workflow_script(NewWorkflowScript {
                 topic_id: topic.id,
-                name: format!("pre-spawn {forbidden_kind}"),
+                name: format!("pre-spawn {call_kind}"),
                 description: String::new(),
                 source: source.into(),
                 delivery_grant: None,
@@ -1164,9 +1166,14 @@ async fn fresh_author_errors_fail_before_agent_or_workflow_intents() {
             .list_workflow_journal(started.id)
             .await
             .expect("journal");
-        assert!(
-            !journal.iter().any(|entry| entry.kind == forbidden_kind),
-            "{forbidden_kind} must not be journalled for a rejected call: {journal:#?}"
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|entry| entry.kind == call_kind)
+                .map(|entry| entry.status.as_str())
+                .collect::<Vec<_>>(),
+            expected_statuses,
+            "{journal:#?}"
         );
     }
 }
@@ -1311,9 +1318,6 @@ async fn a_caught_missing_workflow_keeps_positional_replay_dense() {
                 .is_some_and(|message| message.contains("WorkflowReferenceError"))),
         "the script must catch the named reference error: {journal:#?}"
     );
-    // A rejected call journals no row, so it must consume no sequence
-    // number either: replay rebuilds a compact vector and indexes it by
-    // position, and a gap would shift every later row out of place.
     for (index, entry) in journal
         .iter()
         .filter(|entry| is_positional_journal_entry(entry))
@@ -1342,20 +1346,28 @@ async fn a_caught_missing_workflow_keeps_positional_replay_dense() {
     assert_eq!(
         resumed.final_output,
         Some(serde_json::json!({"doubled": 42})),
-        "the retried missing reference must not displace the recorded child call"
+        "the recorded missing reference must not displace the recorded child call"
     );
     let replayed = storage
         .list_workflow_journal(started.id)
         .await
         .expect("replay journal");
-    assert_eq!(
-        replayed
+    let child_entries = |entries: &[WorkflowJournalRecord]| {
+        entries
             .iter()
             .filter(|entry| entry.kind == "workflow_call")
-            .count(),
-        1,
-        "replay reuses the journalled child call instead of creating another"
+            .map(|entry| (entry.id, entry.status.clone()))
+            .collect::<Vec<_>>()
+    };
+    let recorded = child_entries(&journal);
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|(_, status)| status.as_str())
+            .collect::<Vec<_>>(),
+        ["failed", "completed"]
     );
+    assert_eq!(child_entries(&replayed), recorded);
 }
 
 #[tokio::test(flavor = "multi_thread")]

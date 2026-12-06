@@ -245,7 +245,7 @@ pub(crate) fn interrupted(message: &str) -> HostCallFailure {
     }
 }
 
-pub(super) async fn cancelled(token: Option<&CancellationToken>) {
+pub(crate) async fn cancelled(token: Option<&CancellationToken>) {
     match token {
         Some(token) => token.cancelled().await,
         None => std::future::pending().await,

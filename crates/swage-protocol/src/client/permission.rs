@@ -69,9 +69,13 @@ pub enum PermissionPresetResponse {
     /// with this subject and these scopes. It stays pending, for every
     /// client, until the question is answered.
     ConfirmationRequired {
+        /// The preset the session runs under while it waits.
+        current_preset: PermissionPreset,
+        /// The preset taking effect if the person confirms the switch.
         preset: PermissionPreset,
         approval_id: Uuid,
         subject: QuestionSubject,
         offered: Vec<AnswerScope>,
+        prompt: String,
     },
 }

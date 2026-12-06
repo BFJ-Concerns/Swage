@@ -402,6 +402,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -496,6 +497,76 @@ mod tests {
             metadata["count"], 123_456,
             "the record stays the document it was"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conversation_enums_and_dates_survive_a_colliding_secret() {
+        use crate::model::{AppendMessage, MessageOrigin, NewThread, NewTurn, TurnState};
+        use crate::store::*;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let topic = storage.general_scope().await.unwrap();
+        storage.registered_secret_values().replace(
+            ["direct", "idle", "pending", "completed", "user", "20"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        let session = storage
+            .create_session(crate::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            &storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: session.agent_id.clone(),
+                state: TurnState::Pending,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .append_message(AppendMessage {
+                client_id: None,
+                thread_id: thread.id,
+                attachments: Vec::new(),
+                turn_id: Some(turn.id),
+                role: swage_core::Role::User,
+                origin: MessageOrigin::User,
+                content: "user completed".into(),
+                agent_id: session.agent_id,
+                delivered: false,
+            })
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+
+        let stored = storage.get_session(session.id).await.unwrap().unwrap();
+        assert_eq!(stored.origin, crate::model::SessionOrigin::Direct);
+        assert_eq!(stored.created_at, session.created_at);
+        let stored = ThreadStore::get(&storage, thread.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, crate::model::ThreadState::Idle);
+        let stored = storage.get_turn(turn.id).await.unwrap().unwrap();
+        assert_eq!(stored.state, TurnState::Completed);
+        let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+        assert_eq!(messages[0].role, swage_core::Role::User);
+        assert_eq!(messages[0].origin, MessageOrigin::User);
+        assert_eq!(messages[0].content, "[REDACTED_SECRET] [REDACTED_SECRET]");
     }
 
     #[tokio::test(flavor = "multi_thread")]

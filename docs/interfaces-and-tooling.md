@@ -1006,6 +1006,13 @@ desktop test state and for gateway integration tests using the shared
 scratch helper. Other integration tests can still use the system temporary
 directory directly.
 
+Set `SWAGE_ESTATE_DENYLIST` to a file outside the tracked tree to include
+an estate scan in `just check-gate` and `just verify`. The file takes one
+UTF-8 term per line, with surrounding whitespace and blank lines ignored.
+The scan matches literal terms in Git index paths, file contents and staged
+symlink targets, folding ASCII case. To require the denylist and run the
+scan on its own, use `cargo run -p xtask -- check-estate-leakage`.
+
 `just fetch-v8` downloads and checks the pinned archive. `just
 build-dev-embedded` builds the gateway with the web frontend embedded.
 

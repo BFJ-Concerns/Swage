@@ -77,7 +77,7 @@ fn copy_tool_calls_for_branch(
     let mut stmt = conn.prepare(
         "SELECT agent_id, call_id, tool, arguments, result, status,
                 duration_ms, truncated, total_bytes, provider_round, position, created_at,
-                parent_call_id, display_summary, model_result, execution
+                parent_call_id, display_summary, model_result, execution, admitted_tool, admitted_arguments
          FROM tool_calls
          WHERE turn_id = ?1
          ORDER BY provider_round ASC, position ASC",
@@ -100,6 +100,8 @@ fn copy_tool_calls_for_branch(
             row.get::<_, Option<String>>(13)?,
             row.get::<_, Option<String>>(14)?,
             row.get::<_, Option<String>>(15)?,
+            row.get::<_, Option<String>>(16)?,
+            row.get::<_, Option<String>>(17)?,
         ))
     })?;
     let calls = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -122,6 +124,8 @@ fn copy_tool_calls_for_branch(
         display_summary,
         source_model_result,
         execution,
+        admitted_tool,
+        admitted_arguments,
     ) in calls
     {
         // Keep the source's model-safe replay and point its envelope at the
@@ -146,8 +150,9 @@ fn copy_tool_calls_for_branch(
             "INSERT INTO tool_calls
 	             (id, turn_id, agent_id, call_id, tool, arguments, result,
 	              model_result, status, duration_ms, truncated, total_bytes, provider_round,
-	              position, created_at, parent_call_id, display_summary, execution)
-	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+	              position, created_at, parent_call_id, display_summary, execution,
+                  admitted_tool, admitted_arguments)
+	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 Uuid::new_v4().to_string(),
                 child_turn_id,
@@ -167,6 +172,8 @@ fn copy_tool_calls_for_branch(
                 parent_call_id,
                 display_summary,
                 execution,
+                admitted_tool,
+                admitted_arguments,
             ],
         )?;
     }
@@ -389,6 +396,7 @@ impl ThreadStore for SqliteStorage {
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
+        before: bool,
     ) -> Result<ThreadBranch, StorageError> {
         let parent = self
             .get(parent_thread_id)
@@ -436,11 +444,11 @@ impl ThreadStore for SqliteStorage {
                         m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id)
                  FROM messages m
                  LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
-                 WHERE m.thread_id = ?1 AND m.position <= ?2
+                 WHERE m.thread_id = ?1 AND (m.position < ?2 OR (m.position = ?2 AND NOT ?3))
                  ORDER BY m.position ASC",
             )?;
             let rows = stmt.query_map(
-                params![parent_thread_id.to_string(), source_position],
+                params![parent_thread_id.to_string(), source_position, before],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
@@ -534,9 +542,10 @@ impl ThreadStore for SqliteStorage {
                             Box::new(StrError(error)),
                         )
                     })?;
-                    // A branch keeps recorded ancestor messages, but a turn
-                    // still executing belongs to the source thread alone.
-                    if !recorded_state.is_terminal() {
+                    // A live turn belongs to its source thread. An exclusive
+                    // cut keeps earlier input rows without copying the outcome
+                    // of a turn whose later messages remain on the source.
+                    if !recorded_state.is_terminal() || (before && !messages_before_branch_point) {
                         continue;
                     }
                     let ended_before_branch_point = messages_before_branch_point
@@ -1098,7 +1107,10 @@ mod tests {
             .await
             .unwrap();
 
-        let branch = storage.create_branch(parent.id, first.id).await.unwrap();
+        let branch = storage
+            .create_branch(parent.id, first.id, false)
+            .await
+            .unwrap();
         let copied = storage
             .list_messages_by_thread(branch.child_thread_id)
             .await
@@ -1113,6 +1125,23 @@ mod tests {
             .unwrap();
         assert_eq!(fetched.parent_thread_id, parent.id);
         assert_eq!(fetched.branched_from_message_id, first.id);
+
+        let before_first = storage
+            .create_branch(parent.id, first.id, true)
+            .await
+            .unwrap();
+        assert_eq!(before_first.branched_from_message_id, first.id);
+        assert!(
+            storage
+                .list_messages_by_thread(before_first.child_thread_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let original = storage.list_messages_by_thread(parent.id).await.unwrap();
+        assert_eq!(original.len(), 2);
+        assert_eq!(original[0].id, first.id);
+        assert_eq!(original[1].content, "world");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1150,7 +1179,10 @@ mod tests {
             .await
             .unwrap();
 
-        let branch = storage.create_branch(parent.id, reply.id).await.unwrap();
+        let branch = storage
+            .create_branch(parent.id, reply.id, false)
+            .await
+            .unwrap();
 
         let child_turns = storage
             .list_turns_by_thread(branch.child_thread_id)
@@ -1207,7 +1239,7 @@ mod tests {
             })
             .await
             .unwrap();
-        storage
+        let recorded_call = storage
             .create_tool_call(NewToolCall {
                 execution: None,
                 turn_id: parent_turn.id,
@@ -1229,8 +1261,27 @@ mod tests {
             .await
             .unwrap();
 
+        let admitted = swage_protocol::client::conversation::ToolInvocation {
+            tool: "shell".into(),
+            arguments: serde_json::json!({"cmd": "pwd -P"}),
+        };
+        storage
+            .update_tool_call_result(
+                recorded_call.id,
+                "workspace",
+                recorded_call.model_result.as_deref().unwrap(),
+                "success",
+                12,
+                false,
+                Some(9),
+                Some(swage_protocol::client::conversation::ToolExecution::succeeded()),
+                Some(admitted.clone()),
+            )
+            .await
+            .unwrap();
+
         let branch = storage
-            .create_branch(parent.id, assistant_message.id)
+            .create_branch(parent.id, assistant_message.id, false)
             .await
             .unwrap();
         let child_turns = storage
@@ -1261,6 +1312,7 @@ mod tests {
         );
         assert_eq!(child_tool_calls[0].call_id, "call_1");
         assert_eq!(child_tool_calls[0].arguments, r#"{"cmd":"pwd"}"#);
+        assert_eq!(child_tool_calls[0].admitted_as.as_ref(), Some(&admitted));
         assert_eq!(
             child_tool_calls[0].model_result.as_deref(),
             Some(expected_model_result.as_str())
@@ -1355,7 +1407,7 @@ mod tests {
             .find(|message| message.role == Role::Assistant)
             .unwrap();
         let branch = storage
-            .create_branch(parent.id, assistant.id)
+            .create_branch(parent.id, assistant.id, false)
             .await
             .unwrap();
         let child_turn = &storage
@@ -1438,7 +1490,7 @@ mod tests {
             .unwrap();
 
         let branch = storage
-            .create_branch(parent.id, assistant_message.id)
+            .create_branch(parent.id, assistant_message.id, false)
             .await
             .unwrap();
         let child_turn = storage
@@ -1530,7 +1582,7 @@ mod tests {
             .unwrap();
 
         let branch = storage
-            .create_branch(parent.id, user_message.id)
+            .create_branch(parent.id, user_message.id, false)
             .await
             .unwrap();
         let child_turns = storage
@@ -1595,8 +1647,14 @@ mod tests {
             .await
             .unwrap();
 
-        let branch_a = storage.create_branch(parent_a.id, msg_a.id).await.unwrap();
-        let branch_b = storage.create_branch(parent_b.id, msg_b.id).await.unwrap();
+        let branch_a = storage
+            .create_branch(parent_a.id, msg_a.id, false)
+            .await
+            .unwrap();
+        let branch_b = storage
+            .create_branch(parent_b.id, msg_b.id, false)
+            .await
+            .unwrap();
 
         let branches = storage.list_branches_by_session(session_id).await.unwrap();
         assert_eq!(branches.len(), 2);
