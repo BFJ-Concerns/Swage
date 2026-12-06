@@ -78,7 +78,7 @@ pub(crate) async fn process_person_turn(
         let _ = events.send(ServerEvent::TurnStarted {
             turn_id: turn.id,
             thread_id: turn.thread_id,
-            client_id,
+            client_id: Some(client_id),
         });
     }
     Box::pin(process_turn_with_existing_turn(

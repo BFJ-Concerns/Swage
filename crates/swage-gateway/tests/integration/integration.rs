@@ -251,6 +251,14 @@ async fn http_turn_streams_live_events_to_the_conversation_socket() {
             .await;
             assert_eq!(status, StatusCode::CREATED);
             let id = conversation["id"].as_str().unwrap();
+            let (status, detail) = live_http_json(
+                addr,
+                reqwest::Method::GET,
+                &format!("/api/conversations/{id}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
             let (mut writer, mut reader) = connect_ws(addr, id).await;
             if subscribed {
                 ws_send(
@@ -295,6 +303,14 @@ async fn http_turn_streams_live_events_to_the_conversation_socket() {
             // Observe the token while the provider's stream is still open.
             let live = ws_collect_through(&mut reader, "token").await;
             assert_eq!(live.last().unwrap()["content"], "live reply");
+            assert_eq!(
+                live.first().unwrap(),
+                &json!({
+                    "type": "turn_started",
+                    "turn_id": turn_id,
+                    "thread_id": detail["root_thread_id"],
+                })
+            );
             let context = live
                 .iter()
                 .find(|event| event["type"] == "context_assembled");

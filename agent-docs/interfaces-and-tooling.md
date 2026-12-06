@@ -1025,9 +1025,11 @@ The HTTP response is `202 Accepted`. On an idle conversation its
 the message will run later. Match `queued.id` against `queued_ids` in
 `queue_drained` to find that turn's ID.
 
-Each event is a JSON text frame with a `type` field. The socket delivers
-`token` frames as the reply streams and `turn_complete` with the turn ID
-when the reply is recorded, even without optional channels. Check
+Each event is a JSON text frame with a `type` field. An immediate HTTP
+submission emits `turn_started` with the turn and thread IDs before the
+first output. The socket delivers `token` frames as the reply streams
+and `turn_complete` with the turn ID when the reply is recorded, even
+without optional channels. Check
 `incomplete_reason` for an incomplete reply, and handle failure and
 cancellation events. For recorded state and results, poll
 `GET /api/turns/<turn_id>`. The socket delivers live events and may miss

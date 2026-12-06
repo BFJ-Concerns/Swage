@@ -192,7 +192,9 @@ pub enum ServerEvent {
     TurnStarted {
         turn_id: Uuid,
         thread_id: Uuid,
-        client_id: Uuid,
+        /// Correlates a WebSocket submission with its local request.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<Uuid>,
     },
     /// A batch of queued messages became a turn. A view joining while
     /// that turn is active receives this event before its live output.

@@ -7584,8 +7584,12 @@
           "description": "The gateway assigned a turn to this submitted request.",
           "properties": {
             "client_id": {
+              "description": "Correlates a WebSocket submission with its local request.",
               "format": "uuid",
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "thread_id": {
               "format": "uuid",
@@ -7603,8 +7607,7 @@
           "required": [
             "type",
             "turn_id",
-            "thread_id",
-            "client_id"
+            "thread_id"
           ],
           "type": "object"
         },

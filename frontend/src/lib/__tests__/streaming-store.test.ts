@@ -392,11 +392,12 @@ describe("startTurn", () => {
     );
   });
 
-  it("routes a replayed direct turn to its branch from a fresh store", () => {
+  it.each(["earlier-send", undefined])("routes a direct turn with client ID %s to its branch", (clientId) => {
     const conv = createMockConversationStore();
     const store = createStreamingStore({ conversationStore: conv });
     const start: ServerEvent = {
-      type: "turn_started", turn_id: "branch-turn", thread_id: "branch-1", client_id: "earlier-send",
+      type: "turn_started", turn_id: "branch-turn", thread_id: "branch-1",
+      ...(clientId ? { client_id: clientId } : {}),
     };
 
     store.handleServerEvent(start);

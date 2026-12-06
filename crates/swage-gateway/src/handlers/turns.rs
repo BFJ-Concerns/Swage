@@ -220,6 +220,11 @@ pub async fn submit_turn(
         use tokio::sync::Mutex;
 
         let events = crate::turn_queue::deliver_turn_to_session(&state, session_id, turn_id).await;
+        let _ = events.send(crate::websocket::ServerEvent::TurnStarted {
+            turn_id,
+            thread_id,
+            client_id: None,
+        });
         let subscription = Arc::new(Mutex::new(SubscriptionState::for_session_relay()));
         let result = crate::turn::process_turn_with_existing_turn_and_focus_and_model(
             &state,

@@ -419,6 +419,33 @@ export function createStreamingStore(
     }, conversationId);
   }
 
+  function observeTurnStart(
+    conversationId: string | null,
+    stream: InternalStreamState,
+    turnId: string,
+    threadId: string,
+    recovering: boolean,
+  ): void {
+    if (stream.runningTurnId === turnId) return;
+    if (recovering) {
+      // Keep any partial reply until the record supplies its output and outcome.
+      const content = get(stream.streamedContentStore);
+      const calls = get(stream.activeToolCallsStore);
+      if (content || calls.length) {
+        pushAssistantMessage(conversationId, content, null, stream.runningTurnId ?? undefined, calls);
+      }
+      dropTurnQuestions(stream, stream.runningTurnId);
+    }
+    stream.runningTurnId = turnId;
+    stream.pendingRequest = undefined;
+    stream.threadId = threadId;
+    clearLiveOutput(stream);
+    stream.turnErrorStore.set(null);
+    stream.activeTurnGeneration += 1;
+    stream.turnStartedAtStore.set(new Date().toISOString());
+    setStreamActive(conversationId, stream, true);
+  }
+
   // Commits the response and any settled tool calls to the conversation.
   function settleResponse(
     conversationId: string | null,
@@ -497,7 +524,7 @@ export function createStreamingStore(
       return streamView(currentStreamState()).turnAwaitingAnswer;
     },
 
-    handleServerEvent(event: ServerEvent, conversationId?: string, recovering = false): void {
+    handleServerEvent(event: ServerEvent, conversationId?: string, recovering: boolean = false): void {
       const ownerId = conversationId ?? currentConversationId();
       const stream = streamStateFor(ownerId);
       switch (event.type) {
@@ -794,25 +821,7 @@ export function createStreamingStore(
           // starting, as far as this view is concerned — no client called
           // startTurn for it.
           options?.conversationStore?.clearQueuedMessages?.(event.session_id, event.queued_ids);
-          if (stream.runningTurnId === event.turn_id) break;
-          if (recovering) {
-            // The previous turn ended while we were away. Keep the part
-            // we saw until the record supplies its output and outcome.
-            const content = get(stream.streamedContentStore);
-            const calls = get(stream.activeToolCallsStore);
-            if (content || calls.length) {
-              pushAssistantMessage(ownerId, content, null, stream.runningTurnId ?? undefined, calls);
-            }
-            dropTurnQuestions(stream, stream.runningTurnId);
-          }
-          stream.runningTurnId = event.turn_id;
-          stream.pendingRequest = undefined;
-          stream.threadId = event.thread_id;
-          clearLiveOutput(stream);
-          stream.turnErrorStore.set(null);
-          stream.activeTurnGeneration += 1;
-          stream.turnStartedAtStore.set(new Date().toISOString());
-          setStreamActive(ownerId, stream, true);
+          observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, recovering);
           break;
 
         case "queued_message_sent":
@@ -837,6 +846,10 @@ export function createStreamingStore(
           break;
 
         case "turn_started":
+          if (!event.client_id) {
+            observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, recovering);
+            break;
+          }
           if (stream.pendingRequest && stream.pendingRequest.message.client_id !== event.client_id) break;
           if (stream.runningTurnId !== event.turn_id) {
             clearLiveOutput(stream);
