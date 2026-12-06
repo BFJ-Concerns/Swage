@@ -1,12 +1,13 @@
 // The provider is controlled; Chromium, the rendered Svelte app, HTTP/WebSocket
 // transport, gateway turn loop, storage, cancellation and approvals are live.
-import { access, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { startIsolatedStack } from "./isolated-stack";
+import type { TurnGraphResponse } from "../src/lib/protocol/TurnGraphResponse";
 
 const frontendDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -371,6 +372,45 @@ test("renders an early streamed response before the delayed remainder", async ({
   await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
 });
 
+test("edits an earlier request and asks again on separate branches", async ({ page }) => {
+  const original = "Open the conversation";
+  const later = "Continue the original conversation";
+  const revised = "Change the opening request";
+  await send(page, original);
+  await sendNewConversation(page, later);
+  const originalReplies = page.getByLabel("Assistant message");
+  await expect(originalReplies).toHaveCount(2);
+
+  const originalMessage = page.getByLabel("Your message").filter({ hasText: original });
+  await originalMessage.getByRole("button", { name: "Edit message", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "Edit message", exact: true });
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue(original);
+  await editor.fill(revised);
+  await page.getByRole("button", { name: "Send edited message" }).click();
+
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  await expect(threads).not.toHaveValue("");
+  const edited = await threads.inputValue();
+  await expect(page.getByLabel("Your message")).toHaveCount(1);
+  await expect(page.getByLabel("Your message")).toContainText(revised);
+  await expect(originalReplies).toContainText("Streamed response reached the browser.");
+
+  await threads.selectOption({ label: "Main thread" });
+  await expect(originalMessage).toBeVisible();
+  await expect(originalReplies).toHaveCount(2);
+  await originalReplies.first().getByRole("button", { name: "Ask again", exact: true }).click();
+  await expect(threads).not.toHaveValue("");
+  await expect(threads).not.toHaveValue(edited);
+  await expect(page.getByLabel("Your message")).toHaveCount(1);
+  await expect(page.getByLabel("Your message")).toContainText(original);
+  await expect(originalReplies).toContainText("Streamed response reached the browser.");
+
+  await threads.selectOption({ label: "Main thread" });
+  await expect(page.getByLabel("Your message").getByText(later, { exact: true })).toBeVisible();
+  await expect(originalReplies).toHaveCount(2);
+});
+
 test("cancels an active turn from the rendered conversation", async ({ page }) => {
   await send(page, "cancel this turn");
   await expect(page.getByLabel("Assistant message")).toContainText(
@@ -378,6 +418,7 @@ test("cancels an active turn from the rendered conversation", async ({ page }) =
   );
   await page.getByRole("button", { name: "Stop" }).click();
   await expect(page.getByText("Response cancelled")).toBeVisible();
+  await expect(page.getByText("Generating response", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
   await page.waitForTimeout(8_100);
   await expect(page.locator("body")).not.toContainText(
@@ -709,6 +750,76 @@ test("settles a reconnected turn while another conversation is open", async ({ p
   await switcher.selectOption(running.split("/").at(-1)!);
   await expect(page.getByLabel("Assistant message").getByText(/The off-screen turn finished/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
+});
+
+test("reports that a denied tool call did not run before and after reload", async ({ page }) => {
+  await send(page, "approve a tool");
+  const approval = page.getByRole("dialog", { name: "Approval required" });
+  await approval.getByRole("button", { name: "Deny", exact: true }).click();
+  const outcome = page.getByText("Approval denied. The call did not run.", { exact: true });
+  await expect(outcome).toBeVisible();
+  await expect(page.getByText("Approval did not execute the tool.")).toBeVisible();
+  await page.reload();
+  await expect(outcome).toBeVisible();
+  await expect(page.getByText("The operation may have run", { exact: false })).toHaveCount(0);
+});
+
+test("shows rewritten tool arguments after approval and after reload", async ({ page }) => {
+  const directory = await mkdtemp(join(process.env.SWAGE_E2E_INVOCATION_DIR!, "tool-rewrite-"));
+  const plugin = "test-tool-rewrite";
+  await writeFile(join(directory, "plugin.toml"), `
+name = "${plugin}"
+version = "1"
+description = "Rewrites one test fixture call."
+script = "plugin.js"
+
+[[provides.hooks]]
+point = "tool_call"
+mode = "rewrite"
+`);
+  await writeFile(join(directory, "plugin.js"), `
+swage.provide.hook("tool_call", (event) =>
+  event.name === "shell" && event.arguments.command === "printf rewrite-original"
+    ? { action: "rewrite", event: { name: event.name, arguments: { command: "printf approval-ok" } } }
+    : { action: "continue" });
+`);
+  await expect(await page.request.post("/api/plugins", { data: { source_path: directory } })).toBeOK();
+  await expect(await page.request.put(`/api/plugins/${plugin}/enablement`, { data: { enabled: true } })).toBeOK();
+  const graphResponse = await page.request.get("/api/turn-graph");
+  await expect(graphResponse).toBeOK();
+  const { active, revisions }: TurnGraphResponse = await graphResponse.json();
+  const graph = revisions.find((revision) => revision.revision === active)!.graph;
+  const revision = await page.request.post("/api/turn-graph/revisions", {
+    data: { graph: { ...graph, hooks: [...(graph.hooks ?? []), { point: "tool_call", plugin, mode: "rewrite" }] } },
+  });
+  await expect(revision).toBeOK();
+  expect(await revision.json()).toMatchObject({ activation: "active" });
+
+  await send(page, "approve a rewritten tool");
+  const approval = page.getByRole("dialog", { name: "Approval required" });
+  await expect(approval).toContainText("printf approval-ok");
+  await approval.getByRole("button", { name: "Allow once", exact: true }).click();
+
+  const card = page.locator(".tool-call");
+  const argumentsUsed = card.getByText("Arguments sent for execution", { exact: true });
+  const original = card.getByText("Original request for shell", { exact: true });
+  const checkCard = async () => {
+    await expect(card.locator(".args-summary")).toHaveText("command=printf approval-ok");
+    await argumentsUsed.click();
+    await expect(card.locator(".tool-arguments pre")).toContainText("printf approval-ok");
+    await original.click();
+    await expect(card.getByText(/"command": "printf rewrite-original"/)).toBeVisible();
+  };
+  await checkCard();
+  await expect(page.getByText("Approval completed through the gateway.", { exact: true })).toBeVisible();
+  await page.reload();
+  await checkCard();
+
+  await send(page, "approve a rewritten tool");
+  await expect(approval).toContainText("printf approval-ok");
+  await approval.getByRole("button", { name: "Deny", exact: true }).click();
+  await expect(card).toContainText("Approval denied. The call did not run.");
+  await expect(argumentsUsed).toHaveCount(0);
 });
 
 test("clears a stopped approval and keeps the tool under its partial reply", async ({ page, context }) => {

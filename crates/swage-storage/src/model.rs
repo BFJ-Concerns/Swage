@@ -1664,6 +1664,8 @@ pub struct Message {
 /// A tool call within a turn — persisted for conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     pub execution: Option<swage_protocol::client::conversation::ToolExecution>,
     pub id: Uuid,
     pub turn_id: Uuid,
@@ -3012,6 +3014,7 @@ mod tests {
         let turn_id = Uuid::new_v4();
         let now = Utc::now();
         let record = ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id,
             turn_id,
@@ -3055,6 +3058,7 @@ mod tests {
     #[test]
     fn tool_call_record_serialises_with_none_fields() {
         let record = ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id: Uuid::new_v4(),
             turn_id: Uuid::new_v4(),
@@ -3118,6 +3122,7 @@ mod tests {
     fn tool_call_record_carries_parent_call_id() {
         let parent_id = "toolu_parent".to_string();
         let record = ToolCallRecord {
+            admitted_as: None,
             execution: None,
             id: Uuid::new_v4(),
             turn_id: Uuid::new_v4(),

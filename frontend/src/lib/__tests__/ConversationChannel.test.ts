@@ -64,7 +64,7 @@ function makeConversationStore(
     clearQueuedMessages: () => {},
     refreshActiveConversation: async () => {},
     selectThread: vi.fn(async () => {}),
-    branchFrom: vi.fn(async () => {}),
+    branchFrom: vi.fn(async () => null),
     abandonActiveBranch: vi.fn(async () => {}),
   };
 }

@@ -851,6 +851,7 @@ pub trait ToolCallStore: Send + Sync {
     /// model-facing text the caller computed (leak-scanned and compacted),
     /// which history replays to the provider. `id` identifies the exact row
     /// returned by `create_tool_call`, even if a provider reuses a call ID.
+    /// `admitted_as` records a replacement handed to execution under that ID.
     #[allow(clippy::too_many_arguments)]
     async fn update_tool_call_result(
         &self,
@@ -862,6 +863,7 @@ pub trait ToolCallStore: Send + Sync {
         truncated: bool,
         total_bytes: Option<i64>,
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError>;
 
     /// Fetch all tool calls for a turn, ordered by position ascending.
@@ -910,6 +912,7 @@ pub trait ToolCallStore: Send + Sync {
                 false,
                 None,
                 execution,
+                record.admitted_as,
             )
             .await?;
             settled += 1;
@@ -1022,6 +1025,7 @@ pub trait ThreadStore: Send + Sync {
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
+        before: bool,
     ) -> Result<ThreadBranch, StorageError>;
 
     /// List branch lineage rows for a session ordered by creation time.
@@ -3186,7 +3190,12 @@ mod tests {
         async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn create_branch(&self, _: Uuid, _: Uuid) -> Result<ThreadBranch, StorageError> {
+        async fn create_branch(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: bool,
+        ) -> Result<ThreadBranch, StorageError> {
             unimplemented!()
         }
         async fn list_branches_by_session(
@@ -3225,6 +3234,7 @@ mod tests {
             _truncated: bool,
             _total_bytes: Option<i64>,
             _execution: Option<swage_protocol::client::conversation::ToolExecution>,
+            _admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }

@@ -925,6 +925,7 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
                     false,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .unwrap();

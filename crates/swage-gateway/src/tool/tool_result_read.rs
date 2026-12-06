@@ -680,7 +680,7 @@ mod tests {
             .unwrap();
 
         let branch = storage
-            .create_branch(parent_thread.id, assistant_message.id)
+            .create_branch(parent_thread.id, assistant_message.id, false)
             .await
             .unwrap();
         let child_turn = storage

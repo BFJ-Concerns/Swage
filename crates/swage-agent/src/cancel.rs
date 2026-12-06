@@ -469,6 +469,7 @@ mod tests {
             &self,
             _parent_thread_id: Uuid,
             _branched_from_message_id: Uuid,
+            _before: bool,
         ) -> Result<swage_storage::ThreadBranch, StorageError> {
             unimplemented!()
         }
