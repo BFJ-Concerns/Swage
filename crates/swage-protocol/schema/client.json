@@ -711,7 +711,7 @@
           "type": "object"
         },
         {
-          "description": "Subscribe to one or more observability channels by name.\n\nValid channel names: `\"context\"`, `\"tools\"`. Unknown names are silently\nignored so forward-compatible clients do not break on older servers.",
+          "description": "Subscribe to one or more observability channels by name.\n\nRecognised names are `\"context\"`, `\"tools\"` and `\"retry\"`. The gateway\nignores unknown names and acknowledges each request with `Subscribed`.",
           "properties": {
             "channels": {
               "items": {
@@ -7246,6 +7246,27 @@
       "description": "Events sent by the server to the client over the WebSocket connection.",
       "oneOf": [
         {
+          "description": "A subscription request took effect on this connection.",
+          "properties": {
+            "channels": {
+              "description": "Recognised channels from this request, in the order requested.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "subscribed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "channels"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A token streamed from the provider.",
           "properties": {
             "content": {
@@ -7693,7 +7714,7 @@
           "type": "object"
         },
         {
-          "description": "The provider has finished and the turn has been committed.\n\nThe base event always includes `turn_id`. Usage fields are populated\nonly for connections subscribed to the `\"context\"` channel — unsubscribed\nclients receive `turn_id` alone (the `skip_serializing_if` annotation\nkeeps the JSON shape backward-compatible).",
+          "description": "The provider has finished and the turn has been committed.\n\nAlways includes `turn_id` and carries any incomplete reason or validated\nstructured output. Available usage fields require the `\"context\"`\nsubscription.",
           "properties": {
             "cost_microcents": {
               "format": "int64",
@@ -9136,7 +9157,7 @@
           "type": "string"
         },
         "turn_id": {
-          "description": "The turn the submission opened — or, when the message was queued\nbehind a running turn, that running turn; absent when the message was\nqueued and the turn it waits on could not be named (it ended in the\nsame instant, and the queue is running the message as the next turn).",
+          "description": "The turn the submission opened. When queued, this identifies the\nrunning turn found on the requested thread, if any. To find the\neventual turn, match the queued message ID in `queue_drained`.",
           "format": "uuid",
           "type": [
             "string",

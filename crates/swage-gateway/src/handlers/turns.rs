@@ -182,15 +182,6 @@ pub async fn submit_turn(
         Ok(Some(created)) => created,
         // The thread's table holds a turn this gateway did not claim.
         Ok(None) | Err(swage_core::StorageError::ConstraintViolation(_)) => {
-            let queued = crate::turn_queue::queue_input_with_model(
-                &state,
-                req.conversation_id,
-                thread.id,
-                crate::turn::TurnInput::with_attachments(req.message, req.attachments),
-                req.model,
-                crate::turn_queue::QueueAttendance::Unattended,
-            )
-            .await?;
             let running_turn = state
                 .storage
                 .list_turns_by_thread(thread.id)
@@ -199,6 +190,21 @@ pub async fn submit_turn(
                 .into_iter()
                 .find(|turn| !turn.state.is_terminal())
                 .map(|turn| turn.id);
+            let turn_options = (req.output_schema.is_some() || req.compaction_focus.is_some())
+                .then_some(swage_storage::QueuedTurnOptions {
+                    output_schema: req.output_schema,
+                    compaction_focus: req.compaction_focus,
+                });
+            let queued = crate::turn_queue::queue_input_with_options(
+                &state,
+                req.conversation_id,
+                thread.id,
+                crate::turn::TurnInput::with_attachments(req.message, req.attachments),
+                req.model,
+                turn_options,
+                crate::turn_queue::QueueAttendance::Unattended,
+            )
+            .await?;
             return Ok((
                 StatusCode::ACCEPTED,
                 typed_response(

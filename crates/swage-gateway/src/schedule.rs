@@ -1244,6 +1244,7 @@ async fn run_body(
                 crate::turn::TurnInput::text(&input)
                     .with_origin(swage_storage::MessageOrigin::Schedule),
                 None,
+                None,
                 Some(run.id),
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,

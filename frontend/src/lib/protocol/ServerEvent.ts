@@ -15,7 +15,11 @@ import type { WorkflowRunStartedEvent } from "./WorkflowRunStartedEvent";
 /**
  * Events sent by the server to the client over the WebSocket connection.
  */
-export type ServerEvent = { "type": "token", content: string, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
+export type ServerEvent = { "type": "subscribed",
+/**
+ * Recognised channels from this request, in the order requested.
+ */
+channels: Array<string>, } | { "type": "token", content: string, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
 /**
  * call_id of the enclosing tool if this is a sub-tool invocation.
  *

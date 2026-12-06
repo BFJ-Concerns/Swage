@@ -199,9 +199,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         other => Some(other),
     };
     let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
-    let announce_request_with_reply = unrecorded_input
-        .as_ref()
-        .is_some_and(|input| input.client_id.is_some());
+    let announce_request_with_reply = unrecorded_input.is_some();
     let result = Box::pin(coordinate_turn(
         state,
         session_id,
@@ -837,10 +835,17 @@ async fn coordinate_turn(
                 .map_err(GatewayError::from),
         )
         .await?;
-        // A person's message reached their own view as they sent it; a row
-        // the platform composed — a schedule's brief, a workflow's prompt —
-        // reaches every open view here, so nobody learns of it on reload.
-        if origin != swage_storage::MessageOrigin::User {
+        // A request with a client ID already has an optimistic row. Send
+        // uncorrelated user requests on the ordered session relay, when
+        // this entry point publishes live conversation events.
+        let publish_session_request = origin == swage_storage::MessageOrigin::User
+            && client_id.is_none()
+            && state
+                .turn_event_deliveries
+                .lock()
+                .await
+                .contains_key(&prepared_turn_id);
+        if origin != swage_storage::MessageOrigin::User || publish_session_request {
             let view = record_failed_turn_on_error(
                 state,
                 session_id,
@@ -852,7 +857,15 @@ async fn coordinate_turn(
                 ),
             )
             .await?;
-            crate::service::announce_appended_message(state, session_id, view);
+            if publish_session_request {
+                let _ = ws_tx.send(ServerEvent::RequestRecorded {
+                    session_id,
+                    message: view,
+                });
+                crate::service::announce_session_updated(&state.broadcast, session_id);
+            } else {
+                crate::service::announce_appended_message(state, session_id, view);
+            }
         } else {
             crate::service::announce_session_updated(&state.broadcast, session_id);
         }
@@ -1457,13 +1470,8 @@ async fn coordinate_turn(
     // `turn_end` run: the next message need not wait on them. Whatever
     // queued behind the turn drains only if nothing has taken the session
     // in the meantime (`hand_off`).
-    turn_release::publish_recorded_ending(
-        state,
-        session_id,
-        final_turn_id,
-        !reuse_persisted_input && client_id.is_some(),
-    )
-    .await;
+    turn_release::publish_recorded_ending(state, session_id, final_turn_id, !reuse_persisted_input)
+        .await;
     *prepared_turn_slot = None;
     let drain = match held.take() {
         Some(owner) => turn_release::hand_off(state, owner, None).await,

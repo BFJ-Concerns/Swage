@@ -111,7 +111,7 @@ pub async fn ws_handler(
 /// If the client disconnects while a turn is active, the turn continues in the
 /// background and writes its result to storage.
 async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid) {
-    let (ws_sink, mut ws_stream) = socket.split();
+    let (mut ws_sink, mut ws_stream) = socket.split();
 
     // Per-connection observability subscription state. Initialised with
     // force_on from config so all events are delivered when the gateway is
@@ -131,14 +131,18 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
 
     // Spawn a forwarding task: reads from both the per-turn mpsc channel and
     // the server-wide broadcast channel, writing each event to the WebSocket.
-    let mut forward_task = tokio::spawn(forward_events(
-        ws_sink,
-        session_id,
-        rx,
-        bcast_rx,
-        Arc::clone(&subscription),
-        Arc::clone(&state.storage) as Arc<dyn SecretStore>,
-    ));
+    let stop_forwarding = tokio_util::sync::CancellationToken::new();
+    let stopped = stop_forwarding.clone();
+    let forward_subscription = Arc::clone(&subscription);
+    let store = Arc::clone(&state.storage) as Arc<dyn SecretStore>;
+    let mut forward_task = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = stopped.cancelled() => {}
+            _ = forward_events(&mut ws_sink, session_id, rx, bcast_rx, forward_subscription, store) => {}
+        }
+        ws_sink
+    });
 
     if state.shutdown_signal.is_cancelled() {
         let _ = tx.send(ServerEvent::Shutdown {
@@ -193,19 +197,19 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
     }
 
     // Main receive loop: read client messages and dispatch.
-    loop {
+    let peer_closed = loop {
         tokio::select! {
             // If the forwarding task exits early (client disconnected), stop reading.
-            _ = &mut forward_task => break,
+            _ = &mut forward_task => break false,
 
             msg = ws_stream.next() => {
                 match msg {
-                    None => break, // Client closed the connection.
+                    None => break false,
                     Some(Err(e)) => {
                         tracing::warn!(%session_id, error = %e, "WebSocket receive error");
-                        break;
+                        break false;
                     }
-                    Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(Message::Close(_))) => break true,
                     Some(Ok(Message::Text(text))) => {
                         // Only actual messages reset the idle timer —
                         // an open but silent connection does not count.
@@ -226,14 +230,20 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
                 }
             }
         }
-    }
+    };
 
-    // Connection is done — remove from the active set.
-    {
-        let mut connections = state.active_connections.lock().await;
-        connections.remove(&session_id);
-    }
+    stop_forwarding.cancel();
     crate::presence::record_client_disconnected(&state, session_id).await;
+    state.active_connections.lock().await.remove(&session_id);
+
+    if peer_closed
+        && let Ok(sink) = forward_task.await
+        && let Ok(mut socket) = sink.reunite(ws_stream)
+    {
+        // Reading Close queues tungstenite's reply. Flush it without trying
+        // to send a second close frame on the already-closing socket.
+        let _ = socket.flush().await;
+    }
 }
 
 /// Forward the connection's ordered session stream and unrelated broadcasts,

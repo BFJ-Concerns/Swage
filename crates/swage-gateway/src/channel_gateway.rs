@@ -224,6 +224,7 @@ async fn handle_inbound(
                 crate::turn::TurnInput::text(&text),
                 None,
                 None,
+                None,
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 targets,
@@ -554,6 +555,7 @@ async fn queue_channel_rows(
         .map(|row| swage_storage::NewQueuedTurnInput {
             unattended_only: false,
             requested_model: None,
+            turn_options: None,
             delivery_targets: Vec::new(),
             attended: false,
             client_id: None,

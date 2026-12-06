@@ -1195,6 +1195,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
             thread.id,
             TurnInput::text(text).with_origin(swage_storage::MessageOrigin::Schedule),
             None,
+            None,
             Some(run.id),
             Vec::new(),
             crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
