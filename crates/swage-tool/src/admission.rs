@@ -26,26 +26,28 @@
 //! - **The context of a raised call carries one `Admission` for it** and
 //!   passes each report to [`Admission::admit`]. Clones of the context share
 //!   it, so the dispatch that follows an approval reports into the cell the
-//!   paused dispatch left empty. A context made for a nested call — one a
-//!   running tool makes on the session's behalf — carries its own: a nested
-//!   call is raised under its own ID.
+//!   paused dispatch left empty. A call a running tool makes on the
+//!   session's behalf — from a Python program or a plugin — is raised under
+//!   its own ID, and the gateway gives its context an `Admission` of its
+//!   own; the running call's context does not hear of it.
 //! - **Whoever settles the call holds the raised call** and reads
 //!   [`Admission::admitted_as`] against it. The answer goes into the call's
 //!   record and its closing event beside the execution outcome, in a field
-//!   named `admitted_as`, and passes through the same masking and bounding as
-//!   the raised arguments.
+//!   named `admitted_as`, and is masked as the raised arguments are. Nothing
+//!   bounds the size of either.
 //!
 //! Whether the admitted call then started, finished or failed is not this
 //! record's to say: `ToolExecution` carries that. Together they separate the
 //! cases a reader needs: a rewrite that ran has `admitted_as` and an
 //! execution that started; a rewrite a gate refused has no `admitted_as` and
-//! a refused execution; a call that ran as raised has no `admitted_as` and
-//! an execution that started.
+//! a refused execution, and so has a rewrite handed over that then asked for
+//! a location it was refused; a call that ran as raised has no `admitted_as`
+//! and an execution that started.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
-use swage_protocol::client::conversation::ToolInvocation;
+use swage_protocol::client::conversation::{ToolExecution, ToolInvocation, ToolOutcome};
 
 /// The invocation one raised call was handed to execution as, shared between
 /// the context the dispatcher reports to and the code that settles the call.
@@ -74,15 +76,22 @@ impl Admission {
         self.lock().clone()
     }
 
-    /// The invocation handed to execution in place of the raised call: `Some`
-    /// only where one was handed over and its tool or arguments differ from
-    /// the raised ones. This is the value a settled call records as
-    /// `admitted_as`.
+    /// The invocation handed to execution in place of the raised call, for a
+    /// call settled with `execution`: `Some` only where one was handed over,
+    /// its tool or arguments differ from the raised ones, and the call was
+    /// not refused. A refused call ran nothing — a tool that asks for a
+    /// location from inside its execution is handed over before the person
+    /// or the judge refuses it — so it settles with no replacement. This is
+    /// the value a settled call records as `admitted_as`.
     pub fn admitted_as(
         &self,
         raised_tool: &str,
         raised_arguments: &Value,
+        execution: &ToolExecution,
     ) -> Option<ToolInvocation> {
+        if execution.outcome == ToolOutcome::Refused {
+            return None;
+        }
         self.admitted().filter(|admitted| {
             admitted.tool != raised_tool || admitted.arguments != *raised_arguments
         })
@@ -91,6 +100,20 @@ impl Admission {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<ToolInvocation>> {
         self.admitted.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// `invocation` with each value in `secrets` masked, as a carrier masks the
+/// raised call's arguments before it records or sends an `admitted_as`.
+pub fn masked(
+    mut invocation: ToolInvocation,
+    secrets: &swage_core::RegisteredSecretValues,
+) -> ToolInvocation {
+    secrets.mask(&mut invocation.tool);
+    let mut arguments = invocation.arguments.to_string();
+    if secrets.mask(&mut arguments) {
+        invocation.arguments = serde_json::from_str(&arguments).unwrap_or(Value::String(arguments));
+    }
+    invocation
 }
 
 #[cfg(test)]
@@ -103,7 +126,10 @@ mod tests {
     fn a_call_handed_over_as_raised_has_no_replacement() {
         let admission = Admission::default();
         assert_eq!(admission.admitted(), None);
-        assert_eq!(admission.admitted_as("read", &json!({ "path": "a" })), None);
+        assert_eq!(
+            admission.admitted_as("read", &json!({ "path": "a" }), &ToolExecution::succeeded()),
+            None
+        );
 
         admission.admit("read", &json!({ "path": "a" }));
 
@@ -114,7 +140,10 @@ mod tests {
                 arguments: json!({ "path": "a" }),
             })
         );
-        assert_eq!(admission.admitted_as("read", &json!({ "path": "a" })), None);
+        assert_eq!(
+            admission.admitted_as("read", &json!({ "path": "a" }), &ToolExecution::succeeded()),
+            None
+        );
     }
 
     #[test]
@@ -122,7 +151,7 @@ mod tests {
         let admission = Admission::default();
         admission.admit("read", &json!({ "path": "b" }));
         assert_eq!(
-            admission.admitted_as("read", &json!({ "path": "a" })),
+            admission.admitted_as("read", &json!({ "path": "a" }), &ToolExecution::succeeded()),
             Some(ToolInvocation {
                 tool: "read".into(),
                 arguments: json!({ "path": "b" }),
@@ -133,10 +162,32 @@ mod tests {
         admission.admit("list", &json!({ "path": "a" }));
         assert_eq!(
             admission
-                .admitted_as("read", &json!({ "path": "a" }))
+                .admitted_as("read", &json!({ "path": "a" }), &ToolExecution::failed())
                 .map(|admitted| admitted.tool),
             Some("list".into()),
             "the latest admission is the one the call settles with"
+        );
+    }
+
+    #[test]
+    fn a_refused_call_settles_with_no_replacement() {
+        let admission = Admission::default();
+        admission.admit("read", &json!({ "path": "b" }));
+
+        assert_eq!(
+            admission.admitted_as("read", &json!({ "path": "a" }), &ToolExecution::refused()),
+            None,
+            "a call refused after it was handed over ran nothing"
+        );
+        assert!(
+            admission
+                .admitted_as(
+                    "read",
+                    &json!({ "path": "a" }),
+                    &ToolExecution::cancelled(false)
+                )
+                .is_some(),
+            "a call cancelled after it was handed over keeps what it was handed over as"
         );
     }
 
