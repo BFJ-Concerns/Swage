@@ -617,7 +617,9 @@ fn takes_description(slot: TurnSlot) -> &'static str {
     match slot {
         TurnSlot::ContextProgram => "the kernel's own or a plugin",
         TurnSlot::Succession => "the kernel's own, a plugin or a saved workflow",
-        TurnSlot::ToolDispatch | TurnSlot::Curator | TurnSlot::Judge => "the kernel's own only",
+        TurnSlot::ModelCall | TurnSlot::ToolDispatch | TurnSlot::Curator | TurnSlot::Judge => {
+            "the kernel's own only"
+        }
     }
 }
 

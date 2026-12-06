@@ -31,6 +31,7 @@ use crate::error::AgentError;
 use crate::event::{AgentEvent, ProviderRoundOutcome, SchemaValidationError};
 use crate::extraction::extract_json_values;
 use crate::message::{OutboundMessage, TurnRequest};
+use crate::model_call::{ModelReply, ReplyCalls};
 
 // ---------------------------------------------------------------------------
 
@@ -608,6 +609,7 @@ mod approval_tests {
             leak_detector: None,
             approval_registrar: Some(registrar),
             request_judge: None,
+            model_call_steps: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1161,6 +1163,7 @@ mod approval_tests {
                 leak_detector: None,
                 approval_registrar: None,
                 request_judge: None,
+                model_call_steps: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
@@ -1468,6 +1471,7 @@ mod compaction_caller_tests {
             leak_detector: None,
             approval_registrar: None,
             request_judge: None,
+            model_call_steps: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1677,6 +1681,11 @@ pub struct Agent {
     /// taking the cases it is not sure of. Without one, an unattended turn's
     /// out-of-grant request fails closed.
     pub(crate) request_judge: Option<crate::judge::SharedRequestJudge>,
+
+    /// The steps that settle each round's reply after its model call
+    /// (crate::model_call). While set, a round's text is held until they
+    /// have run.
+    pub(crate) model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
 
     /// Handler for tool-as-delegation — called when the LLM invokes the
     /// "delegate" tool. When `None`, delegation tool calls return an error.
@@ -1917,17 +1926,9 @@ impl Agent {
             // the stream loop is non-deterministic when both branches are
             // immediately ready.
             if cancel_token.is_cancelled() {
-                self.persist_cancelled_partial(thread_id, turn.id, &accumulated)
-                    .await;
-                let _ = self
-                    .storage
-                    .update_turn_state(turn.id, TurnState::Cancelled)
-                    .await;
-                let _ = self
-                    .storage
-                    .update_state(thread_id, ThreadState::Idle)
-                    .await;
-                return Err(AgentError::Cancelled);
+                return Err(self
+                    .settle_stopped_turn(thread_id, turn.id, &accumulated)
+                    .await);
             }
 
             round += 1;
@@ -2686,6 +2687,11 @@ impl Agent {
 
         let mut stream = self.provider.stream(request);
         let mut text = String::new();
+        // Where steps follow the model call, the round's text waits here
+        // for them: none of it is shown, and none is kept, until the reply
+        // is whole and they have settled it.
+        let mut held = self.model_call_steps.as_ref().map(|_| String::new());
+        let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
         let mut reasoning = Vec::new();
         let mut incomplete_reason = None;
@@ -2702,20 +2708,17 @@ impl Agent {
                         record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
                         let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                     }
-                    let accumulated_partial = format!("{accumulated_prefix}{text}");
-                    self.persist_cancelled_partial(
+                    let stopped = self.settle_stopped_turn(
                         execution.thread_id,
                         execution.turn_id,
-                        &accumulated_partial,
+                        &format!("{accumulated_prefix}{text}"),
                     ).await;
-                    let _ = self.storage.update_turn_state(execution.turn_id, TurnState::Cancelled).await;
-                    let _ = self.storage.update_state(execution.thread_id, ThreadState::Idle).await;
                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                         turn_id: execution.turn_id,
                         round,
                         outcome: ProviderRoundOutcome::Interrupted,
                     });
-                    return Err(AgentError::Cancelled);
+                    return Err(stopped);
                 }
                 chunk = stream.next() => {
                     match chunk {
@@ -2732,20 +2735,24 @@ impl Agent {
                             return Err(AgentError::ProviderRefused);
                         }
                         None => break,
-                        Some(StreamChunk::Done { finish_reason }) => {
-                            incomplete_reason = match finish_reason {
+                        Some(StreamChunk::Done { finish_reason: reported }) => {
+                            incomplete_reason = match reported {
                                 Some(swage_core::FinishReason::Length) => Some("length".to_owned()),
                                 Some(swage_core::FinishReason::ContentFilter) => {
                                     Some("content_filter".to_owned())
                                 }
                                 _ => None,
                             };
+                            finish_reason = reported.unwrap_or(finish_reason);
                             break;
                         }
-                        Some(StreamChunk::Delta { content }) => {
-                            text.push_str(&content);
-                            let _ = event_tx.send(AgentEvent::Token { content });
-                        }
+                        Some(StreamChunk::Delta { content }) => match held.as_mut() {
+                            Some(held) => held.push_str(&content),
+                            None => {
+                                text.push_str(&content);
+                                let _ = event_tx.send(AgentEvent::Token { content });
+                            }
+                        },
                         Some(StreamChunk::Reasoning { content, details }) => {
                             let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
                                 turn_id: execution.turn_id,
@@ -2876,6 +2883,43 @@ impl Agent {
                 tool_calls: tool_calls.len() as u32,
             },
         });
+
+        // The round is settled as the provider answered it. The steps after
+        // the model call now settle the reply the turn goes on with, and the
+        // person is shown the text they return.
+        if let (Some(steps), Some(held)) = (&self.model_call_steps, held) {
+            let calls = if collect_tool_calls && incomplete_reason.is_none() {
+                ReplyCalls::Open
+            } else {
+                tool_calls.clear();
+                ReplyCalls::Closed
+            };
+            let reply = ModelReply {
+                text: held,
+                tool_calls,
+                finish_reason,
+            };
+            let reply = tokio::select! {
+                biased;
+                () = cancel_token.cancelled() => {
+                    return Err(self
+                        .settle_stopped_turn(
+                            execution.thread_id,
+                            execution.turn_id,
+                            accumulated_prefix,
+                        )
+                        .await);
+                }
+                reply = steps.after(round, reply, calls) => reply,
+            };
+            text = reply.text;
+            tool_calls = reply.tool_calls;
+            if !text.is_empty() {
+                let _ = event_tx.send(AgentEvent::Token {
+                    content: text.clone(),
+                });
+            }
+        }
 
         let provider_explanation =
             provider_stop_reason.filter(|_| incomplete_reason.as_deref() == Some("content_filter"));
@@ -4668,6 +4712,27 @@ impl Agent {
         Ok(())
     }
 
+    /// Settle a turn the person stopped: keep `partial`, the reply as far as
+    /// it was shown, and leave the turn cancelled and its thread idle.
+    async fn settle_stopped_turn(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        partial: &str,
+    ) -> AgentError {
+        self.persist_cancelled_partial(thread_id, turn_id, partial)
+            .await;
+        let _ = self
+            .storage
+            .update_turn_state(turn_id, TurnState::Cancelled)
+            .await;
+        let _ = self
+            .storage
+            .update_state(thread_id, ThreadState::Idle)
+            .await;
+        AgentError::Cancelled
+    }
+
     async fn persist_cancelled_partial(&self, thread_id: Uuid, turn_id: Uuid, text: &str) {
         if text.is_empty() {
             return;
@@ -4932,6 +4997,7 @@ mod judge_seam_tests {
             leak_detector: None,
             approval_registrar: None,
             request_judge: judge,
+            model_call_steps: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,

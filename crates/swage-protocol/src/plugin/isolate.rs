@@ -77,6 +77,30 @@ pub struct PluginCompletionReply {
     pub provider_stop_reason: Option<String>,
 }
 
+/// The model's reply for one round of a turn, whole: what a step after the
+/// model call receives, and what it returns for the turn to go on with.
+///
+/// The person is shown `text` as the step returns it, and it is what the
+/// record keeps and what later rounds and turns read back as the model's
+/// words. Nothing of the round reaches the person before the step has
+/// returned. A step that fails leaves the reply as it received it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ModelReply {
+    pub text: String,
+    /// The calls the reply asks for, none of them run yet. The host runs the
+    /// calls returned, each checked under the session's grants and approvals
+    /// as if the model had raised it, so a step may drop a call, rewrite one
+    /// or add one. Each `call_id` is unique in the reply; a call kept from
+    /// the model keeps its id. Where the list arrives empty because nothing
+    /// would run a call after this step, it returns empty.
+    pub tool_calls: Vec<crate::provider::ToolCall>,
+    /// Why the model stopped, as the provider reported it. Returned
+    /// unchanged: a reply cut short at `length` or `content_filter` ends
+    /// its turn incomplete whatever the step returns.
+    pub finish_reason: FinishReason,
+}
+
 /// Notes returned by a succession filler or passed between its after steps.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct SuccessionSummary {
@@ -115,6 +139,8 @@ pub struct PluginIsolateSurface {
     read_secret_reply: String,
     completion_request: PluginCompletionRequest,
     completion_reply: PluginCompletionReply,
+    /// Passed to and returned by each step after the model call.
+    model_call_output: ModelReply,
     succession_summary: SuccessionSummary,
     /// A rewrite keeps the provider's call_id. The host checks the final
     /// name and arguments under the serving session's grants and approvals.

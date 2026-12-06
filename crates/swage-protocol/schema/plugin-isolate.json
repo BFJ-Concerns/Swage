@@ -88,6 +88,32 @@
         }
       ]
     },
+    "ModelReply": {
+      "additionalProperties": false,
+      "description": "The model's reply for one round of a turn, whole: what a step after the\nmodel call receives, and what it returns for the turn to go on with.\n\nThe person is shown `text` as the step returns it, and it is what the\nrecord keeps and what later rounds and turns read back as the model's\nwords. Nothing of the round reaches the person before the step has\nreturned. A step that fails leaves the reply as it received it.",
+      "properties": {
+        "finish_reason": {
+          "$ref": "#/$defs/FinishReason",
+          "description": "Why the model stopped, as the provider reported it. Returned\nunchanged: a reply cut short at `length` or `content_filter` ends\nits turn incomplete whatever the step returns."
+        },
+        "text": {
+          "type": "string"
+        },
+        "tool_calls": {
+          "description": "The calls the reply asks for, none of them run yet. The host runs the\ncalls returned, each checked under the session's grants and approvals\nas if the model had raised it, so a step may drop a call, rewrite one\nor add one. Each `call_id` is unique in the reply; a call kept from\nthe model keeps its id. Where the list arrives empty because nothing\nwould run a call after this step, it returns empty.",
+          "items": {
+            "$ref": "#/$defs/ToolCall"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "text",
+        "tool_calls",
+        "finish_reason"
+      ],
+      "type": "object"
+    },
     "PluginCompletionMessage": {
       "properties": {
         "content": {
@@ -370,6 +396,10 @@
     "handler_context": {
       "$ref": "#/$defs/PluginHandlerContext"
     },
+    "model_call_output": {
+      "$ref": "#/$defs/ModelReply",
+      "description": "Passed to and returned by each step after the model call."
+    },
     "read_secret_reply": {
       "description": "Successful result of swage.readSecret, delivered as text to this isolate.",
       "type": "string"
@@ -404,6 +434,7 @@
     "read_secret_reply",
     "completion_request",
     "completion_reply",
+    "model_call_output",
     "succession_summary",
     "tool_dispatch_input",
     "tool_dispatch_output",

@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use axum::{Json, Router, routing::post};
 use serde_json::json;
 use swage_config::ResolvedConfig;
+use swage_protocol::client::permission::PermissionPreset;
 use swage_storage::fixtures::FIXTURE_AGENT_ID;
 use swage_storage::model::{NewTurn, TurnState};
 use swage_storage::store::{AuditStore, SessionStore, ToolCallStore, TurnStore};
@@ -14,6 +15,8 @@ use super::tests::{Fixture, Package, fixture_with_package};
 use super::*;
 
 async fn fixture(mut config: ResolvedConfig) -> Fixture {
+    // These tests dispatch granted calls directly in the unsandboxed fixture.
+    config.permission_preset = PermissionPreset::Unrestricted;
     config.runtime.tools.permissions.allow = ["check_route", "run_python", "python_execute"]
         .map(str::to_owned)
         .to_vec();

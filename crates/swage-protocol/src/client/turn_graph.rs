@@ -20,6 +20,9 @@ pub enum TurnSlot {
     /// diagnosed by the provider's readers, not summarised, and stays the
     /// kernel's.
     Succession,
+    /// Sends the assembled context to the model and takes its reply for one
+    /// round of the turn.
+    ModelCall,
     /// Runs the model's tool calls through the session's gates.
     ToolDispatch,
     /// Writes memory pages from what the conversation said.
@@ -29,9 +32,10 @@ pub enum TurnSlot {
 }
 
 impl TurnSlot {
-    pub const ALL: [TurnSlot; 5] = [
+    pub const ALL: [TurnSlot; 6] = [
         TurnSlot::ContextProgram,
         TurnSlot::Succession,
+        TurnSlot::ModelCall,
         TurnSlot::ToolDispatch,
         TurnSlot::Curator,
         TurnSlot::Judge,
@@ -41,6 +45,7 @@ impl TurnSlot {
         match self {
             TurnSlot::ContextProgram => "context_program",
             TurnSlot::Succession => "succession",
+            TurnSlot::ModelCall => "model_call",
             TurnSlot::ToolDispatch => "tool_dispatch",
             TurnSlot::Curator => "curator",
             TurnSlot::Judge => "judge",
