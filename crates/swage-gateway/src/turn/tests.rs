@@ -7305,6 +7305,7 @@ fn enqueue_mock_turn_input(
         .map_or(0, |seq| seq + 1);
     let queued = swage_storage::QueuedTurnInput {
         requested_model: input.requested_model,
+        turn_options: input.turn_options,
         delivery_targets: input.delivery_targets,
         attended: input.attended,
         unattended_only: input.unattended_only,
