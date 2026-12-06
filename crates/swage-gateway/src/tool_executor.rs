@@ -88,6 +88,12 @@ pub struct GatewayToolContext {
     /// none where the turn runs without one.
     process_placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
     plugin_completion_config: Option<Arc<ResolvedConfig>>,
+    /// Where the dispatcher reports what this context's call was handed to
+    /// execution as (`swage_tool::admission`): set for a call a host-side
+    /// tool makes on the session's behalf, which settles its own record.
+    /// A context built around another call's context starts without one,
+    /// so a wrapper never reports for the call it wraps.
+    admission: Option<swage_tool::admission::Admission>,
 }
 
 impl GatewayToolContext {
@@ -112,7 +118,15 @@ impl GatewayToolContext {
             session_dispatcher: None,
             process_placement: None,
             plugin_completion_config: None,
+            admission: None,
         }
+    }
+
+    /// Report what this context's call is handed to execution as into
+    /// `admission`.
+    pub(crate) fn with_admission(mut self, admission: swage_tool::admission::Admission) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     /// Decide this call's reach under the turn's call policy.
@@ -251,6 +265,12 @@ impl ToolContext for GatewayToolContext {
 
     fn turn_id(&self) -> Option<uuid::Uuid> {
         self.base.turn_id()
+    }
+
+    fn admitted_to_execution(&self, tool: &str, arguments: &serde_json::Value) {
+        if let Some(admission) = &self.admission {
+            admission.admit(tool, arguments);
+        }
     }
 }
 

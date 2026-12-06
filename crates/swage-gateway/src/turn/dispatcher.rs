@@ -1643,7 +1643,7 @@ pub(crate) async fn build_gateway_dispatcher(
         credentials,
         python_egress: egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled),
     });
-    let dispatcher = environment.dispatcher(registry)?;
+    let dispatcher = environment.dispatcher(registry, environment.call_hook.clone())?;
     let delegated_tools = session_id.is_none().then(|| DelegatedTools {
         environment,
         base_registry,
@@ -1699,11 +1699,10 @@ impl DelegatedTools {
                 )
                 .await;
         }
-        let dispatcher = self.environment.dispatcher(Arc::new(registry))?;
-        Ok(match call_hook {
-            Some(hook) => dispatcher.with_call_hook(hook),
-            None => dispatcher,
-        })
+        self.environment.dispatcher(
+            Arc::new(registry),
+            call_hook.or_else(|| self.environment.call_hook.clone()),
+        )
     }
 }
 
@@ -1724,9 +1723,12 @@ struct DispatcherEnvironment {
 }
 
 impl DispatcherEnvironment {
+    /// The turn's dispatcher over `registry`, with `call_hook` seeing the
+    /// calls the model raises and the calls a program it runs makes.
     fn dispatcher(
         &self,
         registry: Arc<swage_tool::registry::ToolRegistry>,
+        call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
         let state = &self.state;
         let call_policy = self.call_policy;
@@ -1755,7 +1757,7 @@ impl DispatcherEnvironment {
         // The plugin hooks the turn's revision attaches at `tool_call` see
         // every call the model raises before the gates — a rewrite is what the
         // gates then check, as if the model had raised it.
-        let dispatcher = match self.call_hook.clone() {
+        let dispatcher = match call_hook.clone() {
             Some(hook) => dispatcher.with_call_hook(hook),
             None => dispatcher,
         };
@@ -1798,33 +1800,44 @@ impl DispatcherEnvironment {
         }
         // Calls from Python inherit the same permissions and question
         // policy as calls that come directly from the model.
-        let nested_dispatcher = ToolDispatcher::new(
-            Arc::new(nested_registry),
-            permissions,
-            Arc::new(RateLimiter::new()),
-            RateLimitConfig::default(),
-            Arc::new(LeakDetector::default()),
-            false,
-        )
-        .with_call_policy(call_policy)
-        .with_execution_strategy(Arc::new(strategy()));
-        let python_execution = crate::tool_executor::PythonExecution {
-            boundary: self.python_boundary.clone(),
-            egress: self.python_egress.clone(),
-            dispatcher: Arc::new(nested_dispatcher),
-            credentials: Arc::clone(&self.credentials),
+        let nested_registry = Arc::new(nested_registry);
+        let python_execution = |call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>| {
+            let nested_dispatcher = ToolDispatcher::new(
+                Arc::clone(&nested_registry),
+                permissions.clone(),
+                Arc::new(RateLimiter::new()),
+                RateLimitConfig::default(),
+                Arc::new(LeakDetector::default()),
+                false,
+            )
+            .with_call_policy(call_policy)
+            .with_execution_strategy(Arc::new(strategy()));
+            let nested_dispatcher = match call_hook {
+                Some(hook) => nested_dispatcher.with_call_hook(hook),
+                None => nested_dispatcher,
+            };
+            crate::tool_executor::PythonExecution {
+                boundary: self.python_boundary.clone(),
+                egress: self.python_egress.clone(),
+                dispatcher: Arc::new(nested_dispatcher),
+                credentials: Arc::clone(&self.credentials),
+            }
         };
 
+        // A program the model runs makes its calls on the model's behalf,
+        // so they meet the `tool_call` hooks the model's own calls meet. A
+        // program a plugin's call runs does not: like the plugin's other
+        // calls, a hook served by the plugin's own isolate would wait on it.
         let session_dispatcher = Arc::new(
             session_dispatcher_base.with_execution_strategy(Arc::new(
                 strategy()
                     .with_process_placement(Arc::clone(&self.process_placement))
-                    .with_python_execution(python_execution.clone()),
+                    .with_python_execution(python_execution(None)),
             )),
         );
         Ok(dispatcher.with_execution_strategy(Arc::new(
             strategy()
-                .with_python_execution(python_execution)
+                .with_python_execution(python_execution(call_hook))
                 .with_session_dispatcher(session_dispatcher)
                 .with_process_placement(Arc::clone(&self.process_placement)),
         )))

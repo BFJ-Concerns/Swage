@@ -148,6 +148,9 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         // dispatcher. Their wire context has no attachment authority, so check
         // the gateway's stored permissions before entering that dispatcher.
         let gateway_ctx = self.gateway_context(&ctx);
+        // The nested call is raised under its own ID, so it has an admission
+        // of its own (`swage_tool::admission`), read when it is settled.
+        let admission = swage_tool::admission::Admission::default();
         let dispatched = match crate::tool::workspace::require_native_file_write_access(
             tool_name,
             &arguments,
@@ -157,12 +160,22 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         .await
         {
             Ok(()) => {
-                self.dispatch_reviewed(&ctx, tool_name, arguments, &agent_id)
+                self.dispatch_reviewed(&ctx, tool_name, arguments.clone(), &agent_id, &admission)
                     .await
             }
             Err(error) => Err(error),
         };
         let duration_ms = start.elapsed().as_millis() as u64;
+        let admitted_as = |execution: &swage_protocol::client::conversation::ToolExecution| {
+            admission
+                .admitted_as(tool_name, &arguments, execution)
+                .map(|invocation| {
+                    swage_tool::admission::masked(
+                        invocation,
+                        &self.storage.registered_secret_values(),
+                    )
+                })
+        };
 
         // The settlement is the second half of a constitutive record
         // (record_durability.rs, class 1): a call whose outcome could not be
@@ -185,6 +198,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                         },
                         duration_ms,
                         output.execution,
+                        admitted_as(&output.execution),
                     )
                     .await
                 {
@@ -217,6 +231,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                         "error",
                         duration_ms,
                         error.execution(),
+                        admitted_as(&error.execution()),
                     )
                     .await
                 {
@@ -350,18 +365,29 @@ impl NestedToolRuntime {
     /// running call; a location the session has answered for, or that its
     /// preset allows unanswered, is reached, and otherwise asked about. A
     /// question nobody can answer, or a refusal, ends the call.
+    ///
+    /// The dispatcher's hook sees the call once, on its first dispatch.
+    /// Every question after that is about the call as the hook left it —
+    /// the call a gate paused, or the one handed to execution that then
+    /// asked for a location — and that call is what runs again, past the
+    /// hook and the permission gate it has already met.
     async fn dispatch_reviewed(
         &self,
         ctx: &SerializableToolContext,
         tool_name: &str,
         arguments: Value,
         agent_id: &str,
+        admission: &swage_tool::admission::Admission,
     ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
         let mut reached = ctx.clone();
         let mut opened: Vec<std::path::PathBuf> = Vec::new();
+        let mut action = (tool_name.to_owned(), arguments);
         let mut reviewed = false;
         loop {
-            let gateway_ctx = self.gateway_context(&reached);
+            let gateway_ctx = self
+                .gateway_context(&reached)
+                .with_admission(admission.clone());
+            let (tool_name, arguments) = (action.0.as_str(), &action.1);
             let result = if reviewed {
                 self.dispatcher
                     .dispatch_approved(tool_name, arguments.clone(), &gateway_ctx, agent_id)
@@ -373,21 +399,22 @@ impl NestedToolRuntime {
             };
             match result {
                 Err(swage_core::ToolError::RequiresApproval {
+                    name: gated_name,
+                    arguments: gated_arguments,
                     timeout_secs,
                     timeout_policy,
-                    ..
                 }) if !reviewed => {
                     let subject = QuestionSubject::ToolCall {
-                        tool: tool_name.to_string(),
+                        tool: gated_name.clone(),
                     };
                     if !self.answered(ctx, &subject).await {
                         (&gateway_ctx as &dyn ToolContext)
                             .ask(ToolQuestion {
                                 subject,
-                                tool_name: tool_name.to_string(),
-                                arguments: arguments.clone(),
+                                tool_name: gated_name.clone(),
+                                arguments: gated_arguments.clone(),
                                 prompt: format!(
-                                    "Approval required to execute tool: {tool_name} (nested tool call)"
+                                    "Approval required to execute tool: {gated_name} (nested tool call)"
                                 ),
                                 context: None,
                                 timeout_secs,
@@ -395,6 +422,7 @@ impl NestedToolRuntime {
                             })
                             .await?;
                     }
+                    action = (gated_name, gated_arguments);
                     reviewed = true;
                 }
                 Err(swage_core::ToolError::RequiresLocationApproval {
@@ -426,12 +454,19 @@ impl NestedToolRuntime {
                         timeout_secs,
                         timeout_policy: timeout_policy.clone(),
                     };
+                    // The location was asked for from inside execution, so
+                    // the call has met the hook and every gate as the
+                    // invocation handed over.
+                    if let Some(admitted) = admission.admitted() {
+                        action = (admitted.tool, admitted.arguments);
+                    }
+                    reviewed = true;
                     let root = self
                         .reach_location(
                             ctx,
                             &gateway_ctx,
-                            tool_name,
-                            &arguments,
+                            &action.0,
+                            &action.1,
                             &path,
                             access,
                             holds,
@@ -555,6 +590,7 @@ impl NestedToolRuntime {
         status: &str,
         duration_ms: u64,
         execution: swage_protocol::client::conversation::ToolExecution,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), swage_core::StorageError> {
         let mut result_text = serde_json::to_string(result).unwrap_or_else(|_| result.to_string());
         // History can replay this result to the provider. Mask and scan it
@@ -584,12 +620,12 @@ impl NestedToolRuntime {
                 metadata.truncated,
                 metadata.total_bytes,
                 Some(execution),
-                None,
+                admitted_as.clone(),
             )
             .await;
 
         let _ = self.ws_tx.send(ServerEvent::ToolEnd {
-            admitted_as: None,
+            admitted_as,
             execution: Some(execution),
             call_id: call_id.to_string(),
             tool: tool_name.to_string(),
@@ -1319,6 +1355,7 @@ mod tests {
                 "success",
                 1,
                 swage_protocol::client::conversation::ToolExecution::succeeded(),
+                None,
             )
             .await
             .unwrap();
