@@ -1682,9 +1682,10 @@ pub struct Agent {
     /// out-of-grant request fails closed.
     pub(crate) request_judge: Option<crate::judge::SharedRequestJudge>,
 
-    /// The steps that settle each round's reply after its model call
-    /// (crate::model_call). While set, a round's text is held until they
-    /// have run.
+    /// The steps around each model call of the turn (crate::model_call):
+    /// those before it settle the messages a round sends, those after it
+    /// the round's reply. While any is served after the call, a round's
+    /// text is held until they have run.
     pub(crate) model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
 
     /// Handler for tool-as-delegation — called when the LLM invokes the
@@ -1935,7 +1936,7 @@ impl Agent {
 
             let round_outcome = self
                 .consume_provider_stream(
-                    llm_request.clone(),
+                    &mut llm_request,
                     &execution,
                     &event_tx,
                     &cancel_token,
@@ -2513,7 +2514,7 @@ impl Agent {
 
                 let retry_outcome = self
                     .consume_provider_stream(
-                        llm_request.clone(),
+                        &mut llm_request,
                         &execution,
                         &event_tx,
                         &cancel_token,
@@ -2665,7 +2666,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     async fn consume_provider_stream(
         &self,
-        request: CompletionRequest,
+        request: &mut CompletionRequest,
         execution: &TurnExecutionContext,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
@@ -2678,19 +2679,43 @@ impl Agent {
     ) -> Result<StreamRoundOutcome, AgentError> {
         use futures::StreamExt;
 
-        let request_snapshot = self.provider.provider_request_snapshot(&request, true);
+        // The steps before the model call settle the messages this round
+        // sends. They stay in the caller's request, so the turn goes on
+        // from them, and the request recorded below is the one sent.
+        if let Some(steps) = &self.model_call_steps {
+            let messages = std::mem::take(&mut request.messages);
+            request.messages = tokio::select! {
+                biased;
+                () = cancel_token.cancelled() => {
+                    return Err(self
+                        .settle_stopped_turn(
+                            execution.thread_id,
+                            execution.turn_id,
+                            accumulated_prefix,
+                        )
+                        .await);
+                }
+                messages = steps.before(round, messages) => messages,
+            };
+        }
+
+        let request_snapshot = self.provider.provider_request_snapshot(request, true);
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
             turn_id: execution.turn_id,
             round,
             request: request_snapshot,
         });
 
-        let mut stream = self.provider.stream(request);
+        let mut stream = self.provider.stream(request.clone());
         let mut text = String::new();
         // Where steps follow the model call, the round's text waits here
         // for them: none of it is shown, and none is kept, until the reply
         // is whole and they have settled it.
-        let mut held = self.model_call_steps.as_ref().map(|_| String::new());
+        let steps_after = self
+            .model_call_steps
+            .as_ref()
+            .filter(|steps| steps.serves_after());
+        let mut held = steps_after.map(|_| String::new());
         let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
         let mut reasoning = Vec::new();
@@ -2887,7 +2912,7 @@ impl Agent {
         // The round is settled as the provider answered it. The steps after
         // the model call now settle the reply the turn goes on with, and the
         // person is shown the text they return.
-        if let (Some(steps), Some(held)) = (&self.model_call_steps, held) {
+        if let (Some(steps), Some(held)) = (steps_after, held) {
             let calls = if collect_tool_calls && incomplete_reason.is_none() {
                 ReplyCalls::Open
             } else {

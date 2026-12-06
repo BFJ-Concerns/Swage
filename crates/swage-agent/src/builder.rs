@@ -93,9 +93,11 @@ impl AgentBuilder {
         self
     }
 
-    /// The steps to run after each model call of the turn. While they are
-    /// set, a round's text is shown once they have settled its reply, not
-    /// as the provider streams it (crate::model_call).
+    /// The steps to run around each model call of the turn: before it, on
+    /// the messages a round sends, and after it, on the round's reply.
+    /// While any is served after the call, a round's text is shown once
+    /// they have settled its reply, not as the provider streams it
+    /// (crate::model_call).
     pub fn model_call_steps(mut self, steps: Arc<dyn crate::model_call::ModelCallSteps>) -> Self {
         self.model_call_steps = Some(steps);
         self

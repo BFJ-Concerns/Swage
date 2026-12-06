@@ -22,6 +22,14 @@ impl AsRef<ProviderMessage> for ChatMessage {
     }
 }
 
+/// A message that arrived in its wire shape, as deserialising one admits
+/// it: the constructors' rules are not re-checked.
+impl From<ProviderMessage> for ChatMessage {
+    fn from(message: ProviderMessage) -> Self {
+        Self(message)
+    }
+}
+
 impl ChatMessage {
     /// Create a new text message with a generated UUID and current UTC timestamp.
     ///

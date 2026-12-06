@@ -48,5 +48,8 @@ pub use judge::{
 };
 pub use mailbox::{MailboxContents, check_mailbox};
 pub use message::{ErrorResponse, OutboundMessage, TurnRequest};
-pub use model_call::{ModelCallSteps, ModelReply, ReplyCalls, accept_reply};
+pub use model_call::{
+    ModelCallSteps, ModelReply, ModelRequest, ReplyCalls, StepMessage, accept_reply,
+    accept_request, model_request,
+};
 pub use router::MessageRouter;
