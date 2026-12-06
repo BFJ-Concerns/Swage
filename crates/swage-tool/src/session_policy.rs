@@ -27,11 +27,13 @@ pub enum TurnAttendance {
 pub enum CallEffect {
     /// Read, search or browse, including scrolling.
     Observe,
-    /// Can change state outside the conversation. Outside the sandbox a
-    /// session that asks reviews each such call.
+    /// Can change state outside the conversation. Where the session asks
+    /// for the sandbox and the call runs outside it, a session that asks
+    /// reviews each such call.
     Act,
-    /// Runs commands or code that the turn's sandbox confines. Outside the
-    /// sandbox nothing confines it, so a session that asks reviews each call.
+    /// Runs commands or code that the turn's sandbox confines. Where the
+    /// session asks for the sandbox and nothing confines the call, a session
+    /// that asks reviews each call.
     Run,
 }
 
@@ -97,9 +99,15 @@ impl SessionPolicy {
         if !self.reviews_calls() || attendance == TurnAttendance::Unattended {
             return Ok(Allowed);
         }
-        // Without the sandbox, every call that can change something is
-        // reviewed in a session that asks, not only commands and code.
-        let review = if effect != CallEffect::Observe && !sandboxed && review == Allowed {
+        // A call the session meant to sandbox that runs outside the sandbox
+        // is reviewed when it can change something. A sandbox the
+        // configuration switched off is a relaxation of that check alone,
+        // so it adds no review.
+        let review = if effect != CallEffect::Observe
+            && self.sandbox_enabled
+            && !sandboxed
+            && review == Allowed
+        {
             RequiresApproval {
                 timeout_secs: None,
                 timeout_policy: None,
@@ -313,6 +321,20 @@ mod tests {
         assert!(asks(check(workspace, &all, &SHELL, false)));
         assert!(asks(check(workspace, &all, &WRITE, false)));
         assert!(!asks(check(workspace, &all, &READ, false)));
+    }
+
+    #[test]
+    fn a_sandbox_switched_off_adds_no_review() {
+        let relaxed = SessionPolicy {
+            sandbox_enabled: false,
+            ..policy(PermissionPreset::Workspace, false)
+        };
+        let all = grants(&["*"], &[], &[]);
+        for tool in [&READ, &WRITE, &SHELL] {
+            assert!(!asks(check(relaxed, &all, tool, false)), "{}", tool.name);
+        }
+        let gated = grants(&["*"], &[], &["shell"]);
+        assert!(asks(check(relaxed, &gated, &SHELL, false)));
     }
 
     #[test]

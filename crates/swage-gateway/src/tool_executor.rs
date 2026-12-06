@@ -427,6 +427,12 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 .with_call_policy(self.call_policy);
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
+        crate::turn::refresh_attachment_roots(
+            &self.storage,
+            ctx.session_id(),
+            &mut gateway_ctx.base.allowed_paths,
+        )
+        .await;
 
         if let Some(device) = self
             .device
@@ -873,6 +879,77 @@ mod tests {
         );
         assert_eq!(observed.1.as_deref(), Some("call-123"));
         assert_eq!(observed.2, Some(turn_id));
+    }
+
+    /// A folder attached to the session's topic after the turn fixed its
+    /// roots is the turn's to read at its next call. A location the person
+    /// allowed that is also an untrusted attachment's folder stays allowed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_tool_follows_the_attachments_as_they_stand_at_each_call() {
+        use swage_storage::store::TopicStore;
+
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let sqlite = Arc::new(SqliteStorage::in_memory().unwrap());
+        let storage: Arc<dyn swage_storage::store::Storage> = sqlite.clone();
+        let secret_manager = Arc::new(crate::secret::SecretManager::new(Arc::clone(&storage)));
+        let executor = GatewayExecutionStrategy::new(
+            None,
+            ws_tx,
+            None,
+            secret_manager,
+            Arc::clone(&storage),
+            None,
+        );
+        let topic = sqlite.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let attached = tempfile::tempdir().unwrap();
+        let folder = attached.path().canonicalize().unwrap();
+        std::fs::write(folder.join("notes.txt"), "attached mid-turn").unwrap();
+        let mut ctx = MockToolContext::new("agent", session.id.to_string());
+        ctx.working_directory = scratch.path().to_path_buf();
+        let tool = crate::tool::file_read::FileReadTool {
+            max_output_bytes: 1_000,
+        };
+        let path = folder.join("notes.txt").to_string_lossy().into_owned();
+        let read = async |ctx: &MockToolContext| {
+            executor
+                .execute(&tool, "file_read", &json!({ "path": path }), ctx)
+                .await
+        };
+
+        let attachment = storage
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id: topic.id,
+                label: "attached".into(),
+                path: folder.to_string_lossy().into_owned(),
+                permissions: vec!["read".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        let output = read(&ctx).await.expect("the attached folder is readable");
+        assert_eq!(output["output"], "attached mid-turn");
+
+        storage
+            .set_workspace_trust(attachment.id, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                read(&ctx).await,
+                Err(ToolError::RequiresLocationApproval { .. })
+            ),
+            "an untrusted folder is not added"
+        );
+        ctx.allowed_paths = vec![folder.clone()];
+        let output = read(&ctx)
+            .await
+            .expect("the person's answer for the folder still holds");
+        assert_eq!(output["output"], "attached mid-turn");
     }
 
     #[tokio::test]

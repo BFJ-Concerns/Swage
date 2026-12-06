@@ -80,10 +80,10 @@ pub(crate) async fn read(
     session_id: Uuid,
 ) -> Result<PermissionPresetResponse, ApiError> {
     let session = read_session(state, session_id).await?;
-    if let Some(question) = pending_confirmation(state, session_id).await? {
-        return Ok(confirmation_required(&question));
-    }
     let preset = session_preset(state, &session).await?;
+    if let Some(question) = pending_confirmation(state, session_id).await? {
+        return Ok(confirmation_required(&question, preset));
+    }
     Ok(PermissionPresetResponse::Current { preset })
 }
 
@@ -109,11 +109,11 @@ pub(crate) async fn switch(
             .cover(&QuestionSubject::Unrestricted)
     {
         if let Some(question) = pending {
-            return Ok(confirmation_required(&question));
+            return Ok(confirmation_required(&question, prior));
         }
         let question = ask_confirmation(state, &session, prior).await?;
         crate::service::announce_session_updated(&state.broadcast, session_id);
-        return Ok(confirmation_required(&question));
+        return Ok(confirmation_required(&question, prior));
     }
 
     // Any other switch settles the matter the open question asked about.
@@ -318,12 +318,17 @@ async fn withdraw(state: &AppState, question: &ApprovalRequest) -> Result<(), Ap
     Ok(())
 }
 
-fn confirmation_required(question: &ApprovalRequest) -> PermissionPresetResponse {
+fn confirmation_required(
+    question: &ApprovalRequest,
+    current_preset: PermissionPreset,
+) -> PermissionPresetResponse {
     PermissionPresetResponse::ConfirmationRequired {
+        current_preset,
         preset: PermissionPreset::Unrestricted,
         approval_id: question.id,
         subject: question.subject.clone(),
         offered: question.offered.clone(),
+        prompt: question.prompt.clone(),
     }
 }
 

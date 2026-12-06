@@ -1824,10 +1824,6 @@
             "null"
           ]
         },
-        "is_trusted": {
-          "default": false,
-          "type": "boolean"
-        },
         "label": {
           "type": [
             "string",
@@ -4227,6 +4223,10 @@
               "format": "uuid",
               "type": "string"
             },
+            "current_preset": {
+              "$ref": "#/$defs/PermissionPreset",
+              "description": "The preset the session runs under while it waits."
+            },
             "offered": {
               "items": {
                 "$ref": "#/$defs/AnswerScope"
@@ -4234,7 +4234,11 @@
               "type": "array"
             },
             "preset": {
-              "$ref": "#/$defs/PermissionPreset"
+              "$ref": "#/$defs/PermissionPreset",
+              "description": "The preset taking effect if the person confirms the switch."
+            },
+            "prompt": {
+              "type": "string"
             },
             "status": {
               "const": "confirmation_required",
@@ -4246,10 +4250,12 @@
           },
           "required": [
             "status",
+            "current_preset",
             "preset",
             "approval_id",
             "subject",
-            "offered"
+            "offered",
+            "prompt"
           ],
           "type": "object"
         }
@@ -10069,6 +10075,17 @@
     },
     "TurnContextResponse": {
       "properties": {
+        "execution_isolation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnIsolationView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the turn's commands ran sandboxed, as the turn recorded when\nits tools were set up; absent until then."
+        },
         "report": {
           "$ref": "#/$defs/AssemblyReport"
         },

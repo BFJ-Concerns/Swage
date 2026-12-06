@@ -238,6 +238,9 @@ pub struct TurnContextResponse {
     /// The turn has not yet ended, so its record is still being written:
     /// further provider attempts and their settlements may follow.
     pub running: bool,
+    /// Whether the turn's commands ran sandboxed, as the turn recorded when
+    /// its tools were set up; absent until then.
+    pub execution_isolation: Option<super::turn::TurnIsolationView>,
 }
 
 /// One actual stream attempt, including the initial request and any retries.
