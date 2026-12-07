@@ -467,6 +467,11 @@ row as **Earlier reasoning**.
   [Effort](agents-and-permissions.md#effort).
 - A Settings save or a `model_provider` `update` applies from each
   session's next turn; a hand edit of `config.toml` needs a restart.
+- `model_provider` gives a model on a `codex` or `plugin` provider as `off`
+  from `provider_default` and refuses a `reasoning_replay` argument for it,
+  `null` included; on the other protocols `null` clears the model's own
+  value (see
+  [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
 ## Provider credentials
 
