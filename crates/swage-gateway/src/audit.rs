@@ -168,7 +168,6 @@ pub async fn operator_history(state: &AppState) -> Result<OperatorHistoryRespons
         match event.event_kind.as_str() {
             "configuration_change" => {
                 configuration_changes.push(ConfigurationHistoryEvent {
-                    id: event.id,
                     resource_kind: event.entity_kind,
                     resource_id: event.entity_id,
                     action: metadata_string(&event.metadata, "action")?,
@@ -176,6 +175,14 @@ pub async fn operator_history(state: &AppState) -> Result<OperatorHistoryRespons
                     session_id: event.session_id,
                     prior_state: metadata_value(&event.metadata, "prior_state")?,
                     new_state: metadata_value(&event.metadata, "new_state")?,
+                    changes: serde_json::from_value(metadata_value(&event.metadata, "changes")?)
+                        .map_err(|error| {
+                            GatewayError::ConfigError(format!(
+                                "audit event {} has unreadable changes: {error}",
+                                event.id
+                            ))
+                        })?,
+                    id: event.id,
                     recorded_at: event.created_at,
                 });
             }

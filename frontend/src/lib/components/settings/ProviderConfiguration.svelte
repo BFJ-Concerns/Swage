@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { SETTINGS_LABELS } from "../../settings-labels";
+  import { settingsLabels } from "../../protocol/settings-labels";
   import { providerBaseUrlError } from "./provider-endpoint";
   import type { DiscoveredModel, ModelSettings, ProviderSettings } from "../../types";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
@@ -46,7 +46,7 @@
   }
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
   const credentialSource = $derived(provider.api_key_secret_ref
-    ? selectedSecret?.backend_kind === "managed" ? SETTINGS_LABELS["providers.*.api_key_secret_ref"]
+    ? selectedSecret?.backend_kind === "managed" ? settingsLabels["providers.*.api_key_secret_ref"]
       : selectedSecret?.backend_kind === "env" ? "Environment credential"
       : selectedSecret?.backend_kind === "file" ? "File credential" : "Governed credential"
     : provider.api_key_env ? "Environment credential" : "No credential");
@@ -76,7 +76,7 @@
   {#if !collapsed}
     <div class="provider-body">
       {#if provider.protocol === "plugin"}
-        <div class="field"><div class="key"><label for={`provider-${id}-adapter`}>{SETTINGS_LABELS["providers.*.adapter"]}</label><small>The installed plugin that translates this endpoint's requests and replies.</small></div><div class="val">
+        <div class="field"><div class="key"><label for={`provider-${id}-adapter`}>{settingsLabels["providers.*.adapter"]}</label><small>The installed plugin that translates this endpoint's requests and replies.</small></div><div class="val">
           <select id={`provider-${id}-adapter`} class="text" value={provider.adapter ?? ""} onchange={(event) => provider.adapter = event.currentTarget.value}>
             {#if provider.adapter && !adapters.some((adapter) => adapter.value === provider.adapter)}<option value={provider.adapter}>{provider.adapter}{adapterListing === "loaded" ? " — not installed" : ""}</option>{/if}
             {#each adapters as adapter (adapter.value)}<option value={adapter.value}>{adapter.label}</option>{/each}
@@ -84,7 +84,7 @@
         </div></div>
       {/if}
       {#if provider.protocol !== "codex"}
-        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.base_url"]}<small>Override the provider's canonical endpoint when needed.</small></div><div class="val"><input type="text" class="text" aria-label={`${SETTINGS_LABELS["providers.*.base_url"]} for ${displayName}`} aria-invalid={!!baseUrlError} aria-describedby={baseUrlError ? `provider-${id}-base-url-error` : undefined} value={baseUrlText} oninput={editBaseUrl} placeholder="Provider default" autocomplete="off" />{#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="field-error" role="alert">{baseUrlError}</p>{/if}</div></div>
+        <div class="field"><div class="key">{settingsLabels["providers.*.base_url"]}<small>Override the provider's canonical endpoint when needed.</small></div><div class="val"><input type="text" class="text" aria-label={`${settingsLabels["providers.*.base_url"]} for ${displayName}`} aria-invalid={!!baseUrlError} aria-describedby={baseUrlError ? `provider-${id}-base-url-error` : undefined} value={baseUrlText} oninput={editBaseUrl} placeholder="Provider default" autocomplete="off" />{#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="field-error" role="alert">{baseUrlError}</p>{/if}</div></div>
         <div class="field"><div class="key">Governed credential<small>Choose an existing governed provider credential.</small></div><div class="val">
           <select class="text" aria-label={`Governed credential for ${displayName}`} value={provider.api_key_secret_ref ?? ""} onchange={selectSecret}>
             <option value="">No governed credential selected</option>
@@ -93,10 +93,10 @@
           </select>
           {#if secretsError}<p role="status">{secretsError} <button type="button" class="opt" onclick={onretrysecrets}>Retry</button></p>{/if}
         </div></div>
-        <div class="field"><div class="key">{SETTINGS_LABELS["providers.*.api_key"]}<small>{credentialGuidance}</small></div><div class="val key-val"><input aria-label={`${SETTINGS_LABELS["providers.*.api_key"]} for ${displayName}`} type="password" class="text" disabled={!canPasteCredential} bind:value={provider.api_key} placeholder={provider.api_key_secret_ref ? credentialSource : provider.api_key_env ? `Resolved from ${provider.api_key_env}` : "Paste to store"} autocomplete="off" /><span class="credential-status" class:set={!!provider.api_key_secret_ref || !!provider.api_key_env}>{provider.api_key ? isPersisting ? "Saving credential" : "Credential not saved" : credentialSource}</span></div></div>
+        <div class="field"><div class="key">{settingsLabels["providers.*.api_key"]}<small>{credentialGuidance}</small></div><div class="val key-val"><input aria-label={`${settingsLabels["providers.*.api_key"]} for ${displayName}`} type="password" class="text" disabled={!canPasteCredential} bind:value={provider.api_key} placeholder={provider.api_key_secret_ref ? credentialSource : provider.api_key_env ? `Resolved from ${provider.api_key_env}` : "Paste to store"} autocomplete="off" /><span class="credential-status" class:set={!!provider.api_key_secret_ref || !!provider.api_key_env}>{provider.api_key ? isPersisting ? "Saving credential" : "Credential not saved" : credentialSource}</span></div></div>
         <div class="field">
           <div class="key">
-            <label for={`provider-${id}-plaintext`}>{SETTINGS_LABELS["providers.*.plaintext_credentials"]}</label>
+            <label for={`provider-${id}-plaintext`}>{settingsLabels["providers.*.plaintext_credentials"]}</label>
             <small id={`provider-${id}-plaintext-help`}>Applies when a request carries a credential over HTTP to a non-loopback address. Anyone on the network path can read it.</small>
           </div>
           <div class="val">

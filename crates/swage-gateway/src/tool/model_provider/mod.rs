@@ -298,6 +298,15 @@ mod tests {
             |state: &str| &change.metadata[state]["models"]["local:fast"]["default_effort"];
         assert!(effort("prior_state").is_null());
         assert_eq!(effort("new_state"), "high");
+        assert_eq!(
+            change.metadata["changes"],
+            json!([{
+                "path": ["models", "local:fast", "default_effort"],
+                "label": "Models › local:fast › Default effort",
+                "prior": null,
+                "new": "high",
+            }])
+        );
 
         // The same value again changes nothing, so nothing more is recorded.
         ModelProviderTool.execute(update, &context).await.unwrap();

@@ -216,10 +216,13 @@ pub enum SettingsEntity<'a> {
     ModelProvider(&'a str),
 }
 
+/// The resource kind of a record made against the whole Settings document.
+pub(crate) const SETTINGS_DOCUMENT_KIND: &str = "settings";
+
 impl SettingsEntity<'_> {
     fn kind(&self) -> &'static str {
         match self {
-            Self::Document => "settings",
+            Self::Document => SETTINGS_DOCUMENT_KIND,
             Self::ModelProvider(_) => swage_tool::configuration::MODEL_PROVIDER.kind(),
         }
     }
@@ -232,8 +235,11 @@ impl SettingsEntity<'_> {
     }
 
     /// The entity as a reading of the document holds it, or nothing where
-    /// the reading has no such entity. The provider overview records
-    /// credential presence and the address without URL authentication.
+    /// the reading has no such entity. A provider's state is its slice of
+    /// the document under the document's own keys, so its record names each
+    /// setting as a save of the whole document does. The provider overview
+    /// records credential presence and the address without URL
+    /// authentication.
     fn snapshot(&self, settings: &SettingsResponse) -> Result<Option<serde_json::Value>, ApiError> {
         match self {
             Self::Document => serde_json::to_value(settings).map(Some).map_err(|error| {
@@ -246,7 +252,7 @@ impl SettingsEntity<'_> {
                     .filter(|(_, model)| model.provider_id == *id)
                     .collect();
                 json!({
-                    "provider": provider_overview(provider),
+                    "providers": { (*id): provider_overview(provider) },
                     "models": models,
                     "default_provider": settings.default_provider,
                     "default_model": settings.default_model,

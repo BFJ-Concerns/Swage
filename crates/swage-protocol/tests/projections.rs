@@ -43,6 +43,7 @@ fn typescript_bindings_are_regenerated() {
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
     write_settings_controls();
+    write_settings_labels();
 
     plugin::ContextCompactionOutput::export_all(&cfg).expect("export context compaction");
     plugin::ContextOperation::export_all(&cfg).expect("export context operations");
@@ -482,6 +483,16 @@ fn write_settings_controls() {
     std::fs::write(repo_root().join("frontend/src/lib/protocol/settings-controls.ts"),
         format!("// Generated from the runtime settings schema.\nexport const settingsControls = {body} as const;\n"))
         .expect("write settings controls");
+}
+
+/// Project the Settings document's labels into the browser bundle, so a
+/// Settings form shows a setting under the words its record names it by.
+fn write_settings_labels() {
+    let labels = client::settings_labels::SETTINGS_DOCUMENT.by_pattern();
+    let body = serde_json::to_string_pretty(labels).expect("settings labels serialise");
+    std::fs::write(repo_root().join("frontend/src/lib/protocol/settings-labels.ts"),
+        format!("// Generated from the Settings labels in swage-protocol.\nexport const settingsLabels = {body} as const;\n"))
+        .expect("write settings labels");
 }
 
 /// The field a `name: Type,` line declares, in a struct body or an

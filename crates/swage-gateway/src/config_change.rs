@@ -7,9 +7,25 @@
 //! another change, informed by that record — the audit trail is the
 //! history; there is no version store and no undo machinery.
 //!
-//! The record carries the whole prior and new state of the named entity,
-//! not a derived diff: a reader maps the event to the setting that changed
-//! by comparing the two states under a named action.
+//! The record names each setting the change altered, in the words the
+//! settings surface uses, with its value before and after
+//! ([`SettingChange`]), beside the whole prior and new state of the named
+//! entity. The recorder derives that list from the two states, so a
+//! mutation surface supplies only the states and every record is named the
+//! same way:
+//!
+//! - A state is keyed as the settings surface keys the entity. A slice of
+//!   the Settings document keeps the document's own paths
+//!   (`models.<id>.default_effort`), so one label table serves the whole
+//!   document and every slice of it.
+//! - The labels are the settings surface's own, chosen by the entity's kind
+//!   in [`labels_for`] from the tables `swage_protocol` defines once and
+//!   projects to the Settings forms. A kind with no table has each setting
+//!   named by its field, in plain words.
+//! - A setting the change altered appears in the list only if the two states
+//!   differ at it. A change whose value is never recorded, a replaced
+//!   credential for one, is shown by a field of the state that differs
+//!   without disclosing it.
 //!
 //! The mutation and its record are separate writes, so a crash or storage
 //! failure between them can leave an applied change without its record. That window is not silently accepted: a recording failure turns
@@ -19,6 +35,8 @@
 use uuid::Uuid;
 
 use swage_core::{GatewayError, ToolError};
+use swage_protocol::client::settings_labels::{FIELD_NAMES, SETTINGS_DOCUMENT, SettingLabels};
+use swage_protocol::hosting::SettingChange;
 use swage_tool::context::ToolContext;
 
 use crate::state::AppState;
@@ -109,7 +127,97 @@ pub async fn record_config_change_in(
         })
 }
 
+/// The words the settings surface uses for the settings of one resource
+/// kind. A kind whose surface has labels of its own is added here with its
+/// table.
+fn labels_for(entity_kind: &str) -> &'static SettingLabels {
+    // The whole Settings document, and a provider's slice of it.
+    if entity_kind == crate::settings::SETTINGS_DOCUMENT_KIND
+        || entity_kind == swage_tool::configuration::MODEL_PROVIDER.kind()
+    {
+        &SETTINGS_DOCUMENT
+    } else {
+        &FIELD_NAMES
+    }
+}
+
+/// The settings at which two states of one entity differ, in key order.
+///
+/// A table compares field by field, against another table or against
+/// nothing, so a created or removed entity lists each setting it carries. A
+/// list or a single value is one setting and is reported whole. A side that
+/// lacks the setting reports null, as a setting held unset does.
+fn setting_changes(
+    labels: &SettingLabels,
+    prior: Option<&serde_json::Value>,
+    new: Option<&serde_json::Value>,
+) -> Vec<SettingChange> {
+    use serde_json::Value;
+
+    fn collect(
+        labels: &SettingLabels,
+        prior: &Value,
+        new: &Value,
+        path: &mut Vec<String>,
+        changes: &mut Vec<SettingChange>,
+    ) {
+        if prior == new {
+            return;
+        }
+        let fields = match (prior, new) {
+            (Value::Object(prior), Value::Object(new)) => Some((Some(prior), Some(new))),
+            (Value::Object(prior), Value::Null) => Some((Some(prior), None)),
+            (Value::Null, Value::Object(new)) => Some((None, Some(new))),
+            _ => None,
+        };
+        let keys: std::collections::BTreeSet<&String> = fields
+            .iter()
+            .flat_map(|(prior, new)| prior.iter().chain(new.iter()))
+            .flat_map(|fields| fields.keys())
+            .collect();
+        if let Some((prior, new)) = fields
+            && !keys.is_empty()
+        {
+            fn field<'a>(
+                fields: Option<&'a serde_json::Map<String, Value>>,
+                key: &str,
+            ) -> &'a Value {
+                fields
+                    .and_then(|fields| fields.get(key))
+                    .unwrap_or(&Value::Null)
+            }
+            for key in keys {
+                path.push(key.clone());
+                collect(labels, field(prior, key), field(new, key), path, changes);
+                path.pop();
+            }
+            return;
+        }
+        changes.push(SettingChange {
+            path: path.clone(),
+            label: labels.label(path),
+            prior: prior.clone(),
+            new: new.clone(),
+        });
+    }
+
+    let mut changes = Vec::new();
+    collect(
+        labels,
+        prior.unwrap_or(&Value::Null),
+        new.unwrap_or(&Value::Null),
+        &mut Vec::new(),
+        &mut changes,
+    );
+    changes
+}
+
 fn config_change_event(change: ConfigChange<'_>) -> swage_storage::NewAuditEvent {
+    let changes = setting_changes(
+        labels_for(change.entity_kind),
+        change.prior_state.as_ref(),
+        change.new_state.as_ref(),
+    );
     swage_storage::NewAuditEvent {
         id: Uuid::new_v4().to_string(),
         session_id: change.session_id,
@@ -120,8 +228,203 @@ fn config_change_event(change: ConfigChange<'_>) -> swage_storage::NewAuditEvent
         metadata: serde_json::json!({
             "action": change.action,
             "source": change.source,
+            "changes": changes,
             "prior_state": change.prior_state,
             "new_state": change.new_state,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn recorded(
+        entity_kind: &str,
+        prior: serde_json::Value,
+        new: serde_json::Value,
+    ) -> serde_json::Value {
+        config_change_event(ConfigChange {
+            entity_kind,
+            entity_id: "local",
+            action: "set_model_default_effort",
+            source: "model_provider",
+            session_id: None,
+            summary: "Default effort of model local:fast set to high",
+            prior_state: Some(prior),
+            new_state: Some(new),
+        })
+        .metadata
+    }
+
+    /// The pattern every configuration record follows, shown on one setting:
+    /// the surface hands over the entity's two states, and the record names
+    /// the setting that differs as Settings labels it.
+    #[test]
+    fn a_record_names_the_changed_setting_in_the_settings_surfaces_words() {
+        let provider = |effort: serde_json::Value| {
+            json!({
+                "default_model": "local:fast",
+                "models": {
+                    "local:fast": {"model_id": "fast-wire", "default_effort": effort},
+                    "local:deep": {"model_id": "deep-wire", "default_effort": "high"},
+                },
+            })
+        };
+
+        let metadata = recorded(
+            swage_tool::configuration::MODEL_PROVIDER.kind(),
+            provider(json!(null)),
+            provider(json!("high")),
+        );
+
+        assert_eq!(
+            metadata["changes"],
+            json!([{
+                "path": ["models", "local:fast", "default_effort"],
+                "label": "Models › local:fast › Default effort",
+                "prior": null,
+                "new": "high",
+            }])
+        );
+    }
+
+    /// The rows a save of the Settings document records for two states.
+    fn document_rows(
+        prior: serde_json::Value,
+        new: serde_json::Value,
+    ) -> Vec<(String, serde_json::Value, serde_json::Value)> {
+        setting_changes(&SETTINGS_DOCUMENT, Some(&prior), Some(&new))
+            .into_iter()
+            .map(|change| (change.label, change.prior, change.new))
+            .collect()
+    }
+
+    fn row(
+        label: &str,
+        prior: serde_json::Value,
+        new: serde_json::Value,
+    ) -> (String, serde_json::Value, serde_json::Value) {
+        (label.to_owned(), prior, new)
+    }
+
+    #[test]
+    fn a_created_or_removed_entity_lists_each_setting_it_carries() {
+        let entity =
+            json!({"memory": {"curator_idle_minutes": 10}, "sessions": {"archive_after_days": 7}});
+
+        assert_eq!(
+            document_rows(json!(null), entity.clone()),
+            [
+                row("Memory curation", json!(null), json!(10)),
+                row("Session archiving", json!(null), json!(7)),
+            ]
+        );
+        assert_eq!(
+            document_rows(entity, json!(null)),
+            [
+                row("Memory curation", json!(10), json!(null)),
+                row("Session archiving", json!(7), json!(null)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_is_one_setting_and_an_unchanged_neighbour_is_left_out() {
+        assert_eq!(
+            document_rows(
+                json!({"tools": {"allow": ["file_read"], "deny": ["shell"]}}),
+                json!({"tools": {"allow": ["file_read", "file_write"], "deny": ["shell"]}}),
+            ),
+            [row(
+                "Tool allow rules",
+                json!(["file_read"]),
+                json!(["file_read", "file_write"])
+            )]
+        );
+    }
+
+    #[test]
+    fn a_setting_unset_on_both_sides_is_not_a_change() {
+        let provider = json!({"providers": {"google": {
+            "api_key_env": null, "base_url": null, "has_credential": false, "protocol": "google",
+        }}});
+
+        assert_eq!(
+            document_rows(json!(null), provider),
+            [
+                row("Providers › google › Credential", json!(null), json!(false)),
+                row(
+                    "Providers › google › Protocol",
+                    json!(null),
+                    json!("google")
+                ),
+            ]
+        );
+        assert_eq!(
+            document_rows(
+                json!({"voice": {"speech_model": "tts-1"}}),
+                json!({"voice": {"speech_model": null}}),
+            ),
+            [row("Speech model", json!("tts-1"), json!(null))]
+        );
+    }
+
+    #[test]
+    fn a_redacted_value_is_named_as_its_state_records_it() {
+        assert_eq!(
+            document_rows(
+                json!({"providers": {"google": {"api_key": "[REDACTED]", "api_key_env": "OLD_KEY", "has_credential": false}}}),
+                json!({"providers": {"google": {"api_key": "", "api_key_env": "NEW_KEY", "has_credential": true}}}),
+            ),
+            [
+                row(
+                    "Providers › google › API key",
+                    json!("[REDACTED]"),
+                    json!("")
+                ),
+                row(
+                    "Providers › google › API key environment variable",
+                    json!("OLD_KEY"),
+                    json!("NEW_KEY")
+                ),
+                row("Providers › google › Credential", json!(false), json!(true)),
+            ]
+        );
+    }
+
+    #[test]
+    fn states_that_differ_only_in_key_order_name_no_setting() {
+        let prior: serde_json::Value = serde_json::from_str(
+            r#"{"voice": {"speech_model": null, "transcription_model": "whisper-1"}, "tools": {"allow": ["file_read"]}}"#,
+        )
+        .unwrap();
+        let new: serde_json::Value = serde_json::from_str(
+            r#"{"tools": {"allow": ["file_read"]}, "voice": {"transcription_model": "whisper-1", "speech_model": null}}"#,
+        )
+        .unwrap();
+
+        assert!(document_rows(prior, new).is_empty());
+    }
+
+    #[test]
+    fn a_kind_without_its_own_labels_names_each_setting_by_its_field() {
+        let metadata = recorded(
+            swage_tool::configuration::TOPIC.kind(),
+            json!({"name": "Field notes", "tags": ["birds"]}),
+            json!({"name": "Riverside notes", "tags": ["birds"]}),
+        );
+
+        assert_eq!(
+            metadata["changes"],
+            json!([{
+                "path": ["name"],
+                "label": "Name",
+                "prior": "Field notes",
+                "new": "Riverside notes",
+            }])
+        );
     }
 }
