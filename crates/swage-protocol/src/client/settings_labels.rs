@@ -165,6 +165,10 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
     ("providers.*.has_credential", "Credential"),
     ("providers.*.plaintext_credentials", "Plaintext credentials"),
     ("models.*.default_effort", "Default effort"),
+    (
+        "models.*.capabilities.reasoning_replay",
+        "Earlier reasoning",
+    ),
     ("models.*.generation_preset", "Model compatibility"),
     ("generation_presets.*.max_tokens", "Max tokens"),
     ("generation_presets.*.temperature", "Temperature"),
