@@ -249,7 +249,15 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         turn_id: Uuid,
         delegated_history: Vec<swage_core::ChatMessage>,
         cancel_token: &CancellationToken,
+        admission: Option<swage_agent::delegation::DelegationAdmission>,
     ) -> Result<DelegatedAssembly, AgentError> {
+        let admission = admission
+            .map(|admission| {
+                admission
+                    .downcast::<crate::session_authority::Admission>()
+                    .map_err(|_| AgentError::InvalidConfig("invalid gateway turn admission".into()))
+            })
+            .transpose()?;
         let active_graph = self.state.turn_graph.active();
         let slot_context = crate::plugin::slot::slot_context(
             Some(session.id),
@@ -321,7 +329,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     super::dispatcher::call_hook_for(&self.state, hooks, Some(session.id));
                 Some(
                     tools
-                        .bind(session, turn_id, call_hook)
+                        .bind(session, turn_id, call_hook, admission)
                         .await
                         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
                 )
@@ -1011,7 +1019,7 @@ pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::Admi
                         .into(),
                 ));
             }
-            Ok(Box::new(admission) as Box<dyn Send + Sync>)
+            Ok(admission as swage_agent::delegation::DelegationAdmission)
         })
     })
 }
@@ -1410,6 +1418,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let target_dispatcher_build = build_gateway_dispatcher_for_unattended_execution(
             &self.state,
             GatewayDispatcherRequest {
+                admission: None,
                 tool_surface: None,
                 browser: Some(Arc::new(browser)),
                 config: &effective_target_resolved,

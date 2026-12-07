@@ -1328,8 +1328,8 @@ mod tests {
         );
         assert_eq!(
             approvals(policy(PermissionPreset::Workspace, false, false)),
-            serde_json::json!(["file_write", "shell"]),
-            "without the sandbox every acting tool is reviewed"
+            serde_json::json!(["shell"]),
+            "a relaxed sandbox adds no review"
         );
     }
 

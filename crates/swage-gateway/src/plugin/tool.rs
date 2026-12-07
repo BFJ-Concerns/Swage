@@ -486,6 +486,11 @@ mod tests {
         let permissions = PermissionConfig {
             allow: vec!["*".into()],
             deny: vec!["probe_denied".into()],
+            require_approval: vec![swage_tool::permission::RequireApprovalEntry {
+                tool_name: "probe_shell".into(),
+                timeout_secs: None,
+                timeout_policy: None,
+            }],
             ..PermissionConfig::default()
         };
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();

@@ -13,11 +13,10 @@ export type CreateTopicRequest = Omit<WireCreateTopicRequest, "description"> & {
 export type UpdateTopicRequest = WireUpdateTopicRequest;
 export type CreateWorkspaceAttachmentRequest = Omit<
   WireCreateWorkspaceAttachmentRequest,
-  "set_as_default" | "permissions" | "is_trusted"
+  "set_as_default" | "permissions"
 > & {
   set_as_default?: boolean;
   permissions?: string[];
-  is_trusted?: boolean;
 };
 export type { UpdateWorkspaceTrustRequest } from "./protocol/UpdateWorkspaceTrustRequest";
 

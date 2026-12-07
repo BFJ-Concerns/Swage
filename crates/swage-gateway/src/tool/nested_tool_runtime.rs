@@ -376,7 +376,7 @@ impl NestedToolRuntime {
         loop {
             let gateway_ctx = self
                 .gateway_context(&reached)
-                .with_admission(admission.clone());
+                .with_call_admission(admission.clone());
             let (tool_name, arguments) = (action.0.as_str(), &action.1);
             let result = if reviewed {
                 self.dispatcher

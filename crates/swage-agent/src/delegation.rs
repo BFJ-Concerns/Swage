@@ -139,12 +139,15 @@ pub struct DelegationExecutor {
     pub snapshot_recorder: Option<Arc<dyn DelegationSnapshotRecorder>>,
 }
 
+/// Opaque admission held for the child turn and available to its tool dispatcher.
+pub type DelegationAdmission = Arc<dyn std::any::Any + Send + Sync>;
+
 pub type AdmitDelegation = Arc<
     dyn Fn(
             Uuid,
             swage_protocol::client::permission::PermissionPreset,
             tokio_util::sync::CancellationToken,
-        ) -> futures::future::BoxFuture<'static, Result<Box<dyn Send + Sync>, AgentError>>
+        ) -> futures::future::BoxFuture<'static, Result<DelegationAdmission, AgentError>>
         + Send
         + Sync,
 >;
@@ -175,6 +178,7 @@ pub trait DelegationContextAssembler: Send + Sync {
         turn_id: Uuid,
         delegated_history: Vec<ChatMessage>,
         cancel_token: &CancellationToken,
+        admission: Option<DelegationAdmission>,
     ) -> Result<DelegatedAssembly, AgentError>;
 }
 
@@ -312,7 +316,7 @@ impl DelegationExecutor {
             }
         };
 
-        let _admission = match &self.admission {
+        let admission = match &self.admission {
             Some(admit) => Some(
                 admit(
                     session.id,
@@ -459,7 +463,13 @@ impl DelegationExecutor {
             }
             let assembled = self
                 .context_assembler
-                .assemble(&session, turn_id, delegated_history, &cancel_token)
+                .assemble(
+                    &session,
+                    turn_id,
+                    delegated_history,
+                    &cancel_token,
+                    admission.clone(),
+                )
                 .await?;
             let report = assembled.report;
             if let Some(recorder) = &self.snapshot_recorder {
@@ -910,6 +920,7 @@ mod tests {
             _turn_id: Uuid,
             delegated_history: Vec<ChatMessage>,
             _cancel_token: &CancellationToken,
+            _admission: Option<DelegationAdmission>,
         ) -> Result<DelegatedAssembly, AgentError> {
             Ok(DelegatedAssembly {
                 tool_dispatcher: None,

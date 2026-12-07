@@ -91,7 +91,10 @@ impl WorkspaceAttachmentService {
                 label,
                 path: canonical_path,
                 permissions,
-                is_trusted: req.is_trusted,
+                // Attaching a folder is the act of trusting it: its files are
+                // the topic's sessions' to work in, and its instruction files
+                // are read. Revoking trust later withdraws both.
+                is_trusted: true,
             })
             .await?;
         if req.set_as_default {

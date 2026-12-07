@@ -68,6 +68,7 @@ pub struct GatewayToolContext {
     /// The policy the turn's dispatcher decides this call under, for a tool
     /// that decides its own reach — a browser destination — the same way.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    admission: Option<Arc<crate::session_authority::Admission>>,
     invocation: Option<ToolInvocation>,
     base: SerializableToolContext,
     pub(crate) python_execution: Option<PythonExecution>,
@@ -93,7 +94,7 @@ pub struct GatewayToolContext {
     /// tool makes on the session's behalf, which settles its own record.
     /// A context built around another call's context starts without one,
     /// so a wrapper never reports for the call it wraps.
-    admission: Option<swage_tool::admission::Admission>,
+    call_admission: Option<swage_tool::admission::Admission>,
     /// Whether this context serves a call a host-side tool makes on the
     /// session's behalf. Such a call's native file changes are checked
     /// against the gateway's attachments where it executes, on the call as
@@ -111,6 +112,7 @@ impl GatewayToolContext {
         Self {
             questions: ctx.questions(),
             call_policy: None,
+            admission: None,
             invocation: ctx
                 .as_any()
                 .downcast_ref::<Self>()
@@ -124,7 +126,7 @@ impl GatewayToolContext {
             session_dispatcher: None,
             process_placement: None,
             plugin_completion_config: None,
-            admission: None,
+            call_admission: None,
             on_session_behalf: false,
         }
     }
@@ -137,8 +139,11 @@ impl GatewayToolContext {
 
     /// Report what this context's call is handed to execution as into
     /// `admission`.
-    pub(crate) fn with_admission(mut self, admission: swage_tool::admission::Admission) -> Self {
-        self.admission = Some(admission);
+    pub(crate) fn with_call_admission(
+        mut self,
+        admission: swage_tool::admission::Admission,
+    ) -> Self {
+        self.call_admission = Some(admission);
         self
     }
 
@@ -154,6 +159,10 @@ impl GatewayToolContext {
     /// The policy the turn decides this call under; absent outside a turn.
     pub fn call_policy(&self) -> Option<swage_tool::session_policy::TurnCallPolicy> {
         self.call_policy
+    }
+
+    pub(crate) fn admission(&self) -> Option<&Arc<crate::session_authority::Admission>> {
+        self.admission.as_ref()
     }
 
     /// Carry the question gate of the call this context is built for — a
@@ -281,7 +290,7 @@ impl ToolContext for GatewayToolContext {
     }
 
     fn admitted_to_execution(&self, tool: &str, arguments: &serde_json::Value) {
-        if let Some(admission) = &self.admission {
+        if let Some(admission) = &self.call_admission {
             admission.admit(tool, arguments);
         }
     }
@@ -370,6 +379,7 @@ pub struct GatewayExecutionStrategy {
     /// The policy the dispatcher this strategy serves decides its calls
     /// under, handed to each call's context.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    admission: Option<Arc<crate::session_authority::Admission>>,
     plugin_completion_config: Option<Arc<ResolvedConfig>>,
 }
 
@@ -393,6 +403,7 @@ impl GatewayExecutionStrategy {
             session_dispatcher: None,
             process_placement: None,
             call_policy: None,
+            admission: None,
             plugin_completion_config: None,
         }
     }
@@ -424,6 +435,14 @@ impl GatewayExecutionStrategy {
         self
     }
 
+    pub(crate) fn with_admission(
+        mut self,
+        admission: Option<Arc<crate::session_authority::Admission>>,
+    ) -> Self {
+        self.admission = admission;
+        self
+    }
+
     /// The policy the dispatcher this strategy serves decides its calls
     /// under.
     pub fn with_call_policy(mut self, policy: swage_tool::session_policy::TurnCallPolicy) -> Self {
@@ -434,6 +453,23 @@ impl GatewayExecutionStrategy {
 
 #[async_trait]
 impl ToolExecutionStrategy for GatewayExecutionStrategy {
+    fn check_admission(&self, tool_name: &str) -> Result<(), ToolError> {
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.is_superseded())
+        {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.into(),
+                message:
+                    "The permission preset changed. Start a new turn to make another tool call."
+                        .into(),
+            }
+            .before_execution());
+        }
+        Ok(())
+    }
+
     async fn execute(
         &self,
         tool: &dyn Tool,
@@ -452,14 +488,22 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             )
             .await?
         };
+        self.check_admission(tool_name)?;
         let mut gateway_ctx =
             GatewayToolContext::new(ctx, self.ws_tx.clone(), Arc::clone(&self.storage))
                 .with_app_state(self.app_state.clone())
                 .with_session_dispatcher(self.session_dispatcher.clone())
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
+        gateway_ctx.admission = self.admission.clone();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
+        crate::turn::refresh_attachment_roots(
+            &self.storage,
+            ctx.session_id(),
+            &mut gateway_ctx.base.allowed_paths,
+        )
+        .await;
 
         if let Some(device) = self
             .device
@@ -473,6 +517,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 true,
             )
             .await?;
+            self.check_admission(tool_name)?;
             let state = self
                 .app_state
                 .as_ref()
@@ -925,6 +970,77 @@ mod tests {
         );
         assert_eq!(observed.1.as_deref(), Some("call-123"));
         assert_eq!(observed.2, Some(turn_id));
+    }
+
+    /// A folder attached to the session's topic after the turn fixed its
+    /// roots is the turn's to read at its next call. A location the person
+    /// allowed that is also an untrusted attachment's folder stays allowed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_tool_follows_the_attachments_as_they_stand_at_each_call() {
+        use swage_storage::store::TopicStore;
+
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let sqlite = Arc::new(SqliteStorage::in_memory().unwrap());
+        let storage: Arc<dyn swage_storage::store::Storage> = sqlite.clone();
+        let secret_manager = Arc::new(crate::secret::SecretManager::new(Arc::clone(&storage)));
+        let executor = GatewayExecutionStrategy::new(
+            None,
+            ws_tx,
+            None,
+            secret_manager,
+            Arc::clone(&storage),
+            None,
+        );
+        let topic = sqlite.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let attached = tempfile::tempdir().unwrap();
+        let folder = attached.path().canonicalize().unwrap();
+        std::fs::write(folder.join("notes.txt"), "attached mid-turn").unwrap();
+        let mut ctx = MockToolContext::new("agent", session.id.to_string());
+        ctx.working_directory = scratch.path().to_path_buf();
+        let tool = crate::tool::file_read::FileReadTool {
+            max_output_bytes: 1_000,
+        };
+        let path = folder.join("notes.txt").to_string_lossy().into_owned();
+        let read = async |ctx: &MockToolContext| {
+            executor
+                .execute(&tool, "file_read", &json!({ "path": path }), ctx)
+                .await
+        };
+
+        let attachment = storage
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id: topic.id,
+                label: "attached".into(),
+                path: folder.to_string_lossy().into_owned(),
+                permissions: vec!["read".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        let output = read(&ctx).await.expect("the attached folder is readable");
+        assert_eq!(output["output"], "attached mid-turn");
+
+        storage
+            .set_workspace_trust(attachment.id, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                read(&ctx).await,
+                Err(ToolError::RequiresLocationApproval { .. })
+            ),
+            "an untrusted folder is not added"
+        );
+        ctx.allowed_paths = vec![folder.clone()];
+        let output = read(&ctx)
+            .await
+            .expect("the person's answer for the folder still holds");
+        assert_eq!(output["output"], "attached mid-turn");
     }
 
     #[tokio::test]

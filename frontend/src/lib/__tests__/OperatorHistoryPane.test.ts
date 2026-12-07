@@ -369,7 +369,7 @@ describe("OperatorHistoryPane", () => {
       // A recorded value neither the history entry nor the inspector shows.
       provider_visible: { reasoning: [{ round: 1, content: "", details: { api_key: secretValue } }] },
       duration: { secs: 0, nanos: 1 },
-    }, running: false });
+    }, running: false, isolation: null });
 
     component = mount(OperatorHistoryPane, { target: document.body });
 

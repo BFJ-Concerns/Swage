@@ -914,6 +914,20 @@ fn validate_toml_at_level(
                     },
                 ));
             }
+            // A session starts under its install's or topic's preset; the
+            // agent it talks to does not choose its own starting authority.
+            if section_name == "permission_preset" && *level == HierarchyLevel::Agent {
+                problems.push(make_problem(
+                    file_path,
+                    Some(section_name.clone()),
+                    ConfigProblemKind::SemanticError {
+                        message: "permission_preset is set in the install's or a topic's \
+                                  config.toml: a new session starts under its scope's preset, \
+                                  not one its agent chooses"
+                            .to_string(),
+                    },
+                ));
+            }
             continue;
         }
 
@@ -2093,6 +2107,18 @@ allowed_fields = ["user"]
             problems[0].field_path.as_deref(),
             Some("sessions.max_delegation_depth")
         );
+    }
+
+    #[test]
+    fn only_the_install_and_a_topic_choose_a_sessions_starting_preset() {
+        let body = "permission_preset = \"unrestricted\"\n";
+        for level in [HierarchyLevel::Global, HierarchyLevel::Topic] {
+            assert!(parse_and_validate_at_level(body, &path("config.toml"), &level).is_ok());
+        }
+        let problems =
+            parse_and_validate_at_level(body, &path("config.toml"), &HierarchyLevel::Agent)
+                .unwrap_err();
+        assert_eq!(problems[0].field_path.as_deref(), Some("permission_preset"));
     }
 
     #[test]

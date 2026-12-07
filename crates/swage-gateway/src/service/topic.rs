@@ -2,6 +2,9 @@ use std::{path::PathBuf, sync::Arc};
 
 use uuid::Uuid;
 
+use crate::config_change::{ConfigChange, ConfigChangeCaller, record_config_change};
+use crate::state::AppState;
+
 use swage_core::GatewayError;
 use swage_storage::{
     model::{NewTopic, TopicSlug},
@@ -47,6 +50,11 @@ impl TopicService {
             config_root,
             config: swage_config::ResolvedConfig::default(),
         }
+    }
+
+    pub(crate) fn for_gateway(state: &AppState) -> Self {
+        Self::new(state.topic_store.clone(), state.config_root.clone())
+            .with_config(state.active_config())
     }
 
     pub fn with_config(mut self, config: swage_config::ResolvedConfig) -> Self {
@@ -230,6 +238,46 @@ impl TopicService {
 
         Ok(())
     }
+}
+
+/// Update the topic's authored fields and attribute the change to its caller.
+pub(crate) async fn update_topic(
+    state: &AppState,
+    id: Uuid,
+    request: UpdateTopicRequest,
+    caller: ConfigChangeCaller<'_>,
+) -> Result<TopicResponse, GatewayError> {
+    let _update = state.config_updates.lock().await;
+    let service = TopicService::for_gateway(state);
+    let prior = topic_fields(&service.get_topic(id).await?);
+    let topic = service.update_topic(id, request).await?;
+    let current = topic_fields(&topic);
+    if prior != current {
+        let (source, session_id) = caller.audit_fields();
+        record_config_change(
+            state,
+            ConfigChange {
+                entity_kind: swage_tool::configuration::TOPIC.kind(),
+                entity_id: &id.to_string(),
+                action: "update_topic",
+                source,
+                session_id,
+                summary: &format!("Updated settings for topic {}", topic.name),
+                prior_state: Some(prior),
+                new_state: Some(current),
+            },
+        )
+        .await?;
+    }
+    Ok(topic)
+}
+
+fn topic_fields(topic: &TopicResponse) -> serde_json::Value {
+    serde_json::json!({
+        "name": topic.name,
+        "description": topic.description,
+        "tags": topic.tags,
+    })
 }
 
 #[cfg(test)]

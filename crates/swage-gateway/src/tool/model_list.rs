@@ -124,7 +124,8 @@ impl Tool for ModelListTool {
          the id a workflow call runs on when neither the call nor its script's `defaults` \
          gives a `model`, an `agent` or a `task`. The listing is read from configuration: it \
          uses no provider credential, calls no provider and changes nothing, so a listed \
-         model can still be unavailable when a call is made."
+         model can still be unavailable when a call is made. The providers behind these \
+         models, and each model's default effort, are read and changed with `model_provider`."
     }
 
     fn parameters(&self) -> Value {

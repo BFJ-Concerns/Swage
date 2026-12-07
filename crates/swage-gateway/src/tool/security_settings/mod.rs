@@ -1,0 +1,128 @@
+//! Granted tool for the security checks of the install and of each topic.
+//!
+//! A conversational front on `crate::security_settings`, the service the
+//! settings surface reads and saves through.
+
+mod definition;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use swage_core::ToolError;
+use swage_protocol::client::security_settings::{SaveSecuritySettingsRequest, SettingsScope};
+use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
+use uuid::Uuid;
+
+use crate::config_change::ConfigChangeCaller;
+use crate::security_settings::{read_security_settings, save_security_settings};
+
+pub struct SecuritySettingsTool;
+
+const NAME: &str = configuration::SECURITY_SETTINGS.kind();
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    Install,
+    Topic,
+}
+
+#[async_trait]
+impl super::Tool for SecuritySettingsTool {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn description(&self) -> &str {
+        definition::DESCRIPTION
+    }
+
+    fn parameters(&self) -> Value {
+        definition::parameters()
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    fn effect(&self, params: &Value) -> CallEffect {
+        if params["action"] == "read" {
+            CallEffect::Observe
+        } else {
+            CallEffect::Act
+        }
+    }
+
+    async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {
+        let Value::Object(mut fields) = params else {
+            return Err(super::invalid_configuration_call(
+                NAME,
+                "Supply a settings object.".into(),
+            ));
+        };
+        let action = fields.remove("action");
+        let scope: Scope = serde_json::from_value(fields.remove("scope").unwrap_or(Value::Null))
+            .map_err(|error| super::invalid_configuration_call(NAME, error.to_string()))?;
+        let topic_id: Option<Uuid> =
+            serde_json::from_value(fields.remove("topic_id").unwrap_or(Value::Null))
+                .map_err(|error| super::invalid_configuration_call(NAME, error.to_string()))?;
+        let state = super::require_gateway_state(
+            context,
+            NAME,
+            "Security settings require a gateway session.",
+        )?;
+        let scope = match (scope, topic_id) {
+            (Scope::Install, None) => SettingsScope::Install,
+            (Scope::Install, Some(_)) => {
+                return Err(super::invalid_configuration_call(
+                    NAME,
+                    "Use topic_id only with topic scope.".into(),
+                ));
+            }
+            (Scope::Topic, Some(topic_id)) => SettingsScope::Topic { topic_id },
+            (Scope::Topic, None) => {
+                let (topic_id, location, _) =
+                    super::knowledge::session_topic(NAME, state, context).await?;
+                if location.is_general() {
+                    return Err(super::invalid_configuration_call(
+                        NAME,
+                        "This session has no topic. Use topic_id to name one.".into(),
+                    ));
+                }
+                SettingsScope::Topic { topic_id }
+            }
+        };
+        let result = match action.as_ref().and_then(Value::as_str) {
+            Some("read") if fields.is_empty() => read_security_settings(state, scope).await,
+            Some("save") if !fields.is_empty() => {
+                let request: SaveSecuritySettingsRequest =
+                    serde_json::from_value(Value::Object(fields)).map_err(|error| {
+                        super::invalid_configuration_call(NAME, error.to_string())
+                    })?;
+                let caller = ConfigChangeCaller::from_tool(NAME, context)?;
+                save_security_settings(state, scope, request, caller).await
+            }
+            Some("read") => {
+                return Err(super::invalid_configuration_call(
+                    NAME,
+                    "Use save to supply settings.".into(),
+                ));
+            }
+            Some("save") => {
+                return Err(super::invalid_configuration_call(
+                    NAME,
+                    "Supply at least one setting to save.".into(),
+                ));
+            }
+            _ => {
+                return Err(super::invalid_configuration_call(
+                    NAME,
+                    "Use read or save.".into(),
+                ));
+            }
+        };
+        result
+            .map(|settings| json!(settings))
+            .map_err(|error| super::configuration_call_error(NAME, error))
+    }
+}

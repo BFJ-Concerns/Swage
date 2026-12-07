@@ -155,8 +155,8 @@ async fn ptc_state(
     // These tests exercise Python tool chaining itself. Approval routing and
     // the workspace permission gate are covered separately, so the programs
     // run on the host, python_execute is gated only where a test asks for it,
-    // and the topic has full workspace permissions. An unsandboxed workspace
-    // session asks before each program runs; an unrestricted one does not.
+    // and the topic has full workspace permissions. A sandbox switched off
+    // adds no question of its own: only the approval list asks.
     config.runtime.tools.permissions.require_approval = ask;
     config.sandbox.enabled = false;
     config.runtime.tools.permissions.deny = deny;
@@ -819,8 +819,9 @@ async fn ptc_nested_shell_obeys_the_calling_turns_denial() {
 }
 
 /// Run a program whose own `shell` call is on the approval list as `shell`,
-/// in an unsandboxed workspace session, answering the program's question and
-/// then the nested call's with `nested_decision`, or leaving it unanswered.
+/// with `python_execute` on it too, in an unsandboxed workspace session,
+/// answering the program's question and then the nested call's with
+/// `nested_decision`, or leaving it unanswered.
 async fn run_program_answering_its_nested_question(
     shell: swage_config::model::RequireApprovalEntry,
     nested_decision: Option<&str>,
@@ -858,7 +859,10 @@ async fn run_program_answering_its_nested_question(
         provider,
         swage_protocol::client::permission::PermissionPreset::Workspace,
         vec![],
-        vec![shell],
+        vec![
+            swage_config::model::RequireApprovalEntry::Simple("python_execute".into()),
+            shell,
+        ],
     )
     .await;
     let body: Value = reqwest::Client::new()

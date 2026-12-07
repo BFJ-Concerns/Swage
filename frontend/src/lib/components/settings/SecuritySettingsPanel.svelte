@@ -31,7 +31,7 @@
     proxy: "Through the recording proxy",
   };
   const PRESET_LABELS: Record<PermissionPreset, string> = {
-    workspace: "Workspace — asks only at the boundary, sandboxed",
+    workspace: "Workspace — asks at the boundary",
     read_only: "Read-only — reads and browses, never acts",
     unrestricted: "Unrestricted — asks nothing, no sandbox",
   };
@@ -135,9 +135,13 @@
   {#if security}
     <div aria-label="Effective security checks">
       <p>New sessions start: {PRESET_LABELS[security.effective.permission_preset]}</p>
-      <p>Sandbox: {security.effective.sandbox_enabled ? "On" : "Off"}</p>
+      <p>Sandbox: {security.effective.sandbox_enabled && security.effective.permission_preset !== "unrestricted" ? "On" : "Off"}</p>
       <p>Sandbox network: {NETWORK_LABELS[security.effective.sandbox_network]}</p>
-      <p>Approval prompts: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
+      {#if security.effective.permission_preset === "workspace" && !security.effective.questions_skipped}
+        <p>Configured approval rules: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
+      {:else}
+        <p>Approval prompts for new sessions: none</p>
+      {/if}
       <p>Access gate: {security.effective.access_gate}{topicId ? " (install setting)" : ""}</p>
       {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
     </div>

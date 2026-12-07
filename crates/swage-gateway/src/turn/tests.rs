@@ -21163,7 +21163,13 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
     );
 
     let output = assembler
-        .assemble(&session, Uuid::new_v4(), vec![], &CancellationToken::new())
+        .assemble(
+            &session,
+            Uuid::new_v4(),
+            vec![],
+            &CancellationToken::new(),
+            None,
+        )
         .await
         .expect("assemble delegated context");
     let context = output
@@ -21210,7 +21216,13 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         .await
         .expect("update delegated session value through the session_values tool");
     let recomposed = assembler
-        .assemble(&session, Uuid::new_v4(), vec![], &CancellationToken::new())
+        .assemble(
+            &session,
+            Uuid::new_v4(),
+            vec![],
+            &CancellationToken::new(),
+            None,
+        )
         .await
         .expect("reassemble delegated context");
     let recomposed_context = recomposed
@@ -30358,6 +30370,196 @@ mod reference_materials {
             None,
         );
         assert!(without.iter().all(|element| element.name() != "materials"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_under_the_old_one() {
+    let home = SwageHomeGuard::new();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let general = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(new_session(general.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "Research".into(),
+            slug: TopicSlug::new("research").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    TopicStore::update(
+        storage.as_ref(),
+        topic.id,
+        None,
+        Some("Initial description".into()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let provider = Arc::new(MultiRoundMockProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "topic-update".into(),
+                name: "topic".into(),
+                arguments: serde_json::json!({"action": "update", "topic_id": topic.id, "description": "Updated description"}),
+            },
+            StreamChunk::ToolUse {
+                call_id: "security-update".into(),
+                name: "security_settings".into(),
+                arguments: serde_json::json!({"action": "save", "scope": "topic", "topic_id": topic.id, "sandbox_enabled": false}),
+            },
+            StreamChunk::ToolUse {
+                call_id: "switch".into(),
+                name: "session_permission_preset".into(),
+                arguments: serde_json::json!({"action": "switch", "preset": "read_only"}),
+            },
+            StreamChunk::ToolUse {
+                call_id: "later".into(),
+                name: "agent_definition".into(),
+                arguments: serde_json::json!({"action": "list"}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "Preset switched.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]));
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.allow = vec!["configuration".into()];
+    config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::Simple(
+            "agent_definition".into(),
+        )];
+    let dispatcher =
+        crate::startup::build_tool_dispatcher_with_browser(&config, storage.clone(), false);
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        provider,
+        config,
+        dispatcher,
+        None,
+        home.path().to_path_buf(),
+    )
+    .with_test_sandbox();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        process_turn(
+            &state,
+            session.id,
+            None,
+            "Switch this session to read-only.",
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        ),
+    )
+    .await;
+    if result.is_err() {
+        let pending = storage.list_all_pending().await.unwrap();
+        let subjects: Vec<_> = pending.iter().map(|question| &question.subject).collect();
+        panic!("configuration turn did not finish, pending questions: {subjects:?}");
+    }
+    result.unwrap().unwrap();
+
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Completed);
+    let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+    let switched = calls.iter().find(|call| call.call_id == "switch").unwrap();
+    let refused = calls.iter().find(|call| call.call_id == "later").unwrap();
+    assert_eq!(switched.status.as_deref(), Some("success"));
+    assert_eq!(
+        serde_json::to_value(refused.execution).unwrap()["stage"],
+        "not_started"
+    );
+    assert!(
+        refused
+            .result
+            .as_deref()
+            .unwrap()
+            .contains("permission preset changed")
+    );
+    assert_eq!(
+        storage
+            .get_session(session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .permission_preset,
+        Some(swage_protocol::client::permission::PermissionPreset::ReadOnly),
+    );
+    let changes = storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            entity_kind: Some("session_permission_preset".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].session_id, Some(session.id));
+    assert_eq!(changes[0].metadata["source"], "session_permission_preset");
+    assert_eq!(changes[0].metadata["prior_state"]["preset"], "workspace");
+    assert_eq!(changes[0].metadata["new_state"]["preset"], "read_only");
+
+    for (kind, setting, prior, new) in [
+        (
+            "topic",
+            "description",
+            serde_json::json!("Initial description"),
+            serde_json::json!("Updated description"),
+        ),
+        (
+            "security_settings",
+            "sandbox_enabled",
+            serde_json::Value::Null,
+            serde_json::json!(false),
+        ),
+    ] {
+        let changes = storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some(kind.into()),
+                entity_id: Some(topic.id.to_string()),
+                event_kind: Some("configuration_change".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(changes.len(), 1, "{kind}");
+        let change = &changes[0];
+        assert_eq!(change.session_id, Some(session.id));
+        assert_eq!(change.metadata["source"], kind);
+        for (side, expected) in [("prior_state", prior), ("new_state", new)] {
+            let snapshot = &change.metadata[side];
+            let fields = snapshot.get("overrides").unwrap_or(snapshot);
+            assert_eq!(fields[setting], expected, "{kind} {side}");
+        }
     }
 }
 

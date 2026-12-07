@@ -54,12 +54,15 @@ pub async fn get_turn_context(
     // The turn's state is read before its record, so a record read as ended
     // was read after the turn ended: never an earlier record paired with a
     // later state.
-    let running = state
+    let turn = state
         .storage
         .get_turn(turn_id)
         .await
-        .map_err(|e| ApiError::from(GatewayError::Storage(e)))?
-        .is_some_and(|turn| !turn.state.is_terminal());
+        .map_err(|e| ApiError::from(GatewayError::Storage(e)))?;
+    let running = turn.as_ref().is_some_and(|turn| !turn.state.is_terminal());
+    let execution_isolation = turn
+        .and_then(|turn| turn.execution_isolation)
+        .map(isolation_view);
     let snapshot = state
         .storage
         .get_snapshot(turn_id)
@@ -78,6 +81,7 @@ pub async fn get_turn_context(
                     turn_id,
                     report,
                     running,
+                    execution_isolation,
                 },
                 |response, secrets| {
                     swage_storage::mask_context_report(&mut response.report, secrets)

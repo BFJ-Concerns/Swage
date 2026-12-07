@@ -451,7 +451,7 @@ describe("turn context inspector trigger", () => {
       effective_tool_permissions: undefined,
       provider_visible: undefined,
       duration: { secs: 0, nanos: 1 },
-    }, running: false }));
+    }, running: false, isolation: null }));
     const store = makeConversationStore([
       makeAssistantMessage(
         "First recorded response",

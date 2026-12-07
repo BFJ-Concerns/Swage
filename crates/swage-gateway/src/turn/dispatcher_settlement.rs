@@ -23,6 +23,7 @@ use swage_protocol::client::permission::PermissionPreset;
 
 /// What the coordinator resolved for building the turn's dispatcher.
 pub(super) struct DispatcherSettlement<'a> {
+    pub(super) admission: Arc<crate::session_authority::Admission>,
     pub(super) tool_surface: super::dispatcher::SessionToolSurface,
     pub(super) config: &'a swage_config::ResolvedConfig,
     pub(super) agent_config: &'a AgentConfig,
@@ -54,6 +55,7 @@ pub(super) async fn settle_turn_dispatcher(
     settlement: DispatcherSettlement<'_>,
 ) -> Result<SettledDispatcher, GatewayError> {
     let DispatcherSettlement {
+        admission,
         tool_surface,
         config,
         agent_config,
@@ -75,6 +77,7 @@ pub(super) async fn settle_turn_dispatcher(
     let dispatcher_build = match build_gateway_dispatcher(
         state,
         GatewayDispatcherRequest {
+            admission: Some(Arc::clone(&admission)),
             tool_surface: Some(tool_surface.clone()),
             browser: None,
             config,
@@ -226,6 +229,7 @@ pub(super) async fn settle_turn_dispatcher(
                 build_gateway_dispatcher(
                     state,
                     GatewayDispatcherRequest {
+                        admission: Some(Arc::clone(&admission)),
                         tool_surface: Some(tool_surface.clone()),
                         browser: None,
                         config: &unsandboxed_config,

@@ -18,11 +18,11 @@ use uuid::Uuid;
 
 use crate::service;
 use crate::state::AppState;
-use crate::tool::Tool;
+use crate::tool::{Given, Tool};
 
 pub struct AgentDefinitionTool;
 
-pub const NAME: &str = "agent_definition";
+pub const NAME: &str = swage_tool::configuration::AGENT_DEFINITION.kind();
 const ACTIONS: &[&str] = &["create", "update", "delete", "list"];
 const SCOPES: &[&str] = &["global", "topic"];
 /// The surface named in each recorded change.
@@ -56,25 +56,6 @@ fn map(error: GatewayError) -> ToolError {
     match error {
         GatewayError::ValidationError(message) => invalid(message),
         other => failed(other),
-    }
-}
-
-/// How a call spoke of one field: left it out, set it to null, or gave a
-/// value. `update` needs all three — an omitted field keeps its stored
-/// value, a null clears an optional one — where `create` reads only the
-/// last.
-enum Given<T> {
-    Absent,
-    Cleared,
-    Value(T),
-}
-
-impl<T> Given<T> {
-    fn into_option(self) -> Option<T> {
-        match self {
-            Given::Value(value) => Some(value),
-            Given::Absent | Given::Cleared => None,
-        }
     }
 }
 
@@ -280,7 +261,9 @@ impl Tool for AgentDefinitionTool {
          It applies when the person asks for an agent they can choose for later sessions to \
          be made or changed, or asks which agents exist. It does not change the session you \
          are in: a definition governs sessions started under it, and a change reaches a \
-         session already running under that definition from its next turn.\n\n\
+         session already running under that definition from its next turn. A definition \
+         carries no reasoning effort of its own: a model's default effort is changed with \
+         `model_provider`, for every session on that model.\n\n\
          A definition is stored for every topic unless `scope` is `topic`, which stores it for \
          this session's topic alone, where it hides a global definition with the same id. Every \
          create, update and delete is written to the audit trail with the definition's whole \

@@ -166,6 +166,7 @@ pub(super) async fn session_tool_surface(
 }
 
 pub(crate) struct GatewayDispatcherRequest<'a> {
+    pub(crate) admission: Option<Arc<crate::session_authority::Admission>>,
     pub(crate) tool_surface: Option<SessionToolSurface>,
     pub(crate) browser: Option<Arc<crate::browser::BrowserTurn>>,
     pub(crate) config: &'a swage_config::ResolvedConfig,
@@ -1482,6 +1483,7 @@ pub(crate) async fn build_gateway_dispatcher(
     request: GatewayDispatcherRequest<'_>,
 ) -> Result<GatewayDispatcherBuild, swage_core::SandboxError> {
     let GatewayDispatcherRequest {
+        admission,
         tool_surface,
         browser,
         config,
@@ -1643,7 +1645,7 @@ pub(crate) async fn build_gateway_dispatcher(
         credentials,
         python_egress: egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled),
     });
-    let dispatcher = environment.dispatcher(registry, environment.call_hook.clone())?;
+    let dispatcher = environment.dispatcher(registry, environment.call_hook.clone(), admission)?;
     let delegated_tools = session_id.is_none().then(|| DelegatedTools {
         environment,
         base_registry,
@@ -1673,6 +1675,7 @@ impl DelegatedTools {
         session: &swage_storage::Session,
         turn_id: Uuid,
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
+        admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
         let mut registry = self.base_registry.for_agent(&session.agent_id);
         if self
@@ -1702,6 +1705,7 @@ impl DelegatedTools {
         self.environment.dispatcher(
             Arc::new(registry),
             call_hook.or_else(|| self.environment.call_hook.clone()),
+            admission,
         )
     }
 }
@@ -1729,6 +1733,7 @@ impl DispatcherEnvironment {
         &self,
         registry: Arc<swage_tool::registry::ToolRegistry>,
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
+        admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
         let state = &self.state;
         let call_policy = self.call_policy;
@@ -1743,6 +1748,7 @@ impl DispatcherEnvironment {
                 Some(state.clone()),
             )
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
+            .with_admission(admission.clone())
             .with_call_policy(call_policy)
         };
         let dispatcher = ToolDispatcher::new(
@@ -2244,6 +2250,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                admission: None,
                 tool_surface: None,
                 browser: None,
                 config: &effective,
@@ -2439,6 +2446,7 @@ mod tests {
         let build = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                admission: None,
                 tool_surface: None,
                 browser: None,
                 config: &config,
@@ -2524,6 +2532,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                admission: None,
                 tool_surface: None,
                 browser: None,
                 config: &config,
@@ -2724,6 +2733,7 @@ mod tests {
             let build = build_gateway_dispatcher(
                 &state,
                 GatewayDispatcherRequest {
+                    admission: None,
                     tool_surface: None,
                     browser: None,
                     config: &config,
@@ -3038,6 +3048,7 @@ mod tests {
         build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                admission: None,
                 tool_surface: None,
                 browser: None,
                 config: &config,
@@ -3088,6 +3099,7 @@ mod tests {
         let result = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                admission: None,
                 tool_surface: None,
                 browser: None,
                 config: &config,
