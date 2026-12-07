@@ -625,7 +625,7 @@ async fn a_worker_the_run_cut_short_reads_cut_short_not_failed() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_run_closes_started_entries_and_provider_rounds() {
     use crate::workflow::test_support::dispatch_attempt;
     use swage_protocol::client::workflow::{WorkflowAttemptCause, WorkflowProviderRoundOutcome};
@@ -677,7 +677,11 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         .unwrap();
     dispatch_attempt(&storage, intent.id, WorkflowAttemptCause::First, turn.id).await;
     storage
-        .open_provider_round(turn.id, 1, serde_json::json!({"outcome": "in_progress"}))
+        .open_provider_round(
+            turn.id,
+            1,
+            serde_json::to_value(WorkflowProviderRoundOutcome::Outstanding).unwrap(),
+        )
         .await
         .unwrap();
     let ending = WorkflowRunEnding::Threw {

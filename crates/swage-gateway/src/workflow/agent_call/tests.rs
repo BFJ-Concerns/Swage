@@ -141,10 +141,26 @@ async fn schema_exhaustion_masks_the_whole_final_reply_before_taking_its_suffix(
     let reply = format!("beginning {}{secret}{tail}", ".".repeat(80));
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let (state, _provider) = scripted_state(&storage, vec![scripted_text_output(&reply)]);
-    state
-        .storage
-        .registered_secret_values()
-        .replace(vec!["final-credential".into(), secret.into()]);
+    let credentials = tempfile::tempdir().unwrap();
+    for (name, value) in [("short", "final-credential"), ("long", secret)] {
+        let path = credentials.path().join(name);
+        std::fs::write(&path, value).unwrap();
+        state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: name.into(),
+                material_kind: "provider_key".into(),
+                owner_kind: "service".into(),
+                backend_kind: "file".into(),
+                scope_kind: "gateway".into(),
+                scope_id: None,
+                metadata: None,
+                value: None,
+                external_reference: Some(path.to_string_lossy().into_owned()),
+            })
+            .await
+            .unwrap();
+    }
     let topic = storage.general_scope().await.unwrap();
     let Json(started) = start_inline_run(
         State(state.clone()),
