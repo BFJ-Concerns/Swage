@@ -540,42 +540,8 @@ impl PluginSlot {
             ));
         }
         let started = std::time::Instant::now();
-        let descriptors = elements
-            .iter()
-            .map(|element| {
-                let messages = swage_context::js_assembly::rendered_content(&**element, variables);
-                let source = element.source();
-                let report = swage_context::report::ElementReport {
-                    name: element.name().to_owned(),
-                    source: source.clone(),
-                    priority: element.priority(),
-                    token_count: if element.renders_session_values() {
-                        tokeniser.count_messages(&messages)
-                    } else {
-                        element.token_count(tokeniser)
-                    },
-                    preview: element.report_preview().or_else(|| {
-                        swage_context::assembly::safe_metadata_preview(element.name(), &source)
-                    }),
-                    full_text: Some(swage_context::report::element_full_text(&messages)),
-                    named_assembly: None,
-                };
-                swage_protocol::plugin::ContextProgramElement {
-                    name: element.name().to_owned(),
-                    priority: element.priority(),
-                    messages: element
-                        .content()
-                        .iter()
-                        .map(|message| serde_json::to_value(message).expect("message"))
-                        .collect(),
-                    rendered_messages: messages
-                        .iter()
-                        .map(|message| serde_json::to_value(message).expect("message"))
-                        .collect(),
-                    report,
-                }
-            })
-            .collect::<Vec<_>>();
+        let descriptors =
+            swage_context::context_program::program_elements(elements, variables, tokeniser);
         let input = serde_json::to_value(swage_protocol::plugin::ContextProgramInput {
             elements: descriptors.clone(),
             variables: variables.clone(),
