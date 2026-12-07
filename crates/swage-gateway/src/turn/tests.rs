@@ -30701,6 +30701,165 @@ async fn a_step_after_context_assembly_edits_what_the_model_call_receives() {
     assert_eq!(steps[0].metadata["outcome"], "completed");
 }
 
+/// A step before context assembly drops one element and writes another:
+/// the model call receives the written one, the assembly report declares
+/// the dropped one as the step's choice, and the visit is recorded with the
+/// elements the step was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_context_assembly_edits_the_elements_the_program_composes() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured_requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("element-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"element-steps\"\nversion = \"1\"\ndescription = \"Trims the context.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"trim\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("trim", (input) => {
+            const dropped = input.elements.find(
+                (element) => element.name !== "history" && element.rendered_messages.length > 0
+            );
+            const elements = input.elements.filter((element) => element !== dropped);
+            elements.push({
+                name: "brief-note",
+                priority: 0,
+                rendered_messages: [{ role: "user", content: "note added before assembly" }],
+            });
+            return { ...input, elements };
+        });"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("element-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ContextProgram)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "trim".into(),
+            slot: TurnSlot::ContextProgram,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "element-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let requests = captured_requests.lock().unwrap().clone();
+    assert!(
+        serde_json::to_string(&requests[0].messages)
+            .unwrap()
+            .contains("note added before assembly"),
+        "{:?}",
+        requests[0].messages
+    );
+    let mut report = None;
+    while let Ok(event) = rx.try_recv() {
+        if let ServerEvent::ContextAssembled {
+            report: assembled, ..
+        } = event
+        {
+            report = Some(assembled);
+        }
+    }
+    let report = report.expect("the assembly report");
+    assert!(
+        report
+            .elements
+            .iter()
+            .any(|element| element.name == "brief-note"),
+        "{:?}",
+        report.elements
+    );
+    assert_eq!(report.declared_omissions.len(), 1, "{report:?}");
+    let dropped = &report.declared_omissions[0].element;
+    assert_ne!(dropped, "history");
+    assert!(
+        report
+            .elements
+            .iter()
+            .all(|element| &element.name != dropped),
+        "{report:?}"
+    );
+
+    let steps: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].metadata["site"], "context_program");
+    assert_eq!(steps[0].metadata["step"]["id"], "trim");
+    assert_eq!(steps[0].metadata["revision"], revision.revision);
+    assert_eq!(steps[0].metadata["outcome"], "completed");
+    let given = steps[0].metadata["input"]["elements"]
+        .as_array()
+        .expect("the elements the step was given");
+    assert!(given.iter().any(|element| &element["name"] == dropped));
+    assert!(given.iter().all(|element| element["name"] != "brief-note"));
+}
+
 /// A step after the model call edits the reply the turn shows and stores,
 /// and its visit records the reply as the model gave it.
 #[tokio::test(flavor = "multi_thread")]

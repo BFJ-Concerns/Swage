@@ -593,18 +593,12 @@ fn takes(slot: TurnSlot, filler: &StepFiller) -> bool {
 }
 
 /// Whether the kernel's point for `slot` runs added steps at `position`:
-/// around the succession body, the curation pass, a tool call's dispatch
-/// and the model call (before it over each round's messages, after it over
-/// its reply), and after context assembly. Before assembly the kernel has
-/// only the turn's elements, and no step contract describes them.
+/// around context assembly (before it over the turn's elements, after it
+/// over the composed messages), the succession body, the model call (before
+/// it over each round's messages, after it over its reply), a tool call's
+/// dispatch and the curation pass. The judge takes none.
 fn takes_added_step(slot: TurnSlot, position: StepPosition) -> bool {
-    match (slot, position) {
-        (_, StepPosition::Body) => false,
-        (TurnSlot::Succession | TurnSlot::ToolDispatch | TurnSlot::Curator, _) => true,
-        (TurnSlot::ModelCall, _) => true,
-        (TurnSlot::ContextProgram, StepPosition::After) => true,
-        _ => false,
-    }
+    position != StepPosition::Body && slot != TurnSlot::Judge
 }
 
 /// Whether a revision may leave `slot` off the live path: a turn without
@@ -959,10 +953,10 @@ mod tests {
         );
     }
 
-    /// The model call takes steps on either side of it; context assembly
-    /// takes none before it, where the kernel has only the turn's elements.
+    /// Context assembly and the model call take steps on either side of
+    /// them; the judge takes none.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_step_is_added_either_side_of_the_model_call_and_never_before_assembly() {
+    async fn a_step_is_added_either_side_of_assembly_and_the_model_call_and_never_at_the_judge() {
         let dir = tempfile::tempdir().unwrap();
         let (graph, _, plugins) = service(dir.path()).await;
         write_plugin(
@@ -999,9 +993,14 @@ mod tests {
             );
             proposed
         };
-        for position in [StepPosition::Before, StepPosition::After] {
+        for (slot, position) in [
+            (TurnSlot::ContextProgram, StepPosition::Before),
+            (TurnSlot::ContextProgram, StepPosition::After),
+            (TurnSlot::ModelCall, StepPosition::Before),
+            (TurnSlot::ModelCall, StepPosition::After),
+        ] {
             let accepted = graph
-                .propose(with_step(TurnSlot::ModelCall, position), None)
+                .propose(with_step(slot, position), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1011,10 +1010,7 @@ mod tests {
             );
         }
         let refused = graph
-            .propose(
-                with_step(TurnSlot::ContextProgram, StepPosition::Before),
-                None,
-            )
+            .propose(with_step(TurnSlot::Judge, StepPosition::Before), None)
             .await
             .unwrap();
         assert_eq!(refused.activation, RevisionActivation::Failed);
@@ -1023,7 +1019,7 @@ mod tests {
                 .failure
                 .as_deref()
                 .unwrap()
-                .contains("no added-step handler before 'context_program'"),
+                .contains("no added-step handler before 'judge'"),
             "{refused:?}"
         );
     }

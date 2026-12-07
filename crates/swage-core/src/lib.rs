@@ -56,6 +56,7 @@ pub use error::{
 };
 pub use message::{
     ChatMessage, ContentPart, IncompleteToolRound, Role, ToolReplayPart, incomplete_tool_round,
+    step_message, step_message_value,
 };
 pub use message_rendering::{
     render_message_for_model_context, speaker_label_for_model_context, transcript_for_model_context,

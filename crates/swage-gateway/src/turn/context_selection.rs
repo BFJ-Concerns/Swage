@@ -37,6 +37,9 @@ pub(super) struct AssemblySettings<'a> {
     pub agent_id: &'a str,
 }
 
+use swage_context::context_program::{AcceptedElements, accept_input, program_input};
+use swage_protocol::plugin::ContextProgramInput;
+
 /// A visit borrows the elements for as long as its graph steps run. The same
 /// assembler serves the first pass and any successor under the captured turn.
 #[async_trait::async_trait]
@@ -51,13 +54,14 @@ pub(super) struct ContextProgram<'a> {
     plugin: Option<PluginSlot>,
     selection_fallback: Option<String>,
     attribution: CompletionAttribution,
-    after_steps: Option<AfterSteps>,
+    steps: Option<ProgramSteps>,
     pub(super) account: ContextProgramAccount,
 }
 
-/// The captured revision's steps after context assembly: the last hands
-/// on the messages the model call receives.
-struct AfterSteps {
+/// The captured revision's steps around context assembly: those before it
+/// hand the program its elements, and the last after it hands on the
+/// messages the model call receives.
+struct ProgramSteps {
     graph: Arc<ActiveGraph>,
     runner: StepRunner,
 }
@@ -96,7 +100,7 @@ impl<'a> ContextProgram<'a> {
             plugin,
             selection_fallback,
             attribution,
-            after_steps: None,
+            steps: None,
             account: ContextProgramAccount {
                 filler,
                 served: "builtin".into(),
@@ -109,8 +113,8 @@ impl<'a> ContextProgram<'a> {
 impl ContextProgram<'_> {
     /// Bind this program to `turn`: its plugin completes on the turn's own
     /// provider and model, a delegated agent's included, under the turn's
-    /// Stop; and `graph`'s steps after context assembly run on every
-    /// assembly it makes, the first and each successor's.
+    /// Stop; and `graph`'s steps before and after context assembly run on
+    /// every assembly it makes, the first and each successor's.
     pub(super) fn serving(
         mut self,
         state: &AppState,
@@ -122,13 +126,15 @@ impl ContextProgram<'_> {
             slot.use_provider(state, turn.provider);
             slot.serve_turn(&runner.serving);
         }
-        if graph
-            .graph
-            .steps_at(TurnSlot::ContextProgram, StepPosition::After)
-            .next()
-            .is_some()
-        {
-            self.after_steps = Some(AfterSteps {
+        let serves = |position| {
+            graph
+                .graph
+                .steps_at(TurnSlot::ContextProgram, position)
+                .next()
+                .is_some()
+        };
+        if serves(StepPosition::Before) || serves(StepPosition::After) {
+            self.steps = Some(ProgramSteps {
                 graph: Arc::clone(graph),
                 runner,
             });
@@ -141,7 +147,7 @@ impl ContextProgram<'_> {
     /// fails, or answers messages a provider would refuse, leaves the
     /// messages as they were; the record says why.
     async fn run_after_steps(&self, mut output: AssemblyOutput) -> AssemblyOutput {
-        let Some(after) = &self.after_steps else {
+        let Some(after) = &self.steps else {
             return output;
         };
         for step in after
@@ -172,7 +178,7 @@ impl ContextProgram<'_> {
                         .iter()
                         .enumerate()
                         .map(|(index, message)| {
-                            crate::plugin::slot::composed_message(message)
+                            swage_core::step_message_value(message)
                                 .map_err(|reason| format!("message {index} {reason}"))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
@@ -206,8 +212,75 @@ impl ContextProgram<'_> {
 #[async_trait::async_trait]
 impl TurnAssembler for ContextProgram<'_> {
     async fn assemble(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput {
-        let output = self.assemble_body(elements).await;
+        let Some(edited) = self.run_before_steps(elements).await else {
+            let output = self.assemble_body(elements).await;
+            return self.run_after_steps(output).await;
+        };
+        let mut output = self.assemble_body(&edited.elements).await;
+        output.report.declared_omissions.extend(edited.left_out);
         self.run_after_steps(output).await
+    }
+}
+
+impl ContextProgram<'_> {
+    /// Each step before context assembly receives the assembly's elements as
+    /// a `ContextProgramInput` and returns the elements the program
+    /// composes. A step that fails, or returns what the check refuses,
+    /// leaves the elements as it received them. `None` when no step ran, so
+    /// the program composes the turn's own elements.
+    async fn run_before_steps(
+        &self,
+        elements: &[Box<dyn ContextElement>],
+    ) -> Option<AcceptedElements> {
+        let steps = self.steps.as_ref()?;
+        let settings = &self.settings;
+        let mut accepted: Option<AcceptedElements> = None;
+        for step in steps
+            .graph
+            .graph
+            .steps_at(TurnSlot::ContextProgram, StepPosition::Before)
+        {
+            let held = accepted
+                .as_ref()
+                .map_or(elements, |accepted| accepted.elements.as_slice());
+            // The check compares the return with this very value: a message
+            // takes a fresh identity each time an element is read, so a
+            // second making of it would never compare equal.
+            let given = program_input(
+                held,
+                settings.variables,
+                settings.tokeniser,
+                settings.name,
+                settings.config.runtime.context.budget,
+            );
+            let input = serde_json::to_value(&given).expect("a context program input");
+            let call = StepInvocation {
+                graph_revision: steps.graph.revision,
+                step,
+            };
+            let returned = steps
+                .runner
+                .transform(call, input, |value| {
+                    let returned: ContextProgramInput =
+                        serde_json::from_value(value).map_err(|error| error.to_string())?;
+                    accept_input(held, &given, returned, settings.tokeniser, &step.id)
+                })
+                .await;
+            match returned {
+                Ok(mut returned) => {
+                    if let Some(earlier) = accepted.take() {
+                        let mut left_out = earlier.left_out;
+                        left_out.append(&mut returned.left_out);
+                        returned.left_out = left_out;
+                    }
+                    accepted = Some(returned);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "a step before context assembly failed; the elements stand");
+                }
+            }
+        }
+        accepted
     }
 }
 

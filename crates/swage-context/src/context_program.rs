@@ -52,7 +52,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
-use swage_core::{ChatMessage, Role, incomplete_tool_round};
+use swage_core::{ChatMessage, incomplete_tool_round};
 use swage_protocol::plugin::{ContextProgramElement, ContextProgramInput};
 
 use crate::assembly::safe_metadata_preview;
@@ -217,7 +217,7 @@ pub fn accept_input(
                     .iter()
                     .enumerate()
                     .map(|(position, message)| {
-                        returned_message(message).map_err(|reason| {
+                        swage_core::step_message_value(message).map_err(|reason| {
                             format!("element '{name}': message {position} {reason}")
                         })
                     })
@@ -314,28 +314,6 @@ fn message_values(messages: &[ChatMessage]) -> Vec<Value> {
         .collect()
 }
 
-/// A message a step returned: one in the conversation's own shape, or text
-/// the step wrote as `{ role, content }` under a conversational role. A tool
-/// result cannot be written that way, since it answers a call by the call's
-/// id.
-fn returned_message(message: &Value) -> Result<ChatMessage, String> {
-    if let Ok(whole) = serde_json::from_value::<ChatMessage>(message.clone()) {
-        return Ok(whole);
-    }
-    let role = message
-        .get("role")
-        .and_then(|role| serde_json::from_value::<Role>(role.clone()).ok());
-    match (role, message.get("content").and_then(Value::as_str)) {
-        (Some(Role::Tool), _) => Err("is a tool result written as text: a tool result is \
-             returned in the shape it was given in"
-            .into()),
-        (Some(role), Some(content)) => Ok(ChatMessage::new(role, content)),
-        _ => Err(
-            "is neither a message in the conversation's shape nor text as { role, content }".into(),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +325,7 @@ mod tests {
     use serde_json::json;
     use swage_config::HierarchyLevel;
     use swage_config::model::ContextConfig;
+    use swage_core::Role;
     use swage_core::{ToolCall, ToolResult, build_tool_round_messages};
 
     const STEP: &str = "trim";

@@ -1630,7 +1630,8 @@ request. After steps receive and return `SuccessionSummary` (`{ summary }`).
 An invalid or failed transform stops the pass and leaves the ordinary
 runtime compaction fallback available.
 
-Four other sites take added steps, each a plugin or a saved workflow:
+Every other slot but `judge` takes added steps, each a plugin or a saved
+workflow:
 
 - **Before and after `tool_dispatch`.** A before step receives the model's
   call as a `ToolCall` (`{ call_id, name, arguments }`) and returns the call
@@ -1641,12 +1642,26 @@ Four other sites take added steps, each a plugin or a saved workflow:
   as a `ToolResult` (`{ call_id, content, is_error }`) and returns the
   content the model reads. A step may not change `call_id` or `is_error`.
   An after step that fails leaves the result as the tool returned it.
-- **After `context_program`.** An after step receives the assembled
-  messages as a `ContextProgramOutput` (`{ messages }`) and returns the
-  messages the model call is sent. The returned messages follow the
-  context-program slot's message rules. A step that fails, or returns
-  messages a provider would refuse, leaves the assembled messages in place.
-  The context program has no before steps.
+- **Before and after `context_program`.** A before step receives the
+  assembly's elements as a `ContextProgramInput` and returns the elements
+  the context program composes, whichever body serves. It may drop,
+  reorder, re-prioritise and edit elements, and write new ones. An edit
+  goes in an element's `rendered_messages`; `messages` returns as given or
+  is left out. A written element needs only `name` (lowercase letters,
+  digits and hyphens, not a built-in name), `priority` and
+  `rendered_messages`. The session values, assembly name and budget must
+  return unchanged, names must be unique, and every tool round inside an
+  element must be whole. An element returned as given keeps its own
+  accounting. A dropped element appears in the assembly report's declared
+  omissions as the step's choice. The step runs on every assembly, a
+  successor's included. A step that fails, or returns something these
+  rules refuse, leaves the elements as it received them.
+
+  An after step receives the assembled messages as a
+  `ContextProgramOutput` (`{ messages }`) and returns the messages the
+  model call is sent. The returned messages follow the context-program
+  slot's message rules. A step that fails, or returns messages a provider
+  would refuse, leaves the assembled messages in place.
 - **Before and after `model_call`.** A before step receives the messages
   each round is about to send as a `ModelRequest` (`{ messages }`) and
   returns the messages the round sends. A message comes back in the shape

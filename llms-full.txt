@@ -2382,7 +2382,8 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   the named slot.
 - A step may carry `position: "before"` or `"after"` around a slot's body,
   filled by a plugin (registering the step's ID with
-  `swage.provide.slot`) or a saved workflow. Sites that take added steps:
+  `swage.provide.slot`) or a saved workflow. Every slot but `judge` takes
+  added steps:
   - `succession`, before and after.
   - `tool_dispatch`, before: receives `ToolCall` `{call_id, name, arguments}`
     and returns the call to make. The session's permission and approval
@@ -2391,6 +2392,14 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     `{call_id, content, is_error}` for a tool that ran and returns the
     content the model reads. `call_id` and `is_error` must not change. A
     failed step leaves the result unchanged.
+  - `context_program`, before: receives `ContextProgramInput` and returns
+    the elements the program composes. It may drop, reorder,
+    re-prioritise, edit (in `rendered_messages`) and add elements; an added
+    element needs `name`, `priority` and `rendered_messages`. `variables`,
+    `assembly_name` and `budget` must not change, names must be unique,
+    and tool rounds must be whole. A dropped element is a declared
+    omission in the report. It runs on every assembly. A failed or refused
+    step leaves the elements unchanged.
   - `context_program`, after: receives `{messages}` and returns the
     messages the model call is sent. A failed step leaves them unchanged.
   - `model_call`, before: receives each round's `ModelRequest`

@@ -117,7 +117,7 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use swage_core::{ChatMessage, Role, incomplete_tool_round};
+use swage_core::{ChatMessage, incomplete_tool_round, step_message};
 pub use swage_protocol::plugin::isolate::{ModelReply, ModelRequest, StepMessage};
 
 /// Whether anything runs the calls a reply carries once its steps return.
@@ -186,15 +186,8 @@ pub fn accept_request(returned: ModelRequest) -> Result<Vec<ChatMessage>, String
         .messages
         .into_iter()
         .enumerate()
-        .map(|(position, message)| match message {
-            StepMessage::Whole(message) => Ok(ChatMessage::from(message)),
-            StepMessage::Text {
-                role: Role::Tool, ..
-            } => Err(format!(
-                "message {position} is a tool result written as text: a tool result is \
-                 returned in the shape it was given in"
-            )),
-            StepMessage::Text { role, content } => Ok(ChatMessage::new(role, content)),
+        .map(|(position, message)| {
+            step_message(message).map_err(|reason| format!("message {position} {reason}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(incomplete) = incomplete_tool_round(&messages) {
@@ -241,6 +234,7 @@ pub fn accept_reply(
 mod tests {
     use super::*;
     use serde_json::json;
+    use swage_core::Role;
     use swage_core::{FinishReason, ToolCall};
 
     fn call(id: &str, name: &str) -> ToolCall {

@@ -20,7 +20,7 @@ use swage_context::element::ContextElement;
 use swage_context::report::AssemblyOutput;
 use swage_context::succession::{self, SuccessionError};
 use swage_context::tokeniser::Tokeniser;
-use swage_core::{ChatMessage, CompletionRequest, Role, UnusableSummary};
+use swage_core::{ChatMessage, CompletionRequest, UnusableSummary};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
 use swage_protocol::client::turn_graph::{HookAttachment, HookMode, HookPoint};
@@ -573,7 +573,7 @@ impl PluginSlot {
             .iter()
             .enumerate()
             .map(|(index, message)| {
-                composed_message(message).map_err(|reason| {
+                swage_core::step_message_value(message).map_err(|reason| {
                     format!(
                         "{}: message {index} of the composition {reason}",
                         self.plugin
@@ -775,31 +775,6 @@ fn message_values(messages: &[ChatMessage]) -> Vec<Value> {
 /// Whether `run` appears in `messages` as one unbroken stretch.
 fn contains_run(messages: &[Value], run: &[Value]) -> bool {
     run.is_empty() || messages.windows(run.len()).any(|window| window == run)
-}
-
-/// A message of a plugin's composition: one of the conversation's own
-/// handed back whole, or a fresh text message under a conversational role.
-pub(crate) fn composed_message(message: &Value) -> Result<ChatMessage, String> {
-    if let Ok(whole) = serde_json::from_value::<ChatMessage>(message.clone()) {
-        return Ok(whole);
-    }
-    let role = match message.get("role").and_then(Value::as_str) {
-        Some("system") => Role::System,
-        Some("user") => Role::User,
-        Some("assistant") => Role::Assistant,
-        Some("tool") => {
-            return Err(
-                "is a tool result without its call: a tool message is handed back as given, never composed afresh"
-                    .into(),
-            );
-        }
-        other => return Err(format!("has no conversational role: {other:?}")),
-    };
-    let content = message
-        .get("content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "has no text content".to_owned())?;
-    Ok(ChatMessage::new(role, content))
 }
 
 /// Who records what a `tool_call` hook rewrote: the audit trail, keyed to
@@ -1266,6 +1241,7 @@ pub fn slot_context(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use swage_core::Role;
     use swage_plugin::PluginManifest;
     use swage_safety::LeakDetector;
     use swage_tool::context::MockToolContext;
@@ -2106,7 +2082,7 @@ mod tests {
             .await
             .expect_err("refused");
         assert!(
-            error.contains("message 1 of the composition is a tool result without its call"),
+            error.contains("message 1 of the composition is a tool result written as text"),
             "{error}"
         );
 
