@@ -14,6 +14,9 @@
 //! boundary — never depends on a revision.
 
 pub mod execution;
+pub(crate) mod model_call;
+pub(crate) mod steps;
+pub(crate) mod tool_dispatch;
 
 use std::sync::{Arc, RwLock};
 
@@ -330,7 +333,7 @@ impl TurnGraphService {
             .find(|slot| !slots.contains(*slot) && !removable(**slot))
         {
             return Err(format!(
-                "slot '{}' is not on the live path, and the kernel runs no turn without it; only the succession step can be removed",
+                "slot '{}' is not on the live path, and the kernel runs no turn without it; only the succession and curator steps can be removed",
                 missing.as_str()
             ));
         }
@@ -467,21 +470,24 @@ impl TurnGraphService {
     /// takes, and the plugin or workflow it names installed now.
     async fn validate_filler(&self, step: &TurnStep) -> Result<(), String> {
         if step.position != StepPosition::Body {
-            if step.slot != TurnSlot::Succession {
+            if !takes_added_step(step.slot, step.position) {
                 return Err(format!(
-                    "step '{}': the kernel has no added-step handler at '{}'",
+                    "step '{}': the kernel has no added-step handler {} '{}'",
                     step.id,
+                    match step.position {
+                        StepPosition::Before => "before",
+                        _ => "after",
+                    },
                     step.slot.as_str()
                 ));
             }
             if matches!(step.filler, StepFiller::Builtin) {
                 return Err(format!(
-                    "step '{}': an added succession step takes a plugin or a saved workflow",
+                    "step '{}': an added step takes a plugin or a saved workflow",
                     step.id
                 ));
             }
-        }
-        if !takes(step.slot, &step.filler) {
+        } else if !takes(step.slot, &step.filler) {
             return Err(format!(
                 "step '{}': slot '{}' takes {} — the kernel's point there runs no {} filler",
                 step.id,
@@ -586,18 +592,30 @@ fn takes(slot: TurnSlot, filler: &StepFiller) -> bool {
     )
 }
 
+/// Whether the kernel's point for `slot` runs added steps at `position`:
+/// around context assembly (before it over the turn's elements, after it
+/// over the composed messages), the succession body, the model call (before
+/// it over each round's messages, after it over its reply), a tool call's
+/// dispatch and the curation pass. The judge takes none.
+fn takes_added_step(slot: TurnSlot, position: StepPosition) -> bool {
+    position != StepPosition::Body && slot != TurnSlot::Judge
+}
+
 /// Whether a revision may leave `slot` off the live path: a turn without
-/// the succession step runs no succession pass, and every other step is
-/// one the kernel cannot run a turn without.
+/// the succession step runs no succession pass, a graph without the curator
+/// runs no pass nobody asked for, and every other step is one the kernel
+/// cannot run a turn without.
 fn removable(slot: TurnSlot) -> bool {
-    matches!(slot, TurnSlot::Succession)
+    matches!(slot, TurnSlot::Succession | TurnSlot::Curator)
 }
 
 fn takes_description(slot: TurnSlot) -> &'static str {
     match slot {
         TurnSlot::ContextProgram => "the kernel's own or a plugin",
         TurnSlot::Succession => "the kernel's own, a plugin or a saved workflow",
-        TurnSlot::ToolDispatch | TurnSlot::Curator | TurnSlot::Judge => "the kernel's own only",
+        TurnSlot::ModelCall | TurnSlot::ToolDispatch | TurnSlot::Curator | TurnSlot::Judge => {
+            "the kernel's own only"
+        }
     }
 }
 
@@ -896,27 +914,25 @@ mod tests {
         }
     }
 
-    /// The succession step can be left off the live path; a step the
-    /// kernel cannot run a turn without cannot, and the record says which.
+    /// The succession and curator steps can be left off the live path; a
+    /// step the kernel cannot run a turn without cannot, and the record says
+    /// which.
     #[tokio::test(flavor = "multi_thread")]
-    async fn only_the_succession_step_can_be_removed() {
+    async fn only_the_succession_and_curator_steps_can_be_removed() {
         let dir = tempfile::tempdir().unwrap();
         let (graph, _, _) = service(dir.path()).await;
-        let mut without_context = TurnGraph::shipped();
-        without_context
-            .steps
-            .retain(|step| step.slot != TurnSlot::ContextProgram);
-        let refused = graph.propose(without_context, None).await.unwrap();
-        assert_eq!(refused.activation, RevisionActivation::Failed);
-        assert!(
-            refused
-                .failure
-                .as_deref()
-                .unwrap()
-                .contains("slot 'context_program' is not on the live path"),
-            "{refused:?}"
-        );
-        assert_eq!(graph.active().revision, 0);
+        for required in [TurnSlot::ContextProgram, TurnSlot::ModelCall] {
+            let mut without = TurnGraph::shipped();
+            without.steps.retain(|step| step.slot != required);
+            let refused = graph.propose(without, None).await.unwrap();
+            assert_eq!(refused.activation, RevisionActivation::Failed);
+            let expected = format!("slot '{}' is not on the live path", required.as_str());
+            assert!(
+                refused.failure.as_deref().unwrap().contains(&expected),
+                "{refused:?}"
+            );
+            assert_eq!(graph.active().revision, 0);
+        }
 
         let mut without_succession = TurnGraph::shipped();
         without_succession
@@ -934,6 +950,77 @@ mod tests {
                 .graph
                 .live_step(TurnSlot::Succession)
                 .is_none()
+        );
+    }
+
+    /// Context assembly and the model call take steps on either side of
+    /// them; the judge takes none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_is_added_either_side_of_assembly_and_the_model_call_and_never_at_the_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let (graph, _, plugins) = service(dir.path()).await;
+        write_plugin(
+            &dir.path().join("reply"),
+            "reply",
+            "[[provides.slots]]\nname = \"edit\"",
+            r#"swage.provide.slot("edit", (value) => value);"#,
+        );
+        plugins
+            .install(&dir.path().join("reply"), &[], None)
+            .await
+            .unwrap();
+        let with_step = |slot: TurnSlot, position| {
+            let mut proposed = TurnGraph::shipped();
+            let body = proposed
+                .steps
+                .iter()
+                .position(|step| step.slot == slot)
+                .unwrap();
+            proposed.steps.insert(
+                if position == StepPosition::Before {
+                    body
+                } else {
+                    body + 1
+                },
+                TurnStep {
+                    id: "edit".into(),
+                    slot,
+                    position,
+                    filler: StepFiller::Plugin {
+                        name: "reply".into(),
+                    },
+                },
+            );
+            proposed
+        };
+        for (slot, position) in [
+            (TurnSlot::ContextProgram, StepPosition::Before),
+            (TurnSlot::ContextProgram, StepPosition::After),
+            (TurnSlot::ModelCall, StepPosition::Before),
+            (TurnSlot::ModelCall, StepPosition::After),
+        ] {
+            let accepted = graph
+                .propose(with_step(slot, position), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                accepted.activation,
+                RevisionActivation::Active,
+                "{accepted:?}"
+            );
+        }
+        let refused = graph
+            .propose(with_step(TurnSlot::Judge, StepPosition::Before), None)
+            .await
+            .unwrap();
+        assert_eq!(refused.activation, RevisionActivation::Failed);
+        assert!(
+            refused
+                .failure
+                .as_deref()
+                .unwrap()
+                .contains("no added-step handler before 'judge'"),
+            "{refused:?}"
         );
     }
 

@@ -4,4 +4,4 @@
  * A named step of the turn the kernel runs: what a plugin fills or
  * replaces.
  */
-export type TurnSlot = "context_program" | "succession" | "tool_dispatch" | "curator" | "judge";
+export type TurnSlot = "context_program" | "succession" | "model_call" | "tool_dispatch" | "curator" | "judge";

@@ -30607,3 +30607,888 @@ pub(crate) async fn register_test_agent(
         .await
         .expect("register the test agent's definition");
 }
+
+/// A step after context assembly hands the model call the messages it
+/// returns, and the visit is recorded under the captured revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_after_context_assembly_edits_what_the_model_call_receives() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured_requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("context-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"context-steps\"\nversion = \"1\"\ndescription = \"Adds a note before the model call.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"add_note\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("add_note", ({ messages }) => ({
+            messages: [...messages, { role: "user", content: "note added after assembly" }]
+        }));"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("context-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ContextProgram)
+        .unwrap();
+    graph.steps.insert(
+        body + 1,
+        TurnStep {
+            id: "add_note".into(),
+            slot: TurnSlot::ContextProgram,
+            position: StepPosition::After,
+            filler: StepFiller::Plugin {
+                name: "context-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let requests = captured_requests.lock().unwrap().clone();
+    let last = requests[0].messages.last().expect("a message");
+    assert_eq!(last.role(), swage_core::Role::User);
+    assert!(
+        serde_json::to_string(last)
+            .unwrap()
+            .contains("note added after assembly"),
+        "{last:?}"
+    );
+    let steps: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].metadata["site"], "context_program");
+    assert_eq!(steps[0].metadata["revision"], revision.revision);
+    assert_eq!(steps[0].metadata["outcome"], "completed");
+}
+
+/// A step before context assembly drops one element and writes another:
+/// the model call receives the written one, the assembly report declares
+/// the dropped one as the step's choice, and the visit is recorded with the
+/// elements the step was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_context_assembly_edits_the_elements_the_program_composes() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured_requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("element-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"element-steps\"\nversion = \"1\"\ndescription = \"Trims the context.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"trim\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("trim", (input) => {
+            const dropped = input.elements.find(
+                (element) => element.name !== "history" && element.rendered_messages.length > 0
+            );
+            const elements = input.elements.filter((element) => element !== dropped);
+            elements.push({
+                name: "brief-note",
+                priority: 0,
+                rendered_messages: [{ role: "user", content: "note added before assembly" }],
+            });
+            return { ...input, elements };
+        });"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("element-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ContextProgram)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "trim".into(),
+            slot: TurnSlot::ContextProgram,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "element-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let requests = captured_requests.lock().unwrap().clone();
+    assert!(
+        serde_json::to_string(&requests[0].messages)
+            .unwrap()
+            .contains("note added before assembly"),
+        "{:?}",
+        requests[0].messages
+    );
+    let mut report = None;
+    while let Ok(event) = rx.try_recv() {
+        if let ServerEvent::ContextAssembled {
+            report: assembled, ..
+        } = event
+        {
+            report = Some(assembled);
+        }
+    }
+    let report = report.expect("the assembly report");
+    assert!(
+        report
+            .elements
+            .iter()
+            .any(|element| element.name == "brief-note"),
+        "{:?}",
+        report.elements
+    );
+    assert_eq!(report.declared_omissions.len(), 1, "{report:?}");
+    let dropped = &report.declared_omissions[0].element;
+    assert_ne!(dropped, "history");
+    assert!(
+        report
+            .elements
+            .iter()
+            .all(|element| &element.name != dropped),
+        "{report:?}"
+    );
+
+    let steps: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].metadata["site"], "context_program");
+    assert_eq!(steps[0].metadata["step"]["id"], "trim");
+    assert_eq!(steps[0].metadata["revision"], revision.revision);
+    assert_eq!(steps[0].metadata["outcome"], "completed");
+    let given = steps[0].metadata["input"]["elements"]
+        .as_array()
+        .expect("the elements the step was given");
+    assert!(given.iter().any(|element| &element["name"] == dropped));
+    assert!(given.iter().all(|element| element["name"] != "brief-note"));
+}
+
+/// A plugin step reads a secret its serving revision is granted, as a slot
+/// body does, and the delivery is recorded; a declared secret it holds no
+/// grant for is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_the_model_call_reads_a_granted_secret() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    use tower::ServiceExt;
+
+    const MATERIAL: &str = "test-only probe credential";
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured_requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("secret-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+        name = "secret-steps"
+        version = "1"
+        description = "Reads a credential before the model call."
+        script = "plugin.js"
+        [[secrets]]
+        name = "probe_key"
+        description = "Probe credential."
+        [[secrets]]
+        name = "ungranted_key"
+        description = "A credential nobody granted."
+        [[provides.slots]]
+        name = "secret_probe"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("secret_probe", async ({ messages }) => {
+            const key = await swage.readSecret("probe_key");
+            let refused = "none";
+            try {
+                await swage.readSecret("ungranted_key");
+            } catch (error) {
+                refused = error.name;
+            }
+            const note = `read ${key.length} characters; ungranted: ${refused}`;
+            return { messages: [...messages, { role: "user", content: note }] };
+        });"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("secret-steps", None, true, None)
+        .await
+        .unwrap();
+
+    let router = crate::server::build_router(state.clone());
+    let call = |method: &'static str, path: &'static str, body: serde_json::Value| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64_000)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(status.is_success(), "{path}: {status} {body}");
+            body
+        }
+    };
+    let held_path = root.path().join("probe-material");
+    std::fs::write(&held_path, MATERIAL).unwrap();
+    let held = call(
+        "POST",
+        "/api/secrets",
+        serde_json::json!({
+            "name": "Probe key", "material_kind": "plugin_secret", "owner_kind": "operator",
+            "scope_kind": "plugin", "scope_id": "secret-steps",
+            "backend_kind": "file", "external_reference": held_path,
+        }),
+    )
+    .await;
+    call(
+        "PUT",
+        "/api/plugins/secret-steps/secret-bindings",
+        serde_json::json!({
+            "action": "grant", "revision": 1, "name": "probe_key", "secret_id": held["id"],
+        }),
+    )
+    .await;
+    state.plugins.load().await.unwrap();
+
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "secret_probe".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "secret-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let requests = captured_requests.lock().unwrap().clone();
+    let last = requests[0].messages.last().expect("a message");
+    assert_eq!(
+        last.text_content(),
+        format!(
+            "read {} characters; ungranted: HostCapabilityError",
+            MATERIAL.len()
+        )
+    );
+    let events = storage.list_audit_events().await.unwrap();
+    let step: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(step.len(), 1, "{step:?}");
+    assert_eq!(step[0].metadata["site"], "model_call");
+    assert_eq!(step[0].metadata["outcome"], "completed", "{:?}", step[0]);
+    let deliveries: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "secret_delivered")
+        .collect();
+    assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+    assert_eq!(deliveries[0].entity_id, "secret-steps");
+    assert_eq!(deliveries[0].metadata["declared_name"], "probe_key");
+    assert_eq!(deliveries[0].metadata["secret_id"], held["id"]);
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.metadata.to_string().contains(MATERIAL)),
+        "the credential stays out of the record"
+    );
+}
+
+/// A step after the model call edits the reply the turn shows and stores,
+/// and its visit records the reply as the model gave it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_after_the_model_call_edits_the_reply_the_turn_keeps() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, _captured_requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("reply-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"reply-steps\"\nversion = \"1\"\ndescription = \"Marks the reply as checked.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"mark_checked\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("mark_checked", (reply) => ({ ...reply, text: reply.text + " (checked)" }));"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("reply-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        body + 1,
+        TurnStep {
+            id: "mark_checked".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::After,
+            filler: StepFiller::Plugin {
+                name: "reply-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let thread = storage.list_by_session(session.id).await.unwrap()[0].clone();
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(
+        turns[0].assistant_response.as_deref(),
+        Some("answer (checked)")
+    );
+    let steps: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].metadata["site"], "model_call");
+    assert_eq!(steps[0].metadata["revision"], revision.revision);
+    assert_eq!(steps[0].metadata["outcome"], "completed");
+    assert_eq!(steps[0].metadata["input"]["text"], "answer");
+}
+
+/// A step before the model call edits the messages each round sends, and
+/// its visit records the messages it was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_the_model_call_edits_what_each_round_sends() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured_requests) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "echo-1".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({"text": "echoed"}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ],
+        provider_witness_chunks(),
+    ]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("request-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"request-steps\"\nversion = \"1\"\ndescription = \"Reminds the model of the brief.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"remind\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("remind", ({ messages }) => ({
+            messages: [...messages, { role: "user", content: "keep to the brief" }]
+        }));"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("request-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "remind".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "request-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Each round, the one after the tool round included, sends the
+    // messages the step returned.
+    let requests = captured_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let last = request.messages.last().expect("a message");
+        assert_eq!(last.role(), swage_core::Role::User);
+        assert_eq!(last.text_content(), "keep to the brief");
+    }
+    assert!(
+        serde_json::to_string(&requests[1].messages)
+            .unwrap()
+            .contains("echoed"),
+        "the second round carries the tool result"
+    );
+    let thread = storage.list_by_session(session.id).await.unwrap()[0].clone();
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].assistant_response.as_deref(), Some("answer"));
+    let steps: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(steps.len(), 2, "one visit a round: {steps:?}");
+    for step in &steps {
+        assert_eq!(step.metadata["site"], "model_call");
+        assert_eq!(step.metadata["revision"], revision.revision);
+        assert_eq!(step.metadata["outcome"], "completed");
+    }
+    // The record keeps the messages each visit was given: the first
+    // before any reminder, the second with the tool result in it.
+    let given: Vec<_> = steps
+        .iter()
+        .map(|step| serde_json::to_string(&step.metadata["input"]["messages"]).unwrap())
+        .collect();
+    assert_eq!(
+        given
+            .iter()
+            .filter(|messages| messages.contains("echoed"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        given
+            .iter()
+            .filter(|messages| !messages.contains("keep to the brief"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_program_plugin_completes_on_the_turns_own_model() {
+    use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
+    let (default_url, default_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let (scoped_url, scoped_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let session_id = session.id;
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .set_session_selected_model(session_id, Some("scoped".into()))
+        .await
+        .unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.models.default = "install".into();
+    for (key, model, base_url) in [
+        ("install", "install-model", default_url),
+        ("scoped", "scoped-model", scoped_url),
+    ] {
+        config.providers.entries.insert(
+            key.into(),
+            swage_config::ProviderEndpointConfig {
+                base_url: Some(base_url),
+                ..Default::default()
+            },
+        );
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: key.into(),
+                model_id: model.into(),
+                ..Default::default()
+            },
+        );
+    }
+    let storage_for_provider: Arc<dyn swage_storage::store::Storage> = storage.clone();
+    let secrets = crate::secret::SecretManager::new(storage_for_provider.clone());
+    let runtime = crate::startup::create_provider(&config, &secrets, &storage_for_provider).await;
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        runtime,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().join("home"),
+    );
+    let package = root.path().join("probing-context");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        r#"
+        name = "probing-context"
+        version = "1"
+        description = "Makes a completion while composing context."
+        script = "plugin.js"
+        grants = ["model"]
+        [[provides.slots]]
+        name = "context_program"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("plugin.js"),
+        r#"
+        swage.provide.slot("context_program", async (input) => {
+            await swage.complete({ messages: [{ role: "user", content: "composer probe" }] })
+                .catch(() => {});
+            return { messages: input.elements.flatMap((element) => element.messages) };
+        });
+    "#,
+    )
+    .unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("probing-context", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = match step.slot {
+            TurnSlot::ContextProgram => StepFiller::Plugin {
+                name: "probing-context".into(),
+            },
+            _ => StepFiller::Builtin,
+        };
+    }
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("conversation request"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let contents = |requests: &std::sync::Mutex<Vec<serde_json::Value>>| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| (body["model"].clone(), body["messages"].to_string()))
+            .collect::<Vec<_>>()
+    };
+    let default = contents(&default_requests);
+    let scoped = contents(&scoped_requests);
+    assert!(
+        default
+            .iter()
+            .all(|(_, messages)| !messages.contains("composer probe")),
+        "the composer's completion left the turn's model: {default:?}"
+    );
+    assert!(
+        scoped.iter().any(|(model, messages)| model == "scoped-model"
+            && messages.contains("composer probe")),
+        "{scoped:?}"
+    );
+}

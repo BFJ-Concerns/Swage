@@ -345,38 +345,50 @@
       "type": "object"
     },
     "ContextProgramElement": {
-      "description": "One context element, with its original and session-rendered messages.",
+      "description": "One element of a turn's context: what the context program composes from,\nand what a step before it keeps, changes, leaves out or writes.",
       "properties": {
         "messages": {
+          "default": [],
+          "description": "The element before its session values were filled in, for reading. A\nstep returns it as given or leaves it out, and what it changes is\n`rendered_messages`.",
           "items": true,
           "type": "array"
         },
         "name": {
+          "description": "No two elements share a name. An element a step writes takes a name\nof lowercase letters, digits and hyphens that no built-in element\nhas.",
           "type": "string"
         },
         "priority": {
+          "description": "Where the built-in assembly places the element: higher first. A step\nmay change it.",
           "format": "int32",
           "type": "integer"
         },
         "rendered_messages": {
+          "description": "The element's messages as the model would be shown them. A step\nreturns each in the shape it was given, changed or not, or as text\nit wrote under `system`, `user` or `assistant`\n(`{ role, content }`). A tool call returns with its result and a\nresult with its call.",
           "items": true,
           "type": "array"
         },
         "report": {
-          "$ref": "#/$defs/ElementReport"
+          "$ref": "#/$defs/ElementReport",
+          "default": {
+            "full_text": null,
+            "name": "",
+            "preview": null,
+            "priority": 0,
+            "source": "",
+            "token_count": 0
+          },
+          "description": "The host's account of the element as given. It is not read back from\na step: the report of the assembly describes what the step returned."
         }
       },
       "required": [
         "name",
         "priority",
-        "messages",
-        "rendered_messages",
-        "report"
+        "rendered_messages"
       ],
       "type": "object"
     },
     "ContextProgramInput": {
-      "description": "The input of a plugin's context-program slot.",
+      "description": "The input of the context program, and the value a step before it\nreceives and returns.\n\nA step returns the elements the context program is to compose: it may\nleave an element out, change one's messages or priority, reorder them\nand write new ones. The session values, the assembly name and the budget\nare settled before the step and return as given. The step is visited on\nevery assembly a turn makes, a successor's included, each time with that\nassembly's own elements. A step that fails, or returns a value that\nbreaks these rules, leaves the elements as it received them.",
       "properties": {
         "assembly_name": {
           "type": "string"
@@ -390,6 +402,7 @@
           ]
         },
         "elements": {
+          "description": "At least one element holds a message.",
           "items": {
             "$ref": "#/$defs/ContextProgramElement"
           },

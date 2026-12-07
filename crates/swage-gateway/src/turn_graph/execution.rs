@@ -2,6 +2,24 @@
 //! The coordinator decides when it reaches the site (including repeated
 //! visits such as reassembly). It keeps grants, approval and effect audit
 //! in the Rust host through which every implementation acts.
+//!
+//! Plugins and saved workflows take the same value at a given position.
+//! Before steps receive and return the input. After steps receive and return
+//! the output. The body maps between them.
+//!
+//! | Site | Input | Output |
+//! | --- | --- | --- |
+//! | Context program | [`ContextProgramInput`](swage_protocol::plugin::ContextProgramInput) | [`ContextProgramOutput`](swage_protocol::plugin::ContextProgramOutput) |
+//! | Tool dispatch | [`ToolCall`](swage_protocol::provider::ToolCall) | [`ToolResult`](swage_protocol::provider::ToolResult) |
+//! | Curator | [`CuratorInput`](swage_protocol::plugin::isolate::CuratorInput) | [`CuratorOutput`](swage_protocol::plugin::isolate::CuratorOutput) |
+//!
+//! Succession's `SummaryVisit` shows how a site binds plugin calls and saved
+//! runs to the serving turn, interrupts a visit on Stop and records each step
+//! under the captured revision. Tool dispatch keeps the provider's call ID
+//! through rewrites and gates the resulting call. An after step can edit the
+//! reply text. Tool status and the curator's page references come from the
+//! host's execution record. A failure after an effect starts cannot retry
+//! that effect through a fallback.
 
 use async_trait::async_trait;
 use swage_protocol::client::turn_graph::{StepPosition, TurnSlot, TurnStep};
@@ -54,13 +72,25 @@ pub trait SlotExecutor {
 }
 
 /// A removed slot leaves its input with the caller. Its filler and adjacent
-/// steps make no calls.
+/// steps make no calls. For the curator this skips the pass, leaving the
+/// conversation cursor and memory pages where they were.
 pub enum SlotOutcome<I, O> {
     Removed(I),
     Served(O),
 }
 
 impl ActiveGraph {
+    /// This revision without the step `id`: what a turn working for that
+    /// step's own run serves under, so the step never starts itself again.
+    pub fn without_step(&self, id: &str) -> Self {
+        let mut graph = self.graph.clone();
+        graph.steps.retain(|step| step.id != id);
+        Self {
+            revision: self.revision,
+            graph,
+        }
+    }
+
     /// Run the site's declared steps in order. An error stops this visit at
     /// the step that failed. The caller owns the turn's failure policy.
     pub async fn execute_slot<E: SlotExecutor + Send>(

@@ -1582,6 +1582,18 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain("Saved automatically");
   });
 
+  it("switches the memory curator off from Automation", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
+    await flushUi();
+    const curator = document.querySelector<HTMLInputElement>('input[aria-label="Curate memory from idle conversations"]')!;
+    expect(curator.type).toBe("checkbox");
+    expect(curator.checked).toBe(true);
+    curator.click();
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.memory).toEqual({ curator: false, curator_idle_minutes: 10 });
+  });
+
   it("refuses an image scheme beside its field and still saves another field", async () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "automation", topicId: null } });
     await flushUi();

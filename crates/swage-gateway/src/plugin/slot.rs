@@ -13,6 +13,7 @@
 //! rewrite, and a rewritten tool call still meets the dispatcher's gates.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -20,7 +21,7 @@ use swage_context::element::ContextElement;
 use swage_context::report::AssemblyOutput;
 use swage_context::succession::{self, SuccessionError};
 use swage_context::tokeniser::Tokeniser;
-use swage_core::{ChatMessage, CompletionRequest, Role, UnusableSummary};
+use swage_core::{ChatMessage, CompletionRequest, UnusableSummary};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
 use swage_protocol::client::turn_graph::{HookAttachment, HookMode, HookPoint};
@@ -115,34 +116,53 @@ impl PluginHost for CompletionRecorder {
     }
 }
 
+/// What an added step's transform returned, and whether it read a secret
+/// on the way.
+pub(crate) struct StepReturn {
+    pub value: Value,
+    pub read_secret: bool,
+}
+
+/// The host an added step runs under: the slot body's own, noting whether
+/// a secret was delivered.
+struct SecretReadWatch {
+    inner: Arc<dyn PluginHost>,
+    read: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl PluginHost for SecretReadWatch {
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
+        self.inner.call_tool(name, arguments).await
+    }
+
+    async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
+        self.inner.complete(request).await
+    }
+
+    async fn context(&self, request: Value) -> Result<Value, HostCallFailure> {
+        self.inner.context(request).await
+    }
+
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        let secret = self.inner.read_secret(name).await?;
+        self.read.store(true, Ordering::SeqCst);
+        Ok(secret)
+    }
+
+    fn log(&self, message: &str) {
+        self.inner.log(message);
+    }
+
+    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.inner.invocation_stop()
+    }
+}
+
 /// A completion a summariser made, as the succession record's call. A reply
 /// cut at its output limit, refused or filtered fails the pass, as the
 /// kernel's does; an empty one is recorded as such, and the summary the
 /// plugin writes is judged on its own.
-/// A rewrite is passed to another implementation or to the turn's model.
-/// Limit its host to the effects that cannot release a credential into
-/// that rewritten payload.
-struct SummaryTransformHost(Arc<dyn PluginHost>);
-
-#[async_trait]
-impl PluginHost for SummaryTransformHost {
-    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
-        self.0.call_tool(name, arguments).await
-    }
-
-    async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        self.0.complete(request).await
-    }
-
-    fn log(&self, message: &str) {
-        self.0.log(message);
-    }
-
-    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
-        self.0.invocation_stop()
-    }
-}
-
 fn summary_call(reply: &Value) -> RecordedSummaryCall {
     let tokens = |key: &str| {
         reply
@@ -435,9 +455,42 @@ impl PluginSlot {
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<Value, SuccessionError> {
-        let host = Arc::new(SummaryTransformHost(self.summary_host(function)?));
+        let host = self.summary_host(function)?;
         self.invoke_summary_step(function, input, model, calls, host)
             .await
+    }
+
+    /// An added step's transform at a site other than succession: the
+    /// plugin's `function` over `input`, under the host a slot body runs
+    /// under, so it reads a secret its serving revision is granted and is
+    /// refused one it is not, each delivery recorded as a body's is. The
+    /// answer says whether the step read a secret, which decides whether it
+    /// may still choose a tool call.
+    pub(crate) async fn transform(
+        &self,
+        function: &str,
+        input: &Value,
+    ) -> Result<StepReturn, String> {
+        let host = self
+            .invocation_host("slot", function)
+            .map_err(|error| format!("{}: {error}", self.plugin))?;
+        let read_secret = Arc::new(AtomicBool::new(false));
+        let host = Arc::new(SecretReadWatch {
+            inner: host,
+            read: Arc::clone(&read_secret),
+        });
+        let value = self
+            .runtime
+            .invoke_slot(function, input, &self.context, host)
+            .await
+            .map_err(|error| {
+                self.note_failure(function, &error);
+                format!("{}: {error}", self.plugin)
+            })?;
+        Ok(StepReturn {
+            value,
+            read_secret: read_secret.load(Ordering::SeqCst),
+        })
     }
 
     fn summary_host(&self, function: &str) -> Result<Arc<dyn PluginHost>, SuccessionError> {
@@ -516,13 +569,7 @@ impl PluginSlot {
     /// declared left out (an element it was not supplied is dropped), and
     /// adds its warnings and errors. Token totals, remaining budget and
     /// elapsed duration are host-computed.
-    ///
-    /// The assembly runs on the turn's thread synchronously, so the isolate
-    /// is awaited from here through `block_in_place`, which the
-    /// multi-thread runtime the gateway runs on allows; on a
-    /// current-thread runtime the slot cannot run and says so, so the
-    /// kernel's assembly serves there rather than a panic.
-    pub fn context_program(
+    pub async fn context_program(
         &self,
         elements: &[Box<dyn ContextElement>],
         variables: &std::collections::BTreeMap<String, String>,
@@ -531,51 +578,9 @@ impl PluginSlot {
         config: &swage_config::model::ContextConfig,
         named_assembly: impl FnOnce() -> AssemblyOutput,
     ) -> Result<AssemblyOutput, String> {
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| format!("{}: no async runtime to run the slot on", self.plugin))?;
-        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
-            return Err(format!(
-                "{}: the context-program slot needs the multi-thread runtime",
-                self.plugin
-            ));
-        }
         let started = std::time::Instant::now();
-        let descriptors = elements
-            .iter()
-            .map(|element| {
-                let messages = swage_context::js_assembly::rendered_content(&**element, variables);
-                let source = element.source();
-                let report = swage_context::report::ElementReport {
-                    name: element.name().to_owned(),
-                    source: source.clone(),
-                    priority: element.priority(),
-                    token_count: if element.renders_session_values() {
-                        tokeniser.count_messages(&messages)
-                    } else {
-                        element.token_count(tokeniser)
-                    },
-                    preview: element.report_preview().or_else(|| {
-                        swage_context::assembly::safe_metadata_preview(element.name(), &source)
-                    }),
-                    full_text: Some(swage_context::report::element_full_text(&messages)),
-                    named_assembly: None,
-                };
-                swage_protocol::plugin::ContextProgramElement {
-                    name: element.name().to_owned(),
-                    priority: element.priority(),
-                    messages: element
-                        .content()
-                        .iter()
-                        .map(|message| serde_json::to_value(message).expect("message"))
-                        .collect(),
-                    rendered_messages: messages
-                        .iter()
-                        .map(|message| serde_json::to_value(message).expect("message"))
-                        .collect(),
-                    report,
-                }
-            })
-            .collect::<Vec<_>>();
+        let descriptors =
+            swage_context::context_program::program_elements(elements, variables, tokeniser);
         let input = serde_json::to_value(swage_protocol::plugin::ContextProgramInput {
             elements: descriptors.clone(),
             variables: variables.clone(),
@@ -583,15 +588,14 @@ impl PluginSlot {
             budget: config.budget,
         })
         .expect("context input");
-        let (output, work) = tokio::task::block_in_place(|| {
-            handle.block_on(super::composition::compose(
-                self,
-                input,
-                tokeniser,
-                named_assembly,
-                !crate::turn::is_default_context_assembly(assembly_name),
-            ))
-        })?;
+        let (output, work) = super::composition::compose(
+            self,
+            input,
+            tokeniser,
+            named_assembly,
+            !crate::turn::is_default_context_assembly(assembly_name),
+        )
+        .await?;
         let output: swage_protocol::plugin::ContextProgramOutput = serde_json::from_value(output)
             .map_err(|error| {
             format!("{}: invalid context composition: {error}", self.plugin)
@@ -601,7 +605,7 @@ impl PluginSlot {
             .iter()
             .enumerate()
             .map(|(index, message)| {
-                composed_message(message).map_err(|reason| {
+                swage_core::step_message_value(message).map_err(|reason| {
                     format!(
                         "{}: message {index} of the composition {reason}",
                         self.plugin
@@ -803,31 +807,6 @@ fn message_values(messages: &[ChatMessage]) -> Vec<Value> {
 /// Whether `run` appears in `messages` as one unbroken stretch.
 fn contains_run(messages: &[Value], run: &[Value]) -> bool {
     run.is_empty() || messages.windows(run.len()).any(|window| window == run)
-}
-
-/// A message of a plugin's composition: one of the conversation's own
-/// handed back whole, or a fresh text message under a conversational role.
-pub(super) fn composed_message(message: &Value) -> Result<ChatMessage, String> {
-    if let Ok(whole) = serde_json::from_value::<ChatMessage>(message.clone()) {
-        return Ok(whole);
-    }
-    let role = match message.get("role").and_then(Value::as_str) {
-        Some("system") => Role::System,
-        Some("user") => Role::User,
-        Some("assistant") => Role::Assistant,
-        Some("tool") => {
-            return Err(
-                "is a tool result without its call: a tool message is handed back as given, never composed afresh"
-                    .into(),
-            );
-        }
-        other => return Err(format!("has no conversational role: {other:?}")),
-    };
-    let content = message
-        .get("content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "has no text content".to_owned())?;
-    Ok(ChatMessage::new(role, content))
 }
 
 /// Who records what a `tool_call` hook rewrote: the audit trail, keyed to
@@ -1294,6 +1273,7 @@ pub fn slot_context(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use swage_core::Role;
     use swage_plugin::PluginManifest;
     use swage_safety::LeakDetector;
     use swage_tool::context::MockToolContext;
@@ -1809,6 +1789,7 @@ mod tests {
                     );
                     kernel()
                 })
+                .await
                 .expect("the shipped handler serves");
             // Constructors stamp assembly-local identities and timestamps.
             // Compare every provider-facing field, including structured content,
@@ -1899,6 +1880,7 @@ mod tests {
                 &Default::default(),
                 || panic!("no named assembly requested"),
             )
+            .await
             .unwrap();
         assert_eq!(
             serde_json::to_value(&output.report.compaction_applied).unwrap(),
@@ -1938,6 +1920,7 @@ mod tests {
                 &Default::default(),
                 || panic!("no named assembly requested"),
             )
+            .await
             .unwrap();
         assert_eq!(output.messages.len(), 5);
         assert!(output.report.compaction_applied.is_empty());
@@ -1982,6 +1965,7 @@ mod tests {
                 &Default::default(),
                 || panic!("no named assembly requested"),
             )
+            .await
             .unwrap();
         let text = output.report.elements[0]
             .full_text
@@ -2022,6 +2006,7 @@ mod tests {
                 &config,
                 || panic!("no named assembly requested"),
             )
+            .await
             .unwrap();
         assert_eq!(
             json!({ "budget": output.report.budget, "compaction_applied": output.report.compaction_applied }),
@@ -2087,6 +2072,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
+            .await
             .expect("composes");
         assert_eq!(output.messages.len(), 5);
         assert_eq!(output.messages[0].role(), Role::System);
@@ -2125,9 +2111,10 @@ mod tests {
                 &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
+            .await
             .expect_err("refused");
         assert!(
-            error.contains("message 1 of the composition is a tool result without its call"),
+            error.contains("message 1 of the composition is a tool result written as text"),
             "{error}"
         );
 
@@ -2151,6 +2138,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default().runtime.context,
                 kernel,
             )
+            .await
             .expect_err("refused");
         assert!(
             error.contains("message 0 is the result of tool call 'call-1'"),
@@ -2159,7 +2147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_a_current_thread_runtime_the_context_program_slot_declines_rather_than_panics() {
+    async fn context_program_awaits_the_isolate_on_a_current_thread_runtime() {
         let slot = slot(
             "composer",
             "[[provides.slots]]\nname = \"context_program\"",
@@ -2170,7 +2158,7 @@ mod tests {
         let elements: Vec<Box<dyn ContextElement>> = vec![Box::new(Element("prompts", "be brief"))];
         let variables = std::collections::BTreeMap::new();
         let tokeniser = swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o");
-        let error = slot
+        let output = slot
             .context_program(
                 &elements,
                 &variables,
@@ -2179,8 +2167,10 @@ mod tests {
                 &swage_config::ResolvedConfig::default().runtime.context,
                 || unreachable!(),
             )
-            .expect_err("declines");
-        assert!(error.contains("needs the multi-thread runtime"), "{error}");
+            .await
+            .expect("the isolate serves");
+        assert_eq!(output.messages.len(), 1);
+        assert_eq!(output.messages[0].role(), Role::System);
     }
 
     #[tokio::test(flavor = "multi_thread")]

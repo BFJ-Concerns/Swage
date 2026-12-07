@@ -1979,3 +1979,433 @@ async fn a_settled_tool_call_keeps_the_raw_result_and_the_scanned_model_result()
         "the model-facing result must be the scanned text: {model_result}"
     );
 }
+
+/// Steps after the model call and none before it, as a test double:
+/// records each reply it is given and answers the next of its scripted
+/// edits.
+struct ScriptedModelCallSteps {
+    seen: Mutex<Vec<(usize, swage_agent::ModelReply, swage_agent::ReplyCalls)>>,
+    edit: fn(usize, swage_agent::ModelReply) -> swage_agent::ModelReply,
+    /// Stopped on the first visit, which then never returns.
+    stop: Option<CancellationToken>,
+}
+
+#[async_trait]
+impl swage_agent::ModelCallSteps for ScriptedModelCallSteps {
+    async fn before(&self, _round: usize, messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        messages
+    }
+
+    fn serves_after(&self) -> bool {
+        true
+    }
+
+    async fn after(
+        &self,
+        round: usize,
+        reply: swage_agent::ModelReply,
+        calls: swage_agent::ReplyCalls,
+    ) -> swage_agent::ModelReply {
+        self.seen
+            .lock()
+            .expect("seen replies")
+            .push((round, reply.clone(), calls));
+        if let Some(stop) = &self.stop {
+            stop.cancel();
+            std::future::pending::<()>().await;
+        }
+        let given = reply.clone();
+        swage_agent::accept_reply(&given, (self.edit)(round, reply), calls).unwrap_or(given)
+    }
+}
+
+/// One step before the model call and none after it, as a test double:
+/// records the messages each round hands it and answers its scripted edit,
+/// checked as an embedder checks a step's return.
+struct ScriptedRequestStep {
+    given: Mutex<Vec<(usize, Vec<ChatMessage>)>>,
+    edit: fn(usize, swage_agent::ModelRequest) -> swage_agent::ModelRequest,
+    /// Stopped on the first visit, which then never returns.
+    stop: Option<CancellationToken>,
+}
+
+#[async_trait]
+impl swage_agent::ModelCallSteps for ScriptedRequestStep {
+    async fn before(&self, round: usize, messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        self.given
+            .lock()
+            .expect("given messages")
+            .push((round, messages.clone()));
+        if let Some(stop) = &self.stop {
+            stop.cancel();
+            std::future::pending::<()>().await;
+        }
+        let returned = (self.edit)(round, swage_agent::model_request(&messages));
+        swage_agent::accept_request(returned).unwrap_or(messages)
+    }
+
+    fn serves_after(&self) -> bool {
+        false
+    }
+
+    async fn after(
+        &self,
+        _round: usize,
+        _reply: swage_agent::ModelReply,
+        _calls: swage_agent::ReplyCalls,
+    ) -> swage_agent::ModelReply {
+        unreachable!("no step is served after the call")
+    }
+}
+
+fn two_calls_then_a_final_round() -> Vec<Vec<StreamChunk>> {
+    let call = |id: &str| StreamChunk::ToolUse {
+        call_id: id.into(),
+        name: "counting".into(),
+        arguments: json!({}),
+    };
+    vec![
+        vec![
+            StreamChunk::Delta {
+                content: "Counting ".into(),
+            },
+            StreamChunk::Delta {
+                content: "twice.".into(),
+            },
+            call("call-1"),
+            call("call-2"),
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "Done.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]
+}
+
+/// The turn goes on with the reply the steps return: the person is shown
+/// only that text, only the calls returned run, and the next round is told
+/// the model said what the steps left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_goes_on_with_the_reply_its_model_call_steps_return() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(two_calls_then_a_final_round()));
+    let counting_tool = Arc::new(CountingTool::new());
+    let steps = Arc::new(ScriptedModelCallSteps {
+        seen: Mutex::new(Vec::new()),
+        edit: |round, mut reply| {
+            if round == 1 {
+                reply.text = "Counting once.".into();
+                reply.tool_calls.truncate(1);
+            } else {
+                reply.text.push_str(" One call ran.");
+            }
+            reply
+        },
+        stop: None,
+    });
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider.clone())
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            counting_tool.clone() as Arc<dyn Tool>
+        ]))
+        .model_call_steps(steps.clone())
+        .build()
+        .expect("agent");
+
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let outbound = agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Count", None),
+            event_tx,
+        )
+        .await
+        .expect("turn");
+
+    let seen = steps.seen.lock().expect("seen replies").clone();
+    assert_eq!(seen.len(), 2, "one visit for each round: {seen:?}");
+    let (round, given, calls) = &seen[0];
+    assert_eq!((*round, *calls), (1, swage_agent::ReplyCalls::Open));
+    assert_eq!(given.text, "Counting twice.");
+    assert_eq!(given.tool_calls.len(), 2);
+    assert_eq!(given.finish_reason, FinishReason::ToolUse);
+    assert_eq!(seen[1].1.finish_reason, FinishReason::Stop);
+
+    let shown: Vec<String> = drain_events(event_rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Token { content } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, ["Counting once.", "Done. One call ran."]);
+    assert_eq!(outbound.response, "Counting once.Done. One call ran.");
+
+    assert_eq!(counting_tool.call_count(), 1);
+    let recorded = storage
+        .list_tool_calls_by_turn(outbound.turn_id)
+        .await
+        .expect("tool calls");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].call_id, "call-1");
+
+    let next_round = serde_json::to_string(&provider.requests()[1].messages).expect("messages");
+    assert!(next_round.contains("Counting once."), "{next_round}");
+    assert!(!next_round.contains("twice"), "{next_round}");
+    assert!(!next_round.contains("call-2"), "{next_round}");
+}
+
+/// Stop during the steps' visit ends the turn with nothing of the held
+/// round shown or kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_model_call_steps_keeps_nothing_of_the_held_round() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(two_calls_then_a_final_round()));
+    let counting_tool = Arc::new(CountingTool::new());
+    let request = test_request(topic.id, session.id, thread.id, "Count", None);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider.clone())
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            counting_tool.clone() as Arc<dyn Tool>
+        ]))
+        .model_call_steps(Arc::new(ScriptedModelCallSteps {
+            seen: Mutex::new(Vec::new()),
+            edit: |_, reply| reply,
+            stop: Some(request.cancellation_token.clone()),
+        }))
+        .build()
+        .expect("agent");
+
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let error = agent
+        .process_turn_streaming(request, event_tx)
+        .await
+        .expect_err("a stopped turn");
+
+    assert!(matches!(error, AgentError::Cancelled), "{error}");
+    assert!(
+        !drain_events(event_rx)
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Token { .. })),
+        "nothing of the held round is shown"
+    );
+    assert_eq!(counting_tool.call_count(), 0);
+    let turns = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turn list");
+    assert_eq!(turns[0].state, TurnState::Cancelled);
+    assert_eq!(turns[0].assistant_response, None);
+}
+
+fn a_call_in_each_of_two_rounds_then_a_final_round() -> Vec<Vec<StreamChunk>> {
+    let round = |text: &str, call_id: &str| {
+        vec![
+            StreamChunk::Delta {
+                content: text.into(),
+            },
+            StreamChunk::ToolUse {
+                call_id: call_id.into(),
+                name: "counting".into(),
+                arguments: json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]
+    };
+    vec![
+        round("Counting.", "call-1"),
+        round("Again.", "call-2"),
+        vec![
+            StreamChunk::Delta {
+                content: "Done.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]
+}
+
+/// The text of each tool result `messages` replay, in order.
+fn replayed_results(messages: &[ChatMessage]) -> Vec<&str> {
+    messages
+        .iter()
+        .flat_map(|message| message.tool_replay().into_iter().flatten())
+        .filter_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each round is sent the messages its step returns and the turn goes on
+/// from them: an edit made on one round is what the next round's step
+/// receives and what that round sends, while the record keeps the tool's
+/// result as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_is_sent_the_messages_its_model_call_steps_return() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(
+        a_call_in_each_of_two_rounds_then_a_final_round(),
+    ));
+    let counting_tool = Arc::new(CountingTool::new());
+    let step = Arc::new(ScriptedRequestStep {
+        given: Mutex::new(Vec::new()),
+        // On the second round, clear the first round's result and write a
+        // note after it. On the third, return a call without its result,
+        // which is refused.
+        edit: |round, mut request| {
+            match round {
+                2 => {
+                    let Some(swage_agent::StepMessage::Whole(results)) =
+                        request.messages.last_mut()
+                    else {
+                        panic!("the round ends with the results of the one before it");
+                    };
+                    for part in results.tool_replay.iter_mut().flatten() {
+                        if let swage_core::ToolReplayPart::ToolResult { content, .. } = part {
+                            *content = "(cleared)".into();
+                        }
+                    }
+                    request.messages.push(swage_agent::StepMessage::Text {
+                        role: Role::User,
+                        content: "One result was cleared.".into(),
+                    });
+                }
+                3 => {
+                    request.messages.pop();
+                }
+                _ => {}
+            }
+            request
+        },
+        stop: None,
+    });
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider.clone())
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            counting_tool.clone() as Arc<dyn Tool>
+        ]))
+        .model_call_steps(step.clone())
+        .build()
+        .expect("agent");
+
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let outbound = agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Count", None),
+            event_tx,
+        )
+        .await
+        .expect("turn");
+
+    let given = step.given.lock().expect("given messages").clone();
+    let sent = provider.requests();
+    assert_eq!(
+        given.iter().map(|(round, _)| *round).collect::<Vec<_>>(),
+        [1, 2, 3],
+        "one visit before each round"
+    );
+    assert_eq!(sent.len(), 3);
+
+    // The first round is visited too, and sent what it was given.
+    assert_eq!(sent[0].messages, given[0].1);
+
+    // The second is given the first round's reply and result, and sent the
+    // step's edit of them.
+    let (given_second, sent_second) = (&given[1].1, &sent[1].messages);
+    assert_eq!(given_second.len(), given[0].1.len() + 2);
+    let first_result = replayed_results(given_second);
+    assert_eq!(first_result.len(), 1);
+    assert!(first_result[0].contains("\"call\":1"), "{first_result:?}");
+    assert_eq!(sent_second.len(), given_second.len() + 1);
+    assert_eq!(replayed_results(sent_second), ["(cleared)"]);
+    assert_eq!(
+        sent_second.last().map(ChatMessage::text_content).as_deref(),
+        Some("One result was cleared.")
+    );
+
+    // The third goes on from what the second sent, and its refused edit
+    // leaves it as given: the second round's own result is still last.
+    let (given_third, sent_third) = (&given[2].1, &sent[2].messages);
+    assert_eq!(given_third[..sent_second.len()], sent_second[..]);
+    assert_eq!(given_third.len(), sent_second.len() + 2);
+    assert_eq!(sent_third, given_third);
+    let results = replayed_results(sent_third);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0], "(cleared)");
+    assert!(results[1].contains("\"call\":2"), "{results:?}");
+
+    // The model, its limits and the tools offered are not the step's.
+    assert_eq!(sent[1].tool_definitions, sent[0].tool_definitions);
+    assert_eq!(sent[1].model, sent[0].model);
+
+    // The record keeps what the tool returned, and with no step after the
+    // call the round's text streams as the provider sent it.
+    let recorded = storage
+        .list_tool_calls_by_turn(outbound.turn_id)
+        .await
+        .expect("tool calls");
+    assert_eq!(recorded.len(), 2);
+    let first_result: serde_json::Value =
+        serde_json::from_str(recorded[0].model_result.as_deref().expect("model result"))
+            .expect("a recorded result");
+    assert_eq!(first_result["preview"], "{\"call\":1}");
+    let shown: Vec<String> = drain_events(event_rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Token { content } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, ["Counting.", "Again.", "Done."]);
+}
+
+/// Stop during the visit before a model call ends the turn with nothing
+/// sent to the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_before_a_model_call_sends_the_model_nothing() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(two_calls_then_a_final_round()));
+    let request = test_request(topic.id, session.id, thread.id, "Count", None);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider.clone())
+        .storage(storage.clone())
+        .model_call_steps(Arc::new(ScriptedRequestStep {
+            given: Mutex::new(Vec::new()),
+            edit: |_, request| request,
+            stop: Some(request.cancellation_token.clone()),
+        }))
+        .build()
+        .expect("agent");
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let error = agent
+        .process_turn_streaming(request, event_tx)
+        .await
+        .expect_err("a stopped turn");
+
+    assert!(matches!(error, AgentError::Cancelled), "{error}");
+    assert_eq!(provider.call_count(), 0);
+    let turns = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turn list");
+    assert_eq!(turns[0].state, TurnState::Cancelled);
+    assert_eq!(turns[0].assistant_response, None);
+}

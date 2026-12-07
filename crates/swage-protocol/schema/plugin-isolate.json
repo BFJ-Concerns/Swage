@@ -9,6 +9,89 @@
       ],
       "type": "string"
     },
+    "ContentPart": {
+      "description": "A single piece of content within a message — text or image reference.",
+      "oneOf": [
+        {
+          "description": "Plain text content.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reference to an image by URL.\n\nAn empty URL is representable but semantically invalid — providers\nwill reject it. Callers should validate before sending.",
+          "properties": {
+            "type": {
+              "const": "image_url",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CuratorInput": {
+      "additionalProperties": false,
+      "description": "The host composes the brief from an attended conversation or an operator\ninstruction. The serving curator definition supplies its prompt and tools.",
+      "properties": {
+        "brief": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "brief"
+      ],
+      "type": "object"
+    },
+    "CuratorOutput": {
+      "additionalProperties": false,
+      "description": "The reply to a curation pass. After steps may edit the reply. The session,\nturn and ordered page references must match the host's record of the pass.",
+      "properties": {
+        "curator_session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "entries_written": {
+          "description": "Successful memory_write references in call order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reply": {
+          "type": "string"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "curator_session_id",
+        "turn_id",
+        "reply",
+        "entries_written"
+      ],
+      "type": "object"
+    },
     "FinishReason": {
       "description": "Reason the model stopped generating tokens.",
       "oneOf": [
@@ -43,6 +126,49 @@
           "type": "string"
         }
       ]
+    },
+    "ModelReply": {
+      "additionalProperties": false,
+      "description": "The model's reply for one round of a turn, whole: what a step after the\nmodel call receives, and what it returns for the turn to go on with.\n\nThe person is shown `text` as the step returns it, and it is what the\nrecord keeps and what later rounds and turns read back as the model's\nwords. Nothing of the round reaches the person before the step has\nreturned. A step that fails leaves the reply as it received it.",
+      "properties": {
+        "finish_reason": {
+          "$ref": "#/$defs/FinishReason",
+          "description": "Why the model stopped, as the provider reported it. Returned\nunchanged: a reply cut short at `length` or `content_filter` ends\nits turn incomplete whatever the step returns."
+        },
+        "text": {
+          "type": "string"
+        },
+        "tool_calls": {
+          "description": "The calls the reply asks for, none of them run yet. The host runs the\ncalls returned, each checked under the session's grants and approvals\nas if the model had raised it, so a step may drop a call, rewrite one\nor add one. Each `call_id` is unique in the reply; a call kept from\nthe model keeps its id. Where the list arrives empty because nothing\nwould run a call after this step, it returns empty.",
+          "items": {
+            "$ref": "#/$defs/ToolCall"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "text",
+        "tool_calls",
+        "finish_reason"
+      ],
+      "type": "object"
+    },
+    "ModelRequest": {
+      "additionalProperties": false,
+      "description": "The messages one round of a turn is about to send the model: what a step\nbefore the model call receives, and what it returns for the round to\nsend.\n\nThe turn goes on from the messages returned: the next round is sent them\nagain, followed by this round's reply and the results of its tool calls.\nWhat the turn stores is not the step's to change: its tool calls, their\nresults and its reply are kept as they happened, and later turns are\nassembled from that record. The model, its limits and the tools it is\noffered are the turn's own and are not passed. A step that fails leaves\nthe messages as it received them.",
+      "properties": {
+        "messages": {
+          "description": "In the order they are sent, and never empty. A tool call and its\nresult stay together: a call returned has its result after it, and a\nresult returned has its call before it.",
+          "items": {
+            "$ref": "#/$defs/StepMessage"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "messages"
+      ],
+      "type": "object"
     },
     "PluginCompletionMessage": {
       "properties": {
@@ -217,6 +343,73 @@
       ],
       "description": "The default determines the field's editor and the type accepted on save."
     },
+    "ProviderMessage": {
+      "description": "A single message in a conversation, potentially containing multimodal content.\n\nThe `content` field holds structured `ContentPart`s for text and image input.\nTool replay is carried in a provider-neutral shape so adapters do not need\nto reverse-engineer another provider's wire blocks.",
+      "properties": {
+        "content": {
+          "description": "Content parts — may be empty for messages that only carry tool calls.",
+          "items": {
+            "$ref": "#/$defs/ContentPart"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "description": "When the message was created (UTC).",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "Provider-independent message identifier.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "name": {
+          "description": "Optional display name for the participant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/$defs/Role",
+          "description": "Who sent the message."
+        },
+        "tool_call_id": {
+          "description": "Identifies which tool call this message responds to (Role::Tool messages).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_calls": {
+          "description": "Tool calls requested by the assistant.",
+          "items": {
+            "$ref": "#/$defs/ToolCall"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "tool_replay": {
+          "description": "Provider-neutral replay of a tool-use round.",
+          "items": {
+            "$ref": "#/$defs/ToolReplayPart"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "content",
+        "created_at"
+      ],
+      "type": "object"
+    },
     "ReplyControlInput": {
       "description": "The stored assistant reply and the optional text submitted with its control.",
       "properties": {
@@ -253,6 +446,49 @@
       ],
       "type": "object"
     },
+    "Role": {
+      "description": "Role of a participant in a conversation.",
+      "oneOf": [
+        {
+          "enum": [
+            "system",
+            "user",
+            "assistant"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "Tool result messages — produced by the execution layer after a tool invocation.",
+          "type": "string"
+        }
+      ]
+    },
+    "StepMessage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProviderMessage",
+          "description": "A message in the conversation's own shape: one the step received,\nhanded back as it came or changed within that shape, such as a tool\nresult with its text shortened. A message that carries a tool call\nor a tool result always takes this shape."
+        },
+        {
+          "description": "Text the step wrote, under the role `system`, `user` or `assistant`.\nThe host makes it a message of the conversation, and a later step\nreceives it whole.",
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/Role"
+            }
+          },
+          "required": [
+            "role",
+            "content"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "One message of a context a step hands on."
+    },
     "SuccessionSummary": {
       "description": "Notes returned by a succession filler or passed between its after steps.",
       "properties": {
@@ -262,6 +498,131 @@
       },
       "required": [
         "summary"
+      ],
+      "type": "object"
+    },
+    "ToolCall": {
+      "description": "A specific invocation of a tool by the model.\n\n`call_id` is assigned by the provider and used to correlate this call\nwith its `ToolResult` across async execution boundaries.",
+      "properties": {
+        "arguments": {
+          "description": "Arguments the model supplied, matching the tool's `input_schema`."
+        },
+        "call_id": {
+          "description": "Provider-assigned identifier; links this call to its result.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "name",
+        "arguments"
+      ],
+      "type": "object"
+    },
+    "ToolReplayPart": {
+      "oneOf": [
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "details": true,
+            "type": {
+              "const": "reasoning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "arguments": true,
+            "call_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "name",
+            "arguments"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "call_id": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "is_error": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "tool_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "content"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ToolResult": {
+      "description": "The outcome of executing a tool call.\n\n`is_error` distinguishes a tool that ran but produced an error message\n(e.g. command not found, permission denied) from one that succeeded.\nBoth cases carry a `content` string the model can read.",
+      "properties": {
+        "call_id": {
+          "description": "Matches the `call_id` on the originating `ToolCall`.",
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "is_error": {
+          "description": "True when the tool execution failed; false on success.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "call_id",
+        "content",
+        "is_error"
       ],
       "type": "object"
     }
@@ -274,8 +635,22 @@
     "completion_request": {
       "$ref": "#/$defs/PluginCompletionRequest"
     },
+    "curator_input": {
+      "$ref": "#/$defs/CuratorInput"
+    },
+    "curator_output": {
+      "$ref": "#/$defs/CuratorOutput"
+    },
     "handler_context": {
       "$ref": "#/$defs/PluginHandlerContext"
+    },
+    "model_call_input": {
+      "$ref": "#/$defs/ModelRequest",
+      "description": "Passed to and returned by each step before the model call."
+    },
+    "model_call_output": {
+      "$ref": "#/$defs/ModelReply",
+      "description": "Passed to and returned by each step after the model call."
     },
     "read_secret_reply": {
       "description": "Successful result of swage.readSecret, delivered as text to this isolate.",
@@ -293,6 +668,14 @@
     },
     "succession_summary": {
       "$ref": "#/$defs/SuccessionSummary"
+    },
+    "tool_dispatch_input": {
+      "$ref": "#/$defs/ToolCall",
+      "description": "A rewrite keeps the provider's call_id. The host checks the final\nname and arguments under the serving session's grants and approvals."
+    },
+    "tool_dispatch_output": {
+      "$ref": "#/$defs/ToolResult",
+      "description": "The result returned to the model. The host retains the call identity,\nexecution status and audit record when an after step edits the text."
     }
   },
   "required": [
@@ -303,7 +686,13 @@
     "read_secret_reply",
     "completion_request",
     "completion_reply",
-    "succession_summary"
+    "model_call_input",
+    "model_call_output",
+    "succession_summary",
+    "tool_dispatch_input",
+    "tool_dispatch_output",
+    "curator_input",
+    "curator_output"
   ],
   "title": "PluginIsolateSurface",
   "type": "object"

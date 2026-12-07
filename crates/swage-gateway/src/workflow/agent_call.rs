@@ -381,6 +381,12 @@ async fn run_ephemeral_agent_call_with_admission(
         .get_workflow_run(run_id)
         .await
         .map_err(|error| error.to_string())?;
+    let dispatching_session_id = match run_models_and_tools.as_ref() {
+        Some(run) => super::dispatching_session(state, run)
+            .await
+            .map_err(|error| error.to_string())?,
+        None => None,
+    };
     let (inherited_workflow_call_tools, run_models) = run_models_and_tools
         .map(|run| (run.workflow_call_tools, run.models))
         .unwrap_or_default();
@@ -624,6 +630,28 @@ async fn run_ephemeral_agent_call_with_admission(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
+            // A worker of a run a session dispatched, directly or through
+            // the run it was composed from, runs under the preset that
+            // session runs under now, not its own scope's default: a run
+            // holds no more authority than the session that started it.
+            if let Some(dispatching) = dispatching_session_id {
+                let dispatching = state
+                    .storage
+                    .get_session(dispatching)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| {
+                        format!("AgentCallError: calling session {dispatching} no longer exists")
+                    })?;
+                let preset = crate::permission_preset::session_preset(state, &dispatching)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                state
+                    .storage
+                    .initialise_session_permission_preset(session.id, preset)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             if let Some(model) = primary_model.as_deref().filter(|model| {
                 request.model.is_some() || inherited_model.as_deref() == Some(*model)
             }) {

@@ -280,7 +280,7 @@ function makeSettings(
       expiry_interval_secs: 60,
     },
     sessions: { archive_after_days: 7, max_delegation_depth: 4 },
-    memory: { curator_idle_minutes: 10 },
+    memory: { curator: true, curator_idle_minutes: 10 },
     judge: { model: "" },
     attachments: { accepted_schemes: ["https", "data"] },
     voice: {},

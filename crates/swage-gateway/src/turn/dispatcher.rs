@@ -1997,6 +1997,9 @@ pub(crate) async fn record_sandbox_setup_failure(
 /// The dispatcher's call hook over the `tool_call` attachments a turn
 /// resolved, in the revision's order, each rewrite recorded to the audit
 /// trail under `session_id`; none when nothing attached serves.
+/// The dispatcher's call hook for a turn: the plugin hooks attached at
+/// `tool_call`, each rewrite recorded, and the captured revision's steps
+/// around tool dispatch, bound to `turn` when the turn is known.
 pub(crate) fn call_hook_for(
     state: &AppState,
     hooks: Vec<(
@@ -2004,8 +2007,10 @@ pub(crate) fn call_hook_for(
         crate::plugin::slot::PluginSlot,
     )>,
     session_id: Option<Uuid>,
+    graph: &Arc<crate::turn_graph::ActiveGraph>,
+    turn: Option<&crate::turn_graph::steps::StepTurn<'_>>,
 ) -> Option<Arc<dyn swage_tool::dispatch::ToolCallHook>> {
-    (!hooks.is_empty()).then(|| {
+    let hooks = (!hooks.is_empty()).then(|| {
         Arc::new(crate::plugin::slot::PluginCallHook::new(
             hooks,
             Some(crate::plugin::slot::audit_rewrite_recorder(
@@ -2013,7 +2018,19 @@ pub(crate) fn call_hook_for(
                 session_id,
             )),
         )) as Arc<dyn swage_tool::dispatch::ToolCallHook>
-    })
+    });
+    match turn {
+        Some(turn) => crate::turn_graph::tool_dispatch::ToolDispatchSite::for_turn(
+            hooks,
+            Arc::clone(graph),
+            crate::turn_graph::steps::StepRunner::for_turn(
+                state,
+                swage_protocol::client::turn_graph::TurnSlot::ToolDispatch.as_str(),
+                turn,
+            ),
+        ),
+        None => hooks,
+    }
 }
 
 /// The tools the model will be offered on this turn, by name, read before
@@ -2120,8 +2137,35 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
             },
         )
         .await;
+        let context = crate::plugin::slot::slot_context(
+            session_id,
+            &request.agent_config.agent_id,
+            &request.agent_config.working_directory,
+        );
+        let step_turn = match (session_id, turn_id, topic_id) {
+            (Some(session_id), Some(turn_id), Some(topic_id)) => {
+                Some(crate::turn_graph::steps::StepTurn {
+                    config: request.config,
+                    context: &context,
+                    topic_id,
+                    session_id,
+                    turn_id,
+                    graph_revision: graph.revision,
+                    provider: &provider,
+                    stop: None,
+                })
+            }
+            _ => None,
+        };
+        let call_hook = call_hook_for(
+            state,
+            hooks.attached,
+            session_id,
+            &graph,
+            step_turn.as_ref(),
+        );
         GatewayDispatcherRequest {
-            call_hook: call_hook_for(state, hooks.attached, session_id),
+            call_hook,
             ..request
         }
     } else {

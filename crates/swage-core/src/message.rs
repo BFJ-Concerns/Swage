@@ -22,6 +22,45 @@ impl AsRef<ProviderMessage> for ChatMessage {
     }
 }
 
+/// A message that arrived in its wire shape, as deserialising one admits
+/// it: the constructors' rules are not re-checked.
+impl From<ProviderMessage> for ChatMessage {
+    fn from(message: ProviderMessage) -> Self {
+        Self(message)
+    }
+}
+
+/// A message a step hands on, as the host takes it: one in the
+/// conversation's own shape, received and handed back as it came or changed
+/// within that shape, or text the step wrote under a conversational role. A
+/// tool result cannot be written as text, since it answers a call by the
+/// call's id. A refusal reads after the message's position, as "message 3
+/// is …".
+pub fn step_message(
+    message: swage_protocol::plugin::isolate::StepMessage,
+) -> Result<ChatMessage, String> {
+    use swage_protocol::plugin::isolate::StepMessage;
+    match message {
+        StepMessage::Whole(message) => Ok(ChatMessage::from(message)),
+        StepMessage::Text {
+            role: Role::Tool, ..
+        } => Err(
+            "is a tool result written as text: a tool result is returned in the \
+             shape it was given in"
+                .into(),
+        ),
+        StepMessage::Text { role, content } => Ok(ChatMessage::new(role, content)),
+    }
+}
+
+/// [`step_message`] for a message a step returned as JSON.
+pub fn step_message_value(message: &serde_json::Value) -> Result<ChatMessage, String> {
+    let message = serde_json::from_value(message.clone()).map_err(|_| {
+        "is neither a message in the conversation's shape nor text as { role, content }".to_owned()
+    })?;
+    step_message(message)
+}
+
 impl ChatMessage {
     /// Create a new text message with a generated UUID and current UTC timestamp.
     ///

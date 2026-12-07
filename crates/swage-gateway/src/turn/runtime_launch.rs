@@ -132,6 +132,9 @@ pub(super) struct RuntimeLaunch<'a> {
     /// the turn's captured graph carries the succession step.
     pub(super) compaction_summariser:
         Option<Arc<dyn swage_agent::compaction::CompactionSummariser>>,
+    /// The steps after each model call, when the turn's captured graph
+    /// adds any.
+    pub(super) model_call_steps: Option<Arc<dyn swage_agent::model_call::ModelCallSteps>>,
     pub(super) agent_config: AgentConfig,
     pub(super) dispatcher: ToolDispatcher,
     pub(super) compaction_focus: Option<String>,
@@ -165,6 +168,7 @@ pub(super) async fn launch_turn_runtime(
         user_message,
         assembled_messages,
         compaction_summariser,
+        model_call_steps,
         agent_config,
         dispatcher,
         compaction_focus,
@@ -218,6 +222,7 @@ pub(super) async fn launch_turn_runtime(
             dispatcher: Arc::new(dispatcher),
             event_tx,
             cancellation: cancel_token,
+            model_call_steps,
         };
         let codex_state = state.clone();
         tokio::spawn(async move {
@@ -256,6 +261,9 @@ pub(super) async fn launch_turn_runtime(
         }
         if let Some(summariser) = compaction_summariser {
             agent_builder = agent_builder.compaction_summariser(summariser);
+        }
+        if let Some(steps) = model_call_steps.clone() {
+            agent_builder = agent_builder.model_call_steps(steps);
         }
         let agent = match agent_builder.build() {
             Ok(agent) => agent,

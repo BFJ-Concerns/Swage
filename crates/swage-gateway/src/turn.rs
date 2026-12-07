@@ -77,7 +77,7 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 #[cfg(test)]
 use context_selection::WORKING_NORMS_FAMILY_FALLBACK;
-use context_selection::{ContextProgram, execute_context_assembly, select_context_assembly};
+use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
 pub(crate) use delegation::*;
 use detached_delivery::deliver_detached_results;
 #[cfg(test)]
@@ -262,6 +262,27 @@ pub(super) async fn process_turn_with_composition_and_focus(
 /// on its own publishes its ending, clears `prepared_turn_id` and takes
 /// `held` to hand its session on.
 #[allow(clippy::too_many_arguments)]
+/// The graph revision a turn serves under: the active one, less the step a
+/// workflow worker's run serves when the turn is that worker's.
+async fn served_graph(
+    state: &AppState,
+    workflow_run_id: Option<Uuid>,
+) -> Result<Arc<crate::turn_graph::ActiveGraph>, GatewayError> {
+    let active = state.turn_graph.active();
+    let Some(run_id) = workflow_run_id else {
+        return Ok(active);
+    };
+    let step = state
+        .storage
+        .get_workflow_run(run_id)
+        .await?
+        .and_then(|run| run.models.graph_step);
+    Ok(match step {
+        Some(step) => Arc::new(active.without_step(&step)),
+        None => active,
+    })
+}
+
 async fn coordinate_turn(
     state: &AppState,
     session_id: Uuid,
@@ -572,7 +593,7 @@ async fn coordinate_turn(
     // resolved here against what serves this scope; an attachment skipped
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
-    let active_graph = state.turn_graph.active();
+    let active_graph = served_graph(state, workflow_run_id).await?;
     let slot_context =
         crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
     let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
@@ -597,7 +618,22 @@ async fn coordinate_turn(
     let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
     let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
-    let call_hook = dispatcher::call_hook_for(state, call_hooks, Some(session_id));
+    let call_hook = dispatcher::call_hook_for(
+        state,
+        call_hooks,
+        Some(session_id),
+        &active_graph,
+        Some(&crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            graph_revision: active_graph.revision,
+            provider: &hook_provider,
+            stop: Some(&cancel_token),
+        }),
+    );
 
     // Step 6: Canonicalise inbound content before persisting any thread message.
     // Input a drained queue recorded for this turn waits for this admission:
@@ -1059,7 +1095,15 @@ async fn coordinate_turn(
 
     let mut context_program = ContextProgram::select(
         state,
-        &config,
+        AssemblySettings {
+            config: &config,
+            name: &assembly_name,
+            variables: &session_variables,
+            tokeniser: &tokeniser,
+            swage_root,
+            scope: &scope,
+            agent_id: &session.agent_id,
+        },
         &active_graph,
         &slot_context,
         topic_id,
@@ -1068,29 +1112,22 @@ async fn coordinate_turn(
             turn_id: Some(prepared_turn_id),
         },
     )
-    .await;
-    let mut assemble = |elements: &[Box<dyn ContextElement>]| {
-        context_program.assemble(
-            elements,
-            &session_variables,
-            &tokeniser,
-            &assembly_name,
-            &config.runtime.context,
-            || {
-                execute_context_assembly(
-                    &assembly_name,
-                    &config,
-                    elements,
-                    &tokeniser,
-                    Some(swage_root),
-                    &scope,
-                    &session.agent_id,
-                    &session_variables,
-                )
-            },
-        )
-    };
-    let output = assemble(&elements);
+    .await
+    .serving(
+        state,
+        &active_graph,
+        &crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            graph_revision: active_graph.revision,
+            provider: &hook_provider,
+            stop: Some(&cancel_token),
+        },
+    );
+    let output = context_program.assemble(&elements).await;
     let succession::SuccessionOutcome {
         output,
         account: succession_record,
@@ -1112,7 +1149,7 @@ async fn coordinate_turn(
         },
         elements,
         output,
-        assemble,
+        &mut context_program,
     ))
     .await;
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
@@ -1213,6 +1250,20 @@ async fn coordinate_turn(
     )?;
     let model_name = config.default_model_id().to_string();
     let provider_route = crate::startup::selected_provider_route(&config);
+    let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
+        state,
+        &active_graph,
+        &crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            graph_revision: active_graph.revision,
+            provider: &hook_provider,
+            stop: Some(&cancel_token),
+        },
+    );
     let agent_handle = launch_turn_runtime(
         state,
         RuntimeLaunch {
@@ -1232,6 +1283,7 @@ async fn coordinate_turn(
             user_message: before_inbound.canonical_content.clone(),
             assembled_messages,
             compaction_summariser,
+            model_call_steps,
             agent_config,
             dispatcher,
             compaction_focus,

@@ -23,6 +23,7 @@ pub struct AgentBuilder {
     leak_detector: Option<Arc<LeakDetector>>,
     approval_registrar: Option<ApprovalChannelRegistrar>,
     request_judge: Option<crate::judge::SharedRequestJudge>,
+    model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
     compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
@@ -40,6 +41,7 @@ impl AgentBuilder {
             leak_detector: None,
             approval_registrar: None,
             request_judge: None,
+            model_call_steps: None,
             delegation_handler: None,
             context_transfer_config: None,
             compaction_summariser: None,
@@ -88,6 +90,16 @@ impl AgentBuilder {
     /// unattended turn fails closed.
     pub fn request_judge(mut self, judge: crate::judge::SharedRequestJudge) -> Self {
         self.request_judge = Some(judge);
+        self
+    }
+
+    /// The steps to run around each model call of the turn: before it, on
+    /// the messages a round sends, and after it, on the round's reply.
+    /// While any is served after the call, a round's text is shown once
+    /// they have settled its reply, not as the provider streams it
+    /// (crate::model_call).
+    pub fn model_call_steps(mut self, steps: Arc<dyn crate::model_call::ModelCallSteps>) -> Self {
+        self.model_call_steps = Some(steps);
         self
     }
 
@@ -148,6 +160,7 @@ impl AgentBuilder {
             leak_detector: self.leak_detector,
             approval_registrar: self.approval_registrar,
             request_judge: self.request_judge,
+            model_call_steps: self.model_call_steps,
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
             compaction_summariser: self.compaction_summariser,

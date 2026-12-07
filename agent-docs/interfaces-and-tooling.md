@@ -86,6 +86,11 @@ tab changes memory by sending an instruction to the platform's curator; the
 curator's reply and every page it changed (returned whole) are shown in the
 same view.
 
+`memory.curator` (Settings → Automation → Memory curator) switches the
+curator off: off, it runs no idle pass, and an instruction from the Memory
+tab still runs. `memory.curator_idle_minutes` sets the quiet time before an
+idle pass.
+
 Three API routes support this:
 
 | Route | Method | Purpose |
@@ -1163,11 +1168,68 @@ Send `{"graph":{"steps":[...],"hooks":[...],"branches":[...]}}`.
 A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
 `{"kind":"plugin","name":"…"}` or `{"kind":"workflow","name":"…"}`.
 
-- The live path requires `context_program`, `tool_dispatch`, `curator` and
-  `judge` once each. It may include `succession` once. All slots take built-in
+- The live path requires `context_program`, `model_call`, `tool_dispatch`
+  and `judge` once each. It may include `succession` and `curator` once. A graph without
+  `curator` runs no idle curation pass, as `memory.curator = false` does;
+  a sweep already under way starts no further pass. All slots take built-in
   fillers. Only `context_program` and `succession` take plugins, and only
   `succession` takes a saved general-scope workflow. A plugin must serve
   the named slot.
+- A step may carry `position: "before"` or `"after"` around a slot's body,
+  filled by a plugin (registering the step's ID with
+  `swage.provide.slot`) or a saved workflow. Every slot but `judge` takes
+  added steps:
+  - `succession`, before and after.
+  - `tool_dispatch`, before: receives `ToolCall` `{call_id, name, arguments}`
+    and returns the call to make. The session's permission and approval
+    checks apply to the returned call. A failed step refuses the call.
+  - `tool_dispatch`, after: receives `ToolResult`
+    `{call_id, content, is_error}` for a tool that ran and returns the
+    content the model reads. `call_id` and `is_error` must not change. A
+    failed step leaves the result unchanged.
+  - `context_program`, before: receives `ContextProgramInput` and returns
+    the elements the program composes. It may drop, reorder,
+    re-prioritise, edit (in `rendered_messages`) and add elements; an added
+    element needs `name`, `priority` and `rendered_messages`. `variables`,
+    `assembly_name` and `budget` must not change, names must be unique,
+    and tool rounds must be whole. A dropped element is a declared
+    omission in the report. It runs on every assembly. A failed or refused
+    step leaves the elements unchanged.
+  - `context_program`, after: receives `{messages}` and returns the
+    messages the model call is sent. A failed step leaves them unchanged.
+  - `model_call`, before: receives each round's `ModelRequest`
+    `{messages}` and returns the messages the round sends. Each message
+    returns in the shape given or as `{role, content}` text, never a tool
+    result as text. At least one message is required, and every tool round
+    must be whole. Later rounds build on the returned messages; the stored
+    record is unchanged. It runs every round, after the `context_program`
+    after steps. On Codex it runs once per turn, over the context the thread
+    is handed. A failed or refused step leaves the messages unchanged.
+  - `model_call`, after: receives each round's `ModelReply`
+    `{text, tool_calls, finish_reason}` and returns the reply the turn
+    keeps and the calls that run, under the session's grants and
+    approvals. Call IDs must be non-empty and unique, and
+    `finish_reason` must not change. The round's text is held until the
+    steps return. On Codex the reply carries no calls in or out. A failed
+    or refused step leaves the reply unchanged.
+  - `curator`, before: receives `CuratorInput` `{brief}` and returns the
+    brief. A failed step fails the pass.
+  - `curator`, after: receives `CuratorOutput`
+    `{curator_session_id, turn_id, reply, entries_written}`, and only
+    `reply` may change. The curator's body is always built in.
+
+  Each visit is recorded as a `turn_graph_step` audit event with the
+  revision, `site`, step, implementation, outcome and the input the step
+  received. A plugin step reads a secret its serving revision is granted
+  through `swage.readSecret`, as a slot body does, with each delivery
+  recorded; an ungranted secret is refused. After reading a secret, a
+  step before `tool_dispatch` must return the call unchanged, and a step
+  after `model_call` must keep the reply's `tool_calls`. A slot filler's `swage.complete` with no model goes to the
+  serving turn's model, a delegated agent's included. Workers of a
+  workflow run that a session starts, and of the workflows it composes,
+  run under that session's permission preset. Stopping the turn cancels a
+  step's workflow run. That run's workers, and those of the workflows it
+  composes, run without the step, so a step never starts itself again.
 - A hook is `{point, plugin, mode}`. Points are `message_inbound`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.

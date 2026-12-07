@@ -2724,7 +2724,8 @@ pub struct WorkflowRunWorkerPlacement {
     pub authority_context_id: Uuid,
 }
 
-/// Catalogue choices captured at launch and carried through workflow replay.
+/// Catalogue choices captured at launch and carried through workflow replay,
+/// with the turn-graph step a run serves.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkflowRunModels {
     pub roles: std::collections::BTreeMap<String, String>,
@@ -2732,6 +2733,10 @@ pub struct WorkflowRunModels {
     pub catalogue_scope: Option<WorkflowCatalogueScope>,
     /// The calling turn's catalogue key when the run serves a graph step.
     pub inherited: Option<String>,
+    /// The id of the graph step the run serves. Its workers' turns, and
+    /// those of the runs it composes, run without that step, so a step never
+    /// starts itself again.
+    pub graph_step: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
