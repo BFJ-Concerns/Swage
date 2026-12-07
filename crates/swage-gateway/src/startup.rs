@@ -1371,7 +1371,9 @@ async fn create_provider_with_retry(
             {
                 Ok(()) => concrete_provider(
                     provider_endpoint,
-                    provider_config.with_provider_id(&model_endpoint.provider_id),
+                    provider_config
+                        .with_provider_id(&model_endpoint.provider_id)
+                        .with_reasoning_replay(model_endpoint.capabilities.reasoning_replay),
                     plugin_host,
                     config,
                 ),
@@ -2973,6 +2975,77 @@ mod tests {
         let snapshot = provider.provider_request_snapshot(&request, true);
         assert_eq!(snapshot["protocol"], "responses", "snapshot: {snapshot}");
         assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Each model's provider is built with the model's own reasoning
+    /// setting: on OpenAI Responses an explicit reach asks for the reasoning
+    /// it sends back even of a model the gateway does not know to reason,
+    /// and `off` stops the ask even for one it does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_models_provider_asks_for_reasoning_as_the_model_is_set() {
+        let storage =
+            Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+        let secret_manager = crate::secret::SecretManager::new(
+            Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+        );
+        let set = |model_id: &str, replay| ModelEndpointConfig {
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                reasoning_replay: Some(replay),
+                ..Default::default()
+            },
+            ..model("house", model_id)
+        };
+        let config = swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "house".to_string(),
+                entries: [(
+                    "house".to_string(),
+                    endpoint(Protocol::OpenAiResponses, unreachable_base_url().await),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: "unknown".to_string(),
+                entries: [
+                    (
+                        "unknown".to_string(),
+                        set("house-model", swage_config::ReasoningReplay::EveryRequest),
+                    ),
+                    (
+                        "known".to_string(),
+                        set("gpt-6.2-sol", swage_config::ReasoningReplay::Off),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ..Default::default()
+        };
+
+        let provider = create_provider_with_retry(
+            &config,
+            &secret_manager,
+            &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            None,
+            no_retry(),
+        )
+        .await;
+        let include = |model: &str| {
+            provider.provider_request_snapshot(&selected_model_request(model), true)["body"]
+                ["include"]
+                .clone()
+        };
+
+        assert_eq!(
+            include("house-model"),
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+        assert!(
+            include("gpt-6.2-sol").as_array().is_none_or(Vec::is_empty),
+            "{}",
+            include("gpt-6.2-sol")
+        );
     }
 
     #[test]
