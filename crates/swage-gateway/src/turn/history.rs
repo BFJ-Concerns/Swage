@@ -207,18 +207,18 @@ pub(super) fn compact_tool_replay_messages(
 
 /// `messages`, an earlier conversation, keeping only the reasoning a turn
 /// `config` runs sends back from it: what the turn's model produced on its
-/// provider, in that provider's form, where the model is set to have its
-/// reasoning sent on every request. The context is measured with what the
-/// turn's requests will carry, and no other model's reasoning.
+/// provider, in that provider's form, where the turn sends its model's
+/// reasoning on every request (`reach`). The context is measured with what
+/// the turn's requests will carry, and no other model's reasoning.
 pub(crate) fn keep_reasoning_sent_back(
     messages: Vec<ChatMessage>,
     config: &swage_config::ResolvedConfig,
+    reach: swage_core::ReasoningReplay,
 ) -> Vec<ChatMessage> {
     let sent = config.models.default_model().and_then(|model| {
         let provider = config.providers.entries.get(&model.provider_id)?;
         let format = reasoning_format(&provider.protocol)?;
-        (model.reasoning_replay(&provider.protocol) == swage_core::ReasoningReplay::EveryRequest)
-            .then_some((model, format))
+        (reach == swage_core::ReasoningReplay::EveryRequest).then_some((model, format))
     });
     messages
         .into_iter()

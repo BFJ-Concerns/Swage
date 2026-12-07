@@ -517,6 +517,24 @@ async fn coordinate_turn(
             return Err(GatewayError::ConfigError(error.to_string()));
         }
     };
+    // The authored default is the provider's own default; a registered
+    // alternative names a reach for a model that sets none of its own.
+    let drawn_reasoning_replay = match crate::experimentation::select_session_value(
+        state,
+        &config.experimentation,
+        crate::experimentation::LOCATION_REASONING_REPLAY_DEFAULT,
+        &[("provider_default", None)],
+        session_id,
+        Some(prepared_turn_id),
+    )
+    .await
+    {
+        Ok(drawn) => drawn,
+        Err(error) => {
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            return Err(GatewayError::ConfigError(error.to_string()));
+        }
+    };
     let delivered_material_frame = match crate::experimentation::select_delivered_material_frame(
         state,
         &config.experimentation,
@@ -982,6 +1000,10 @@ async fn coordinate_turn(
     );
     let output_directory = managed_scratch_workspace(&state.config_root, &scope, session.id);
     agent_config.closing_account_request = closing_account_request.to_owned();
+    if let Some(model) = config.models.default_model() {
+        agent_config.reasoning_replay =
+            configuration::turn_reasoning_replay(&config, model, drawn_reasoning_replay);
+    }
     agent_config.delivered_material_frame = delivered_material_frame.clone();
     agent_config.tool_output_directory = Some(output_directory);
     if !task_defines_output_retries && let Some(max_retries) = max_output_retries_override {
@@ -1035,7 +1057,8 @@ async fn coordinate_turn(
         .await,
     )
     .await?;
-    let history_messages = history::keep_reasoning_sent_back(history_messages, &config);
+    let history_messages =
+        history::keep_reasoning_sent_back(history_messages, &config, agent_config.reasoning_replay);
     let memory_index = if session_carries_memory(&session) {
         Some(
             crate::memory::load_memory_index(swage_root, &scope)
