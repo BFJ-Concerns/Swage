@@ -2996,12 +2996,13 @@ impl Agent {
             reply_events.push(&text);
         }
 
-        // Kept with the conversation, with the text the round settled on, so
-        // a later turn's history sends the round's reasoning back beside that
-        // text, as this turn's tool rounds do.
-        if !native_reasoning.is_empty() {
+        // Kept with the conversation: the round's reasoning, and the text it
+        // settled on wherever it kept reasoning or called tools, so a later
+        // turn's history sends each tool round back with its own text and
+        // reasoning, as this turn's tool rounds do.
+        if !native_reasoning.is_empty() || !tool_calls.is_empty() {
             self.storage
-                .record_provider_round_reasoning(
+                .record_provider_round_reply(
                     execution.turn_id,
                     round as i64,
                     text.clone(),

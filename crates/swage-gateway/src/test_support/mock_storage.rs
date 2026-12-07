@@ -155,7 +155,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         Ok(rounds)
     }
 
-    async fn record_provider_round_reasoning(
+    async fn record_provider_round_reply(
         &self,
         turn_id: Uuid,
         round: i64,

@@ -3018,7 +3018,8 @@ pub struct ProviderRoundReasoning {
     pub reasoning: swage_core::NativeReasoning,
 }
 
-/// The text a provider round that kept reasoning settled its reply on.
+/// The text a provider round that kept reasoning or called tools settled its
+/// reply on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderRoundText {
     pub round: i64,

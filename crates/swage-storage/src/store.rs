@@ -1807,10 +1807,11 @@ pub trait ProviderRoundStore: Send + Sync {
         turn_id: Uuid,
         outcome: serde_json::Value,
     ) -> Result<(), StorageError>;
-    /// Keep the reasoning a round returned, in the order the provider
-    /// returned it, and the text the round's reply settled on, in place of
-    /// whatever an earlier run of the same round kept.
-    async fn record_provider_round_reasoning(
+    /// Keep what a round returned that later requests send back: its
+    /// reasoning, in the order the provider returned it, which may be none,
+    /// and the text its reply settled on, in place of whatever an earlier
+    /// run of the same round kept.
+    async fn record_provider_round_reply(
         &self,
         turn_id: Uuid,
         round: i64,
@@ -1823,8 +1824,8 @@ pub trait ProviderRoundStore: Send + Sync {
         &self,
         turn_id: Uuid,
     ) -> Result<Vec<ProviderRoundReasoning>, StorageError>;
-    /// The text each of the turn's rounds that kept reasoning settled its
-    /// reply on, by round.
+    /// The text each of the turn's kept rounds settled its reply on, by
+    /// round.
     async fn list_provider_round_text(
         &self,
         turn_id: Uuid,
@@ -3912,7 +3913,7 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn record_provider_round_reasoning(
+        async fn record_provider_round_reply(
             &self,
             _: Uuid,
             _: i64,

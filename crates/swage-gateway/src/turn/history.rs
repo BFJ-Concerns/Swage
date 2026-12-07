@@ -261,7 +261,7 @@ fn reasoning_format(
 
 /// What a turn's provider rounds returned of their reasoning, as history
 /// sends it back: by tool round, and for the reply the turn ended on; and
-/// the text each round that kept reasoning settled on.
+/// the text each round that kept reasoning or called tools settled on.
 #[derive(Default)]
 struct TurnReasoning {
     rounds: BTreeMap<i32, Vec<NativeReasoning>>,
@@ -287,6 +287,8 @@ async fn load_turn_reasoning(
 ) -> Result<TurnReasoning, GatewayError> {
     let kept = storage.list_provider_round_reasoning(turn_id).await?;
     let mut reasoning = TurnReasoning::default();
+    // A turn that kept no reasoning has none to place beside its rounds'
+    // text, and goes back in its rounds and reply as it always has.
     if kept.is_empty() {
         return Ok(reasoning);
     }
@@ -322,8 +324,8 @@ async fn load_turn_reasoning(
 }
 
 /// What a turn's tool rounds returned besides their calls, for rebuilding
-/// them: each round's kept reasoning, the text each round that kept
-/// reasoning settled on, and the turn's reply, which holds that text too.
+/// them: each round's kept reasoning, the text each round settled on, and
+/// the turn's reply, which holds that text too.
 struct RoundReplies<'a> {
     reasoning: &'a BTreeMap<i32, Vec<NativeReasoning>>,
     text: &'a BTreeMap<i32, String>,
@@ -336,8 +338,8 @@ impl RoundReplies<'_> {
     /// the reply opens with them, each round takes its own back from the
     /// reply's front, beside the reasoning that came with it, and the reply
     /// keeps the rest. Otherwise every round goes back without text and the
-    /// reply whole, as a reply rewritten after its rounds, or a round that
-    /// kept no reasoning, leaves no way to tell the rounds' text apart.
+    /// reply whole, as a reply rewritten after its rounds, or a round whose
+    /// text was not kept, leaves no way to tell the rounds' text apart.
     fn round_text(&mut self, rounds: impl Iterator<Item = i32>) -> BTreeMap<i32, String> {
         let Some(known) = rounds
             .map(|round| Some((round, self.text.get(&round)?.clone())))

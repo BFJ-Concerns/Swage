@@ -1309,7 +1309,7 @@ mod tests {
             model: "claude-test".into(),
             item: serde_json::json!({"type": "thinking", "thinking": "", "signature": "sig"}),
         };
-        crate::store::ProviderRoundStore::record_provider_round_reasoning(
+        crate::store::ProviderRoundStore::record_provider_round_reply(
             &storage,
             parent_turn.id,
             2,

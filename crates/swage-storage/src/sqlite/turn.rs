@@ -624,20 +624,15 @@ mod tests {
         let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
 
         storage
-            .record_provider_round_reasoning(turn.id, 1, "Then.".into(), vec![kept("b")])
+            .record_provider_round_reply(turn.id, 1, "Then.".into(), vec![kept("b")])
             .await
             .unwrap();
         storage
-            .record_provider_round_reasoning(turn.id, 0, "Stale.".into(), vec![kept("stale")])
+            .record_provider_round_reply(turn.id, 0, "Stale.".into(), vec![kept("stale")])
             .await
             .unwrap();
         storage
-            .record_provider_round_reasoning(
-                turn.id,
-                0,
-                "First.".into(),
-                vec![kept("a1"), kept("a2")],
-            )
+            .record_provider_round_reply(turn.id, 0, "First.".into(), vec![kept("a1"), kept("a2")])
             .await
             .unwrap();
 

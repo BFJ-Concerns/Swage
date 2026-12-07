@@ -140,12 +140,12 @@ fn reasoning_of(request: &swage_core::CompletionRequest) -> Vec<(Vec<String>, St
 async fn two_turns(config: swage_config::ResolvedConfig) -> Vec<swage_core::CompletionRequest> {
     two_turns_returning(
         config,
-        vec![
+        vec![vec![
             StreamChunk::NativeReasoning(kept("house", "before-call")),
             StreamChunk::Delta {
                 content: "Checking. ".into(),
             },
-        ],
+        ]],
         vec![
             StreamChunk::NativeReasoning(kept("house", "before-reply")),
             StreamChunk::NativeReasoning(kept("mirror", "from-mirror")),
@@ -159,7 +159,8 @@ async fn two_turns(config: swage_config::ResolvedConfig) -> Vec<swage_core::Comp
 
 /// A Gemini model's tool round that came as two signed text parts and a
 /// call goes back on the next turn as it came: each text part with its own
-/// signature, ahead of the call, and the reply after it.
+/// signature, ahead of the call, then the next tool round, which returned no
+/// signature, with its own text, and the reply after them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gemini_tool_round_goes_back_on_the_next_turn_as_its_signed_parts() {
     let signed = |signature: &str, item: serde_json::Value| NativeReasoning {
@@ -175,31 +176,40 @@ async fn a_gemini_tool_round_goes_back_on_the_next_turn_as_its_signed_parts() {
     let requests = two_turns_returning(
         served_by_house(swage_config::Protocol::Google, "gemini-test", None),
         vec![
-            StreamChunk::Delta {
-                content: "Checking.".into(),
-            },
-            StreamChunk::Delta {
-                content: "More checking.".into(),
-            },
-            StreamChunk::NativeReasoning(signed(
-                "signed-call",
-                serde_json::json!({"call_id": "c1"}),
-            )),
-            StreamChunk::NativeReasoning(signed(
-                "signed-checking",
-                serde_json::json!({"text": "Checking.", "text_from_end": 23}),
-            )),
-            StreamChunk::NativeReasoning(signed(
-                "signed-more",
-                serde_json::json!({"text": "More checking.", "text_from_end": 14}),
-            )),
+            vec![
+                StreamChunk::Delta {
+                    content: "Checking.".into(),
+                },
+                StreamChunk::Delta {
+                    content: "More checking.".into(),
+                },
+                StreamChunk::NativeReasoning(signed(
+                    "signed-call",
+                    serde_json::json!({"call_id": "c1"}),
+                )),
+                StreamChunk::NativeReasoning(signed(
+                    "signed-checking",
+                    serde_json::json!({"text": "Checking.", "text_from_end": 23}),
+                )),
+                StreamChunk::NativeReasoning(signed(
+                    "signed-more",
+                    serde_json::json!({"text": "More checking.", "text_from_end": 14}),
+                )),
+            ],
+            vec![StreamChunk::Delta {
+                content: "Again.".into(),
+            }],
         ],
         vec![StreamChunk::Delta {
             content: "Done.".into(),
         }],
     )
     .await;
-    assert_eq!(requests.len(), 3, "two rounds, then the next turn's first");
+    assert_eq!(
+        requests.len(),
+        4,
+        "three rounds, then the next turn's first"
+    );
 
     let gemini = swage_provider::google::GoogleProvider::from_config(
         swage_provider::ProviderConfig::new("key", "gemini-test", "http://house.invalid")
@@ -207,7 +217,7 @@ async fn a_gemini_tool_round_goes_back_on_the_next_turn_as_its_signed_parts() {
     );
     for (request, when) in [
         (&requests[1], "after the call"),
-        (&requests[2], "next turn"),
+        (&requests[3], "next turn"),
     ] {
         let wire = gemini.provider_request_snapshot(request, true);
         let model_turns: Vec<&serde_json::Value> = wire["body"]["contents"]
@@ -230,19 +240,25 @@ async fn a_gemini_tool_round_goes_back_on_the_next_turn_as_its_signed_parts() {
         );
         if when == "next turn" {
             assert_eq!(
-                model_turns[1]["parts"],
+                model_turns[1]["parts"][0],
+                serde_json::json!({"text": "Again."})
+            );
+            assert_eq!(model_turns[1]["parts"][1]["functionCall"]["id"], "c2");
+            assert_eq!(
+                model_turns[2]["parts"],
                 serde_json::json!([{"text": "Done."}])
             );
         }
     }
 }
 
-/// Two turns under `config`: a tool round returning `tool_round` before its
-/// call to the echo tool, and a reply returning `reply`; then a reply. The
-/// requests the provider was sent.
+/// Two turns under `config`: tool rounds each returning one of
+/// `tool_rounds` before its call to the echo tool (`c1`, `c2`, ...), and a
+/// reply returning `reply`; then a reply. The requests the provider was
+/// sent.
 async fn two_turns_returning(
     config: swage_config::ResolvedConfig,
-    tool_round: Vec<StreamChunk>,
+    tool_rounds: Vec<Vec<StreamChunk>>,
     reply: Vec<StreamChunk>,
 ) -> Vec<swage_core::CompletionRequest> {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
@@ -266,28 +282,33 @@ async fn two_turns_returning(
     let done = || StreamChunk::Done {
         finish_reason: None,
     };
-    let (provider, captured) = CapturingMultiRoundProvider::new(vec![
-        tool_round
-            .into_iter()
-            .chain([
-                StreamChunk::ToolUse {
-                    call_id: "c1".into(),
-                    name: tool.name().into(),
-                    arguments: serde_json::json!({ "text": "hi" }),
-                },
-                done(),
-            ])
-            .collect(),
+    let mut rounds: Vec<Vec<StreamChunk>> = tool_rounds
+        .into_iter()
+        .enumerate()
+        .map(|(index, chunks)| {
+            chunks
+                .into_iter()
+                .chain([
+                    StreamChunk::ToolUse {
+                        call_id: format!("c{}", index + 1),
+                        name: tool.name().into(),
+                        arguments: serde_json::json!({ "text": "hi" }),
+                    },
+                    done(),
+                ])
+                .collect()
+        })
+        .collect();
+    rounds.extend([
         reply.into_iter().chain([done()]).collect(),
         vec![
             StreamChunk::Delta {
                 content: "second complete".into(),
             },
-            StreamChunk::Done {
-                finish_reason: None,
-            },
+            done(),
         ],
     ]);
+    let (provider, captured) = CapturingMultiRoundProvider::new(rounds);
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
