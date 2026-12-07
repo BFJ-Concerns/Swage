@@ -10,7 +10,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::security_settings::{SaveSecuritySettingsRequest, SettingsScope};
-use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
+use swage_tool::{
+    configuration, context::ToolContext, normalisation::without_ignored_arguments,
+    session_policy::CallEffect,
+};
 use uuid::Uuid;
 
 use crate::config_change::ConfigChangeCaller;
@@ -41,6 +44,10 @@ impl super::Tool for SecuritySettingsTool {
         definition::parameters()
     }
 
+    fn normalise_call(&self, params: Value) -> Value {
+        without_ignored_arguments(params, "action", definition::IGNORED)
+    }
+
     fn requires_device_execution(&self) -> bool {
         true
     }
@@ -65,7 +72,15 @@ impl super::Tool for SecuritySettingsTool {
             .map_err(|error| super::invalid_configuration_call(NAME, error.to_string()))?;
         let topic_id: Option<Uuid> =
             serde_json::from_value(fields.remove("topic_id").unwrap_or(Value::Null))
-                .map_err(|error| super::invalid_configuration_call(NAME, error.to_string()))?;
+                .map_err(|_| {
+                    let message = match scope {
+                        Scope::Install => "Omit topic_id for install scope.",
+                        Scope::Topic => {
+                            "Omit topic_id to use the current session's topic, or use a topic ID from the topic list."
+                        }
+                    };
+                    super::invalid_configuration_call(NAME, message.into())
+                })?;
         let state = super::require_gateway_state(
             context,
             NAME,

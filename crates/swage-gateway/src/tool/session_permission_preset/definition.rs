@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "Read or switch the permission preset of the session you are in: how much it asks the \
      person before it acts, and how its commands are confined. Under `workspace` the \
@@ -21,6 +22,11 @@ pub(super) const DESCRIPTION: &str = "Read or switch the permission preset of th
      turn. A switch to a looser preset leaves this turn as it is and applies from the next \
      one. Under `read_only` a switch is refused like any other change: the person switches \
      the session back from the conversation.";
+
+pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
+    action: "read",
+    arguments: &["preset"],
+}];
 
 pub(super) fn parameters() -> Value {
     json!({

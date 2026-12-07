@@ -1,8 +1,10 @@
 //! What a raised tool call was handed to execution as.
 //!
 //! A model raises a call under a call ID. On its way to execution a hook may
-//! replace its tool or its arguments, a gate may refuse it, and a gate may
-//! pause it for a person's answer, after which it is dispatched again. The
+//! replace its tool or its arguments, the tool may discard arguments the
+//! call's action never reads (`crate::normalisation`), a gate may refuse it,
+//! and a gate may pause it for a person's answer, after which it is
+//! dispatched again. The
 //! call's record opens with the call as raised, which is also what history
 //! replays to the provider. An [`Admission`] holds the other half of the
 //! account: the invocation that passed every gate and was handed to
@@ -42,7 +44,8 @@
 //! execution that started; a rewrite a gate refused has no `admitted_as` and
 //! a refused execution, and so has a rewrite handed over that then asked for
 //! a location it was refused; a call that ran as raised has no `admitted_as`
-//! and an execution that started.
+//! and an execution that started. A call whose tool discarded some of its
+//! arguments reads as a rewrite of its arguments does.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
