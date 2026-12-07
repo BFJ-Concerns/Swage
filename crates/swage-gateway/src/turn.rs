@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use swage_core::{
     ApprovalTimeoutPolicy, ChatMessage, ContentPart, GatewayError, Role, ToolCall, ToolResult,
-    build_tool_round_messages,
 };
 use swage_hook::{HookEvent, HookOutcome, HookRegistry};
 use swage_protocol::client::turn::MessageAttachment;
@@ -518,6 +517,22 @@ async fn coordinate_turn(
             return Err(GatewayError::ConfigError(error.to_string()));
         }
     };
+    let native_reasoning_replay = match crate::experimentation::select_session_value(
+        state,
+        &config.experimentation,
+        crate::experimentation::LOCATION_NATIVE_REASONING_REPLAY,
+        &[("replayed", true)],
+        session_id,
+        Some(prepared_turn_id),
+    )
+    .await
+    {
+        Ok(replayed) => replayed,
+        Err(error) => {
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            return Err(GatewayError::ConfigError(error.to_string()));
+        }
+    };
     let delivered_material_frame = match crate::experimentation::select_delivered_material_frame(
         state,
         &config.experimentation,
@@ -983,6 +998,7 @@ async fn coordinate_turn(
     );
     let output_directory = managed_scratch_workspace(&state.config_root, &scope, session.id);
     agent_config.closing_account_request = closing_account_request.to_owned();
+    agent_config.native_reasoning_replay = native_reasoning_replay;
     agent_config.delivered_material_frame = delivered_material_frame.clone();
     agent_config.tool_output_directory = Some(output_directory);
     if !task_defines_output_retries && let Some(max_retries) = max_output_retries_override {

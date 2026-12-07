@@ -69,6 +69,22 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
+/// Copy the native reasoning each of a turn's provider rounds returned, so a
+/// branch sends the model its earlier reasoning back as the source would.
+fn copy_round_reasoning_for_branch(
+    conn: &rusqlite::Connection,
+    source_turn_id: &str,
+    child_turn_id: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO provider_round_reasoning (turn_id, round, seq, reasoning_json)
+         SELECT ?2, round, seq, reasoning_json FROM provider_round_reasoning
+         WHERE turn_id = ?1",
+        params![source_turn_id, child_turn_id],
+    )?;
+    Ok(())
+}
+
 fn copy_tool_calls_for_branch(
     conn: &rusqlite::Connection,
     source_turn_id: &str,
@@ -582,6 +598,7 @@ impl ThreadStore for SqliteStorage {
                         || ended_before_branch_point
                     {
                         copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id)?;
+                        copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id)?;
                     }
                     turn_id_map.insert(original_turn_id.clone(), child_turn_id);
                 }
@@ -1280,6 +1297,20 @@ mod tests {
             .await
             .unwrap();
 
+        let reasoning = swage_core::NativeReasoning {
+            format: swage_core::NativeReasoningFormat::AnthropicMessages,
+            model: "claude-test".into(),
+            item: serde_json::json!({"type": "thinking", "thinking": "", "signature": "sig"}),
+        };
+        crate::store::ProviderRoundStore::record_provider_round_reasoning(
+            &storage,
+            parent_turn.id,
+            2,
+            vec![reasoning.clone()],
+        )
+        .await
+        .unwrap();
+
         let branch = storage
             .create_branch(parent.id, assistant_message.id, false)
             .await
@@ -1291,6 +1322,20 @@ mod tests {
         assert_eq!(child_turns.len(), 1);
         assert_ne!(child_turns[0].id, parent_turn.id);
         assert_eq!(child_turns[0].user_input.as_deref(), Some("use a tool"));
+        let child_reasoning = crate::store::ProviderRoundStore::list_provider_round_reasoning(
+            &storage,
+            child_turns[0].id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            child_reasoning
+                .iter()
+                .map(|kept| (kept.round, &kept.reasoning))
+                .collect::<Vec<_>>(),
+            [(2, &reasoning)],
+            "the branch sends the model the reasoning its source turn returned"
+        );
 
         let child_messages = storage
             .list_messages_by_thread(branch.child_thread_id)

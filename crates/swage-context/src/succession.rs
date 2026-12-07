@@ -394,7 +394,7 @@ pub fn split_point(request: &SuccessionRequest<'_>) -> Result<usize, SuccessionE
         return Err(SuccessionError::TooShort(history_len));
     }
     let split = summarised_count(history_len, request.retain_at_most);
-    split_boundary(request.history, split)
+    retained_boundary(request.history, split)
 }
 
 /// Move a proposed boundary so a tool result remains with the call it answers.
@@ -426,6 +426,25 @@ pub fn split_boundary(history: &[ChatMessage], split: usize) -> Result<usize, Su
     Ok(later)
 }
 
+/// Move a proposed split between summarised and retained history onto a
+/// person's message, so the retained history opens where a person spoke: a
+/// provider may refuse a conversation opening on the model's own turn, and
+/// no tool result is parted from the call it answers. The nearest such
+/// message at or after the split wins, so no more is retained than the
+/// split allowed; where none follows, the nearest before it that leaves
+/// something to summarise.
+pub fn retained_boundary(history: &[ChatMessage], split: usize) -> Result<usize, SuccessionError> {
+    let history_len = history.len();
+    if split == 0 || split >= history_len {
+        return Err(SuccessionError::SplitUnavailable(split));
+    }
+    let opens_on_person = |at: &usize| history[*at].is_from_person();
+    (split..history_len)
+        .find(opens_on_person)
+        .or_else(|| (1..split).rev().find(opens_on_person))
+        .ok_or(SuccessionError::TooShort(history_len))
+}
+
 /// The successor's parts from a summary of `request`'s older history,
 /// whoever wrote it, recorded under `strategy`.
 pub fn successor(
@@ -441,8 +460,8 @@ pub fn successor(
 /// The successor's parts when `summary` replaces the first `summarised`
 /// messages of `request`'s history — a split an earlier pass chose, taken
 /// again over the history as it has since grown. A split that summarises
-/// nothing, retains nothing, or leaves the retained history opening on a
-/// tool result is refused.
+/// nothing, retains nothing, or leaves the retained history opening other
+/// than on a person's message is refused.
 pub fn successor_after(
     request: &SuccessionRequest<'_>,
     summarised: usize,
@@ -452,7 +471,7 @@ pub fn successor_after(
 ) -> Result<Succession, SuccessionError> {
     if summarised == 0
         || summarised >= request.history.len()
-        || request.history[summarised].carries_tool_result()
+        || !request.history[summarised].is_from_person()
     {
         return Err(SuccessionError::SplitUnavailable(summarised));
     }
@@ -778,10 +797,10 @@ mod tests {
         ] {
             assert!(SUMMARY_INSTRUCTIONS.contains(&format!("`{tag}`")), "{tag}");
         }
-        assert!(shown.contains("[user] message 0") && shown.contains("[assistant] message 1"));
+        assert!(shown.contains("[user] message 0") && shown.contains("[assistant] message 3"));
         assert!(
-            !shown.contains("message 3"),
-            "the newer half is retained, not summarised: {shown}"
+            !shown.contains("message 4"),
+            "the newer half, from the person's message that opens it, is retained, not summarised: {shown}"
         );
 
         assert_eq!(
@@ -790,7 +809,7 @@ mod tests {
                 .iter()
                 .map(|m| m.text_content())
                 .collect::<Vec<_>>(),
-            ["message 3", "message 4", "message 5"]
+            ["message 4", "message 5"]
         );
         let rendered = succession.element.content()[0].text_content();
         assert_eq!(
@@ -800,8 +819,8 @@ mod tests {
         );
         assert!(rendered.starts_with("## Conversation so far\n"));
         assert_eq!(succession.record.actual_strategy, "succession");
-        assert_eq!(succession.record.messages_removed, 3);
-        assert_eq!(succession.record.source_message_range, Some((0, 3)));
+        assert_eq!(succession.record.messages_removed, 4);
+        assert_eq!(succession.record.source_message_range, Some((0, 4)));
         assert_eq!(
             succession.record.focus.as_deref(),
             Some("keep the open questions")
@@ -829,14 +848,15 @@ mod tests {
             "succession-degradation"
         );
         assert_eq!(succession.record.actual_strategy, "succession");
-        assert_eq!(succession.record.messages_removed, 5);
+        assert_eq!(succession.record.messages_removed, 4);
         assert_eq!(
             succession
                 .retained_history
                 .iter()
                 .map(|m| m.text_content())
                 .collect::<Vec<_>>(),
-            ["message 5"]
+            ["message 4", "message 5"],
+            "the retained history opens on the person's message"
         );
         assert!(
             succession.element.content()[0]
@@ -1026,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_result_is_kept_with_the_call_it_answers() {
+    fn a_tool_result_stays_on_the_same_side_as_the_call_it_answers() {
         let mut history = vec![
             ChatMessage::new(Role::User, "u0"),
             ChatMessage::new(Role::Assistant, "a1"),
@@ -1046,7 +1066,11 @@ mod tests {
             Role::User,
             "the result rides a user message"
         );
-        assert_eq!(split_of(&history, None), 3, "the call is retained with it");
+        assert_eq!(
+            split_of(&history, None),
+            6,
+            "the call is summarised with it; the retained history opens on the next person's message"
+        );
     }
 
     #[test]
@@ -1058,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn a_runtime_tool_message_is_kept_with_its_call_too() {
+    fn a_runtime_tool_message_stays_with_its_call_too() {
         let history = vec![
             ChatMessage::new(Role::User, "u0"),
             ChatMessage::new(Role::User, "u1"),
@@ -1081,8 +1105,8 @@ mod tests {
         );
         assert_eq!(
             split_of(&history, None),
-            2,
-            "the call is retained with its result"
+            4,
+            "the call is summarised with its result; the retained history opens on the next person's message"
         );
     }
 
@@ -1100,15 +1124,16 @@ mod tests {
         };
         let succession = successor_after(
             &request,
-            3,
+            2,
             "The earlier diagnosis.".to_string(),
             DEGRADATION_STRATEGY,
             &CharTokeniser,
         )
         .expect("the earlier split still holds");
-        assert_eq!(succession.record.messages_removed, 3);
-        assert_eq!(succession.retained_history.len(), 4);
-        for refused in [0, 5, history.len()] {
+        assert_eq!(succession.record.messages_removed, 2);
+        assert_eq!(succession.retained_history.len(), 5);
+        // Nothing summarised, the model's turn, a tool result, nothing retained.
+        for refused in [0, 3, 5, history.len()] {
             assert!(
                 matches!(
                     successor_after(

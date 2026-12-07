@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 
-use crate::model::ProviderRoundRecord;
+use crate::model::{ProviderRoundReasoning, ProviderRoundRecord};
 use crate::sqlite::SqliteStorage;
 use crate::store::ProviderRoundStore;
 
@@ -152,6 +152,61 @@ impl ProviderRoundStore for SqliteStorage {
                 "SELECT {ROUND_COLUMNS} FROM provider_rounds WHERE turn_id=?1 ORDER BY round ASC"
             ))?;
             let rows = stmt.query_map(params![turn_id.to_string()], row_to_round)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    async fn record_provider_round_reasoning(
+        &self,
+        turn_id: Uuid,
+        round: i64,
+        reasoning: Vec<swage_core::NativeReasoning>,
+    ) -> Result<(), StorageError> {
+        let rows = reasoning
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM provider_round_reasoning WHERE turn_id=?1 AND round=?2",
+                params![turn_id.to_string(), round],
+            )?;
+            for (seq, reasoning_json) in rows.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO provider_round_reasoning (turn_id, round, seq, reasoning_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![turn_id.to_string(), round, seq as i64, reasoning_json],
+                )?;
+            }
+            tx.commit()
+        })
+        .await
+    }
+
+    async fn list_provider_round_reasoning(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Vec<ProviderRoundReasoning>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT round, reasoning_json FROM provider_round_reasoning
+                 WHERE turn_id=?1 ORDER BY round ASC, seq ASC",
+            )?;
+            let rows = stmt.query_map(params![turn_id.to_string()], |row| {
+                let round: i64 = row.get(0)?;
+                let reasoning: String = row.get(1)?;
+                let reasoning = serde_json::from_str(&reasoning).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                Ok(ProviderRoundReasoning { round, reasoning })
+            })?;
             rows.collect()
         })
         .await

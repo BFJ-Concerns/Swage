@@ -154,6 +154,40 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         rounds.sort_by_key(|record| record.round);
         Ok(rounds)
     }
+
+    async fn record_provider_round_reasoning(
+        &self,
+        turn_id: Uuid,
+        round: i64,
+        reasoning: Vec<swage_core::NativeReasoning>,
+    ) -> Result<(), swage_core::StorageError> {
+        let mut db = self.db.lock().await;
+        db.provider_round_reasoning
+            .retain(|(turn, kept)| !(*turn == turn_id && kept.round == round));
+        db.provider_round_reasoning
+            .extend(reasoning.into_iter().map(|reasoning| {
+                (
+                    turn_id,
+                    swage_storage::ProviderRoundReasoning { round, reasoning },
+                )
+            }));
+        Ok(())
+    }
+
+    async fn list_provider_round_reasoning(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Vec<swage_storage::ProviderRoundReasoning>, swage_core::StorageError> {
+        let db = self.db.lock().await;
+        let mut kept = db
+            .provider_round_reasoning
+            .iter()
+            .filter(|(turn, _)| *turn == turn_id)
+            .map(|(_, kept)| kept.clone())
+            .collect::<Vec<_>>();
+        kept.sort_by_key(|kept| kept.round);
+        Ok(kept)
+    }
 }
 
 #[async_trait]
@@ -558,6 +592,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) secrets: HashMap<Uuid, swage_storage::SecretRecord>,
     pub(crate) managed_secret_values: HashMap<Uuid, String>,
     pub(crate) provider_rounds: Vec<swage_storage::ProviderRoundRecord>,
+    pub(crate) provider_round_reasoning: Vec<(Uuid, swage_storage::ProviderRoundReasoning)>,
     pub(crate) session_variables: Vec<swage_storage::SessionVariable>,
     pub(crate) turn_queue: Vec<swage_storage::QueuedTurnInput>,
     /// Each drained input's source and admission decision, keyed by the

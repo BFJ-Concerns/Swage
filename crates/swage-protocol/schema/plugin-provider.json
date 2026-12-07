@@ -185,6 +185,42 @@
         }
       ]
     },
+    "NativeReasoning": {
+      "description": "A model's reasoning as its provider returned it, kept whole so that a\nlater request can send it back to the same model in the provider's own\nform: a signed thinking block, or a reasoning item with its encrypted\ncontent. An adapter sends it only where the format is its own and the\nrequest goes to the model that produced it, and leaves it out otherwise.",
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/NativeReasoningFormat"
+        },
+        "item": {
+          "description": "The provider's own block or item, unchanged."
+        },
+        "model": {
+          "description": "The model id the request that produced it named.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "format",
+        "model",
+        "item"
+      ],
+      "type": "object"
+    },
+    "NativeReasoningFormat": {
+      "description": "The provider form a [`NativeReasoning`] item is in.",
+      "oneOf": [
+        {
+          "const": "anthropic_messages",
+          "description": "A `thinking` or `redacted_thinking` content block of the Anthropic\nMessages API.",
+          "type": "string"
+        },
+        {
+          "const": "openai_responses",
+          "description": "A `reasoning` output item of the OpenAI Responses API.",
+          "type": "string"
+        }
+      ]
+    },
     "ProviderInput": {
       "description": "The input to `request`. Messages retain their content parts, reasoning,\ntool calls and correlated results in Swage's lossless conversation shape.",
       "properties": {
@@ -273,6 +309,13 @@
             "string",
             "null"
           ]
+        },
+        "reasoning": {
+          "description": "The reasoning that led to this assistant message, as its provider\nreturned it, to be sent back to the model that produced it.",
+          "items": {
+            "$ref": "#/$defs/NativeReasoning"
+          },
+          "type": "array"
         },
         "role": {
           "$ref": "#/$defs/Role",

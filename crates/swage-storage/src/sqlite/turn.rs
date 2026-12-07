@@ -606,6 +606,70 @@ mod tests {
         }
     }
 
+    /// A round's reasoning is kept in the order it came and read back by
+    /// round; running the same round again replaces what it kept, and the
+    /// reasoning goes with its turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn provider_round_reasoning_is_kept_by_round_and_replaced_on_rerun() {
+        use crate::store::ProviderRoundStore;
+        use swage_core::{NativeReasoning, NativeReasoningFormat};
+
+        let kept = |signature: &str| NativeReasoning {
+            format: NativeReasoningFormat::AnthropicMessages,
+            model: "claude-test".into(),
+            item: serde_json::json!({"type": "thinking", "thinking": "", "signature": signature}),
+        };
+        let (storage, thread_id) = make_thread().await;
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+
+        storage
+            .record_provider_round_reasoning(turn.id, 1, vec![kept("b")])
+            .await
+            .unwrap();
+        storage
+            .record_provider_round_reasoning(turn.id, 0, vec![kept("stale")])
+            .await
+            .unwrap();
+        storage
+            .record_provider_round_reasoning(turn.id, 0, vec![kept("a1"), kept("a2")])
+            .await
+            .unwrap();
+
+        let listed = storage
+            .list_provider_round_reasoning(turn.id)
+            .await
+            .unwrap();
+        let read: Vec<(i64, &str)> = listed
+            .iter()
+            .map(|kept| {
+                (
+                    kept.round,
+                    kept.reasoning.item["signature"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(read, [(0, "a1"), (0, "a2"), (1, "b")]);
+        assert_eq!(listed[0].reasoning, kept("a1"));
+
+        let turn_id = turn.id;
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "DELETE FROM turns WHERE id=?1",
+                    params![turn_id.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .list_provider_round_reasoning(turn.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn create_and_get_turn() {
         let (storage, thread_id) = make_thread().await;

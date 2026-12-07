@@ -104,6 +104,11 @@ pub struct ProviderMessage {
     /// Provider-neutral replay of a tool-use round.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_replay: Option<Vec<ToolReplayPart>>,
+    /// The reasoning that led to this assistant message, as its provider
+    /// returned it, to be sent back to the model that produced it.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[ts(optional, as = "Option<_>")]
+    pub reasoning: Vec<NativeReasoning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -131,6 +136,32 @@ pub enum ToolReplayPart {
         #[ts(optional, as = "Option<_>")]
         is_error: bool,
     },
+}
+
+/// A model's reasoning as its provider returned it, kept whole so that a
+/// later request can send it back to the same model in the provider's own
+/// form: a signed thinking block, or a reasoning item with its encrypted
+/// content. An adapter sends it only where the format is its own and the
+/// request goes to the model that produced it, and leaves it out otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct NativeReasoning {
+    pub format: NativeReasoningFormat,
+    /// The model id the request that produced it named.
+    pub model: String,
+    /// The provider's own block or item, unchanged.
+    #[ts(type = "unknown")]
+    pub item: serde_json::Value,
+}
+
+/// The provider form a [`NativeReasoning`] item is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeReasoningFormat {
+    /// A `thinking` or `redacted_thinking` content block of the Anthropic
+    /// Messages API.
+    AnthropicMessages,
+    /// A `reasoning` output item of the OpenAI Responses API.
+    OpenaiResponses,
 }
 
 #[allow(
