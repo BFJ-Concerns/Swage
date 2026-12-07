@@ -278,6 +278,96 @@ describe("ambient channel control path", () => {
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
   }
 
+  it.each(["completed", "processing"] as const)(
+    "shows one reply when returning to a %s turn after reconnecting off-screen",
+    async (turnState) => {
+      const session = { ...detail("conv-1"), root_thread_id: "root-1" };
+      const getDetail = vi.mocked(getConversation);
+      getDetail.mockResolvedValueOnce(session);
+      await mountAppOnConversation();
+      const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+      const receive = wsClient.onEvent.mock.lastCall![0];
+      setStatus("connected");
+      await sendDraft();
+      const clientId = wsClient.send.mock.lastCall![0].client_id;
+      expect(clientId).toEqual(expect.any(String));
+      receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+      const reply = "The reply finished off-screen.";
+      receive({ type: "token", content: reply });
+      await tick();
+      expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain(reply);
+
+      function select(id: string): void {
+        const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
+        selector.value = id;
+        selector.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+
+      select("conv-2");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+
+      const request = {
+        id: "request-1", role: "user" as const, content: "First message", thread_id: "root-1",
+        turn_id: "turn-1", client_id: clientId, timestamp: "2026-08-29T10:00:02Z",
+      };
+      getDetail.mockResolvedValueOnce({ ...session, messages: [{ ...request, turn_state: "processing" }] });
+      setStatus("reconnecting");
+      setStatus("connected");
+      expect(getDetail).toHaveBeenLastCalledWith("conv-1");
+      await tick();
+
+      // The fresh selection read may hold an ending the socket missed.
+      getDetail.mockResolvedValueOnce({
+        ...session,
+        messages: [
+          ...session.messages,
+          { ...request, turn_state: turnState },
+          ...(turnState === "completed" ? [{
+            id: "reply-1", role: "assistant" as const, content: reply, thread_id: "root-1",
+            turn_id: "turn-1", turn_state: turnState, timestamp: "2026-08-29T10:00:03Z",
+          }] : []),
+        ],
+      });
+      select("conv-1");
+      await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-1"));
+      await tick();
+      const replies = () => document.querySelectorAll('[aria-label="Assistant message"]');
+      expect(replies()).toHaveLength(1);
+      expect(replies()[0].textContent).toContain(reply);
+      expect(replies()[0].classList.contains("streaming")).toBe(turnState === "processing");
+      expect(Boolean(document.querySelector(".action.send"))).toBe(turnState === "completed");
+
+      if (turnState === "completed") {
+        receive({ type: "token", content: "A late token from the finished reply." });
+        await tick();
+        expect(replies()).toHaveLength(1);
+
+        const toolStart = { type: "tool_start", call_id: "call-1", tool: "test_tool", arguments: {} } as const;
+        receive(toolStart);
+        await tick();
+        expect(document.querySelector(".tool-calls-live")).toBeNull();
+
+        receive({
+          type: "tool_end", call_id: "call-1", tool: "test_tool", result: "done",
+          status: "success", duration_ms: 1, truncated: false,
+        });
+        await tick();
+        expect(document.querySelector(".tool-calls-live")).toBeNull();
+        receive({ type: "turn_complete", turn_id: "turn-1" });
+
+        await sendDraft();
+        const nextClientId = wsClient.send.mock.lastCall![0].client_id;
+        receive({ type: "turn_started", turn_id: "turn-2", thread_id: "root-1", client_id: nextClientId });
+        receive({ ...toolStart, call_id: "call-2" });
+        receive({ type: "token", content: "A reply to the next request." });
+        await tick();
+        expect(replies()).toHaveLength(2);
+        expect(replies()[1].textContent).toContain("A reply to the next request.");
+        expect(document.querySelector(".tool-calls-live")).not.toBeNull();
+      }
+    },
+  );
+
   function mockSessionSignal() {
     const listeners: Array<(event: ServerEvent) => void> = [];
     vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({

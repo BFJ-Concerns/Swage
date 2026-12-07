@@ -256,6 +256,8 @@ export function createStreamingStore(
     activeTurnGeneration: number;
     /** The running turn, once an event has named it. */
     runningTurnId: string | null;
+    /** A turn whose record was read before the socket delivered its ending. */
+    recoveredTurnId?: string;
     pendingRequest?: {
       message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0] & { client_id: string };
       queued?: boolean;
@@ -457,7 +459,8 @@ export function createStreamingStore(
     threadId: string,
     recovering: boolean,
   ): void {
-    if (stream.runningTurnId === turnId) return;
+    if (stream.runningTurnId === turnId || stream.recoveredTurnId === turnId) return;
+    stream.recoveredTurnId = undefined;
     if (recovering) {
       // Keep any partial reply until the record supplies its output and outcome.
       const content = get(stream.streamedContentStore);
@@ -558,9 +561,12 @@ export function createStreamingStore(
     handleServerEvent(event: ServerEvent, conversationId?: string, recovering: boolean = false): void {
       const ownerId = conversationId ?? currentConversationId();
       const stream = streamStateFor(ownerId);
+      // Tokens and tool frames carry no turn ID. Once HTTP settles the
+      // turn, wait for the socket to announce a new one before showing output.
+      if (stream.recoveredTurnId &&
+          (event.type === "token" || event.type === "tool_start" || event.type === "tool_end")) return;
       switch (event.type) {
         case "token":
-          // Append streaming token — the UI renders this live.
           stream.streamedContentStore.update((streamedContent) => streamedContent + event.content);
           break;
 
@@ -610,6 +616,7 @@ export function createStreamingStore(
           break;
 
         case "turn_complete":
+          if (stream.recoveredTurnId === event.turn_id) break;
           if ((stream.pendingRequest || stream.runningTurnId) && !ownsTurn(stream, event.turn_id)) break;
           // Preserve the terminal state and tool calls in the conversation.
           settleResponse(ownerId, stream, event.incomplete_reason ? "incomplete" : "completed", event.turn_id, get(stream.activeToolCallsStore));
@@ -847,7 +854,9 @@ export function createStreamingStore(
             observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, recovering);
             break;
           }
+          if (stream.recoveredTurnId === event.turn_id) break;
           if (stream.pendingRequest && stream.pendingRequest.message.client_id !== event.client_id) break;
+          stream.recoveredTurnId = undefined;
           if (stream.runningTurnId !== event.turn_id) {
             clearLiveOutput(stream);
             stream.turnStartedAtStore.set(new Date().toISOString());
@@ -931,6 +940,7 @@ export function createStreamingStore(
         ? recoveredMessages.some((row) => row.turn_id === turnId && isTerminal(row))
         : !request && latest && isTerminal(latest) && (latest.role === "assistant" || latest.origin === "platform");
       if (terminal || isQueued) {
+        if (terminal && turnId) stream.recoveredTurnId = turnId;
         finishStream(conversationId, stream);
         return;
       }

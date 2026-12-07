@@ -37,7 +37,11 @@ export interface ConversationStore {
   readonly historyRecoveryIncomplete?: boolean;
   loadConversations(topicId: string | null): Promise<void>;
   refreshConversations?(): Promise<void>;
-  selectConversation(id: string, shouldInstall?: () => boolean): Promise<void>;
+  selectConversation(
+    id: string,
+    shouldInstall?: () => boolean,
+    onSelected?: (record: ConversationDetail) => void,
+  ): Promise<void>;
   // topicId is required by the underlying store but optional here so that
   // the router-aware proxy in App.svelte can satisfy this interface without
   // threading topicId through every intermediate component. `shouldInstall`
@@ -197,17 +201,22 @@ export function createConversationStore(): ConversationStore & {
 
   // Load a conversation's root view and its branches together, so the
   // thread switcher never shows a stale set beside a fresh history.
-  async function loadConversationDetail(id: string, shouldInstall?: () => boolean): Promise<void> {
+  async function loadConversationDetail(
+    id: string,
+    shouldInstall: () => boolean,
+    onSelected?: (record: ConversationDetail) => void,
+  ): Promise<void> {
     const [detail, branches] = await Promise.all([
       api.getConversation(id),
       api.listBranches(id),
     ]);
-    if (shouldInstall && !shouldInstall()) return;
+    if (!shouldInstall()) return;
     rememberRoot(detail);
     activeConversationStore.set(detail);
     activeThreadIdStore.set(null);
     branchesStore.set(branches);
     markIncomplete(conversationViewKey(id, null), false);
+    onSelected?.(detail);
   }
 
   // Show one thread's messages inside the active conversation. The root is
@@ -566,11 +575,13 @@ export function createConversationStore(): ConversationStore & {
       }
     },
 
-    async selectConversation(id, shouldInstall) {
+    async selectConversation(id, shouldInstall, onSelected) {
       const request = ++selectionRequest;
       isSelectingStore.set(true);
       try {
-        await loadConversationDetail(id, () => request === selectionRequest && (shouldInstall?.() ?? true));
+        await loadConversationDetail(
+          id, () => request === selectionRequest && (shouldInstall?.() ?? true), onSelected,
+        );
       } finally {
         if (request === selectionRequest) isSelectingStore.set(false);
       }
