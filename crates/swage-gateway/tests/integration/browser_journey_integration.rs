@@ -78,6 +78,36 @@ async fn browser_reads_an_article_without_actionable_refs() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_follows_contents_links_on_an_over_budget_page() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let mut config = browser_config(&binary, temp.path(), fixture.host());
+    config.max_snapshot_bytes = 1_200;
+    let host = FixtureBrowser::new(config);
+    let browser = host.turn("article-contents");
+    let article_url = fixture.url("/article-contents");
+
+    let opened = browser.navigate(&article_url).await.expect("open article");
+    assert!(opened.output.contains(r#"heading "Local wildlife""#));
+    assert!(
+        opened.full_snapshot.is_some(),
+        "the article exceeds the budget"
+    );
+    let toggle = extract_ref_for_name(&opened.output, "Show contents")
+        .expect("the contents control is visible in the inline snapshot");
+    let (expanded, _) = browser.click(&toggle).await.expect("open contents");
+    let link = extract_ref_for_name(&expanded.output, "Nesting sites")
+        .expect("the contents link is visible in the inline snapshot");
+    let (destination, _) = browser.click(&link).await.expect("follow contents link");
+    assert_eq!(destination.url, format!("{article_url}#nests"));
+    host.shutdown().await;
+}
+
 /// A server on 127.0.0.1 whose pages send the browser on to `localhost`:
 /// `/away` redirects there, and `/form` posts a field there. `/landing`
 /// counts the requests that reach it and shows what was posted.
@@ -1859,6 +1889,7 @@ impl FixtureServer {
         let saw_login = Arc::new(AtomicBool::new(false));
         let app = Router::new()
             .route("/article", get(read_only_article))
+            .route("/article-contents", get(article_with_contents))
             .route("/login", get(login_page).post(login_post))
             .route("/prefilled", get(prefilled_form))
             .route("/prefilled-result", get(prefilled_result))
@@ -1910,6 +1941,28 @@ async fn read_only_article() -> Html<String> {
     let discussion = "<section><p>Herons find food in shallow water.</p></section>".repeat(60);
     Html(format!(
         "<title>Herons</title><main><article><h1>Herons</h1>         <p>Herons are long-legged wading birds.</p>{discussion}         <p>The last heron takes flight.</p></article></main>"
+    ))
+}
+
+async fn article_with_contents() -> Html<String> {
+    let related = (1..=300)
+        .map(|i| format!(r#"<li><a href="/related/{i}">Related article {i}</a></li>"#))
+        .collect::<String>();
+    Html(format!(
+        r##"<!doctype html>
+        <title>Local wildlife</title>
+        <main>
+            <h1>Local wildlife</h1>
+            <p>Herons find food in shallow water.</p>
+            <aside><ul>{related}</ul></aside>
+            <nav aria-label="Contents">
+                <button onclick="document.getElementById('contents').hidden = false">
+                    Show contents
+                </button>
+                <ul id="contents" hidden><li><a href="#nests">Nesting sites</a></li></ul>
+            </nav>
+            <h2 id="nests">Nesting sites</h2>
+        </main>"##
     ))
 }
 
