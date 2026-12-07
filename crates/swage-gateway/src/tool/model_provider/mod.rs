@@ -16,7 +16,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swage_core::{Effort, ReasoningReplay, ToolError};
-use swage_protocol::client::settings::ProviderProtocol;
 use swage_tool::{
     configuration, context::ToolContext, normalisation::without_ignored_arguments,
     session_policy::CallEffect,
@@ -26,7 +25,7 @@ use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::settings::{
     ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity, SettingsResponse,
-    change_settings, load_settings, provider_default_reasoning_replay, provider_overview,
+    change_settings, configured_provider_protocol, load_settings, provider_overview,
 };
 use crate::tool::Given;
 
@@ -80,17 +79,18 @@ enum ReasoningReplaySource {
     ProviderDefault,
 }
 
-fn supports_reasoning_replay(protocol: &ProviderProtocol) -> bool {
-    !matches!(protocol, ProviderProtocol::Codex | ProviderProtocol::Plugin)
-}
-
 impl ReasoningReplayInForce {
     /// A model whose provider is not configured is sent none, as a turn on
     /// it would be.
     fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
-        let provider = settings.providers.get(&model.provider_id);
-        let model_override = provider
-            .filter(|provider| supports_reasoning_replay(&provider.protocol))
+        let protocol = settings
+            .providers
+            .get(&model.provider_id)
+            .map(|provider| configured_provider_protocol(&provider.protocol))
+            .transpose()?;
+        let model_override = protocol
+            .as_ref()
+            .filter(|protocol| protocol.supports_reasoning_replay())
             .and(model.capabilities.reasoning_replay);
         Ok(match model_override {
             Some(reasoning_replay) => Self {
@@ -98,9 +98,9 @@ impl ReasoningReplayInForce {
                 reasoning_replay_source: ReasoningReplaySource::Model,
             },
             None => Self {
-                reasoning_replay: provider
-                    .map(provider_default_reasoning_replay)
-                    .transpose()?
+                reasoning_replay: protocol
+                    .as_ref()
+                    .map(swage_config::Protocol::default_reasoning_replay)
                     .unwrap_or(ReasoningReplay::Off),
                 reasoning_replay_source: ReasoningReplaySource::ProviderDefault,
             },
@@ -214,7 +214,7 @@ impl super::Tool for ModelProviderTool {
                             ))
                         })?;
                         if reasoning_replay != Given::Absent
-                            && !supports_reasoning_replay(&endpoint.protocol)
+                            && !configured_provider_protocol(&endpoint.protocol)?.supports_reasoning_replay()
                         {
                             return Err(ApiError::validation(format!(
                                 "Provider '{provider}' does not support Earlier reasoning."

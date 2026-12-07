@@ -175,13 +175,10 @@ pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview
     }
 }
 
-/// How far a model served by `provider` has its earlier reasoning sent back
-/// when the model sets nothing: the default of the provider's protocol.
-pub(crate) fn provider_default_reasoning_replay(
-    provider: &ProviderSettings,
-) -> Result<swage_config::ReasoningReplay, ApiError> {
-    config_from_wire::<swage_config::Protocol, _>(&provider.protocol)
-        .map(|protocol| protocol.default_reasoning_replay())
+pub(crate) fn configured_provider_protocol(
+    protocol: &swage_protocol::client::settings::ProviderProtocol,
+) -> Result<swage_config::Protocol, ApiError> {
+    config_from_wire(protocol)
 }
 
 /// A global save can name an assembly used only in a topic or agent scope.
@@ -931,7 +928,7 @@ fn save_provider_into_endpoint_config(
         adapter: provider.adapter,
         display_name: provider.display_name.clone(),
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
-        protocol: config_from_wire(provider.protocol)?,
+        protocol: configured_provider_protocol(&provider.protocol)?,
         base_url: provider.base_url,
         api_key_secret_ref: provider.api_key_secret_ref,
         api_key_env: provider.api_key_env,

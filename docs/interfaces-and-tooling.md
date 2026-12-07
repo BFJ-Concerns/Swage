@@ -424,13 +424,14 @@ Handle any sandbox or tool approvals during its turns.
 
 A model that reasons before it answers returns that reasoning with its
 reply. Many such models work best when the reasoning is sent back to them on
-later requests of the same conversation. Each model has a setting for how
-far back that goes: **Earlier reasoning**, on the model's row in
-**Settings → Providers**.
+later requests of the same conversation. **Earlier reasoning** on the model's
+row in **Settings → Providers** controls how far back that goes. Swage omits
+the control for Codex and plugin providers because it cannot send earlier
+reasoning back through them.
 
 | Choice | `reasoning_replay` | What is sent back |
 |---|---|---|
-| Provider default | (unset) | `every_request` for the `openai`, `openai-responses`, `anthropic`, `google` and `openrouter` protocols; `off` for Codex and a plugin adapter |
+| Provider default | (unset) | The reasoning on the requests that follow a tool result, and on every later turn |
 | Sent back | `every_request` | The reasoning on the requests that follow a tool result, and on every later turn |
 | Within a turn only | `tool_rounds` | The reasoning only within the turn that produced it, on the requests that follow its tool results |
 | Not sent back | `off` | Nothing |
@@ -453,7 +454,8 @@ Swage asks for it only from a model it recognises as one that reasons or
 one with an effort set. **Sent back** or **Within a turn only** asks for it
 from any model, and **Not sent back** asks for it from none.
 
-In `config.toml` the setting is the model's `capabilities.reasoning_replay`:
+For providers that support replay, use the model's
+`capabilities.reasoning_replay` in `config.toml`.
 
 ```toml
 [models.entries.gpt.capabilities]
