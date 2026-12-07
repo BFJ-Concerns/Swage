@@ -35,11 +35,18 @@ its hello frame) are ungated; assets outside `/api/` are never gated.
 
 Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
-and writes `sandbox_enabled`, `sandbox_network`, `require_approval` and,
+and writes `sandbox_enabled`, `sandbox_network`, `require_approval`,
+`permission_preset` (the preset new sessions in the scope start under) and,
 for the install only, `access_gate` (a topic request carrying it is
-refused). A response carries `effective`, the scope's own `overrides`, and
-`relaxed`: each check below the shipped default with the scope that
-relaxed it. A save that changes the scope's overrides writes one
+refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
+override, `null` clears it so the scope beneath decides, and a supplied
+`require_approval` list replaces the stored one. A response
+(`SecuritySettingsResponse`) carries `available_tools` (the names an
+approval list accepts), `scope`, `effective` (`EffectiveSecurityChecks`:
+the five settings in force plus the read-only `questions_skipped`, true when
+`dangerously_skip_permissions` is set for the scope or the gateway), the
+scope's own `overrides`, and `relaxed`: each check below the shipped default
+with the scope that relaxed it. A save that changes the scope's overrides writes one
 `configuration_change` audit event (`entity_kind` `security_settings`,
 `action` `save_security_settings`) whose `prior_state` and `new_state` are
 the readings before and after, and whose summary names how each check
