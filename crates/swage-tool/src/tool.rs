@@ -77,8 +77,23 @@ pub trait Tool: Send + Sync {
     /// Human-readable description shown to the model.
     fn description(&self) -> &str;
 
+    /// The call's arguments in the form this tool reads them in: `params`
+    /// without whatever the call's action never reads. The dispatcher calls
+    /// this once, after any hook rewrite and before every check, and what it
+    /// returns is what `effect`, the permission review, an approval
+    /// question, the schema, `validate_call` and `execute` are given; the
+    /// call's record keeps the arguments as raised beside it. The default
+    /// returns `params` unchanged. An override only discards, leaves what it
+    /// does not recognise for the schema to refuse, and is a pure function
+    /// of `params` with no I/O: `crate::normalisation` has the whole
+    /// contract and the helper for a tool whose argument names an action.
+    fn normalise_call(&self, params: Value) -> Value {
+        params
+    }
+
     /// What this invocation can do outside the conversation. Classify the
-    /// final arguments after any hook rewrite. Arbitrary code is an action.
+    /// final arguments, after any hook rewrite and `normalise_call`.
+    /// Arbitrary code is an action.
     fn effect(&self, _params: &Value) -> crate::session_policy::CallEffect {
         crate::session_policy::CallEffect::Act
     }

@@ -5,8 +5,8 @@
 //! validation, parameter redaction, and leak detection integration.
 //!
 //! All tool invocations flow through the dispatch pipeline:
-//! registry lookup → permission check → rate limit → schema validation →
-//! execute → leak detection → assemble ToolOutput.
+//! registry lookup → argument normalisation → permission check → rate limit →
+//! schema validation → execute → leak detection → assemble ToolOutput.
 
 pub mod admission;
 pub mod configuration;
@@ -14,6 +14,7 @@ pub mod context;
 pub mod delegate;
 pub mod dispatch;
 pub mod filesystem_authority;
+pub mod normalisation;
 pub mod output;
 pub mod params;
 pub mod permission;
