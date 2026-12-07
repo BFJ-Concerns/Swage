@@ -221,6 +221,13 @@ impl ChatMessage {
     /// Whether this message carries a tool's result, in either stored shape:
     /// a tool-role message answering a call id, or the user-role message a
     /// tool round's results are replayed in.
+    /// Whether a person sent this message: a user-role message that is not
+    /// a tool result replayed in that role. A conversation cut down to fit
+    /// keeps from one on, so that it opens where a person spoke.
+    pub fn is_from_person(&self) -> bool {
+        self.0.role == Role::User && !self.carries_tool_result()
+    }
+
     pub fn carries_tool_result(&self) -> bool {
         self.0.role == Role::Tool
             || self.0.tool_call_id.is_some()

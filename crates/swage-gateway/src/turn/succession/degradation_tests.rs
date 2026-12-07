@@ -250,7 +250,7 @@ async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again()
         false,
     )
     .await;
-    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 7).await;
+    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 6).await;
 
     run_continue_turn(&state, session_id).await;
 
@@ -263,7 +263,7 @@ async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again()
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["requested_strategy"], "succession-degradation");
     assert_eq!(records[0]["actual_strategy"], "succession");
-    assert_eq!(records[0]["messages_removed"], 7, "the previous split");
+    assert_eq!(records[0]["messages_removed"], 6, "the previous split");
     let diagnosis = &records[0]["diagnosis"];
     assert_eq!(diagnosis["reused_from_turn"], diagnosed.to_string());
     assert_eq!(diagnosis["synthesis"], PRIOR_DIAGNOSIS);
@@ -275,7 +275,7 @@ async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again()
     let text = streamed_text(&provider);
     assert!(text.contains(PRIOR_DIAGNOSIS), "the successor: {text}");
     assert!(
-        text.contains("history message 7") && !text.contains("history message 6"),
+        text.contains("history message 6") && !text.contains("history message 5"),
         "everything since the previous split is kept: {text}"
     );
 }
@@ -326,7 +326,7 @@ async fn a_turn_whose_walls_changed_is_diagnosed_afresh_on_the_configured_models
         false,
     )
     .await;
-    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 7).await;
+    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 6).await;
 
     run_continue_turn(&state, session_id).await;
 
@@ -390,7 +390,7 @@ async fn a_turn_whose_window_no_longer_shows_a_wall_gets_its_full_history() {
         false,
     )
     .await;
-    seed_diagnosed_report(&storage, diagnosed, walls, 7).await;
+    seed_diagnosed_report(&storage, diagnosed, walls, 6).await;
     // Three clean turns later the first failed read has left the window of
     // six, and two identical failures are not a wall.
     for _ in 0..3 {

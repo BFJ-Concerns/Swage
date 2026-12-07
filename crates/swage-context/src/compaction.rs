@@ -102,7 +102,7 @@ impl TruncationCompactor {
         let mut running_total = tokens_before;
 
         for round in rounds {
-            if running_total <= budget && is_persons_message(&messages[round[0]]) {
+            if running_total <= budget && messages[round[0]].is_from_person() {
                 break;
             }
             for index in round {
@@ -193,17 +193,13 @@ fn find_protected_start(messages: &[ChatMessage]) -> usize {
     // The exchange began with the person's message its tool rounds answer,
     // so the region reaches back to it and the kept conversation opens on it.
     if start < messages.len()
-        && let Some(person) = messages[..=start].iter().rposition(is_persons_message)
+        && let Some(person) = messages[..=start]
+            .iter()
+            .rposition(ChatMessage::is_from_person)
     {
         start = person;
     }
     start
-}
-
-/// A message a person sent, as against a tool result replayed in the user
-/// role or the model's own turn.
-fn is_persons_message(message: &ChatMessage) -> bool {
-    message.role() == Role::User && !message.carries_tool_result()
 }
 
 #[cfg(test)]

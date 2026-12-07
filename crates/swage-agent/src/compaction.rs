@@ -194,8 +194,8 @@ pub async fn compact_with_model(
         ));
     }
 
-    // Tier 3 — Aggressive truncate: keep system messages + single most recent
-    // message. All dropped messages are already persisted to storage.
+    // Tier 3 — Aggressive truncate: keep system messages + the latest
+    // person's message. All dropped messages are already persisted to storage.
     let messages_before_tier = messages.len();
     let messages = aggressive_truncate(messages);
     messages_removed += messages_before_tier.saturating_sub(messages.len());
@@ -340,20 +340,29 @@ async fn try_summarise(
     }
 
     // The cut falls between two conversation messages, never inside a tool
-    // round: the first message kept must not be a tool result.
-    let starts_round = |position: usize| !messages[conversation[position]].carries_tool_result();
+    // round: the first message kept must not be a tool result. A cut inside
+    // a tool loop keeps the person's message that began it ahead of the kept
+    // rounds, so the conversation still opens on it; the cut must still
+    // leave something else to summarise.
+    let summarises_something = |position: usize| {
+        let carries = opening_person(&messages, conversation[position]).is_some();
+        !messages[conversation[position]].carries_tool_result() && position > usize::from(carries)
+    };
     let half = conversation.len() / 2;
     let Some(kept_from) = (1..=half)
         .rev()
-        .find(|&position| starts_round(position))
-        .or_else(|| (half..conversation.len()).find(|&position| starts_round(position)))
+        .find(|&position| summarises_something(position))
+        .or_else(|| (half..conversation.len()).find(|&position| summarises_something(position)))
     else {
         return SummaryOutcome::unchanged(messages, None);
     };
     let cut = conversation[kept_from];
+    let carried = opening_person(&messages, cut);
     let (standing, summarised): (Vec<ChatMessage>, Vec<ChatMessage>) = messages[..cut]
         .iter()
-        .cloned()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != carried)
+        .map(|(_, message)| message.clone())
         .partition(|message| message.role() == Role::System);
 
     // Each message opens with who it is from, so that the summariser can
@@ -406,6 +415,7 @@ async fn try_summarise(
     );
     let mut compacted = standing;
     compacted.push(summary);
+    compacted.extend(carried.map(|index| messages[index].clone()));
     compacted.extend_from_slice(&messages[cut..]);
     SummaryOutcome {
         messages: compacted,
@@ -533,23 +543,60 @@ fn truncate(messages: Vec<ChatMessage>, threshold: &CompactionThreshold) -> Vec<
         }
     };
 
-    let start = retained_start(&non_system, target_keep);
     let mut result = system_msgs;
-    result.extend_from_slice(&non_system[start..]);
+    result.extend(kept_conversation(&non_system, target_keep));
     result
 }
 
-/// Keep system messages and the newest non-system message with its tool round.
+/// Keep system messages and the latest thing a person said, so the
+/// conversation still opens on a person's message; a conversation with none
+/// keeps its newest message with its tool round.
 ///
 /// This is the last-resort tier before declaring the context uncompactable.
 fn aggressive_truncate(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let (system_msgs, non_system): (Vec<_>, Vec<_>) =
         messages.into_iter().partition(|m| m.role() == Role::System);
 
+    let kept = match non_system.iter().rposition(ChatMessage::is_from_person) {
+        Some(latest) => vec![non_system[latest].clone()],
+        None => non_system[retained_start(&non_system, 1)..].to_vec(),
+    };
     let mut result = system_msgs;
-    let start = retained_start(&non_system, 1);
-    result.extend_from_slice(&non_system[start..]);
+    result.extend(kept);
     result
+}
+
+/// The latest `keep` or so messages, opened by a person's message. Where the
+/// round-aligned suffix does not open on one, the person's message that led
+/// to it is carried ahead of it, and the suffix gives up a message to make
+/// room when one can go without emptying it.
+fn kept_conversation(messages: &[ChatMessage], keep: usize) -> Vec<ChatMessage> {
+    let mut start = retained_start(messages, keep);
+    if keep > 1 && opening_person(messages, start).is_some() {
+        let shorter = retained_start(messages, keep - 1);
+        if shorter < messages.len() {
+            start = shorter;
+        }
+    }
+    opening_person(messages, start)
+        .map(|index| messages[index].clone())
+        .into_iter()
+        .chain(messages[start..].iter().cloned())
+        .collect()
+}
+
+/// The person's message a suffix kept from `start` must be opened by, when
+/// it does not open on one itself: the latest before it. A conversation cut
+/// down to fit opens where a person spoke — a provider may refuse one that
+/// opens on the model's own turn — and a cut inside a long tool loop keeps
+/// the request that began the loop rather than refusing to cut.
+fn opening_person(messages: &[ChatMessage], start: usize) -> Option<usize> {
+    if start >= messages.len() || messages[start].is_from_person() {
+        return None;
+    }
+    messages[..start]
+        .iter()
+        .rposition(ChatMessage::is_from_person)
 }
 
 /// A retained suffix starts with a whole tool round. Prefer dropping the
@@ -1277,6 +1324,51 @@ mod tests {
             orphans.is_empty(),
             "orphan tool results after compaction: {orphans:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn every_compaction_tier_opens_the_conversation_on_a_persons_message() {
+        let round = |id: &str| {
+            let call = swage_core::ToolCall {
+                call_id: id.into(),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": "fixture"}),
+            };
+            vec![
+                ChatMessage::assistant_tool_calls("", vec![call]),
+                ChatMessage::tool_result(id, "validated"),
+            ]
+        };
+        let mut messages = vec![
+            text_msg(Role::System, "standing"),
+            text_msg(Role::User, "earlier request"),
+            text_msg(Role::Assistant, "earlier answer"),
+            text_msg(Role::User, "read the fixtures"),
+        ];
+        for id in ["first", "second", "third"] {
+            messages.extend(round(id));
+        }
+        let provider = SummaryProvider::new("summary");
+        for (tier, output) in [
+            (
+                "summary",
+                try_summarise(messages.clone(), provider.as_ref(), None, None, None)
+                    .await
+                    .messages,
+            ),
+            (
+                "truncate",
+                truncate(messages.clone(), &CompactionThreshold::MessageCount(4)),
+            ),
+            ("aggressive", aggressive_truncate(messages.clone())),
+        ] {
+            let opening = output
+                .iter()
+                .find(|message| message.role() != Role::System)
+                .expect("a conversation message is kept");
+            assert_eq!(opening.text_content(), "read the fixtures", "{tier}");
+            assert!(output.len() < messages.len(), "{tier} must cut");
+        }
     }
 
     #[tokio::test]

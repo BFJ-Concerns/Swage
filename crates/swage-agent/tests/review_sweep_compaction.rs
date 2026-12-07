@@ -125,6 +125,7 @@ async fn agent_caller_compacts_with_the_counting_and_summarising_provider() {
                 assembled_context: vec![
                     ChatMessage::new(Role::User, "first detail"),
                     ChatMessage::new(Role::Assistant, "second detail"),
+                    ChatMessage::new(Role::User, "continue after summarising"),
                 ],
                 compaction_focus: None,
                 parent_turn_id: None,
