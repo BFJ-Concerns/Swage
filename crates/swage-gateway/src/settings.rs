@@ -2754,7 +2754,7 @@ mod tests {
                 generation_preset: Some("quick".to_string()),
                 default_effort: Some(swage_protocol::client::settings::Effort::Low),
                 capabilities: swage_config::ModelCapabilitiesConfig {
-                    reasoning_replay: true,
+                    reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
                     effort: None,
                     output_limit: None,
                 },
@@ -2803,7 +2803,7 @@ mod tests {
                     generation_preset: Some("quick".to_string()),
                     default_effort: Some(swage_protocol::client::settings::Effort::High),
                     capabilities: swage_protocol::client::settings::ModelCapabilitiesConfig {
-                        reasoning_replay: true,
+                        reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
                         effort: None,
                         output_limit: None,
                     },
@@ -2848,10 +2848,11 @@ mod tests {
         assert!(!response.restart_required);
         assert_eq!(response.default_model, "local:fast");
         assert_eq!(state.active_config().default_model_id(), "fast-wire");
-        assert!(
+        assert_eq!(
             state.active_config().models.entries["local:fast"]
                 .capabilities
-                .reasoning_replay
+                .reasoning_replay,
+            Some(swage_core::ReasoningReplay::ToolRounds)
         );
         assert_eq!(state.active_config().runtime.context.timeout, 7);
         assert_eq!(
@@ -3738,7 +3739,7 @@ mod tests {
             generation_preset: Some(preset.to_string()),
             default_effort: None,
             capabilities: swage_protocol::client::settings::ModelCapabilitiesConfig {
-                reasoning_replay: false,
+                reasoning_replay: None,
                 effort: None,
                 output_limit: None,
             },

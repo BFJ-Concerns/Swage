@@ -499,7 +499,7 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
             generation_preset: None,
             default_effort: Some(swage_protocol::client::settings::Effort::Low),
             capabilities: swage_config::ModelCapabilitiesConfig {
-                reasoning_replay: false,
+                reasoning_replay: None,
                 effort: None,
                 output_limit: None,
             },

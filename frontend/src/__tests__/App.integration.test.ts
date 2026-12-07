@@ -1508,7 +1508,7 @@ describe("App", () => {
           context_window: 128_000,
           generation_preset: null,
           default_effort: "low",
-          capabilities: { reasoning_replay: false },
+          capabilities: { reasoning_replay: "off" },
         },
       }),
     );

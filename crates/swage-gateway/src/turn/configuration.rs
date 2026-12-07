@@ -191,7 +191,7 @@ pub(crate) fn build_agent_config_with_workspace(
         agent_config = agent_config.with_output_schema(schema, config.output.max_retries);
     }
     if let Some(model) = config.models.default_model() {
-        agent_config.replay_reasoning = model.capabilities.reasoning_replay;
+        agent_config.reasoning_replay = turn_reasoning_replay(config, model);
         if let Some(preset_id) = model.generation_preset.as_deref()
             && let Some(preset) = config.generation.presets.get(preset_id)
         {
@@ -206,6 +206,22 @@ pub(crate) fn build_agent_config_with_workspace(
         }
     }
     agent_config
+}
+
+/// How far `model`'s earlier reasoning is sent back on a turn `config` runs:
+/// its own setting, or its provider's default. A model whose provider is not
+/// configured is sent none.
+pub(crate) fn turn_reasoning_replay(
+    config: &swage_config::ResolvedConfig,
+    model: &swage_config::ModelEndpointConfig,
+) -> swage_core::ReasoningReplay {
+    config
+        .providers
+        .entries
+        .get(&model.provider_id)
+        .map_or(swage_core::ReasoningReplay::Off, |provider| {
+            model.reasoning_replay(&provider.protocol)
+        })
 }
 
 pub(crate) async fn build_agent_config_for_topic_workspace(

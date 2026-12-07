@@ -182,10 +182,15 @@
         "model": {
           "description": "The model id the request that produced it named.",
           "type": "string"
+        },
+        "provider": {
+          "description": "The configured provider whose model produced it.",
+          "type": "string"
         }
       },
       "required": [
         "format",
+        "provider",
         "model",
         "item"
       ],
@@ -202,6 +207,16 @@
         {
           "const": "openai_responses",
           "description": "A `reasoning` output item of the OpenAI Responses API.",
+          "type": "string"
+        },
+        {
+          "const": "chat_completions",
+          "description": "The reasoning fields of a Chat Completions assistant message —\n`reasoning_content`, `reasoning` and `reasoning_details` — under the\nnames the provider returned them in.",
+          "type": "string"
+        },
+        {
+          "const": "google_generate_content",
+          "description": "A `thoughtSignature` of the Gemini API, with the function call it\ncame on (`call_id`), or none where it came on the reply's text.",
           "type": "string"
         }
       ]
@@ -580,23 +595,6 @@
           "required": [
             "type",
             "text"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "content": {
-              "type": "string"
-            },
-            "details": true,
-            "type": {
-              "const": "reasoning",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "content"
           ],
           "type": "object"
         },

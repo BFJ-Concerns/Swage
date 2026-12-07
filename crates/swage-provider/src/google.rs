@@ -13,16 +13,52 @@ use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
-    EffortControl, FinishReason, ProviderAttemptDestination, ProviderError,
-    ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall, ToolCompletionRequest,
-    ToolCompletionResponse, ToolReplayPart,
+    EffortControl, FinishReason, NativeReasoning, NativeReasoningFormat,
+    ProviderAttemptDestination, ProviderError, ProviderResponseWitness, Role, StreamChunk,
+    TokenUsage, ToolCall, ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
 use crate::http::{provider_client_builder, request_destination, sse_stream_from_bytes};
 use crate::provider::{
-    CallObservation, CallReport, LlmProvider, ProviderConfig, spawn_stream_forwarder,
-    stream_ended_early,
+    CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
+    spawn_stream_forwarder, stream_ended_early,
 };
+
+/// The name this adapter's reasoning is kept under when its configuration
+/// names no provider.
+const ADAPTER: &str = "google";
+
+/// The thought signatures kept for one model message: by the Swage call id
+/// of the function call each came on, and the one that came on its text.
+#[derive(Default)]
+struct ThoughtSignatures {
+    by_call: HashMap<String, String>,
+    on_text: Option<String>,
+}
+
+impl ThoughtSignatures {
+    fn from_kept<'a>(kept: impl Iterator<Item = &'a NativeReasoning>) -> Self {
+        let mut signatures = Self::default();
+        for kept in kept {
+            let Some(signature) = kept
+                .item
+                .get("thoughtSignature")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            match kept.item.get("call_id").and_then(serde_json::Value::as_str) {
+                Some(call_id) => {
+                    signatures
+                        .by_call
+                        .insert(call_id.to_owned(), signature.to_owned());
+                }
+                None => signatures.on_text = Some(signature.to_owned()),
+            }
+        }
+        signatures
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Google Gemini wire types
@@ -104,6 +140,10 @@ struct GeminiPart {
     function_call: Option<GeminiFunctionCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     function_response: Option<GeminiFunctionResponse>,
+    /// The signature of the model's thinking, on the part it led to; sent
+    /// back on the same part so the model can resume from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thought_signature: Option<String>,
 }
 
 /// Raw media bytes carried in a Gemini `inlineData` part.
@@ -353,7 +393,7 @@ impl GoogleProvider {
         if !response.status().is_success() {
             let body_text = self.redact_api_key_in_text(response.text().await.unwrap_or_default());
             return Err(crate::http::map_http_error(
-                self.config.provider_id_or("google"),
+                self.config.provider_id_or(ADAPTER),
                 status,
                 body_text,
                 None,
@@ -474,6 +514,7 @@ impl GoogleProvider {
                     file_data: None,
                     function_call: None,
                     function_response: None,
+                    thought_signature: None,
                 }],
             })
         };
@@ -481,12 +522,35 @@ impl GoogleProvider {
         (system_instruction, remaining)
     }
 
-    /// Convert non-system ChatMessages to Gemini contents array.
-    fn convert_messages(messages: &[&ChatMessage]) -> Vec<GeminiContent> {
+    /// `messages` as the request to `model` sends them, carrying the thought
+    /// signatures this provider's `model` returned, unless the model is set
+    /// to have none sent back.
+    fn wire_contents(&self, messages: &[&ChatMessage], model: &str) -> Vec<GeminiContent> {
+        Self::convert_messages(messages, &|kept| {
+            self.config.sends_back(
+                kept,
+                NativeReasoningFormat::GoogleGenerateContent,
+                ADAPTER,
+                model,
+            )
+        })
+    }
+
+    /// Convert non-system ChatMessages to Gemini contents array, each
+    /// message's parts carrying the kept thought signatures `sends_back`
+    /// accepts: on the function call each came on, and the one that came on
+    /// the reply's text on its last part.
+    fn convert_messages(
+        messages: &[&ChatMessage],
+        sends_back: &dyn Fn(&NativeReasoning) -> bool,
+    ) -> Vec<GeminiContent> {
         let mut call_names = HashMap::new();
         messages
             .iter()
             .map(|msg| {
+                let signatures = ThoughtSignatures::from_kept(
+                    msg.reasoning().iter().filter(|kept| sends_back(kept)),
+                );
                 let role = match msg.role() {
                     Role::User | Role::Tool => "user",
                     Role::Assistant => "model",
@@ -496,7 +560,11 @@ impl GoogleProvider {
                 let mut parts = Vec::new();
 
                 if let Some(replay) = msg.tool_replay() {
-                    parts.extend(Self::convert_tool_replay_parts(replay, &mut call_names));
+                    parts.extend(Self::convert_tool_replay_parts(
+                        replay,
+                        &mut call_names,
+                        &signatures,
+                    ));
                 } else {
                     // `data:` URLs supply the base64 bytes Gemini needs for
                     // `inlineData`; URI references use its `fileData` form.
@@ -509,6 +577,7 @@ impl GoogleProvider {
                                     file_data: None,
                                     function_call: None,
                                     function_response: None,
+                                    thought_signature: None,
                                 });
                             }
                             ContentPart::ImageUrl { url } => {
@@ -519,6 +588,12 @@ impl GoogleProvider {
                     }
                 }
 
+                if let Some(signature) = signatures.on_text
+                    && let Some(last) = parts.last_mut()
+                {
+                    last.thought_signature.get_or_insert(signature);
+                }
+
                 // Ensure at least one part — Gemini rejects empty content.
                 if parts.is_empty() {
                     parts.push(GeminiPart {
@@ -527,6 +602,7 @@ impl GoogleProvider {
                         file_data: None,
                         function_call: None,
                         function_response: None,
+                        thought_signature: None,
                     });
                 }
 
@@ -541,6 +617,7 @@ impl GoogleProvider {
     fn convert_tool_replay_parts<'a>(
         replay: &'a [ToolReplayPart],
         call_names: &mut HashMap<&'a str, &'a str>,
+        signatures: &ThoughtSignatures,
     ) -> Vec<GeminiPart> {
         replay
             .iter()
@@ -551,13 +628,7 @@ impl GoogleProvider {
                     file_data: None,
                     function_call: None,
                     function_response: None,
-                },
-                ToolReplayPart::Reasoning { content, .. } => GeminiPart {
-                    text: Some(content.clone()),
-                    inline_data: None,
-                    file_data: None,
-                    function_call: None,
-                    function_response: None,
+                    thought_signature: None,
                 },
                 ToolReplayPart::ToolCall {
                     call_id,
@@ -575,6 +646,7 @@ impl GoogleProvider {
                             args: arguments.clone(),
                         }),
                         function_response: None,
+                        thought_signature: signatures.by_call.get(call_id).cloned(),
                     }
                 }
                 ToolReplayPart::ToolResult {
@@ -593,6 +665,7 @@ impl GoogleProvider {
                             .to_owned(),
                         response: serde_json::json!({ "result": content }),
                     }),
+                    thought_signature: None,
                 },
             })
             .collect()
@@ -618,6 +691,7 @@ impl GoogleProvider {
                 file_data: None,
                 function_call: None,
                 function_response: None,
+                thought_signature: None,
             }
         } else {
             GeminiPart {
@@ -628,6 +702,7 @@ impl GoogleProvider {
                 }),
                 function_call: None,
                 function_response: None,
+                thought_signature: None,
             }
         }
     }
@@ -635,7 +710,10 @@ impl GoogleProvider {
     /// Build the request body for a text-only completion.
     fn build_request(&self, request: &CompletionRequest) -> GenerateContentRequest {
         let (system_instruction, remaining) = Self::extract_system(&request.messages);
-        let contents = Self::convert_messages(&remaining);
+        let contents = self.wire_contents(
+            &remaining,
+            request.model.as_deref().unwrap_or(&self.config.model),
+        );
 
         let thinking_config = request
             .effort
@@ -698,7 +776,10 @@ impl GoogleProvider {
     /// Build the request body for a tool-calling completion.
     fn build_tool_request(&self, request: &ToolCompletionRequest) -> GenerateContentRequest {
         let (system_instruction, remaining) = Self::extract_system(&request.messages);
-        let contents = Self::convert_messages(&remaining);
+        let contents = self.wire_contents(
+            &remaining,
+            request.model.as_deref().unwrap_or(&self.config.model),
+        );
 
         let generation_config = if request.max_tokens.is_some()
             || request.temperature.is_some()
@@ -803,6 +884,8 @@ impl GoogleProvider {
 
 #[derive(Default)]
 struct GeminiStream {
+    /// Where the stream's thought signatures come from; none keeps none.
+    origin: Option<ReasoningOrigin>,
     saw_tool_call: bool,
     finish_reason: Option<FinishReason>,
     stop_reason: Option<String>,
@@ -835,14 +918,27 @@ impl GeminiStream {
                     if let Some(text) = part.text.filter(|text| !text.is_empty()) {
                         chunks.push(StreamChunk::Delta { content: text });
                     }
+                    let mut call_id = None;
                     if let Some(function) = part.function_call {
                         let call = function.to_tool_call();
                         self.saw_tool_call = true;
+                        call_id = Some(call.call_id.clone());
                         chunks.push(StreamChunk::ToolUse {
                             call_id: call.call_id,
                             name: call.name,
                             arguments: call.arguments,
                         });
+                    }
+                    if let Some(signature) = part.thought_signature
+                        && let Some(origin) = &self.origin
+                    {
+                        let mut item = serde_json::json!({ "thoughtSignature": signature });
+                        if let Some(call_id) = call_id {
+                            item["call_id"] = call_id.into();
+                        }
+                        chunks.push(StreamChunk::NativeReasoning(
+                            origin.keep(NativeReasoningFormat::GoogleGenerateContent, item),
+                        ));
                     }
                 }
             }
@@ -964,7 +1060,8 @@ impl LlmProvider for GoogleProvider {
         let body = self.build_request(&request);
         let request = self.http_request(model, true, &body);
         let api_key = self.config.api_key.clone();
-        let provider_id = self.config.provider_id_or("google").to_owned();
+        let provider_id = self.config.provider_id_or(ADAPTER).to_owned();
+        let origin = self.config.reasoning_origin(ADAPTER, model);
 
         spawn_stream_forwarder(move |tx| async move {
             let request = match request {
@@ -1002,7 +1099,10 @@ impl LlmProvider for GoogleProvider {
             let http_status = response.status().as_u16();
             let events = sse_stream_from_bytes(response.bytes_stream());
             tokio::pin!(events);
-            let mut stream = GeminiStream::default();
+            let mut stream = GeminiStream {
+                origin: Some(origin),
+                ..GeminiStream::default()
+            };
             let mut forwarded = crate::provider::ReportedUsage::default();
             let mut saw_output = false;
 
@@ -1076,7 +1176,7 @@ impl LlmProvider for GoogleProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swage_core::{ChatMessage, Role};
+    use swage_core::{ChatMessage, ReasoningReplay, Role};
 
     // --- System message extraction ---
 
@@ -1110,7 +1210,7 @@ mod tests {
     #[test]
     fn convert_user_message_to_gemini_format() {
         let msg = ChatMessage::new(Role::User, "Hello");
-        let converted = GoogleProvider::convert_messages(&[&msg]);
+        let converted = GoogleProvider::convert_messages(&[&msg], &|_| true);
         assert_eq!(converted.len(), 1);
         assert_eq!(converted[0].role.as_deref(), Some("user"));
         assert_eq!(converted[0].parts[0].text.as_deref(), Some("Hello"));
@@ -1119,7 +1219,7 @@ mod tests {
     #[test]
     fn convert_assistant_message_uses_model_role() {
         let msg = ChatMessage::new(Role::Assistant, "Hi there");
-        let converted = GoogleProvider::convert_messages(&[&msg]);
+        let converted = GoogleProvider::convert_messages(&[&msg], &|_| true);
         assert_eq!(converted[0].role.as_deref(), Some("model"));
     }
 
@@ -1140,7 +1240,8 @@ mod tests {
             ],
         );
 
-        let json = serde_json::to_value(GoogleProvider::convert_messages(&[&message])).unwrap();
+        let json =
+            serde_json::to_value(GoogleProvider::convert_messages(&[&message], &|_| true)).unwrap();
         assert_eq!(
             json[0]["parts"],
             serde_json::json!([
@@ -1162,7 +1263,8 @@ mod tests {
             }],
         );
 
-        let json = serde_json::to_value(GoogleProvider::convert_messages(&[&message])).unwrap();
+        let json =
+            serde_json::to_value(GoogleProvider::convert_messages(&[&message], &|_| true)).unwrap();
         assert_eq!(
             json,
             serde_json::json!([{
@@ -1196,7 +1298,8 @@ mod tests {
             "fixture should exercise canonical replay"
         );
 
-        let converted = GoogleProvider::convert_messages(&messages.iter().collect::<Vec<_>>());
+        let converted =
+            GoogleProvider::convert_messages(&messages.iter().collect::<Vec<_>>(), &|_| true);
 
         assert_eq!(converted.len(), 2);
         assert_eq!(converted[0].role.as_deref(), Some("model"));
@@ -1746,6 +1849,7 @@ mod tests {
                         file_data: None,
                         function_call: None,
                         function_response: None,
+                        thought_signature: None,
                     }],
                 }),
                 finish_reason: Some("STOP".into()),
@@ -1781,6 +1885,7 @@ mod tests {
                             args: serde_json::json!({"location": "London"}),
                         }),
                         function_response: None,
+                        thought_signature: None,
                     }],
                 }),
                 finish_reason: Some("STOP".into()),
@@ -1810,6 +1915,123 @@ mod tests {
     }
 
     // --- Streaming event parsing ---
+
+    /// A thought signature is kept with the function call it came on, or
+    /// alone where it came on the reply's text, for the provider and model
+    /// the request went to.
+    #[test]
+    fn streamed_thought_signatures_are_kept_with_their_parts() {
+        let mut stream = GeminiStream {
+            origin: Some(
+                ProviderConfig::new("key", "gemini-test", "http://localhost")
+                    .with_provider_id("house")
+                    .reasoning_origin(ADAPTER, "gemini-test"),
+            ),
+            ..GeminiStream::default()
+        };
+        let chunks = stream
+            .parse_event(
+                r#"{"candidates":[{"content":{"role":"model","parts":[
+                    {"functionCall":{"id":"fc_1","name":"read","args":{}},"thoughtSignature":"sig-call"},
+                    {"text":"","thoughtSignature":"sig-text"}
+                ]}}]}"#,
+            )
+            .unwrap();
+        let kept: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::NativeReasoning(kept) => Some(kept),
+                _ => None,
+            })
+            .collect();
+        let expected = |item| NativeReasoning {
+            format: NativeReasoningFormat::GoogleGenerateContent,
+            provider: "house".into(),
+            model: "gemini-test".into(),
+            item,
+        };
+        assert_eq!(
+            kept,
+            [
+                &expected(serde_json::json!({"thoughtSignature": "sig-call", "call_id": "fc_1"})),
+                &expected(serde_json::json!({"thoughtSignature": "sig-text"})),
+            ]
+        );
+    }
+
+    /// Kept signatures go back on the parts they came on: the call's on its
+    /// function call and the text's on the message's last part; another
+    /// provider's, another model's or a model set to have none sent back,
+    /// none.
+    #[test]
+    fn thought_signatures_go_back_on_their_parts() {
+        let signature = |provider: &str, model: &str, item| NativeReasoning {
+            format: NativeReasoningFormat::GoogleGenerateContent,
+            provider: provider.into(),
+            model: model.into(),
+            item,
+        };
+        let round = swage_core::build_tool_round_messages_with_reasoning(
+            &[ToolCall {
+                call_id: "fc_1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({}),
+            }],
+            &[swage_core::ToolResult {
+                call_id: "fc_1".into(),
+                content: "text".into(),
+                is_error: false,
+            }],
+            "",
+            &[
+                signature(
+                    "house",
+                    "gemini-test",
+                    serde_json::json!({"thoughtSignature": "sig-call", "call_id": "fc_1"}),
+                ),
+                signature(
+                    "mirror",
+                    "gemini-test",
+                    serde_json::json!({"thoughtSignature": "sig-mirror", "call_id": "fc_1"}),
+                ),
+            ],
+        );
+        let reply = ChatMessage::new(Role::Assistant, "Done.").with_reasoning(vec![signature(
+            "house",
+            "gemini-test",
+            serde_json::json!({"thoughtSignature": "sig-text"}),
+        )]);
+        let messages = [&round[0], &round[1], &reply];
+        let provider = |id: &str, replay| {
+            GoogleProvider::from_config(
+                ProviderConfig::new("key", "gemini-test", "http://localhost")
+                    .with_provider_id(id)
+                    .with_reasoning_replay(replay),
+            )
+        };
+
+        let wire =
+            serde_json::to_value(provider("house", None).wire_contents(&messages, "gemini-test"))
+                .unwrap();
+        assert_eq!(wire[0]["parts"][0]["thoughtSignature"], "sig-call");
+        assert_eq!(wire[0]["parts"][0]["functionCall"]["name"], "read");
+        assert!(wire[1]["parts"][0].get("thoughtSignature").is_none());
+        assert_eq!(wire[2]["parts"][0]["text"], "Done.");
+        assert_eq!(wire[2]["parts"][0]["thoughtSignature"], "sig-text");
+
+        for (id, replay, model) in [
+            ("house", None, "gemini-other"),
+            ("elsewhere", None, "gemini-test"),
+            ("house", Some(ReasoningReplay::Off), "gemini-test"),
+        ] {
+            let wire =
+                serde_json::to_value(provider(id, replay).wire_contents(&messages, model)).unwrap();
+            assert!(
+                !wire.to_string().contains("thoughtSignature"),
+                "{id} {model}"
+            );
+        }
+    }
 
     #[test]
     fn parse_stream_event_reports_malformed_payload() {

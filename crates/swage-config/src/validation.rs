@@ -2545,7 +2545,7 @@ message_ttl_secs = 86400
                 provider_id: "p".into(),
                 model_id: "m".into(),
                 capabilities: crate::ModelCapabilitiesConfig {
-                    reasoning_replay: false,
+                    reasoning_replay: None,
                     effort: Some(swage_protocol::client::settings::EffortCapability::Budget {
                         min_tokens: 100,
                         max_tokens: 10,

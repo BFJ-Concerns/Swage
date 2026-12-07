@@ -2424,15 +2424,18 @@ async fn stop_before_a_model_call_sends_the_model_nothing() {
     assert_eq!(turns[0].assistant_response, None);
 }
 
-/// Reasoning a provider returns in its own form is sent back to its model —
-/// on the message it led to, from an earlier turn and after a tool round —
-/// unless the turn serves the variant that withholds it. Either way the
-/// round's reasoning is recorded.
+/// Reasoning a provider returns in its own form is sent back to its model,
+/// on the message it led to, as far as the model is set to have it sent:
+/// from earlier turns and after a tool round on every request, after this
+/// turn's tool rounds only within them, and not at all when off. Either way
+/// the round's reasoning is recorded.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_reasoning_is_sent_back_unless_the_turn_withholds_it() {
+async fn native_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
+    use swage_core::ReasoningReplay;
     use swage_storage::ProviderRoundStore;
     let reasoning = |label: &str| swage_core::NativeReasoning {
         format: swage_core::NativeReasoningFormat::OpenaiResponses,
+        provider: "house".into(),
         model: "reasoning-model".into(),
         item: json!({"type": "reasoning", "encrypted_content": label}),
     };
@@ -2443,7 +2446,11 @@ async fn native_reasoning_is_sent_back_unless_the_turn_withholds_it() {
             .map(|kept| kept.item["encrypted_content"].to_string())
             .collect()
     };
-    for replayed in [true, false] {
+    for replay in [
+        ReasoningReplay::EveryRequest,
+        ReasoningReplay::ToolRounds,
+        ReasoningReplay::Off,
+    ] {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
         let provider = Arc::new(StreamingProvider::new(vec![
             vec![
@@ -2467,7 +2474,7 @@ async fn native_reasoning_is_sent_back_unless_the_turn_withholds_it() {
             ],
         ]));
         let mut config = resolved_config("agent-a");
-        config.native_reasoning_replay = replayed;
+        config.reasoning_replay = replay;
         let agent = AgentBuilder::new()
             .config(config)
             .provider(provider.clone())
@@ -2491,16 +2498,16 @@ async fn native_reasoning_is_sent_back_unless_the_turn_withholds_it() {
             .expect("the turn completes");
 
         let requests = provider.requests();
-        let expected: [&[&str]; 2] = if replayed {
-            [
+        let expected: [&[&str]; 2] = match replay {
+            ReasoningReplay::EveryRequest => [
                 &["\"earlier turn\""],
                 &["\"earlier turn\"", "\"this turn\""],
-            ]
-        } else {
-            [&[], &[]]
+            ],
+            ReasoningReplay::ToolRounds => [&[], &["\"this turn\""]],
+            ReasoningReplay::Off => [&[], &[]],
         };
-        assert_eq!(carried(&requests[0].messages), expected[0], "{replayed}");
-        assert_eq!(carried(&requests[1].messages), expected[1], "{replayed}");
+        assert_eq!(carried(&requests[0].messages), expected[0], "{replay:?}");
+        assert_eq!(carried(&requests[1].messages), expected[1], "{replay:?}");
         let recorded = storage
             .list_provider_round_reasoning(outbound.turn_id)
             .await

@@ -3,4 +3,4 @@
 /**
  * The provider form a [`NativeReasoning`] item is in.
  */
-export type NativeReasoningFormat = "anthropic_messages" | "openai_responses";
+export type NativeReasoningFormat = "anthropic_messages" | "openai_responses" | "chat_completions" | "google_generate_content";

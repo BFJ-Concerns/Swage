@@ -4,8 +4,9 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use swage_config::MaskedString;
 use swage_core::{
-    CompletionRequest, CompletionResponse, EffortCapability, ProviderAttemptDestination,
-    ProviderError, StreamChunk, TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
+    CompletionRequest, CompletionResponse, EffortCapability, NativeReasoning,
+    NativeReasoningFormat, ProviderAttemptDestination, ProviderError, ReasoningReplay, StreamChunk,
+    TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
 };
 
 /// Whether a stream chunk commits the current provider attempt because response
@@ -217,6 +218,9 @@ pub struct ProviderConfig {
     pub model: String,
     pub base_url: String,
     provider_id: Option<String>,
+    /// How far the model's earlier reasoning is sent back, as its
+    /// configuration sets it; `None` leaves each adapter's default.
+    reasoning_replay: Option<ReasoningReplay>,
 }
 
 impl ProviderConfig {
@@ -231,6 +235,7 @@ impl ProviderConfig {
             model: model.into(),
             base_url: base_url.into(),
             provider_id: None,
+            reasoning_replay: None,
         }
     }
 
@@ -241,6 +246,7 @@ impl ProviderConfig {
             model: model.into(),
             base_url: base_url.into(),
             provider_id: None,
+            reasoning_replay: None,
         }
     }
 
@@ -252,6 +258,75 @@ impl ProviderConfig {
 
     pub(crate) fn provider_id_or<'a>(&'a self, adapter: &'a str) -> &'a str {
         self.provider_id.as_deref().unwrap_or(adapter)
+    }
+
+    /// Set how far the model's earlier reasoning is sent back to it, as the
+    /// model's configuration sets it; `None` leaves the adapter's default.
+    #[must_use]
+    pub fn with_reasoning_replay(mut self, replay: Option<ReasoningReplay>) -> Self {
+        self.reasoning_replay = replay;
+        self
+    }
+
+    /// Whether reasoning that must be asked for is asked for: a setting
+    /// other than off asks; none leaves it to `by_default`, the adapter's
+    /// knowledge of whether the model reasons in a form it can send back.
+    pub(crate) fn asks_for_reasoning(&self, by_default: bool) -> bool {
+        match self.reasoning_replay {
+            Some(ReasoningReplay::Off) => false,
+            Some(ReasoningReplay::ToolRounds | ReasoningReplay::EveryRequest) => true,
+            None => by_default,
+        }
+    }
+
+    /// Whether `kept` goes back on a request to `model`: the model is not
+    /// set to have none sent, and `kept` is in `format` and came from this
+    /// provider's `model`. Which turns' reasoning a request carries is the
+    /// caller's to decide; this adapter sends what it is given of its own.
+    pub(crate) fn sends_back(
+        &self,
+        kept: &NativeReasoning,
+        format: NativeReasoningFormat,
+        adapter: &str,
+        model: &str,
+    ) -> bool {
+        self.reasoning_replay != Some(ReasoningReplay::Off)
+            && kept.format == format
+            && kept.provider == self.provider_id_or(adapter)
+            && kept.model == model
+    }
+
+    /// Where reasoning a request to `model` returns comes from: this
+    /// provider's `model`, to which alone it is sent back.
+    pub(crate) fn reasoning_origin(&self, adapter: &str, model: &str) -> ReasoningOrigin {
+        ReasoningOrigin {
+            provider: self.provider_id_or(adapter).to_owned(),
+            model: model.to_owned(),
+        }
+    }
+}
+
+/// The provider and model a stream's reasoning comes from, carried into the
+/// task that reads the stream so that each item it keeps names them.
+#[derive(Debug, Clone)]
+pub(crate) struct ReasoningOrigin {
+    provider: String,
+    model: String,
+}
+
+impl ReasoningOrigin {
+    /// `item`, reasoning in `format`, kept to be sent back to its origin.
+    pub(crate) fn keep(
+        &self,
+        format: NativeReasoningFormat,
+        item: serde_json::Value,
+    ) -> NativeReasoning {
+        NativeReasoning {
+            format,
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            item,
+        }
     }
 }
 
@@ -295,6 +370,7 @@ impl
             model: model.model_id.clone(),
             base_url,
             provider_id: Some(model.provider_id.clone()),
+            reasoning_replay: model.capabilities.reasoning_replay,
         })
     }
 }

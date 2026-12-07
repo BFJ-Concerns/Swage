@@ -1379,18 +1379,18 @@ mod tests {
             ),
             ChatMessage::with_tool_replay(
                 Role::Assistant,
-                vec![
-                    ToolReplayPart::Reasoning {
-                        content: "inspect".into(),
-                        details: Some(json!({"opaque": "token"})),
-                    },
-                    ToolReplayPart::ToolCall {
-                        call_id: "call-1".into(),
-                        name: "inspect".into(),
-                        arguments: json!({"a": 1}),
-                    },
-                ],
-            ),
+                vec![ToolReplayPart::ToolCall {
+                    call_id: "call-1".into(),
+                    name: "inspect".into(),
+                    arguments: json!({"a": 1}),
+                }],
+            )
+            .with_reasoning(vec![swage_core::NativeReasoning {
+                format: swage_core::NativeReasoningFormat::ChatCompletions,
+                provider: "probe".into(),
+                model: "m1".into(),
+                item: json!({"reasoning_details": [{"opaque": "token"}]}),
+            }]),
             ChatMessage::with_tool_replay(
                 Role::User,
                 vec![ToolReplayPart::ToolResult {

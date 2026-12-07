@@ -213,9 +213,11 @@ pub struct SaveProviderSettings {
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct ModelCapabilitiesConfig {
-    #[serde(default)]
+    /// Whether the model's earlier reasoning is sent back to it, and how far;
+    /// absent, the provider's default applies (see [`ReasoningReplay`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
-    pub reasoning_replay: bool,
+    pub reasoning_replay: Option<ReasoningReplay>,
     /// The model's effort control, when the catalogue declares one; absent,
     /// the provider adapter's declaration for the models it serves applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,8 +233,33 @@ pub struct ModelCapabilitiesConfig {
 }
 impl ModelCapabilitiesConfig {
     pub fn is_empty(&self) -> bool {
-        !self.reasoning_replay && self.effort.is_none() && self.output_limit.is_none()
+        self.reasoning_replay.is_none() && self.effort.is_none() && self.output_limit.is_none()
     }
+}
+
+/// How much of a model's earlier reasoning is sent back to it, in its
+/// provider's own form: signed thinking blocks on Anthropic Messages,
+/// reasoning items on OpenAI Responses, thought signatures on Gemini, and the
+/// reasoning fields a Chat Completions provider returned, in the fields it
+/// returned them in. Reasoning goes back only to the model on the provider
+/// that produced it.
+///
+/// A model that sets none takes its provider's default: `every_request`
+/// wherever the provider's form is known — every built-in protocol — and
+/// `off` for a provider a plugin serves. On OpenAI Responses a setting other
+/// than `off` also asks for the encrypted reasoning that is sent back, which
+/// the default asks for only of a model the gateway knows to reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningReplay {
+    /// Reasoning is never sent back.
+    Off,
+    /// Sent back only within the turn that produced it: on the requests
+    /// that follow its tool results, and not on later turns. For providers
+    /// that want earlier turns' reasoning left out.
+    ToolRounds,
+    /// Sent back after a tool result and on every later turn.
+    EveryRequest,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

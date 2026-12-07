@@ -616,6 +616,7 @@ mod tests {
 
         let kept = |signature: &str| NativeReasoning {
             format: NativeReasoningFormat::AnthropicMessages,
+            provider: "house".into(),
             model: "claude-test".into(),
             item: serde_json::json!({"type": "thinking", "thinking": "", "signature": signature}),
         };

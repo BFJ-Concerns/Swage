@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use swage_core::ReasoningReplay;
 
 /// How the gateway selected the directory tools run in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,19 +46,14 @@ pub struct AgentConfig {
     pub temperature: Option<f64>,
     pub stop_sequences: Option<Vec<String>>,
     pub generation_metadata: Option<Value>,
-    /// Whether this model requires reasoning side-channel replay around tool
-    /// follow-ups. Defaults off: captured reasoning text is diagnostic only.
-    /// Reasoning a provider returns in its own form for sending back is
-    /// governed by `native_reasoning_replay` instead.
-    #[serde(default)]
-    pub replay_reasoning: bool,
-    /// Whether reasoning a provider returned in its own form for sending back
-    /// — signed thinking, encrypted reasoning — is sent back to the model it
-    /// came from, after a tool round and from earlier turns. On by default; a
-    /// gateway serving the variant that withholds it sets it off. The
-    /// reasoning is recorded either way.
-    #[serde(default = "native_reasoning_replayed_by_default")]
-    pub native_reasoning_replay: bool,
+    /// How far reasoning a provider returned in its own form for sending
+    /// back — signed thinking, encrypted reasoning, reasoning fields, thought
+    /// signatures — is sent back to the model: on every request, within the
+    /// turn's tool rounds only, or not at all. Every request unless the
+    /// model's configuration says otherwise. The reasoning is recorded
+    /// either way.
+    #[serde(default = "reasoning_replayed_on_every_request")]
+    pub reasoning_replay: ReasoningReplay,
     /// Configured model key or provider model identifier for this turn.
     ///
     /// When unset, providers use their own default model. Gateway-created
@@ -116,8 +112,8 @@ const fn approval_prompts_enabled_by_default() -> bool {
     true
 }
 
-const fn native_reasoning_replayed_by_default() -> bool {
-    true
+const fn reasoning_replayed_on_every_request() -> ReasoningReplay {
+    ReasoningReplay::EveryRequest
 }
 
 fn default_closing_account_request() -> String {
@@ -145,8 +141,7 @@ impl AgentConfig {
             temperature: None,
             stop_sequences: None,
             generation_metadata: None,
-            replay_reasoning: false,
-            native_reasoning_replay: native_reasoning_replayed_by_default(),
+            reasoning_replay: reasoning_replayed_on_every_request(),
             model_id: None,
             skip_permissions: false,
             permission_preset: Default::default(),

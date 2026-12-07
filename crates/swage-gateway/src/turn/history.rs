@@ -192,6 +192,60 @@ pub(super) fn compact_tool_replay_messages(
     )
 }
 
+/// `messages`, an earlier conversation, keeping only the reasoning a turn
+/// `config` runs sends back from it: what the turn's model produced on its
+/// provider, in that provider's form, where the model is set to have its
+/// reasoning sent on every request. The context is measured with what the
+/// turn's requests will carry, and no other model's reasoning.
+pub(crate) fn keep_reasoning_sent_back(
+    messages: Vec<ChatMessage>,
+    config: &swage_config::ResolvedConfig,
+) -> Vec<ChatMessage> {
+    let sent = config.models.default_model().and_then(|model| {
+        let provider = config.providers.entries.get(&model.provider_id)?;
+        let format = reasoning_format(&provider.protocol)?;
+        (model.reasoning_replay(&provider.protocol) == swage_core::ReasoningReplay::EveryRequest)
+            .then_some((model, format))
+    });
+    messages
+        .into_iter()
+        .map(|message| {
+            if message.reasoning().is_empty() {
+                return message;
+            }
+            let kept = sent.map_or_else(Vec::new, |(model, format)| {
+                message
+                    .reasoning()
+                    .iter()
+                    .filter(|kept| {
+                        kept.format == format
+                            && kept.provider == model.provider_id
+                            && kept.model == model.model_id
+                    })
+                    .cloned()
+                    .collect()
+            });
+            message.with_reasoning(kept)
+        })
+        .collect()
+}
+
+/// The form a provider speaking `protocol` returns reasoning in, and takes
+/// it back in; none for a protocol whose form Swage does not keep.
+fn reasoning_format(
+    protocol: &swage_config::Protocol,
+) -> Option<swage_core::NativeReasoningFormat> {
+    use swage_config::Protocol;
+    use swage_core::NativeReasoningFormat;
+    match protocol {
+        Protocol::Anthropic => Some(NativeReasoningFormat::AnthropicMessages),
+        Protocol::OpenAiResponses => Some(NativeReasoningFormat::OpenaiResponses),
+        Protocol::OpenAi | Protocol::OpenRouter => Some(NativeReasoningFormat::ChatCompletions),
+        Protocol::Google => Some(NativeReasoningFormat::GoogleGenerateContent),
+        Protocol::Codex | Protocol::Plugin => None,
+    }
+}
+
 /// What a turn's provider rounds returned of their reasoning, as history
 /// sends it back: by tool round, and for the reply the turn ended on.
 #[derive(Default)]
@@ -314,7 +368,6 @@ fn compact_tool_replay_messages_with_retrieval(
                 &tool_results,
                 "",
                 round_reasoning.get(&round).map_or(&[], Vec::as_slice),
-                &[],
             ));
         }
     }

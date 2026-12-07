@@ -1299,6 +1299,7 @@ mod tests {
 
         let reasoning = swage_core::NativeReasoning {
             format: swage_core::NativeReasoningFormat::AnthropicMessages,
+            provider: "house".into(),
             model: "claude-test".into(),
             item: serde_json::json!({"type": "thinking", "thinking": "", "signature": "sig"}),
         };

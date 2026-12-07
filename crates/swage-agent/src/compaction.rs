@@ -957,6 +957,7 @@ mod tests {
         let reply = text_msg(Role::Assistant, "Counted.");
         let reasoning = swage_core::NativeReasoning {
             format: swage_core::NativeReasoningFormat::OpenaiResponses,
+            provider: "house".into(),
             model: "reasoning-model".into(),
             item: serde_json::json!({"type": "reasoning", "encrypted_content": "x".repeat(4000)}),
         };

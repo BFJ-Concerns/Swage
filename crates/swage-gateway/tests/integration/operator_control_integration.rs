@@ -184,7 +184,7 @@ async fn conversational_agent_definition_create_and_update_record_audited_rows()
         "providers": {"local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"}},
         "default_model": "sonnet",
         "models": {"sonnet": {"provider_id": "local", "model_id": "claude-sonnet-5-5",
-            "aliases": [], "capabilities": {"reasoning_replay": false, "effort": null}}}
+            "aliases": [], "capabilities": {"effort": null}}}
     });
     let (status, saved) = live_http_json(
         gateway.address,

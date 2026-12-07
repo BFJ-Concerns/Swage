@@ -70,9 +70,9 @@ pub use request::{
 };
 pub use scope::ScopeLocation;
 pub use secret_masking::{REDACTED_SECRET, RegisteredSecretValues};
-pub use swage_protocol::client::settings::{Effort, EffortCapability};
+pub use swage_protocol::client::settings::{Effort, EffortCapability, ReasoningReplay};
 pub use tool::{
-    CompactToolReplay, ReplayRetrieval, ToolCall, ToolDefinition, ToolReplayReasoning, ToolResult,
+    CompactToolReplay, ReplayRetrieval, ToolCall, ToolDefinition, ToolResult,
     build_tool_round_messages, build_tool_round_messages_with_reasoning,
     compact_delivered_tool_result_for_model, compact_tool_arguments_for_model,
     compact_tool_result_for_model, compact_tool_result_for_model_with_reference,

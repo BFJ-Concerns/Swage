@@ -1506,7 +1506,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             Some(DelegatedChildContinuation {
                 session_id: existing.session.id,
                 thread_id: existing.thread_id,
-                history,
+                history: super::history::keep_reasoning_sent_back(history, &target_resolved),
             })
         } else {
             None

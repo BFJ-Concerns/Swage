@@ -47,14 +47,6 @@ pub const LOCATION_MATERIAL_QUOTING: &str = "context.material_quoting";
 /// first variant; a second sets `AgentConfig::closing_account_request`.
 pub const LOCATION_CLOSING_ACCOUNT_REQUEST: &str = "turn.closing_account_request";
 
-/// Whether the reasoning a model returned in its provider's own form is sent
-/// back to it, after a tool round and from earlier turns. Replaying it is the
-/// authored default and the only registered variant. The variant that
-/// withholds it sets `AgentConfig::native_reasoning_replay` off. It is not
-/// registered: experimentation is on by default, so registering it would
-/// draw half of all sessions into running without their model's reasoning.
-pub const LOCATION_NATIVE_REASONING_REPLAY: &str = "turn.native_reasoning_replay";
-
 /// The memory curator's prompt: the instructions every curation pass runs
 /// under. The authored default is the first variant.
 pub const LOCATION_MEMORY_CURATOR_PROMPT: &str = "prompts.memory_curator";

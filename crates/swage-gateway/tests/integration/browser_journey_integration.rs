@@ -712,7 +712,7 @@ async fn browser_survives_settings_save_and_grant_update() {
     );
     let mut request: swage_protocol::client::settings::SaveSettingsRequest = serde_json::from_value(json!({
         "default_provider": "local", "providers": {"local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"}},
-        "default_model": "local:test", "models": {"local:test": {"provider_id": "local", "model_id": "test", "aliases": [], "capabilities": {"reasoning_replay": false, "effort": null}}}
+        "default_model": "local:test", "models": {"local:test": {"provider_id": "local", "model_id": "test", "aliases": [], "capabilities": {"effort": null}}}
     })).expect("settings request");
     swage_gateway::settings::save_settings(&state, request.clone())
         .await

@@ -403,63 +403,11 @@ async fn second_tool_round_request_keeps_structured_tool_messages() {
     );
 }
 
+/// Reasoning text a provider streams beside its reply is recorded, and never
+/// sent back to the model as its own words, whatever the model is set to
+/// have sent back: only reasoning in the provider's own form goes back.
 #[tokio::test]
-async fn second_tool_round_request_does_not_replay_reasoning_by_default() {
-    let round_1 = vec![
-        StreamChunk::Reasoning {
-            content: "Private provider reasoning".into(),
-            details: Some(serde_json::json!({ "source": "test" })),
-        },
-        StreamChunk::ToolUse {
-            call_id: "c1".into(),
-            name: "echo".into(),
-            arguments: serde_json::json!({ "text": "first" }),
-        },
-        StreamChunk::Done {
-            finish_reason: None,
-        },
-    ];
-    let round_2 = vec![
-        StreamChunk::Delta {
-            content: "done".into(),
-        },
-        StreamChunk::Done {
-            finish_reason: None,
-        },
-    ];
-
-    let (state, session_id, captured) =
-        make_state_with_capturing_tools(vec![round_1, round_2]).await;
-    let (tx, _rx) = mpsc::unbounded_channel();
-
-    process_turn(
-        &state,
-        session_id,
-        None,
-        "Use echo".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-        None,
-    )
-    .await
-    .expect("turn should complete");
-
-    let requests = captured.lock().unwrap();
-    assert_eq!(requests.len(), 2, "expected two provider requests");
-    assert!(
-        !requests[1].messages.iter().any(|message| {
-            message.tool_replay().is_some_and(|replay| {
-                replay
-                    .iter()
-                    .any(|part| matches!(part, swage_core::ToolReplayPart::Reasoning { .. }))
-            })
-        }),
-        "reasoning side-channels must stay out of replay unless the model opts in"
-    );
-}
-
-#[tokio::test]
-async fn second_tool_round_request_replays_reasoning_when_model_capability_opts_in() {
+async fn streamed_reasoning_text_is_never_sent_back_as_the_models_words() {
     let round_1 = vec![
         StreamChunk::Reasoning {
             content: "Private provider reasoning".into(),
@@ -492,15 +440,11 @@ async fn second_tool_round_request_replays_reasoning_when_model_capability_opts_
         swage_config::ModelEndpointConfig {
             provider_id: "mock".to_string(),
             model_id: "mock-reasoning".to_string(),
-            aliases: Vec::new(),
-            context_window: None,
-            generation_preset: None,
-            default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig {
-                reasoning_replay: true,
-                effort: None,
-                output_limit: None,
+                reasoning_replay: Some(swage_core::ReasoningReplay::EveryRequest),
+                ..Default::default()
             },
+            ..Default::default()
         },
     )]
     .into_iter()
@@ -531,28 +475,24 @@ async fn second_tool_round_request_replays_reasoning_when_model_capability_opts_
     let assistant_replay = requests[1]
         .messages
         .iter()
-        .find(|message| {
-            message.role() == Role::Assistant
-                && message.tool_replay().is_some_and(|replay| {
-                    replay
-                        .iter()
-                        .any(|part| matches!(part, swage_core::ToolReplayPart::Reasoning { .. }))
-                })
-        })
+        .find(|message| message.role() == Role::Assistant && message.tool_replay().is_some())
         .and_then(|message| message.tool_replay())
-        .expect("opted-in model should receive reasoning replay");
-
-    assert!(matches!(
-        assistant_replay.first(),
-        Some(swage_core::ToolReplayPart::Reasoning { content, details })
-            if content == "Private provider reasoning"
-                && details.as_ref().is_some_and(|details| details["source"] == "test")
-    ));
+        .expect("the tool round is replayed");
     assert!(
         assistant_replay
             .iter()
-            .any(|part| matches!(part, swage_core::ToolReplayPart::ToolCall { .. })),
-        "reasoning replay should travel with the assistant tool-use replay"
+            .all(|part| matches!(part, swage_core::ToolReplayPart::ToolCall { .. })),
+        "{assistant_replay:?}"
+    );
+    assert!(
+        !requests[1]
+            .messages
+            .iter()
+            .any(
+                |message| swage_core::render_message_for_model_context(message)
+                    .contains("Private provider reasoning")
+            ),
+        "reasoning text must not reach the model as its own words"
     );
 }
 
