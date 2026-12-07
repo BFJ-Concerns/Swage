@@ -469,6 +469,38 @@ describe("durable local updates", () => {
     expect(installed.thread_id).toBe("thread-1");
   });
 
+  it.each(["appendRecordedMessage", "adoptRecordedRequest"] as const)(
+    "keeps the submitted text on a rewritten request through %s",
+    async (install) => {
+      const store = createConversationStore();
+      vi.mocked(api.getConversation).mockResolvedValueOnce(makeDetail("conv-1"));
+      await store.selectConversation("conv-1");
+
+      const original = {
+        client_id: "submission-1",
+        content: "Summarise the inbox.",
+        timestamp: "2026-01-01T00:05:00Z",
+      };
+      store.appendOptimisticUserMessage(original);
+      store[install]!({
+        ...original,
+        id: "msg-1",
+        thread_id: "thread-1",
+        role: "user",
+        origin: "user",
+        content: "Summarise the inbox. [rewritten]",
+        submitted_content: original.content,
+        tool_calls: [],
+      }, "conv-1");
+
+      expect(store.activeConversation!.messages).toMatchObject([{
+        id: "msg-1",
+        content: "Summarise the inbox. [rewritten]",
+        submitted_content: original.content,
+      }]);
+    },
+  );
+
   it("keeps the first optimistic ping when an identical second send queues", async () => {
     const store = createConversationStore();
     vi.mocked(api.getConversation).mockResolvedValueOnce(makeDetail("conv-1"));

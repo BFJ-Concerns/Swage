@@ -387,8 +387,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    // Enter sends; Shift+Enter falls through to the browser's default newline.
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       send();
     }

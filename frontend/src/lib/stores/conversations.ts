@@ -380,6 +380,7 @@ export function createConversationStore(): ConversationStore & {
       role: MessageView["role"];
       origin?: MessageView["origin"];
       content: string;
+      submitted_content?: MessageView["submitted_content"];
       timestamp: string;
       turn_state: MessageView["turn_state"];
       thread_id?: string;
@@ -413,6 +414,7 @@ export function createConversationStore(): ConversationStore & {
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       role: message.role,
       content: message.content,
+      ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
       ...(message.id === undefined ? {} : { id: message.id }),
@@ -473,6 +475,7 @@ export function createConversationStore(): ConversationStore & {
       role: message.role === "assistant" ? "assistant" : "user",
       origin: message.origin,
       content: message.content,
+      ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
       thread_id: message.thread_id,
@@ -729,6 +732,7 @@ export function createConversationStore(): ConversationStore & {
         ...pending,
         id: message.id,
         content: message.content,
+        submitted_content: message.submitted_content,
         thread_id: message.thread_id,
         origin: message.origin,
         timestamp: message.timestamp,
