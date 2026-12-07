@@ -222,7 +222,8 @@ impl Tool for PythonExecuteTool {
             return Err(ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
                 message: traceback,
-            });
+            }
+            .after_execution());
         }
 
         Ok(serde_json::json!({ "output": result.stdout }))

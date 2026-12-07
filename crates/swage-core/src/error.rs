@@ -268,6 +268,7 @@ pub enum ToolError {
     /// The tool refused the call before it did any of the work: nothing ran.
     #[error("{source}")]
     BeforeExecution { source: Box<ToolError> },
+    /// The requested operation ran and its failure or rejection is confirmed.
     #[error("{source}")]
     AfterExecution { source: Box<ToolError> },
     /// Tool not found in registry (permanent).
@@ -278,10 +279,6 @@ pub enum ToolError {
     /// interrupted or returned a transient error).
     #[error("tool {name} execution failed: {message}")]
     ExecutionFailed { name: String, message: String },
-
-    /// The attempted operation reached a definite failure.
-    #[error("tool {name} execution failed: {message}")]
-    CompletedFailure { name: String, message: String },
 
     /// The tool rejected the input before performing the requested operation.
     /// Use `after_execution` for a rejection discovered after performing it,
@@ -410,8 +407,7 @@ impl ToolError {
             | Self::InvalidParameters { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
-            | Self::ExecutionUncertain { .. }
-            | Self::CompletedFailure { .. } => self,
+            | Self::ExecutionUncertain { .. } => self,
             _ => Self::ExecutionUncertain {
                 source: Box::new(self),
             },
@@ -427,8 +423,7 @@ impl ToolError {
             | Self::RequiresDelegation { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
-            | Self::ExecutionUncertain { .. }
-            | Self::CompletedFailure { .. } => self,
+            | Self::ExecutionUncertain { .. } => self,
             _ => Self::BeforeExecution {
                 source: Box::new(self),
             },
@@ -470,7 +465,6 @@ impl ToolError {
                 stage: ToolExecutionStage::Finished,
                 ..ToolExecution::failed()
             },
-            Self::CompletedFailure { .. } => ToolExecution::failed(),
             Self::ExecutionFailed { .. } | Self::Timeout { .. } => ToolExecution {
                 outcome: ToolOutcome::Failed,
                 stage: ToolExecutionStage::Unknown,
@@ -492,9 +486,7 @@ impl ToolError {
         // Approval and delegation variants are control flow, not transient failures.
         matches!(
             self,
-            ToolError::ExecutionFailed { .. }
-                | ToolError::CompletedFailure { .. }
-                | ToolError::Timeout { .. }
+            ToolError::ExecutionFailed { .. } | ToolError::Timeout { .. }
         )
     }
 }

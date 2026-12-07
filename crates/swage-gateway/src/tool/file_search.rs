@@ -147,15 +147,16 @@ impl Tool for FileSearchTool {
             name: self.name().into(),
             message,
         })?;
-        if window.matches == 0 {
-            return Ok(json!({"output": format!("No matches found for pattern: {pattern}")}));
-        }
         if !window.boundary || offset_bytes > window.total_bytes {
             return Err(ToolError::InvalidParameters {
                 name: self.name().into(),
                 message: "offset_bytes must be a valid UTF-8 byte boundary within the result"
                     .into(),
-            });
+            }
+            .after_execution());
+        }
+        if window.matches == 0 {
+            return Ok(json!({"output": format!("No matches found for pattern: {pattern}")}));
         }
         let mut arguments = serde_json::Map::new();
         arguments.insert("pattern".to_string(), json!(pattern_arg));
@@ -965,6 +966,30 @@ mod tests {
         assert_ne!(first["output"], second["output"]);
         assert_eq!(second["offset_bytes"], json!(next_offset));
         assert_eq!(second["total_bytes"], first["total_bytes"]);
+    }
+
+    #[tokio::test]
+    async fn offset_beyond_the_result_is_rejected_after_searching() {
+        use swage_protocol::client::conversation::{ToolExecution, ToolOutcome};
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("test.txt"), "match this").unwrap();
+        for pattern in ["match", "unmatched"] {
+            let error = tool(&dir)
+                .execute(json!({"pattern": pattern, "offset_bytes": 100}), &ctx(&dir))
+                .await
+                .unwrap_err()
+                .execution_uncertain();
+            assert_eq!(
+                error.execution(),
+                ToolExecution {
+                    outcome: ToolOutcome::Rejected,
+                    ..ToolExecution::failed()
+                }
+            );
+            let message = swage_agent::agent::format_tool_error_for_model(&error);
+            assert!(message.contains("operation ran before its result was rejected"));
+        }
     }
 
     #[tokio::test]

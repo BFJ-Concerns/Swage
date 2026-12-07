@@ -29,7 +29,8 @@ struct SearchResult {
 /// tool's execute path.
 #[async_trait]
 trait SearchProvider: Send + Sync {
-    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchResult>, String>;
+    async fn search(&self, query: &str, max_results: usize)
+    -> Result<Vec<SearchResult>, ToolError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -57,7 +58,11 @@ struct SearxNgResult {
 
 #[async_trait]
 impl SearchProvider for SearxNgProvider {
-    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchResult>, String> {
+    async fn search(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<SearchResult>, ToolError> {
         let url = format!("{}/search", self.base_url.trim_end_matches('/'));
 
         let response = self
@@ -66,19 +71,20 @@ impl SearchProvider for SearxNgProvider {
             .query(&[("q", query), ("format", "json"), ("pageno", "1")])
             .send()
             .await
-            .map_err(|e| format!("Failed to reach search provider: {e}"))?;
+            .map_err(|e| search_failure(format!("Failed to reach search provider: {e}")))?;
 
         if !response.status().is_success() {
-            return Err(format!(
+            return Err(search_failure(format!(
                 "Search provider returned HTTP {}",
                 response.status()
-            ));
+            ))
+            .after_execution());
         }
 
         let data: SearxNgResponse = response
             .json()
             .await
-            .map_err(|e| format!("Failed to parse search response: {e}"))?;
+            .map_err(|e| search_failure(format!("Failed to parse search response: {e}")))?;
 
         let results = data
             .results
@@ -98,6 +104,13 @@ impl SearchProvider for SearxNgProvider {
 // ---------------------------------------------------------------------------
 // Tool implementation
 // ---------------------------------------------------------------------------
+
+fn search_failure(message: String) -> ToolError {
+    ToolError::ExecutionFailed {
+        name: "web_search".into(),
+        message,
+    }
+}
 
 pub struct WebSearchTool {
     /// None means web search is not configured — the tool returns an error.
@@ -180,12 +193,7 @@ impl Tool for WebSearchTool {
             }),
         };
 
-        let results = provider.search(&query, max_results).await.map_err(|msg| {
-            ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: msg,
-            }
-        })?;
+        let results = provider.search(&query, max_results).await?;
 
         if results.is_empty() {
             return Ok(json!({"output": format!("No results found for: {query}")}));
@@ -326,6 +334,36 @@ mod tests {
         assert!(content.contains("## Rust Programming Language"));
         assert!(content.contains("https://www.rust-lang.org"));
         assert!(content.contains("A systems programming language"));
+    }
+
+    #[tokio::test]
+    async fn search_provider_http_refusal_is_a_confirmed_failure() {
+        use swage_protocol::client::conversation::ToolExecution;
+
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(|| async { axum::http::StatusCode::FORBIDDEN }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tool = WebSearchTool {
+            provider_config: Some(SearchProviderConfig {
+                provider_type: SearchBackend::SearxNg,
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+            }),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tool: std::sync::Arc<dyn Tool> = std::sync::Arc::new(tool);
+        let dispatcher = crate::tool::ToolDispatcher::allow_all([tool]);
+        let error = dispatcher
+            .dispatch("web_search", json!({"query": "test"}), &ctx(), "agent-test")
+            .await
+            .unwrap_err();
+        server.abort();
+
+        assert_eq!(error.execution(), ToolExecution::failed());
+        let message = swage_agent::agent::format_tool_error_for_model(&error);
+        assert!(message.starts_with("Tool error: `web_search` failed:"));
+        assert!(message.contains("Search provider returned HTTP 403"));
     }
 
     #[tokio::test]

@@ -2085,7 +2085,7 @@ fn stale_ref_error(tool_name: &str, reference: &str, current_seq: u64) -> ToolEr
               since it was issued; use refs from the latest snapshot"
             .to_string(),
     };
-    ToolError::ExecutionFailed {
+    ToolError::InvalidParameters {
         name: tool_name.to_string(),
         message,
     }

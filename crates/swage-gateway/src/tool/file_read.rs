@@ -94,7 +94,7 @@ impl Tool for FileReadTool {
         let max_bytes = self.max_output_bytes;
         tokio::task::spawn_blocking(move || {
             let file = std::fs::File::open(&resolved.path).map_err(|error| {
-                ToolError::CompletedFailure {
+                ToolError::ExecutionFailed {
                     name: "file_read".into(),
                     message: match error.kind() {
                         std::io::ErrorKind::NotFound => format!("File not found: {path_str}"),
@@ -104,22 +104,21 @@ impl Tool for FileReadTool {
                         _ => format!("Failed to read {path_str}: {error}"),
                     },
                 }
+                .after_execution()
             })?;
             let len = file
                 .metadata()
-                .map_err(|error| ToolError::CompletedFailure {
-                    name: "file_read".into(),
-                    message: format!("Failed to inspect {path_str}: {error}"),
+                .map_err(|error| {
+                    ToolError::ExecutionFailed {
+                        name: "file_read".into(),
+                        message: format!("Failed to inspect {path_str}: {error}"),
+                    }
+                    .after_execution()
                 })?
                 .len();
             // Window validation follows file inspection, so a bad offset
             // discovered here was rejected after the tool ran.
-            read_window(file, len, &path_str, offset_bytes, max_bytes).map_err(
-                |error| match error {
-                    ToolError::InvalidParameters { .. } => error.after_execution(),
-                    error => error,
-                },
-            )
+            read_window(file, len, &path_str, offset_bytes, max_bytes)
         })
         .await
         .map_err(|error| ToolError::ExecutionFailed {
@@ -159,27 +158,31 @@ fn read_window(
     max_bytes: usize,
 ) -> Result<Value, ToolError> {
     use std::io::{Read, SeekFrom};
-    let failure = |message| ToolError::CompletedFailure {
-        name: "file_read".into(),
-        message,
+    let failure = |message| {
+        ToolError::ExecutionFailed {
+            name: "file_read".into(),
+            message,
+        }
+        .after_execution()
     };
-    let invalid = || ToolError::InvalidParameters {
-        name: "file_read".into(),
-        message: "offset_bytes must be within the file".into(),
+    let invalid = || {
+        ToolError::InvalidParameters {
+            name: "file_read".into(),
+            message: "offset_bytes must be within the file".into(),
+        }
+        .after_execution()
     };
     let sample = match read_text_sample(&mut source).map_err(|e| failure(e.to_string()))? {
         Some(sample) => sample,
         None => {
-            // Refusing binary content is a refusal of the call, not a read
-            // that went wrong: nothing of the file is returned.
-            return Err(ToolError::ExecutionFailed {
+            return Err(ToolError::InvalidParameters {
                 name: "file_read".into(),
                 message: format!(
                     "File appears to be binary ({}). Cannot display binary content",
                     binary_size_description((total_bytes > 0).then_some(total_bytes))
                 ),
             }
-            .before_execution());
+            .after_execution());
         }
     };
     let known_total = if total_bytes == 0 && !sample.is_empty() {
@@ -334,6 +337,8 @@ mod tests {
 
     #[tokio::test]
     async fn detects_binary_file() {
+        use swage_protocol::client::conversation::{ToolExecution, ToolOutcome};
+
         let dir = TempDir::new().unwrap();
         // Write a file with null bytes — reliably detected as binary.
         std::fs::write(dir.path().join("data.bin"), b"\x00\x01\x02\x03").unwrap();
@@ -342,12 +347,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("binary"), "got: {err}");
+        let err = err.execution_uncertain();
         assert_eq!(
             err.execution(),
-            swage_protocol::client::conversation::ToolExecution::refused(),
-            "a binary file is refused before anything of it is returned"
+            ToolExecution {
+                outcome: ToolOutcome::Rejected,
+                ..ToolExecution::failed()
+            }
         );
         let rendered = swage_agent::agent::format_tool_error_for_model(&err);
+        assert!(rendered.contains("operation ran before its result was rejected"));
         assert!(
             rendered.contains("Cannot display binary content.")
                 && !rendered.contains("Cannot display binary content.."),

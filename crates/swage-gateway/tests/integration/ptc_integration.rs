@@ -636,7 +636,13 @@ x = 1 / 0  # ZeroDivisionError
         "python_execute should fail when Python raises; got: {ptc_tool_end}"
     );
 
+    assert_eq!(
+        ptc_tool_end["execution"],
+        json!(swage_protocol::client::conversation::ToolExecution::failed())
+    );
+
     let result_text = ptc_tool_end["result"].as_str().unwrap_or("");
+    assert!(result_text.starts_with("Tool error: `python_execute` failed:"));
     assert!(
         result_text.contains("ZeroDivisionError"),
         "Python runtime errors should produce a traceback containing the \

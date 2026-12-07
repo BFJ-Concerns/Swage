@@ -129,9 +129,12 @@ impl Tool for ToolResultReadTool {
             self.name(),
             follow_up_arguments,
         )
-        .map_err(|message| ToolError::InvalidParameters {
-            name: self.name().to_owned(),
-            message,
+        .map_err(|message| {
+            ToolError::InvalidParameters {
+                name: self.name().to_owned(),
+                message,
+            }
+            .after_execution()
         })?;
         let object = value
             .as_object_mut()
@@ -431,6 +434,39 @@ mod tests {
         assert_eq!(output["tool"], "shell");
         assert_eq!(output["call_id"], "call_1");
         assert_eq!(output["bytes"], "full stored result".len());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offset_beyond_the_stored_result_is_rejected_after_reading() {
+        use swage_protocol::client::conversation::{ToolExecution, ToolOutcome};
+
+        let (storage, session_id, current_turn_id, referenced_turn_id) = test_turns().await;
+        storage
+            .create_tool_call(new_call(
+                referenced_turn_id,
+                "call_1",
+                Some("stored result".into()),
+            ))
+            .await
+            .unwrap();
+        let ctx = gateway_context(storage, session_id, current_turn_id).await;
+        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1");
+        let error = ToolResultReadTool {
+            max_output_bytes: 1_000,
+        }
+        .execute(json!({"reference": reference, "offset_bytes": 100}), &ctx)
+        .await
+        .unwrap_err()
+        .execution_uncertain();
+        assert_eq!(
+            error.execution(),
+            ToolExecution {
+                outcome: ToolOutcome::Rejected,
+                ..ToolExecution::failed()
+            }
+        );
+        let message = swage_agent::agent::format_tool_error_for_model(&error);
+        assert!(message.contains("operation ran before its result was rejected"));
     }
 
     /// A result longer than one reply is read whole by following each
