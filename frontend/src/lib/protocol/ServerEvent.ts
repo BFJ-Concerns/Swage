@@ -15,7 +15,11 @@ import type { WorkflowRunStartedEvent } from "./WorkflowRunStartedEvent";
 /**
  * Events sent by the server to the client over the WebSocket connection.
  */
-export type ServerEvent = { "type": "token", content: string, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
+export type ServerEvent = { "type": "subscribed",
+/**
+ * Recognised channels from this request, in the order requested.
+ */
+channels: Array<string>, } | { "type": "token", content: string, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
 /**
  * call_id of the enclosing tool if this is a sub-tool invocation.
  *
@@ -41,7 +45,11 @@ parent_call_id?: string | null, } | { "type": "lagged", dropped: number, } | { "
 /**
  * The module written; absent for surface-level changes (creation).
  */
-module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "session_updated", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, message: MessageView, } | { "type": "request_recorded", session_id: string, message: MessageView, } | { "type": "messages_removed", session_id: string, message_ids: Array<string>, } | { "type": "turn_started", turn_id: string, thread_id: string, client_id: string, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
+module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "session_updated", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, message: MessageView, } | { "type": "request_recorded", session_id: string, message: MessageView, } | { "type": "messages_removed", session_id: string, message_ids: Array<string>, } | { "type": "turn_started", turn_id: string, thread_id: string,
+/**
+ * Correlates a WebSocket submission with its local request.
+ */
+client_id?: string | null, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
 /**
  * Output-limit cause when the reply is incomplete.
  */

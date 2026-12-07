@@ -166,7 +166,8 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
             mask_payload(payload, secrets);
         }
         // These events carry protocol state or record identities.
-        ServerEvent::Lagged { .. }
+        ServerEvent::Subscribed { .. }
+        | ServerEvent::Lagged { .. }
         | ServerEvent::SurfaceUpdated { .. }
         | ServerEvent::LibraryUpdated { .. }
         | ServerEvent::WorkflowRunUpdated { .. }

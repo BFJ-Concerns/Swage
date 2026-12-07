@@ -16,6 +16,7 @@ CREATE TABLE turn_queue (
     unattended_only INTEGER NOT NULL CHECK (unattended_only IN (0, 1) AND NOT (unattended_only AND attended)),
     client_id   TEXT,
     requested_model TEXT,
+    turn_options TEXT,
     UNIQUE (session_id, seq)
 );
 

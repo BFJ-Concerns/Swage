@@ -182,15 +182,6 @@ pub async fn submit_turn(
         Ok(Some(created)) => created,
         // The thread's table holds a turn this gateway did not claim.
         Ok(None) | Err(swage_core::StorageError::ConstraintViolation(_)) => {
-            let queued = crate::turn_queue::queue_input_with_model(
-                &state,
-                req.conversation_id,
-                thread.id,
-                crate::turn::TurnInput::with_attachments(req.message, req.attachments),
-                req.model,
-                crate::turn_queue::QueueAttendance::Unattended,
-            )
-            .await?;
             let running_turn = state
                 .storage
                 .list_turns_by_thread(thread.id)
@@ -199,6 +190,21 @@ pub async fn submit_turn(
                 .into_iter()
                 .find(|turn| !turn.state.is_terminal())
                 .map(|turn| turn.id);
+            let turn_options = (req.output_schema.is_some() || req.compaction_focus.is_some())
+                .then_some(swage_storage::QueuedTurnOptions {
+                    output_schema: req.output_schema,
+                    compaction_focus: req.compaction_focus,
+                });
+            let queued = crate::turn_queue::queue_input_with_options(
+                &state,
+                req.conversation_id,
+                thread.id,
+                crate::turn::TurnInput::with_attachments(req.message, req.attachments),
+                req.model,
+                turn_options,
+                crate::turn_queue::QueueAttendance::Unattended,
+            )
+            .await?;
             return Ok((
                 StatusCode::ACCEPTED,
                 typed_response(
@@ -219,32 +225,33 @@ pub async fn submit_turn(
     let turn_id = turn.id;
     let thread_id = thread.id;
 
-    // Spawn background turn processing — the REST client polls for result.
-    let bg_state = state.clone();
+    // Run in the background so the submitter can poll and live views can
+    // follow the turn without owning it.
     let input = crate::turn::TurnInput::with_attachments(req.message, req.attachments);
     let output_schema = req.output_schema;
     let compaction_focus = req.compaction_focus;
     let model = req.model;
     let session_id = req.conversation_id;
+    let bg_state = state.clone();
     tokio::spawn(async move {
+        let state = bg_state;
         use crate::subscription::SubscriptionState;
         use std::sync::Arc;
-        use tokio::sync::{Mutex, mpsc};
+        use tokio::sync::Mutex;
 
-        // Create a dummy WebSocket sender — events are discarded but the
-        // turn processing infrastructure requires it.
-        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
-        let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
-
-        // Drain events in background so the channel never fills.
-        tokio::spawn(async move { while ws_rx.recv().await.is_some() {} });
-
+        let events = crate::turn_queue::deliver_turn_to_session(&state, session_id, turn_id).await;
+        let _ = events.send(crate::websocket::ServerEvent::TurnStarted {
+            turn_id,
+            thread_id,
+            client_id: None,
+        });
+        let subscription = Arc::new(Mutex::new(SubscriptionState::for_session_relay()));
         let result = crate::turn::process_turn_with_existing_turn_and_focus_and_model(
-            &bg_state,
+            &state,
             session_id,
             Some(thread_id),
             input,
-            ws_tx,
+            events,
             subscription,
             output_schema,
             None,

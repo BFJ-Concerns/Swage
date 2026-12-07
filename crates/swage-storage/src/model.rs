@@ -2546,6 +2546,13 @@ pub struct NewMessage {
     pub agent_id: String,
 }
 
+/// Request settings that belong to one turn and cannot be shared by a batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuedTurnOptions {
+    pub output_schema: Option<serde_json::Value>,
+    pub compaction_focus: Option<String>,
+}
+
 /// A message accepted while the session's turn was running, waiting in
 /// arrival order to be the next turn's input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2562,6 +2569,7 @@ pub struct QueuedTurnInput {
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.
     pub requested_model: Option<String>,
+    pub turn_options: Option<QueuedTurnOptions>,
     /// Arrival order within the session's queue.
     pub seq: i64,
     pub origin: MessageOrigin,
@@ -2580,6 +2588,8 @@ impl QueuedTurnInput {
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
             && self.unattended_only == other.unattended_only
+            && (self.id == other.id
+                || (self.turn_options.is_none() && other.turn_options.is_none()))
     }
 }
 
@@ -2594,6 +2604,7 @@ pub struct NewQueuedTurnInput {
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.
     pub requested_model: Option<String>,
+    pub turn_options: Option<QueuedTurnOptions>,
     pub origin: MessageOrigin,
     pub content: String,
     pub attachments: Vec<serde_json::Value>,
@@ -2603,7 +2614,7 @@ pub struct NewQueuedTurnInput {
     pub channel_message_ids: Vec<Uuid>,
 }
 
-/// The queue's first consecutive group for one thread and model choice.
+/// The queue's first consecutive group of inputs that can run together.
 #[derive(Debug, Clone)]
 pub struct DrainedTurnQueue {
     /// A batch is attended if any of its inputs was attended at its source.

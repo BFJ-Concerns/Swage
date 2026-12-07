@@ -404,6 +404,7 @@ async fn resume_delegating_parent(
             NewQueuedTurnInput {
                 unattended_only: false,
                 requested_model: None,
+                turn_options: None,
                 delivery_targets,
                 client_id: None,
                 attended,
@@ -1126,6 +1127,7 @@ mod tests {
                 .enqueue_turn_input(NewQueuedTurnInput {
                     unattended_only: false,
                     requested_model: None,
+                    turn_options: None,
                     delivery_targets: delivery_targets.clone(),
                     client_id: None,
                     attended: *attended,
@@ -1375,6 +1377,7 @@ mod tests {
                 .enqueue_turn_input(NewQueuedTurnInput {
                     unattended_only: false,
                     requested_model: None,
+                    turn_options: None,
                     delivery_targets,
                     client_id: None,
                     attended: false,
@@ -1472,6 +1475,7 @@ mod tests {
         let input = NewQueuedTurnInput {
             unattended_only: false,
             requested_model: None,
+            turn_options: None,
             delivery_targets: Vec::new(),
             client_id: None,
             attended: false,
@@ -1935,6 +1939,7 @@ mod tests {
                 .enqueue_turn_input(NewQueuedTurnInput {
                     unattended_only: false,
                     requested_model: None,
+                    turn_options: None,
                     delivery_targets: vec![target],
                     client_id: None,
                     attended,

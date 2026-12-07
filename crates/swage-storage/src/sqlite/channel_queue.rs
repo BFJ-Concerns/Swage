@@ -366,6 +366,7 @@ mod tests {
                     .map(|row| NewQueuedTurnInput {
                         unattended_only: false,
                         requested_model: None,
+                        turn_options: None,
                         session_id,
                         thread_id,
                         origin: MessageOrigin::User,

@@ -220,6 +220,7 @@ export type KnownServerEventType = KnownServerEvent["type"];
 
 // Runtime event recognition must cover every kind in the generated union.
 const serverEventKinds = {
+  subscribed: true,
   token: true,
   tool_start: true,
   tool_end: true,

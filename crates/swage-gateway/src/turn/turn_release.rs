@@ -345,8 +345,8 @@ async fn settle_failed_turn_records(
 }
 
 /// Flush the live events and publish the transcript rows needed to settle
-/// the view before another turn takes the session. A reopened view may
-/// have missed the partial reply and the tool calls leading up to Stop.
+/// the view before another turn takes the session. A view that opened
+/// mid-turn may have missed the beginning of the reply or its tool calls.
 pub(super) async fn publish_recorded_ending(
     state: &AppState,
     session_id: Uuid,
@@ -382,20 +382,18 @@ async fn announce_ending_rows(
         .iter()
         .any(|message| message.role == swage_core::Role::Assistant);
     let stopped = matches!(turn.state, TurnState::Cancelled | TurnState::Interrupted);
-    if replied && !stopped && !announce_request_with_reply {
-        return Ok(());
-    }
+    let announce_request = !replied || stopped || announce_request_with_reply;
     for message in
         crate::service::recorded_turn_message_views(state.storage.as_ref(), turn, messages).await?
     {
         let event = match message.role.as_str() {
-            "user" if message.origin == swage_storage::MessageOrigin::User => {
+            "user" if announce_request && message.origin == swage_storage::MessageOrigin::User => {
                 ServerEvent::RequestRecorded {
                     session_id,
                     message,
                 }
             }
-            "assistant" if stopped => ServerEvent::MessageAppended {
+            "assistant" => ServerEvent::MessageAppended {
                 session_id,
                 message,
             },

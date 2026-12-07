@@ -2241,6 +2241,53 @@ JSON Schema contracts for the client, hosting, device and channel surfaces
 are in [`crates/swage-protocol/schema/`](../crates/swage-protocol/schema/).
 HTTP failures use the [wire error contract](#wire-error-contract).
 
+### Stream a conversation's events
+
+Get the conversation ID from `GET /api/conversations` or the response to
+`POST /api/conversations`. Open a WebSocket at
+`ws://<gateway>/api/conversations/<id>/ws` (use `wss://` over TLS). The
+gateway admits one socket per conversation. A second socket receives an
+`error` event with code `already_connected`, then closes. When pairing is
+required, send the gateway token in the upgrade's `Authorization: Bearer <token>`
+header and on the HTTP request. See [Access gate beyond loopback](#access-gate-beyond-loopback)
+for other token carriers.
+
+After the socket opens, send this JSON text frame to request all three
+optional channels.
+
+```json
+{"type":"subscribe","channels":["context","tools","retry"]}
+```
+
+- `context` adds context assembly reports, output schema retries and
+  available usage fields on `turn_complete`.
+- `tools` adds `tool_start` and `tool_end`.
+- `retry` adds provider retry progress.
+
+Wait for the gateway's `subscribed` JSON event before submitting over HTTP.
+Its `channels` array lists the recognised names from the request, including
+names this socket had already subscribed to. An empty array acknowledges a
+request with no recognised names. Send the subscription again on reconnect.
+
+Keep reading the socket and send `POST /api/turns` with
+`Content-Type: application/json` and a body such as
+`{"conversation_id":"<id>","message":"Summarise this conversation."}`.
+The HTTP response is `202 Accepted`. On an idle conversation its
+`turn_id` identifies the new turn. If the response says `"status":"queued"`,
+`turn_id` identifies the running turn the request found on its thread, or is
+null when the gateway could not identify one. Match `queued.id` against
+`queued_ids` in `queue_drained` to find the new turn's ID.
+
+Each event is a JSON text frame with a `type` field. An immediate HTTP
+submission emits `turn_started` with the turn and thread IDs before the
+first output. The socket delivers `token` frames as the reply streams
+and `turn_complete` when the reply is recorded. With or without optional
+channels, completion includes the turn ID and carries `incomplete_reason`
+or validated `structured_output` when available. Handle failure and
+cancellation events as well. For recorded state and results, poll
+`GET /api/turns/<turn_id>`. The socket delivers live events and may miss
+events sent while it is disconnected.
+
 ## Build and test commands
 
 See [Build and test commands](../docs/interfaces-and-tooling.md#build-and-test-commands)
