@@ -173,8 +173,9 @@ async fn an_over_threshold_context_runs_on_a_successor_assembled_from_its_elemen
     );
     assert_eq!(records[0]["element"], "history");
     assert_eq!(records[0]["actual_strategy"], "succession");
-    // 101 seeded messages plus the turn's own: the older half of 102.
-    assert_eq!(records[0]["messages_removed"], 51);
+    // 101 seeded messages plus the turn's own: the older half of 102, up to
+    // the person's message the retained half opens on.
+    assert_eq!(records[0]["messages_removed"], 52);
     let names: Vec<&str> = report["elements"]
         .as_array()
         .expect("element reports")

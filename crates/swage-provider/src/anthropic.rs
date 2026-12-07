@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use swage_core::ToolResult;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
-    EffortControl, FinishReason, ProviderAttemptDestination, ProviderContentBlockWitness,
-    ProviderError, ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall,
-    ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
+    EffortControl, FinishReason, NativeReasoning, NativeReasoningFormat,
+    ProviderAttemptDestination, ProviderContentBlockWitness, ProviderError,
+    ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall, ToolCompletionRequest,
+    ToolCompletionResponse, ToolReplayPart,
 };
 
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
@@ -402,6 +403,8 @@ struct ContentBlockInfo {
     /// Present when block_type is "tool_use" — the tool name.
     name: Option<String>,
     input: Option<serde_json::Value>,
+    /// Present when block_type is "redacted_thinking" — the encrypted thinking.
+    data: Option<String>,
 }
 
 /// `content_block_delta` event — carries a text delta or partial tool input.
@@ -416,6 +419,8 @@ struct DeltaBlock {
     block_type: String,
     text: Option<String>,
     thinking: Option<String>,
+    /// Present for `signature_delta` — the signature that closes a thinking block.
+    signature: Option<String>,
     /// Present for `input_json_delta` — a fragment of the tool's JSON arguments.
     partial_json: Option<String>,
 }
@@ -610,13 +615,17 @@ impl AnthropicStreamWitness {
     }
 }
 
+/// `model` is the model the request named, which the stream's thinking is
+/// kept for.
 async fn forward_anthropic_stream(
     metadata: StreamResponseMetadata,
+    model: String,
     sse_stream: impl Stream<Item = Result<SseEvent, ProviderError>>,
     tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
 ) {
     tokio::pin!(sse_stream);
     let mut tool_acc = ToolUseAccumulator::new();
+    let mut thinking_acc = ThinkingAccumulator::new(model);
     let mut witness = AnthropicStreamWitness::new(metadata.status, metadata.request_id);
     let mut usage = crate::provider::ReportedUsage::default();
     let mut stopped = false;
@@ -644,6 +653,12 @@ async fn forward_anthropic_stream(
         }
         if let Some(growth) = witness.witness.usage.clone().and_then(|u| usage.growth(u))
             && tx.send(StreamChunk::Usage(growth)).is_err()
+        {
+            return;
+        }
+
+        if let Some(chunk) = thinking_acc.process_event(&event)
+            && tx.send(chunk).is_err()
         {
             return;
         }
@@ -711,6 +726,101 @@ async fn forward_anthropic_stream(
     for chunk in witness.terminal_chunks() {
         if tx.send(chunk).is_err() {
             return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thinking accumulator
+// ---------------------------------------------------------------------------
+
+/// Gathers each `thinking` and `redacted_thinking` block whole, so that it
+/// can be sent back to the model as the API returned it.
+///
+/// A thinking block streams as a start, `thinking_delta` fragments (empty
+/// when the request asked for thinking to be omitted) and a closing
+/// `signature_delta`; a redacted block arrives whole in its start. Each is
+/// emitted as `StreamChunk::NativeReasoning` when its block stops.
+struct ThinkingAccumulator {
+    model: String,
+    pending: Option<PendingThinking>,
+}
+
+enum PendingThinking {
+    Thinking { thinking: String, signature: String },
+    Redacted { data: String },
+}
+
+impl ThinkingAccumulator {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            pending: None,
+        }
+    }
+
+    /// Unparseable frames are left to the stream's other readers, which
+    /// report them.
+    fn process_event(&mut self, event: &SseEvent) -> Option<StreamChunk> {
+        match event.event_type.as_deref() {
+            Some("content_block_start") => {
+                let block = serde_json::from_str::<ContentBlockStartPayload>(&event.data)
+                    .ok()?
+                    .content_block;
+                self.pending = match block.block_type.as_str() {
+                    "thinking" => Some(PendingThinking::Thinking {
+                        thinking: String::new(),
+                        signature: String::new(),
+                    }),
+                    "redacted_thinking" => Some(PendingThinking::Redacted {
+                        data: block.data.unwrap_or_default(),
+                    }),
+                    _ => None,
+                };
+                None
+            }
+            Some("content_block_delta") => {
+                let Some(PendingThinking::Thinking {
+                    thinking,
+                    signature,
+                }) = &mut self.pending
+                else {
+                    return None;
+                };
+                let delta = serde_json::from_str::<ContentBlockDeltaPayload>(&event.data)
+                    .ok()?
+                    .delta;
+                match delta.block_type.as_str() {
+                    "thinking_delta" => thinking.push_str(delta.thinking.as_deref().unwrap_or("")),
+                    "signature_delta" => {
+                        signature.push_str(delta.signature.as_deref().unwrap_or(""));
+                    }
+                    _ => {}
+                }
+                None
+            }
+            Some("content_block_stop") => {
+                let item = match self.pending.take()? {
+                    PendingThinking::Thinking {
+                        thinking,
+                        signature,
+                    } => serde_json::json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                        "signature": signature,
+                    }),
+                    PendingThinking::Redacted { data } => serde_json::json!({
+                        "type": "redacted_thinking",
+                        "data": data,
+                    }),
+                };
+                Some(StreamChunk::NativeReasoning(NativeReasoning {
+                    format: NativeReasoningFormat::AnthropicMessages,
+                    model: self.model.clone(),
+                    item,
+                }))
+            }
+            _ => None,
         }
     }
 }
@@ -1019,8 +1129,12 @@ impl AnthropicProvider {
     ///
     /// System-role messages are extracted and concatenated into a single
     /// system string (returned as `Option<String>`). Remaining messages
-    /// become `AnthropicMessage` entries in order.
-    fn to_anthropic_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<AnthropicMessage>) {
+    /// become `AnthropicMessage` entries in order. `model` is the model the
+    /// request goes to: reasoning it produced earlier is sent back to it.
+    fn to_anthropic_messages(
+        messages: &[ChatMessage],
+        model: &str,
+    ) -> (Option<String>, Vec<AnthropicMessage>) {
         let system_parts: Vec<String> = messages
             .iter()
             .filter(|m| m.role() == Role::System)
@@ -1044,7 +1158,7 @@ impl AnthropicProvider {
             .iter()
             .filter(|m| m.role() != Role::System)
             .map(|m| {
-                let content = Self::message_content_for_anthropic(m);
+                let content = Self::message_content_for_anthropic(m, model);
                 AnthropicMessage {
                     role: m.role().to_string(),
                     content,
@@ -1055,7 +1169,34 @@ impl AnthropicProvider {
         (system, wire_messages)
     }
 
-    fn message_content_for_anthropic(message: &ChatMessage) -> MessageContent {
+    /// A message's content, opened by the thinking that led to it where
+    /// that thinking is `model`'s own: it goes back as the API returned it,
+    /// signature and all. Thinking from another model or provider is left
+    /// out, as no signature of theirs is this model's to check.
+    fn message_content_for_anthropic(message: &ChatMessage, model: &str) -> MessageContent {
+        let mut blocks: Vec<serde_json::Value> = message
+            .reasoning()
+            .iter()
+            .filter(|kept| {
+                kept.format == NativeReasoningFormat::AnthropicMessages && kept.model == model
+            })
+            .map(|kept| kept.item.clone())
+            .collect();
+        let content = Self::message_body_for_anthropic(message);
+        if blocks.is_empty() {
+            return content;
+        }
+        match content {
+            MessageContent::Text(text) if text.is_empty() => {}
+            MessageContent::Text(text) => {
+                blocks.push(serde_json::json!({ "type": "text", "text": text }));
+            }
+            MessageContent::Blocks(body) => blocks.extend(body),
+        }
+        MessageContent::Blocks(blocks)
+    }
+
+    fn message_body_for_anthropic(message: &ChatMessage) -> MessageContent {
         if let Some(replay) = message.tool_replay() {
             return MessageContent::Blocks(Self::tool_replay_to_anthropic_blocks(replay));
         }
@@ -1160,16 +1301,16 @@ impl AnthropicProvider {
         request: &CompletionRequest,
         stream: bool,
     ) -> MessagesRequest {
-        let (system, messages) = Self::to_anthropic_messages(&request.messages);
+        let model = request
+            .model
+            .clone()
+            .unwrap_or_else(|| self.config.model.clone());
+        let (system, messages) = Self::to_anthropic_messages(&request.messages, &model);
         let (output_config, thinking) = request
             .effort
             .as_ref()
             .map(|effort| anthropic_effort_controls(effort.control))
             .unwrap_or((None, None));
-        let model = request
-            .model
-            .clone()
-            .unwrap_or_else(|| self.config.model.clone());
         let max_tokens = self.max_tokens_for(request.max_tokens, &model);
         MessagesRequest {
             temperature: anthropic_temperature(&model, request.temperature, thinking.as_ref()),
@@ -1214,7 +1355,11 @@ impl AnthropicProvider {
         request: &ToolCompletionRequest,
         stream: bool,
     ) -> MessagesRequest {
-        let (system, messages) = Self::to_anthropic_messages(&request.messages);
+        let model = request
+            .model
+            .clone()
+            .unwrap_or_else(|| self.config.model.clone());
+        let (system, messages) = Self::to_anthropic_messages(&request.messages, &model);
 
         let tools = request
             .tool_definitions
@@ -1237,10 +1382,6 @@ impl AnthropicProvider {
             })
             .collect();
 
-        let model = request
-            .model
-            .clone()
-            .unwrap_or_else(|| self.config.model.clone());
         let max_tokens = self.max_tokens_for(request.max_tokens, &model);
         MessagesRequest {
             temperature: anthropic_temperature(&model, request.temperature, None),
@@ -1513,7 +1654,7 @@ impl LlmProvider for AnthropicProvider {
                 }
             };
 
-            forward_anthropic_stream(metadata, sse_stream, tx).await;
+            forward_anthropic_stream(metadata, body.model.clone(), sse_stream, tx).await;
         })
     }
 }
@@ -1860,6 +2001,7 @@ mod tests {
                 status: 200,
                 request_id: Some("req_fixture".to_owned()),
             },
+            "claude-test".to_owned(),
             futures::stream::iter(events),
             tx,
         )
@@ -2675,7 +2817,8 @@ mod tests {
             ],
         );
 
-        let (_system, messages) = AnthropicProvider::to_anthropic_messages(&[message]);
+        let (_system, messages) =
+            AnthropicProvider::to_anthropic_messages(&[message], "claude-test");
         let body = serde_json::to_value(&messages[0]).unwrap();
         assert_eq!(
             body["content"],
@@ -2696,7 +2839,8 @@ mod tests {
             }],
         );
 
-        let (_system, messages) = AnthropicProvider::to_anthropic_messages(&[message]);
+        let (_system, messages) =
+            AnthropicProvider::to_anthropic_messages(&[message], "claude-test");
         let body = serde_json::to_value(&messages[0]).unwrap();
         assert_eq!(
             body,
@@ -2900,7 +3044,8 @@ mod tests {
             "fixture should exercise canonical replay"
         );
 
-        let (_system, wire_messages) = AnthropicProvider::to_anthropic_messages(&messages);
+        let (_system, wire_messages) =
+            AnthropicProvider::to_anthropic_messages(&messages, "claude-test");
         let assistant = serde_json::to_value(&wire_messages[0]).unwrap();
         let user = serde_json::to_value(&wire_messages[1]).unwrap();
         let assistant_blocks = assistant["content"].as_array().unwrap();
@@ -2914,6 +3059,168 @@ mod tests {
         assert_eq!(user_blocks[0]["type"], "tool_result");
         assert_eq!(user_blocks[0]["tool_use_id"], "toolu_01");
         assert_eq!(user_blocks[0]["content"], "/workspace");
+    }
+
+    fn kept_thinking(model: &str, signature: &str) -> NativeReasoning {
+        NativeReasoning {
+            format: NativeReasoningFormat::AnthropicMessages,
+            model: model.to_owned(),
+            item: serde_json::json!({
+                "type": "thinking",
+                "thinking": "",
+                "signature": signature,
+            }),
+        }
+    }
+
+    /// A tool round's thinking goes back ahead of its call, as returned, to
+    /// the model that produced it; another model's thinking, or reasoning in
+    /// another provider's form, is left out.
+    #[test]
+    fn own_thinking_opens_the_message_it_led_to_and_no_other_is_sent() {
+        let mut messages = swage_core::build_tool_round_messages_with_reasoning(
+            &[ToolCall {
+                call_id: "toolu_01".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "pwd"}),
+            }],
+            &[ToolResult {
+                call_id: "toolu_01".into(),
+                content: "/workspace".into(),
+                is_error: false,
+            }],
+            "",
+            &[
+                kept_thinking("claude-test", "sig-own"),
+                kept_thinking("claude-other", "sig-other"),
+                NativeReasoning {
+                    format: NativeReasoningFormat::OpenaiResponses,
+                    model: "claude-test".into(),
+                    item: serde_json::json!({"type": "reasoning", "summary": []}),
+                },
+            ],
+            &[],
+        );
+        messages.push(
+            ChatMessage::new(Role::Assistant, "Done.")
+                .with_reasoning(vec![kept_thinking("claude-test", "sig-reply")]),
+        );
+
+        let (_system, wire_messages) =
+            AnthropicProvider::to_anthropic_messages(&messages, "claude-test");
+        let wire = serde_json::to_value(&wire_messages).unwrap();
+
+        assert_eq!(
+            wire[0]["content"],
+            serde_json::json!([
+                {"type": "thinking", "thinking": "", "signature": "sig-own"},
+                {"type": "tool_use", "id": "toolu_01", "name": "bash", "input": {"command": "pwd"}},
+            ])
+        );
+        assert_eq!(
+            wire[2]["content"],
+            serde_json::json!([
+                {"type": "thinking", "thinking": "", "signature": "sig-reply"},
+                {"type": "text", "text": "Done."},
+            ])
+        );
+
+        let (_system, elsewhere) =
+            AnthropicProvider::to_anthropic_messages(&messages, "claude-third");
+        let elsewhere = serde_json::to_value(&elsewhere).unwrap();
+        assert_eq!(elsewhere[0]["content"][0]["type"], "tool_use");
+        assert_eq!(elsewhere[2]["content"], "Done.");
+    }
+
+    /// Thinking streams in pieces and is kept whole, signature included, for
+    /// the model the request named; a redacted block is kept as it came.
+    #[tokio::test]
+    async fn streamed_thinking_is_kept_whole_for_the_requested_model() {
+        let chunks = fixture_chunks(vec![
+            event(
+                "message_start",
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}"#,
+            ),
+            event(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            ),
+            event(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first "}}"#,
+            ),
+            event(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"second"}}"#,
+            ),
+            event(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}"#,
+            ),
+            event(
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            event(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"ZW5j"}}"#,
+            ),
+            event(
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":1}"#,
+            ),
+            event(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+            ),
+            event(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Answer."}}"#,
+            ),
+            event(
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":2}"#,
+            ),
+            event(
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#,
+            ),
+            event("message_stop", r#"{"type":"message_stop"}"#),
+        ])
+        .await;
+
+        let kept: Vec<&NativeReasoning> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::NativeReasoning(kept) => Some(kept),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                &NativeReasoning {
+                    format: NativeReasoningFormat::AnthropicMessages,
+                    model: "claude-test".into(),
+                    item: serde_json::json!({
+                        "type": "thinking",
+                        "thinking": "first second",
+                        "signature": "c2ln",
+                    }),
+                },
+                &NativeReasoning {
+                    format: NativeReasoningFormat::AnthropicMessages,
+                    model: "claude-test".into(),
+                    item: serde_json::json!({"type": "redacted_thinking", "data": "ZW5j"}),
+                },
+            ]
+        );
+        assert!(
+            chunks.iter().any(
+                |chunk| matches!(chunk, StreamChunk::Delta { content } if content == "Answer.")
+            )
+        );
+        assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
     }
 
     // --- multi-block content for tool results ---

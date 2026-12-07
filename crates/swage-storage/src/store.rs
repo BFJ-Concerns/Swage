@@ -21,15 +21,16 @@ use crate::model::{
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
     PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
-    PluginSettingsRecord, ProviderRoundRecord, QueuedInputAdmission, QueuedMessageRefusal,
-    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, SecretRecord, Session,
-    SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable,
-    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
-    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
-    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState,
-    UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
-    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
-    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
+    PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, QueuedInputAdmission,
+    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
+    SecretRecord, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime,
+    SessionVariable, SourceCapture, SourceObservation, StoredRememberedAnswer, Surface,
+    SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
+    TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -1806,6 +1807,21 @@ pub trait ProviderRoundStore: Send + Sync {
         turn_id: Uuid,
         outcome: serde_json::Value,
     ) -> Result<(), StorageError>;
+    /// Keep the reasoning a round returned, in the order the provider
+    /// returned it, in place of whatever an earlier run of the same round
+    /// kept.
+    async fn record_provider_round_reasoning(
+        &self,
+        turn_id: Uuid,
+        round: i64,
+        reasoning: Vec<swage_core::NativeReasoning>,
+    ) -> Result<(), StorageError>;
+    /// The reasoning the turn's rounds returned, by round and then in the
+    /// order each round returned it.
+    async fn list_provider_round_reasoning(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Vec<ProviderRoundReasoning>, StorageError>;
 }
 
 #[async_trait]
@@ -3887,6 +3903,20 @@ mod tests {
             _: Uuid,
             _: serde_json::Value,
         ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn record_provider_round_reasoning(
+            &self,
+            _: Uuid,
+            _: i64,
+            _: Vec<swage_core::NativeReasoning>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn list_provider_round_reasoning(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<ProviderRoundReasoning>, StorageError> {
             unimplemented!()
         }
     }

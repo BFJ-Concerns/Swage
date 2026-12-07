@@ -3011,6 +3011,13 @@ pub struct ProviderRoundRecord {
     pub outcome: serde_json::Value,
 }
 
+/// Reasoning one provider round returned, in its provider's own form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderRoundReasoning {
+    pub round: i64,
+    pub reasoning: swage_core::NativeReasoning,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewWorkflowJournalIntent {
     pub run_id: Uuid,

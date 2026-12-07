@@ -87,6 +87,9 @@ impl Tokeniser for TiktokenTokeniser {
                 .encode_with_special_tokens(&render_message_for_model_context(msg))
                 .len();
 
+            // Replayed reasoning is opaque, so it is estimated, not encoded.
+            total += msg.reasoning_token_estimate();
+
             // An explicit name field occupies its own tokens plus one separator.
             if let Some(name) = msg.name() {
                 total += self.bpe.encode_with_special_tokens(name).len();
@@ -113,6 +116,23 @@ mod tests {
     }
 
     // ── count_text ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn replayed_reasoning_is_counted_with_its_message() {
+        let t = TiktokenTokeniser::new("gpt-4");
+        let reply = text_message(Role::Assistant, "Counted.");
+        let reasoning = swage_core::NativeReasoning {
+            format: swage_core::NativeReasoningFormat::OpenaiResponses,
+            model: "gpt-4".into(),
+            item: serde_json::json!({"type": "reasoning", "encrypted_content": "x".repeat(4000)}),
+        };
+        let with_reasoning = reply.clone().with_reasoning(vec![reasoning]);
+        assert_eq!(
+            t.count_messages(std::slice::from_ref(&with_reasoning)),
+            t.count_messages(&[reply]) + with_reasoning.reasoning_token_estimate()
+        );
+        assert!(with_reasoning.reasoning_token_estimate() >= 1000);
+    }
 
     #[test]
     fn count_text_returns_positive_number() {

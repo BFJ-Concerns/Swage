@@ -2423,3 +2423,88 @@ async fn stop_before_a_model_call_sends_the_model_nothing() {
     assert_eq!(turns[0].state, TurnState::Cancelled);
     assert_eq!(turns[0].assistant_response, None);
 }
+
+/// Reasoning a provider returns in its own form is sent back to its model —
+/// on the message it led to, from an earlier turn and after a tool round —
+/// unless the turn serves the variant that withholds it. Either way the
+/// round's reasoning is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_reasoning_is_sent_back_unless_the_turn_withholds_it() {
+    use swage_storage::ProviderRoundStore;
+    let reasoning = |label: &str| swage_core::NativeReasoning {
+        format: swage_core::NativeReasoningFormat::OpenaiResponses,
+        model: "reasoning-model".into(),
+        item: json!({"type": "reasoning", "encrypted_content": label}),
+    };
+    let carried = |messages: &[ChatMessage]| -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(ChatMessage::reasoning)
+            .map(|kept| kept.item["encrypted_content"].to_string())
+            .collect()
+    };
+    for replayed in [true, false] {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                StreamChunk::NativeReasoning(reasoning("this turn")),
+                StreamChunk::ToolUse {
+                    call_id: "call-1".into(),
+                    name: "counting".into(),
+                    arguments: json!({}),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Counted.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let mut config = resolved_config("agent-a");
+        config.native_reasoning_replay = replayed;
+        let agent = AgentBuilder::new()
+            .config(config)
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]))
+            .build()
+            .expect("agent");
+        let mut request = test_request(topic.id, session.id, thread.id, "Count again", None);
+        request.assembled_context = vec![
+            ChatMessage::new(Role::User, "Count"),
+            ChatMessage::new(Role::Assistant, "Counted once.")
+                .with_reasoning(vec![reasoning("earlier turn")]),
+            ChatMessage::new(Role::User, "Count again"),
+        ];
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let outbound = agent
+            .process_turn_streaming(request, event_tx)
+            .await
+            .expect("the turn completes");
+
+        let requests = provider.requests();
+        let expected: [&[&str]; 2] = if replayed {
+            [
+                &["\"earlier turn\""],
+                &["\"earlier turn\"", "\"this turn\""],
+            ]
+        } else {
+            [&[], &[]]
+        };
+        assert_eq!(carried(&requests[0].messages), expected[0], "{replayed}");
+        assert_eq!(carried(&requests[1].messages), expected[1], "{replayed}");
+        let recorded = storage
+            .list_provider_round_reasoning(outbound.turn_id)
+            .await
+            .expect("recorded reasoning");
+        assert_eq!(recorded.len(), 1, "recorded whether sent back or not");
+    }
+}

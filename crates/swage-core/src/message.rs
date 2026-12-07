@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use swage_protocol::provider::message::ProviderMessage;
-pub use swage_protocol::provider::message::{ContentPart, Role, RoleParseError, ToolReplayPart};
+pub use swage_protocol::provider::message::{
+    ContentPart, NativeReasoning, NativeReasoningFormat, Role, RoleParseError, ToolReplayPart,
+};
 
 /// A conversation message, with constructors for valid content and tool replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +83,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: None,
             tool_replay: None,
+            reasoning: Vec::new(),
         })
     }
 
@@ -99,6 +102,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: None,
             tool_replay: Some(replay),
+            reasoning: Vec::new(),
         })
     }
 
@@ -120,6 +124,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: None,
             tool_replay: None,
+            reasoning: Vec::new(),
         })
     }
 
@@ -142,6 +147,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: Some(tool_calls),
             tool_replay: None,
+            reasoning: Vec::new(),
         })
     }
 
@@ -158,6 +164,7 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
             tool_replay: None,
+            reasoning: Vec::new(),
         })
     }
 
@@ -198,9 +205,42 @@ impl ChatMessage {
         self.0.tool_replay.as_deref()
     }
 
+    /// The reasoning that led to this message, as its provider returned it.
+    pub fn reasoning(&self) -> &[NativeReasoning] {
+        &self.0.reasoning
+    }
+
+    /// An estimate of the tokens the reasoning this message carries adds to
+    /// a request that sends it back: a quarter of the length of its stored
+    /// form. The reasoning is signed or encrypted, so its text cannot be
+    /// tokenised; its stored form is at least as long as the text it holds,
+    /// so the estimate errs towards compacting early rather than overflowing.
+    pub fn reasoning_token_estimate(&self) -> usize {
+        self.0
+            .reasoning
+            .iter()
+            .map(|reasoning| reasoning.item.to_string().len() / 4)
+            .sum()
+    }
+
+    /// This message with the reasoning that led to it, kept to be sent back
+    /// to the model that produced it.
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: Vec<NativeReasoning>) -> Self {
+        self.0.reasoning = reasoning;
+        self
+    }
+
     /// Whether this message carries a tool's result, in either stored shape:
     /// a tool-role message answering a call id, or the user-role message a
     /// tool round's results are replayed in.
+    /// Whether a person sent this message: a user-role message that is not
+    /// a tool result replayed in that role. A conversation cut down to fit
+    /// keeps from one on, so that it opens where a person spoke.
+    pub fn is_from_person(&self) -> bool {
+        self.0.role == Role::User && !self.carries_tool_result()
+    }
+
     pub fn carries_tool_result(&self) -> bool {
         self.0.role == Role::Tool
             || self.0.tool_call_id.is_some()

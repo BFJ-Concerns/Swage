@@ -318,13 +318,17 @@ pub fn build_tool_round_messages(
     tool_results: &[ToolResult],
     assistant_text: &str,
 ) -> Vec<ChatMessage> {
-    build_tool_round_messages_with_reasoning(tool_calls, tool_results, assistant_text, &[])
+    build_tool_round_messages_with_reasoning(tool_calls, tool_results, assistant_text, &[], &[])
 }
 
+/// [`build_tool_round_messages`] with the round's reasoning: the provider's
+/// own on the assistant message, and any side-channel reasoning the model is
+/// configured to be sent ahead of the round's text and calls.
 pub fn build_tool_round_messages_with_reasoning(
     tool_calls: &[ToolCall],
     tool_results: &[ToolResult],
     assistant_text: &str,
+    native_reasoning: &[crate::message::NativeReasoning],
     reasoning: &[ToolReplayReasoning],
 ) -> Vec<ChatMessage> {
     let mut assistant_replay: Vec<ToolReplayPart> = Vec::new();
@@ -358,7 +362,8 @@ pub fn build_tool_round_messages_with_reasoning(
         .collect();
 
     vec![
-        ChatMessage::with_tool_replay(Role::Assistant, assistant_replay),
+        ChatMessage::with_tool_replay(Role::Assistant, assistant_replay)
+            .with_reasoning(native_reasoning.to_vec()),
         ChatMessage::with_tool_replay(Role::User, user_replay),
     ]
 }
@@ -661,16 +666,24 @@ mod tests {
             details: Some(serde_json::json!({ "provider": "test" })),
         }];
 
+        let native = vec![crate::message::NativeReasoning {
+            format: crate::message::NativeReasoningFormat::AnthropicMessages,
+            model: "claude-test".into(),
+            item: serde_json::json!({ "type": "thinking", "thinking": "", "signature": "sig" }),
+        }];
+
         let messages = build_tool_round_messages_with_reasoning(
             &calls,
             &results,
             "Checking files.",
+            &native,
             &reasoning,
         );
         let replay = messages[0]
             .tool_replay()
             .expect("assistant should have canonical replay");
 
+        assert_eq!(messages[0].reasoning(), native.as_slice());
         assert_eq!(
             replay,
             [

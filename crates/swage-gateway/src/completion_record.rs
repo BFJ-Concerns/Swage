@@ -181,7 +181,9 @@ impl CompletionAccount {
             StreamChunk::ProviderRequestSent { request, .. } => {
                 self.sent_request = Some(request.clone());
             }
-            StreamChunk::ProviderAttempt(_)
+            // A one-off completion has no later request to send it back on.
+            StreamChunk::NativeReasoning(_)
+            | StreamChunk::ProviderAttempt(_)
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. } => {}
         }

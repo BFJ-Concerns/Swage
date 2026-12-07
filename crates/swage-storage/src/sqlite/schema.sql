@@ -1249,6 +1249,18 @@ CREATE TABLE provider_rounds (
 
 CREATE INDEX idx_provider_rounds_turn ON provider_rounds(turn_id, round);
 
+-- The reasoning each provider round returned, in the provider's own form, so
+-- that later requests can send it back to the model that produced it. Kept
+-- apart from provider_rounds: the agent writes it as part of the
+-- conversation, while the round rows are the audit trail's account.
+CREATE TABLE provider_round_reasoning (
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    reasoning_json TEXT NOT NULL,
+    PRIMARY KEY (turn_id, round, seq)
+);
+
 CREATE INDEX idx_sessions_origin ON sessions(origin_kind, origin_source_id);
 
 CREATE INDEX idx_sessions_archived ON sessions(archived_at);
