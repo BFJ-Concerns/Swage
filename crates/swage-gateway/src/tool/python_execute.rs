@@ -111,13 +111,13 @@ impl Tool for PythonExecuteTool {
             })?
             .to_string();
 
-        let engine = self
-            .engine
-            .as_ref()
-            .map_err(|reason| ToolError::ExecutionFailed {
+        let engine = self.engine.as_ref().map_err(|reason| {
+            ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
                 message: format!("Python cannot run on this host: {reason}"),
-            })?;
+            }
+            .before_execution()
+        })?;
 
         let parent_call_id = ctx.call_id().ok_or_else(|| ToolError::ExecutionFailed {
             name: self.name().to_owned(),

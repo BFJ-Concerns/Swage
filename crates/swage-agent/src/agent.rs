@@ -53,7 +53,7 @@ mod tests {
                     .to_string(),
         };
 
-        let formatted = format_tool_error_for_model(&error);
+        let formatted = format_tool_error_for_model(&error.execution_uncertain());
 
         assert_eq!(
             formatted,
@@ -86,7 +86,8 @@ mod tests {
                     "Tool error: invalid parameters for `{name}`: {detail}. Correct the arguments and retry."
                 )
             );
-            let after = format_tool_error_for_model(&refusal.after_execution());
+            let after =
+                format_tool_error_for_model(&refusal.after_execution().execution_uncertain());
             assert!(
                 after.contains("operation ran before its result was rejected"),
                 "{name}: {after}"

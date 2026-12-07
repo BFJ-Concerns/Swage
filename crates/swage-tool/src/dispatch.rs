@@ -1337,74 +1337,93 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn undeclared_error_completion_remains_unknown() {
-        let root = tempfile::tempdir().unwrap();
-        let mut context = ctx();
-        context.working_directory = root.path().to_path_buf();
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn dispatch_preserves_parameter_rejection_timing() {
         use swage_protocol::client::conversation::{
-            ToolCompletion, ToolExecutionStage, ToolOutcome,
+            ToolCompletion, ToolExecution, ToolExecutionStage, ToolOutcome,
         };
-        struct UnclassifiedTool(Arc<AtomicUsize>);
+
+        struct RejectingTool;
+
         #[async_trait]
-        impl Tool for UnclassifiedTool {
+        impl Tool for RejectingTool {
             fn name(&self) -> &str {
-                "unclassified"
+                "rejecting"
             }
+
             fn description(&self) -> &str {
                 "Checks an input."
             }
+
             fn parameters(&self) -> Value {
-                json!({"type":"object"})
+                json!({"type": "object"})
             }
+
             async fn execute(
                 &self,
                 params: Value,
                 _: &dyn ToolContext,
             ) -> Result<Value, ToolError> {
-                if params["work"] == true {
-                    self.0.fetch_add(1, Ordering::SeqCst);
-                }
-                Err(ToolError::InvalidParameters {
+                let error = ToolError::InvalidParameters {
                     name: self.name().into(),
                     message: "cannot accept input".into(),
+                };
+                Err(match params["phase"].as_str() {
+                    Some("after") => error.after_execution(),
+                    Some("unknown") => ToolError::ExecutionUncertain {
+                        source: Box::new(error),
+                    },
+                    _ => error,
                 })
             }
         }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut context = ctx();
+        context.working_directory = root.path().to_path_buf();
         for strategy in [false, true] {
-            let work = Arc::new(AtomicUsize::new(0));
             let mut dispatcher =
-                ToolDispatcher::allow_all(vec![
-                    Arc::new(UnclassifiedTool(work.clone())) as Arc<dyn Tool>
-                ]);
+                ToolDispatcher::allow_all([Arc::new(RejectingTool) as Arc<dyn Tool>]);
             if strategy {
                 dispatcher =
                     dispatcher.with_execution_strategy(Arc::new(super::DefaultExecutionStrategy));
             }
             for approved in [false, true] {
-                for did_work in [false, true] {
-                    let params = json!({"work":did_work});
+                for (phase, expected) in [
+                    ("before", ToolExecution::refused()),
+                    (
+                        "after",
+                        ToolExecution {
+                            outcome: ToolOutcome::Rejected,
+                            ..ToolExecution::failed()
+                        },
+                    ),
+                    (
+                        "unknown",
+                        ToolExecution {
+                            stage: ToolExecutionStage::Unknown,
+                            outcome: ToolOutcome::Rejected,
+                            completion: ToolCompletion::Unknown,
+                        },
+                    ),
+                ] {
+                    let params = json!({"phase": phase});
                     let error = if approved {
                         dispatcher
-                            .dispatch_approved("unclassified", params, &context, "agent")
+                            .dispatch_approved("rejecting", params, &context, "agent")
                             .await
                     } else {
                         dispatcher
-                            .dispatch("unclassified", params, &context, "agent")
+                            .dispatch("rejecting", params, &context, "agent")
                             .await
                     }
                     .unwrap_err();
-                    let execution = error.execution();
-                    assert_eq!(execution.stage, ToolExecutionStage::Unknown);
-                    assert_eq!(execution.completion, ToolCompletion::Unknown);
-                    assert_eq!(execution.outcome, ToolOutcome::Rejected);
+                    assert_eq!(
+                        error.execution(),
+                        expected,
+                        "{phase}, strategy={strategy}, approved={approved}"
+                    );
                 }
             }
-            assert_eq!(
-                work.load(Ordering::SeqCst),
-                2,
-                "both dispatch routes actually performed work"
-            );
         }
     }
 

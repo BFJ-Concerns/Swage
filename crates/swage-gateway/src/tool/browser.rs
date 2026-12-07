@@ -30,12 +30,13 @@ pub fn browser_tools(browser: Option<Arc<BrowserTurn>>) -> Vec<Arc<dyn Tool>> {
 }
 
 fn bound_browser(browser: &Option<Arc<BrowserTurn>>) -> Result<&BrowserTurn, ToolError> {
-    browser
-        .as_deref()
-        .ok_or_else(|| ToolError::ExecutionFailed {
+    browser.as_deref().ok_or_else(|| {
+        ToolError::ExecutionFailed {
             name: "browser".into(),
             message: "the turn has no browser session".into(),
-        })
+        }
+        .before_execution()
+    })
 }
 
 struct BrowserNavigateTool {
@@ -485,8 +486,7 @@ impl Tool for BrowserScrollTool {
             return Err(ToolError::InvalidParameters {
                 name: self.name().into(),
                 message: "ref must be a non-empty string".into(),
-            }
-            .before_execution());
+            });
         }
         let direction = params.get("direction").and_then(Value::as_str);
         let reference = params.get("ref").and_then(Value::as_str);
@@ -494,8 +494,7 @@ impl Tool for BrowserScrollTool {
             return Err(ToolError::InvalidParameters {
                 name: self.name().to_string(),
                 message: "provide either direction or ref".to_string(),
-            }
-            .before_execution());
+            });
         }
         let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
         let (observation, audit) =
@@ -732,6 +731,29 @@ mod tests {
         assert_eq!(
             error.execution_uncertain().execution(),
             swage_protocol::client::conversation::ToolExecution::refused()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_a_browser_refuses_the_call_before_work() {
+        let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all(browser_tools(None));
+        let context = MockToolContext::new("agent", "session");
+        let error = dispatcher
+            .dispatch(
+                "browser_scroll",
+                json!({"direction": "down"}),
+                &context,
+                "agent",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
+        let rendered = swage_agent::agent::format_tool_error_for_model(&error);
+        assert!(
+            rendered.starts_with("Tool error: `browser` failed: the turn has no browser session")
         );
     }
 
