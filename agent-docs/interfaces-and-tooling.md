@@ -1064,9 +1064,7 @@ events sent while it is disconnected.
 ## Build and test commands
 
 See [Build and test commands](../docs/interfaces-and-tooling.md#build-and-test-commands)
-for test prerequisites, runner selection and scratch scope. `just verify`
-adds repository checks to the test suite. Its cleanup runs `cargo sweep`
-when `cargo-sweep` is installed.
+for test prerequisites, runner selection and scratch scope.
 
 ## Client-side route preservation
 
