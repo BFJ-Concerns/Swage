@@ -1,12 +1,14 @@
 <script lang="ts">
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { ReasoningReplay } from "../../protocol/ReasoningReplay";
-  import type { DiscoveredModel, ModelSettings } from "../../types";
+  import type { Effort } from "../../protocol/Effort";
+  import type { DiscoveredModel, ModelSettings, SettingsResponse } from "../../types";
 
   interface Props {
     providerId: string;
     providerName: string;
     models: [string, ModelSettings][];
+    modelEffortLevels: SettingsResponse["model_effort_levels"];
     defaultModel: string;
     codexUsable: boolean;
     supportsReasoningReplay: boolean;
@@ -25,8 +27,13 @@
     ondiscoveradd: (model: DiscoveredModel) => void;
   }
 
-  let { providerId, providerName, models, defaultModel, codexUsable, supportsReasoningReplay, selected, query, discoveredModels, addedModelIds, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, ondiscoveradd }: Props = $props();
+  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, supportsReasoningReplay, selected, query, discoveredModels, addedModelIds, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, ondiscoveradd }: Props = $props();
 
+  const effortLabel = settingsLabels["models.*.default_effort"];
+  const effortLabels: Record<Effort, string> = {
+    off: "Off", minimal: "Minimal", low: "Low", medium: "Medium",
+    high: "High", xhigh: "Extra high", max: "Maximum",
+  };
   const reasoningReplayLabel = settingsLabels["models.*.capabilities.reasoning_replay"];
 
   /** Set how far a model's earlier reasoning is sent back; "" leaves its provider's default. */
@@ -46,12 +53,26 @@
   <div class="val val-stack">
     {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
     {#each models as [modelKey, model] (modelKey)}
+      {@const efforts = modelEffortLevels[modelKey] ?? []}
       <div class="model-row provider-model-row">
         <div class="model-main"><span class="model-id">{model.model_id}</span><span class="model-sub">{modelKey}</span></div>
         <div class="model-facts">
           <span>{model.context_window ? `${model.context_window.toLocaleString()} ctx` : "context unknown"}</span>
           <span>{model.generation_preset ?? "provider generation defaults"}</span>
-          <label class="model-effort"><span aria-hidden="true">{settingsLabels["models.*.default_effort"]}</span><select aria-label={`${settingsLabels["models.*.default_effort"]} for ${modelKey}`} bind:value={model.default_effort}><option value={undefined}>No effort</option><option value="off">Off</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Maximum</option></select></label>
+          {#if efforts.length || model.default_effort}
+            <label class="model-effort">
+              <span aria-hidden="true">{effortLabel}</span>
+              <select aria-label={`${effortLabel} for ${modelKey}`} bind:value={model.default_effort}>
+                <option value={undefined}>No effort</option>
+                {#if model.default_effort && !efforts.includes(model.default_effort)}
+                  <option value={model.default_effort} disabled>{effortLabels[model.default_effort]} (unavailable)</option>
+                {/if}
+                {#each efforts as effort (effort)}
+                  <option value={effort}>{effortLabels[effort]}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
           {#if supportsReasoningReplay}
             <label class="model-effort" title="Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back on every request wherever Swage knows the form the provider takes it in, which excludes Codex and a plugin's adapter."><span aria-hidden="true">{reasoningReplayLabel}</span><select aria-label={`${reasoningReplayLabel} for ${modelKey}`} value={model.capabilities?.reasoning_replay ?? ""} onchange={(event) => setReasoningReplay(model, event.currentTarget.value)}><option value="">Provider default</option><option value="every_request">Sent back</option><option value="tool_rounds">Within a turn only</option><option value="off">Not sent back</option></select></label>
           {/if}

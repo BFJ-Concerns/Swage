@@ -327,7 +327,7 @@
     void fetchSettings().then(live => {
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       adoptCatalogue(settings, baseline, live);
-      saved = { ...baseline, models: live.models, default_model: live.default_model, default_provider: live.default_provider };
+      saved = { ...baseline, models: live.models, model_effort_levels: live.model_effort_levels, default_model: live.default_model, default_provider: live.default_provider };
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
       savedRequest = JSON.stringify(previous);
@@ -677,6 +677,7 @@
         <ProviderSettingsPanel
           bind:settings
           savedProviders={saved?.providers ?? {}}
+          modelEffortLevels={saved?.model_effort_levels ?? {}}
           {providerCredentialRevisions}
           focusProvider={provider}
           {isPersisting}

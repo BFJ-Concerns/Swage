@@ -155,6 +155,7 @@ describe("SettingsPage", () => {
       }])),
       default_provider: payload.default_provider,
       models: payload.models,
+      model_effort_levels: {},
       default_model: payload.default_model,
       generation_presets: payload.generation_presets,
       tools: { ...emptySettings().tools, ...payload.tools },
@@ -283,6 +284,23 @@ describe("SettingsPage", () => {
     const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
     expect(input.placeholder).toBe(source === "environment" ? "Resolved from PROXY_KEY" : source === "stored" ? "Stored credential" : "Paste to store");
     if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
+  });
+
+  it("offers the model's reported effort levels and saves the selected level", async () => {
+    const settings = configuredProvider();
+    const model = "proxy:MixedCase-Model";
+    settings.model_effort_levels[model] = ["low", "high", "xhigh"];
+    settings.models[model].default_effort = "max";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const select = document.querySelector<HTMLSelectElement>(`select[aria-label="Default effort for ${model}"]`)!;
+    expect(Array.from(select.options).filter(option => !option.disabled).map(option => option.textContent))
+      .toEqual(["No effort", "Low", "High", "Extra high"]);
+    expect(select.selectedOptions[0].textContent).toBe("Maximum (unavailable)");
+    choose(select, "xhigh");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[model].default_effort).toBe("xhigh");
   });
 
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {

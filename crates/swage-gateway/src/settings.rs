@@ -122,8 +122,19 @@ fn settings_from_config(
         })
         .collect::<Result<_, _>>()?;
 
+    let model_effort_levels = config
+        .models
+        .entries
+        .keys()
+        .map(|id| {
+            let levels = crate::turn::effort_capability_for_model(&config, id, None)
+                .levels_served_as_asked();
+            (id.clone(), levels)
+        })
+        .collect();
     Ok(SettingsResponse {
         providers,
+        model_effort_levels,
         default_provider: config.providers.default.clone(),
         models,
         default_model: config.models.default.clone(),
@@ -275,6 +286,7 @@ fn install_snapshot(
     for key in [
         "providers",
         "models",
+        "model_effort_levels",
         "default_provider",
         "can_restart",
         "restart_required",
@@ -971,6 +983,7 @@ fn settings_response_from_saved_config(
         providers,
         default_provider,
         models: models.into_iter().collect(),
+        model_effort_levels: Default::default(),
         default_model,
         generation_presets: wire_from_config(generation_presets),
         sandbox: wire_from_config(sandbox),
@@ -1435,6 +1448,67 @@ mod tests {
     use crate::secret::CreateSecretRequest;
     use crate::test_support::SwageHomeGuard;
     use swage_storage::store::SecretStore;
+
+    #[test]
+    fn settings_project_effort_levels_from_the_serving_protocol_and_catalogue() {
+        use swage_config::{ModelEndpointConfig, Protocol, ProviderEndpointConfig, ResolvedConfig};
+        use swage_core::{Effort, EffortCapability};
+
+        let mut config = ResolvedConfig::default();
+        config.providers.entries.insert(
+            "provider".into(),
+            ProviderEndpointConfig {
+                protocol: Protocol::OpenAiResponses,
+                ..Default::default()
+            },
+        );
+        for (key, model_id, effort) in [
+            ("gpt", "gpt-6.2-sol", None),
+            ("plain", "plain-model", None),
+            (
+                "declared",
+                "custom-model",
+                Some(EffortCapability::Levels {
+                    levels: vec![Effort::High, Effort::Low],
+                    can_disable: false,
+                }),
+            ),
+        ] {
+            let mut entry = ModelEndpointConfig {
+                provider_id: "provider".into(),
+                model_id: model_id.into(),
+                ..Default::default()
+            };
+            entry.capabilities.effort = effort;
+            config.models.entries.insert(key.into(), entry);
+        }
+
+        let settings = settings_from_config(config, false, false).unwrap();
+        assert_eq!(
+            settings.model_effort_levels["gpt"],
+            [
+                Effort::Off,
+                Effort::Minimal,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::Xhigh,
+            ]
+        );
+        assert_eq!(
+            settings.model_effort_levels["declared"],
+            [Effort::Low, Effort::High]
+        );
+        assert!(settings.model_effort_levels["plain"].is_empty());
+        assert!(settings.models["gpt"].capabilities.effort.is_none());
+        assert!(
+            !install_snapshot(&settings, false)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("model_effort_levels")
+        );
+    }
 
     #[tokio::test]
     async fn model_discovery_uses_configured_entries_for_providers_without_live_discovery() {
