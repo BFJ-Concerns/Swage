@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "List, read or change the settings sections declared by installed plugins. \
      A read returns the serving plugin revision and the values the plugin uses, \
@@ -7,6 +8,17 @@ pub(super) const DESCRIPTION: &str = "List, read or change the settings sections
      the calling session. If a save is refused because the revision changed, \
      read the section again and apply the intended edit to the new values. \
      Keep credentials in the secret store.";
+
+pub(super) const IGNORED: &[IgnoredArguments] = &[
+    IgnoredArguments {
+        action: "list",
+        arguments: &["plugin", "section", "revision", "values"],
+    },
+    IgnoredArguments {
+        action: "read",
+        arguments: &["revision", "values"],
+    },
+];
 
 pub(super) fn parameters() -> Value {
     json!({

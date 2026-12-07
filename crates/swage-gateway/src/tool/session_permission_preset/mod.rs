@@ -12,7 +12,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::permission::{PermissionPreset, PermissionPresetResponse};
-use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
+use swage_tool::{
+    configuration, context::ToolContext, normalisation::without_ignored_arguments,
+    session_policy::CallEffect,
+};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::permission_preset::{SwitchOrigin, read_session, session_preset, switch_from};
@@ -40,6 +43,10 @@ impl super::Tool for SessionPermissionPresetTool {
 
     fn parameters(&self) -> Value {
         definition::parameters()
+    }
+
+    fn normalise_call(&self, params: Value) -> Value {
+        without_ignored_arguments(params, "action", definition::IGNORED)
     }
 
     fn requires_device_execution(&self) -> bool {

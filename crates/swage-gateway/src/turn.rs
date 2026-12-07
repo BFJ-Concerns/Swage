@@ -385,7 +385,7 @@ async fn coordinate_turn(
             resolve_turn_admission_config(state, &scope, &session).await?;
         let browser = state
             .browser_runtime
-            .for_turn(session_id.to_string(), &config.runtime.tools.browser)
+            .for_turn(session_id.to_string(), &config)
             .await
             .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
         (config, output_retries, Arc::new(browser))

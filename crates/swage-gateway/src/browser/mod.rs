@@ -43,7 +43,7 @@ use tracing::{debug, warn};
 
 pub use lifecycle::{BrowserConfig, BrowserTurn};
 pub use render::{RefEntry, RefTable, RenderedSnapshot, render_snapshot};
-use render::{element_reference, parse_reference_snapshot, tail_truncate};
+use render::{element_reference, parse_reference_snapshot, prepare_snapshot, tail_truncate};
 use session_pages::SessionPages;
 
 const DEFAULT_PROFILE: &str = "default";
@@ -1106,15 +1106,14 @@ impl BrowserTurn {
         }
         let url = current_url(&page.page).await?;
         let title = current_title(&page.page).await?;
-        let rendered = render_snapshot(
+        let snapshot = prepare_snapshot(
             &nodes,
             &url,
             &title,
             page.snapshot_seq,
-            self.max_snapshot_bytes,
             &page.masked_backend_nodes,
         );
-        if !rendered.has_page_content {
+        if !snapshot.has_page_content() {
             let rendered = dom_snapshot(
                 &page.page,
                 &url,
@@ -1134,6 +1133,12 @@ impl BrowserTurn {
                 refs: rendered.refs,
             });
         }
+        let priority = if snapshot.exceeds(self.max_snapshot_bytes) {
+            self.snapshot_priority().await?
+        } else {
+            render::SnapshotPriority::default()
+        };
+        let rendered = snapshot.finish(self.max_snapshot_bytes, priority);
         page.refs = rendered.refs.clone();
         let include_output = matches!(kind, BrowserActionKind::Action | BrowserActionKind::Read);
         Ok(BrowserObservation {
@@ -2027,7 +2032,6 @@ async fn dom_snapshot(
         full.clone()
     };
     Ok(RenderedSnapshot {
-        has_page_content: !refs.is_empty(),
         full_output: (output.len() < full.len()).then_some(full),
         output,
         refs,

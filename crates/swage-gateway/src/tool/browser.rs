@@ -86,7 +86,7 @@ impl Tool for BrowserNavigateTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let url = string_param(&params, "url", self.name())?;
-        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
         let observation = with_site_decisions(&browser, self.name(), ctx, true, async |sites| {
             browser.navigate_with_sites(url, sites).await
         })
@@ -268,7 +268,7 @@ impl Tool for BrowserSnapshotTool {
     }
 
     async fn execute(&self, _params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
         let observation = with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
             browser.snapshot_with_sites(sites).await
         })
@@ -309,7 +309,7 @@ impl Tool for BrowserClickTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let reference = string_param(&params, "ref", self.name())?;
-        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
         let (observation, audit) =
             with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
                 browser.click_with_sites(reference, sites).await
@@ -376,7 +376,7 @@ impl Tool for BrowserTypeTool {
             .get("replace")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
         let (observation, audit) =
             with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
                 browser
@@ -428,7 +428,7 @@ impl Tool for BrowserSelectTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let reference = string_param(&params, "ref", self.name())?;
         let value = string_param(&params, "value", self.name())?;
-        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
         let (observation, audit) =
             with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
                 browser.select_with_sites(reference, value, sites).await
@@ -496,7 +496,7 @@ impl Tool for BrowserScrollTool {
                 message: "provide either direction or ref".to_string(),
             });
         }
-        let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
+        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
         let (observation, audit) =
             with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
                 browser.scroll_with_sites(direction, reference, sites).await

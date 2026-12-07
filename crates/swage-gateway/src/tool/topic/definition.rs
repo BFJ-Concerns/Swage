@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "List this installation's topics with their settings, or change one topic's name, \
      description or tags. A topic is shared context a session can be started in: its \
@@ -20,6 +21,11 @@ pub(super) const DESCRIPTION: &str = "List this installation's topics with their
      trail against the calling session, naming each field it changed with the value before \
      and after. This tool does not create or delete a topic, attach a workspace to one, or \
      move a session between topics; the person does those in the web UI.";
+
+pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
+    action: "list",
+    arguments: &["topic_id", "name", "description", "tags"],
+}];
 
 pub(super) fn parameters() -> Value {
     json!({

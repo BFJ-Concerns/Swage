@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "List the model providers this installation is configured with and the models each \
      serves, or change a model's default reasoning effort and which model is the default. \
@@ -23,6 +24,11 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      before and after. The person sees the new value in Settings. Adding or removing a \
      provider or a model, changing an endpoint and storing a credential are done by the \
      person in Settings: this tool neither returns nor accepts a credential.";
+
+pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
+    action: "list",
+    arguments: &["provider", "model", "default_effort", "make_default"],
+}];
 
 pub(super) fn parameters() -> Value {
     json!({

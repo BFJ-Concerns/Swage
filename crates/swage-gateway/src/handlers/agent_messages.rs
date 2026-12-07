@@ -199,7 +199,7 @@ async fn execute_external_delegate_message(
         .map_err(|error| ApiError::internal(error.to_string()))?;
         let browser = state
             .browser_runtime
-            .for_turn(String::new(), &target_resolved.runtime.tools.browser)
+            .for_turn(String::new(), &target_resolved)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?;
         (target_resolved, browser)
