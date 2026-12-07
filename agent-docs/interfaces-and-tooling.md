@@ -1043,11 +1043,22 @@ The HTTP response is `202 Accepted`. On an idle conversation its
 `turn_id` identifies the running turn the request found on its thread, or is
 null when the gateway could not identify one. When the queue drains,
 `queue_drained` lists `queued.id` in `queued_ids` with the turn ID of the
-whole batch. A request in the batch that an inbound hook or admission
-refuses takes a failed turn of its own instead, so the batch's turn is not
-always the request's. The request's own turn is the `turn_id` on its message
-in `GET /api/conversations/<id>` (`ConversationDetail.messages`); poll that
-turn for the request's record.
+whole batch, and `queued_message_sent` maps each `queued_id` to the
+recorded message's `id`. A request in the batch that is refused does not
+run in that turn:
+
+- Refused at admission, or by an inbound hook that refuses: the message is
+  kept, its `turn_id` names a failed turn of its own, and
+  `request_recorded` carries it; read it in `GET /api/conversations/<id>`
+  (`ConversationDetail.messages`) and poll that turn.
+- Vetoed by a plugin's `message_inbound` hook: the message is deleted
+  (`messages_removed` names its `id`), and a platform-origin message saying
+  the request was refused and not kept carries the failed turn's
+  `turn_id`.
+
+When no request in the batch is admitted, the last refused one fails on
+the batch's own turn rather than a separate one. Poll the turn a request's
+message (or its refusal notice) names for its record.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the
