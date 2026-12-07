@@ -90,3 +90,6 @@ mod provider_refusal_gateway_integration;
 
 #[path = "integration/sandbox_development_integration.rs"]
 mod sandbox_development_integration;
+
+#[path = "integration/rewritten_reply_integration.rs"]
+mod rewritten_reply_integration;

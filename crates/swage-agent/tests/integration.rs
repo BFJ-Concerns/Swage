@@ -1213,56 +1213,60 @@ async fn streaming_turn_reuses_existing_pending_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn streaming_turn_applies_after_response_hook_and_leak_scan() {
-    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
     let raw_secret = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
-    let provider = Arc::new(StreamingProvider::new(vec![vec![
-        StreamChunk::Delta {
-            content: format!("secret: {raw_secret}"),
-        },
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 5,
-            output_tokens: 5,
-        }),
-        StreamChunk::Done {
-            finish_reason: Some(FinishReason::Stop),
-        },
-    ]]));
+    let (first, second) = raw_secret.split_at(20);
 
-    let mut hook_registry = HookRegistry::new();
-    hook_registry.register(HookRegistration::new(Arc::new(AppendAfterResponseHook {
-        suffix: " [approved]".into(),
-    })));
+    for suffix in [None, Some(" [approved]")] {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(vec![vec![
+            StreamChunk::Delta {
+                content: format!("secret: {first}"),
+            },
+            StreamChunk::Delta {
+                content: second.into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]]));
+        let mut builder = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage.clone())
+            .leak_detector(Arc::new(
+                LeakDetector::new(vec![]).expect("default leak patterns"),
+            ));
+        if let Some(suffix) = suffix {
+            let mut hooks = HookRegistry::new();
+            hooks.register(HookRegistration::new(Arc::new(AppendAfterResponseHook {
+                suffix: suffix.into(),
+            })));
+            builder = builder.hook_registry(Arc::new(hooks));
+        }
+        let agent = builder.build().expect("agent");
 
-    let agent = AgentBuilder::new()
-        .config(resolved_config("agent-a"))
-        .provider(provider)
-        .storage(storage.clone())
-        .hook_registry(Arc::new(hook_registry))
-        .leak_detector(Arc::new(
-            LeakDetector::new(vec![]).expect("default leak patterns"),
-        ))
-        .build()
-        .expect("agent");
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let outbound = agent
+            .process_turn_streaming(
+                test_request(topic.id, session.id, thread.id, "Check output", None),
+                event_tx,
+            )
+            .await
+            .expect("streaming turn should succeed");
 
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    let outbound = agent
-        .process_turn_streaming(
-            test_request(topic.id, session.id, thread.id, "Check output", None),
-            event_tx,
-        )
-        .await
-        .expect("streaming turn should succeed");
-
-    assert!(
-        outbound.response.contains("[approved]"),
-        "after-response hook suffix missing: {}",
-        outbound.response
-    );
-    assert!(
-        !outbound.response.contains(raw_secret),
-        "leak detector should redact the raw secret: {}",
-        outbound.response
-    );
+        let expected = format!("secret: [REDACTED:api_key]{}", suffix.unwrap_or_default());
+        let shown: String = drain_events(event_rx)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::Token { content } => Some(content),
+                _ => None,
+            })
+            .collect();
+        let turn = storage.get_turn(outbound.turn_id).await.unwrap().unwrap();
+        assert_eq!(outbound.response, expected);
+        assert_eq!(turn.assistant_response.as_deref(), Some(expected.as_str()));
+        assert_eq!(shown, expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1307,6 +1311,7 @@ async fn output_schema_retry_reuses_streaming_runtime() {
         .config(config)
         .provider(provider.clone())
         .storage(storage)
+        .leak_detector(Arc::new(LeakDetector::default()))
         .build()
         .expect("agent");
 
@@ -1349,6 +1354,15 @@ async fn output_schema_retry_reuses_streaming_runtime() {
     assert!(retry_feedback_text.contains(&first_declaration_text));
 
     let events = drain_events(event_rx);
+    let shown: String = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Token { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, r#"{"answer":"ok"}"#);
+    assert_eq!(shown, outbound.response);
     let prepared_requests: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
