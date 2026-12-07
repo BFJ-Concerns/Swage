@@ -1129,11 +1129,12 @@ fn swage_database_path() -> Result<PathBuf, swage_config::ConfigProblem> {
 /// The provider that serves a turn for the configuration's selected model.
 ///
 /// The runtime provider routes a request to the first catalogue entry whose
-/// upstream model id it names. Reuse it only when that entry's provider ID
-/// and every connection setting of its provider entry, credential included,
-/// match the turn's configuration. A different route, or a model absent from
-/// the runtime chain, needs a provider built from the turn's configuration,
-/// where the selected entry leads.
+/// upstream model id it names. Reuse it only when that entry's provider ID,
+/// its reasoning setting (the one setting of an entry its adapter is built
+/// with), and every connection setting of its provider entry, credential
+/// included, match the turn's configuration. A different route, or a model
+/// absent from the runtime chain, needs a provider built from the turn's
+/// configuration, where the selected entry leads.
 pub(crate) async fn selected_model_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
@@ -1210,6 +1211,8 @@ fn runtime_serves_selected_route(
             let selected_endpoint = config.providers.entries.get(&selected.provider_id)?;
             Some(
                 model.provider_id == selected.provider_id
+                    && model.capabilities.reasoning_replay
+                        == selected.capabilities.reasoning_replay
                     && same_connection(runtime_endpoint, selected_endpoint),
             )
         })
@@ -3088,6 +3091,55 @@ mod tests {
         assert!(runtime_serves_selected_route(
             &config_with(default_url),
             &config_with(explicit_default)
+        ));
+    }
+
+    /// Two catalogue entries may serve one upstream model on one provider
+    /// with different reasoning settings. The runtime provider routes the
+    /// model to the first, so a turn on the other builds its own provider
+    /// rather than take the first entry's setting.
+    #[test]
+    fn an_entry_set_apart_from_the_runtime_route_does_not_reuse_it() {
+        let entry = |replay| ModelEndpointConfig {
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                reasoning_replay: replay,
+                ..Default::default()
+            },
+            ..model("proxy", "gpt-6-luna")
+        };
+        let config = |selected: &str| swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "proxy".to_string(),
+                entries: [(
+                    "proxy".to_string(),
+                    endpoint(Protocol::OpenAi, "https://proxy.example/v1".to_owned()),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: selected.to_string(),
+                entries: [
+                    (
+                        "luna".to_string(),
+                        entry(Some(swage_config::ReasoningReplay::Off)),
+                    ),
+                    (
+                        "luna-replayed".to_string(),
+                        entry(Some(swage_config::ReasoningReplay::EveryRequest)),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ..Default::default()
+        };
+        let runtime = config("luna");
+
+        assert!(runtime_serves_selected_route(&runtime, &config("luna")));
+        assert!(!runtime_serves_selected_route(
+            &runtime,
+            &config("luna-replayed")
         ));
     }
 
