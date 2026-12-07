@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use swage_core::ScopeLocation;
 
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
@@ -437,18 +437,14 @@ fn apply_model_edits(
                 "Model '{id}' was removed while Settings was open. Reopen Settings to edit the current catalogue."
             )));
         };
-        let before = json!(original);
-        let after = json!(edited);
-        let mut next = json!(current);
-        let fields = next
-            .as_object_mut()
-            .expect("model settings serialise as an object");
-        for key in before
-            .as_object()
-            .unwrap()
-            .keys()
-            .chain(after.as_object().unwrap().keys())
-        {
+        let (Value::Object(before), Value::Object(after), Value::Object(mut fields)) =
+            (json!(original), json!(edited), json!(current))
+        else {
+            return Err(ApiError::validation(
+                "Model settings must serialise as an object".into(),
+            ));
+        };
+        for key in before.keys().chain(after.keys()) {
             if before.get(key) != after.get(key) {
                 match after.get(key) {
                     Some(value) => {
@@ -460,7 +456,7 @@ fn apply_model_edits(
                 }
             }
         }
-        *current = serde_json::from_value(next)
+        *current = serde_json::from_value(Value::Object(fields))
             .map_err(|error| ApiError::validation(error.to_string()))?;
     }
     for (id, model) in draft {

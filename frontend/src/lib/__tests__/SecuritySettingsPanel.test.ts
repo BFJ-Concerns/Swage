@@ -100,7 +100,7 @@ it("shows the confinement and questions new unrestricted sessions use", async ()
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
   const readout = document.querySelector('[aria-label="Effective security checks"]')!;
-  expect(readout.textContent).toContain("Sandbox: Off");
+  expect(readout.textContent).toContain("Sandbox for new sessions: Off");
   expect(readout.textContent).toContain("Approval prompts for new sessions: none");
 });
 
