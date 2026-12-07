@@ -304,6 +304,17 @@ describe("SettingsPage", () => {
     expect(cleared.capabilities?.reasoning_replay).toBeUndefined();
   });
 
+  it.each(["plugin", "codex"] as const)("omits Earlier reasoning for %s models", async (protocol) => {
+    const settings = configuredProvider("stored");
+    settings.providers.proxy.protocol = protocol;
+    settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("MixedCase-Model");
+    expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).toBeNull();
+  });
+
   it.each(["env", "file"] as const)("renders governed %s credentials without offering pasted rotation", async (backend) => {
     const settings = configuredProvider("stored");
     const reference = "secret://" + backend + "/chosen";

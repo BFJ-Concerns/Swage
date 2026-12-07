@@ -9,6 +9,7 @@
     models: [string, ModelSettings][];
     defaultModel: string;
     codexUsable: boolean;
+    supportsReasoningReplay: boolean;
     selected: boolean;
     query: string;
     discoveredModels: DiscoveredModel[];
@@ -24,7 +25,7 @@
     ondiscoveradd: (model: DiscoveredModel) => void;
   }
 
-  let { providerId, providerName, models, defaultModel, codexUsable, selected, query, discoveredModels, addedModelIds, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, ondiscoveradd }: Props = $props();
+  let { providerId, providerName, models, defaultModel, codexUsable, supportsReasoningReplay, selected, query, discoveredModels, addedModelIds, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, ondiscoveradd }: Props = $props();
 
   const reasoningReplayLabel = settingsLabels["models.*.capabilities.reasoning_replay"];
 
@@ -51,7 +52,9 @@
           <span>{model.context_window ? `${model.context_window.toLocaleString()} ctx` : "context unknown"}</span>
           <span>{model.generation_preset ?? "provider generation defaults"}</span>
           <label class="model-effort"><span aria-hidden="true">{settingsLabels["models.*.default_effort"]}</span><select aria-label={`${settingsLabels["models.*.default_effort"]} for ${modelKey}`} bind:value={model.default_effort}><option value={undefined}>No effort</option><option value="off">Off</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Maximum</option></select></label>
-          <label class="model-effort" title="Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back on every request wherever Swage knows the form the provider takes it in, which excludes Codex and a plugin's adapter."><span aria-hidden="true">{reasoningReplayLabel}</span><select aria-label={`${reasoningReplayLabel} for ${modelKey}`} value={model.capabilities?.reasoning_replay ?? ""} onchange={(event) => setReasoningReplay(model, event.currentTarget.value)}><option value="">Provider default</option><option value="every_request">Sent back</option><option value="tool_rounds">Within a turn only</option><option value="off">Not sent back</option></select></label>
+          {#if supportsReasoningReplay}
+            <label class="model-effort" title="Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back on every request wherever Swage knows the form the provider takes it in, which excludes Codex and a plugin's adapter."><span aria-hidden="true">{reasoningReplayLabel}</span><select aria-label={`${reasoningReplayLabel} for ${modelKey}`} value={model.capabilities?.reasoning_replay ?? ""} onchange={(event) => setReasoningReplay(model, event.currentTarget.value)}><option value="">Provider default</option><option value="every_request">Sent back</option><option value="tool_rounds">Within a turn only</option><option value="off">Not sent back</option></select></label>
+          {/if}
           {#if defaultModel === modelKey}<span class="fact-strong">Default</span>{/if}
         </div>
         <div class="opt-row row-actions">
