@@ -447,8 +447,9 @@ Dispatch-bound intersection also handles approval requirements:
   `require_approval` entries for tools in the resulting allow set. A wildcard
   dispatcher leaves the worker's existing entries in place, including any for
   tools the worker cannot call.
-- The dispatcher adds approval requirements for tools in the resulting allow
-  set that the worker's policy does not already require approval for. An
+- The dispatcher's own `require_approval` entries carry onto the worker, for
+  tools in the resulting allow set that the worker's policy does not already
+  require approval for. No other approval requirement is added. An
   attended worker pauses for a decision. An unattended worker passes tool
   review automatically.
 
@@ -744,6 +745,8 @@ you also choose how far your answer reaches.
 | A tool's call | The tool is on the `require_approval` list, or a hook asked for a review |
 | A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
 | Running without the sandbox | The sandbox could not start (see above) |
+| A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
+| Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
 
 ### How far an answer reaches
 
@@ -995,10 +998,13 @@ The shipped locations are `context.assembly`, `context.working_norms`,
 instruction a conversation summary is written under, selected when a
 session first needs a summary), `prompts.request_judge` (the judge's
 instruction), `turn.closing_account_request` (the request for a final
-account when the model's last round after tool rounds returns none) and
-`prompts.delivered_material_frame` (the frame around material another
-conversation wrote, such as a delegated agent's result, when it reaches the
-model).
+account when the model's last round after tool rounds returns none),
+`turn.reasoning_replay_default` (how far earlier reasoning is sent back to
+a model that has no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)
+setting of its own), `browser.snapshot_priority` (what a browser snapshot
+too large for its limit keeps) and `prompts.delivered_material_frame` (the
+frame around material another conversation wrote, such as a delegated
+agent's result, when it reaches the model).
 
 The request judge is configured at install scope. Set
 `prompts.request_judge` in the install's experimentation settings. Topic
@@ -1072,7 +1078,18 @@ For shipped locations outside `context.assembly`, the gateway determines
 which variants are available. `context.working_norms` offers `authored-v1`
 (the default) and `family-fallback`. `task.prompt` and
 `prompts.memory_curator` each have a single choice, `definition` and
-`default` respectively.
+`default` respectively. `turn.reasoning_replay_default` has a single choice,
+`provider_default`, and a model's own setting always wins over it.
+
+`browser.snapshot_priority` offers `page-outline` (the default), which keeps
+a page's headings and navigation longest when a snapshot is cut down, and
+`interactive`, which gives them no special place: sections holding links or
+controls are kept longest, and headings or navigation without any are cut
+like prose. Both
+are drawn only once the location has an entry of its own under
+`[experimentation.locations]`; without one, every session uses
+`page-outline`. A session's choice is made the first time one of its
+snapshots is too large for its limit.
 
 ### Operator history
 
@@ -1097,6 +1114,13 @@ part is kept verbatim, and every other context element (orientation, norms,
 prompts, briefings, skills) is rendered afresh from its sources. The summary
 is written against the carried elements, so it records what the conversation
 established rather than restating what the context already says.
+
+Wherever Swage cuts a conversation down to fit — the split between summary
+and kept history, or a context `budget` too small for the whole history —
+the history it keeps opens on a user message, never on the model's own turn
+or a tool result. The split moves forward to the next user message, or back
+to the nearest earlier one where there is none after it, and a tool-using
+exchange is kept from the request that began it.
 
 ### Wall-triggered succession
 

@@ -118,6 +118,14 @@ Memory tab with that page selected. The `scope` parameter identifies
 whether the page belongs to the general memory or a specific topic;
 a reference alone does not identify a page across scopes.
 
+The curator cites a fact's source as `(conversation <uuid>, message <n>)`,
+`<n>` being the message's `position` (`transcript_brief` in
+`memory_curation.rs`). The Memory tab renders each citation in a page body
+as a link to `/conversations/<uuid>#message-<n>`. The conversation view
+gives each message of the conversation's root thread the id
+`message-<position>` (none while a branch is the active thread), scrolls a
+fragment's message into view on load and outlines it.
+
 ## Operator history
 
 The operator history pane reads `GET /api/operator/history`
@@ -263,7 +271,8 @@ history and lineage and refuses further turns.
 
 ### Message identity
 
-Every `MessageView` carries its own `id` and `thread_id`. The `id` is what
+Every `MessageView` carries its own `id`, its `thread_id` and its
+`position`, the recorded message number within its thread. The `id` is what
 a branch is taken from (`from_message_id` in the branch request).
 
 ### Audit
@@ -423,6 +432,41 @@ model_id = "<upstream-model-id>"
 Configure the provider and model before starting the first turn or handling
 sandbox/tool approvals. The [first-session procedure](first-session.md)
 starts after setup.
+
+### Earlier reasoning
+
+`models.entries.<id>.capabilities.reasoning_replay` (`ReasoningReplay` in
+`swage-protocol/src/client/settings.rs`) sets how far a model's earlier
+reasoning is sent back to it. Settings → Providers shows it on each model
+row as **Earlier reasoning**.
+
+| Value | Settings choice | Sent back |
+|---|---|---|
+| absent | Provider default | `every_request` for protocols `openai`, `openai-responses`, `anthropic`, `google`, `openrouter`; `off` for `codex` and `plugin` (`Protocol::default_reasoning_replay`) |
+| `every_request` | Sent back | On requests after a tool result and on every later turn |
+| `tool_rounds` | Within a turn only | Only within the producing turn, on requests after its tool results |
+| `off` | Not sent back | Never |
+
+- Resolution per turn (`turn_reasoning_replay` in
+  `turn/configuration.rs`): the model's own value; else the session's draw
+  at `turn.reasoning_replay_default`; else the protocol default. A model
+  whose `provider_id` names no configured provider gets `off`.
+- Reasoning is kept as `NativeReasoning` (`format`, `provider`, `model`,
+  `item`) and goes back only where all three match the turn's model entry's
+  provider id, upstream `model_id` and protocol form. Another model's
+  reasoning is dropped from history (`keep_reasoning_sent_back` in
+  `turn/history.rs`). A branch copies the reasoning of each turn it copies
+  (`provider_round_reasoning` rows), so its next request carries it.
+- Reasoning kept for sending back counts in the compaction estimate and the
+  context tokeniser, at a quarter of its stored length in tokens.
+- `openai-responses`: a value of `tool_rounds` or `every_request` adds
+  `include: ["reasoning.encrypted_content"]` to every request; `off` never
+  adds it; absent adds it only for a model the adapter recognises as
+  reasoning or a request that sets effort.
+- The setting does not change effort; see
+  [Effort](agents-and-permissions.md#effort).
+- A Settings save or a `model_provider` `update` applies from each
+  session's next turn; a hand edit of `config.toml` needs a restart.
 
 ## Provider credentials
 
@@ -1389,6 +1433,24 @@ turn's grants and installed capabilities.
 | `browser_select` | Choose an option in a page control. |
 | `browser_scroll` | Scroll the current page. |
 
+Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
+(`[tools.browser]`, default `40000`) the snapshot is elided
+(`truncate_snapshot` in `browser/render.rs`):
+
+- Each elided subtree becomes one line,
+  `... (N nodes elided - full snapshot saved)`, until the output fits; the
+  full snapshot is written as an artefact (see
+  [Workspace tool output](#workspace-tool-output)).
+- Never elided: the root, single-node subtrees, and any subtree holding
+  the opening paragraph of the `main` or `article` landmark.
+- Elision order: under the default `page-outline` priority, subtrees with
+  no heading or navigation before those with one; then subtrees with no
+  interactive element before those with one; then deeper first; then
+  heavier first. The `interactive` priority drops the first criterion (see
+  `browser.snapshot_priority` in
+  [Experimentation controls](agents-and-permissions.md#experimentation-controls)).
+- Output still over the limit is cut at the tail.
+
 ### Knowledge base
 
 | Tool | Use |
@@ -1483,9 +1545,10 @@ independently of attached workspace write permission:
 a non-truncated stream is reported inline and the artefact file is removed.
 `browser_click`, `browser_select`, and `browser_scroll` write a post-action
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. `browser_snapshot` writes a full accessibility snapshot as
-text only when the rendered snapshot is truncated; otherwise the result is
-inline with no artefact. `url_fetch` keeps every successfully fetched body
+never captures. Every browser tool writes the full accessibility snapshot
+as `snapshot.txt`, named by the result's `full_snapshot`, only when the
+returned snapshot was elided or cut; otherwise the result is inline with no
+artefact. `url_fetch` keeps every successfully fetched body
 whole, whatever its size — `raw-body.html` for HTML, `raw-body.txt` for
 other text — and reports the artefact even when the body fits inline.
 
@@ -1563,7 +1626,7 @@ The location names are `tools.<name>`,
 
 A provider entry with `protocol = "plugin"` names its adapter as
 `adapter = "<plugin>/<provider>"` and needs `base_url`; validation refuses
-either missing (`providers.entries.<id>.adapter`, `.base_url`). Settings
+an entry that lacks either (`providers.entries.<id>.adapter`, `.base_url`). Settings
 offers the `Plugin adapter` kind only while an installed plugin declares a
 provider. `swage_provider::TranslatedProvider` owns transport: it posts the
 body `request` returns to `<base_url>/<completion_path>` with

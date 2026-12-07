@@ -144,6 +144,17 @@ Each configurable domain is one tool whose name is also its grant and the
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section`; `save` with `plugin`, `section`, `revision`, `values` | One installed plugin's settings section, replaced whole; see [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
 
+`list` and `read` are observations (`Tool::effect` returns `Observe`): with
+the tool granted they run in a `read_only` session, where every other action
+is refused. On `model_provider`, `topic`, `security_settings`,
+`session_permission_preset` and `plugin_settings`, arguments the call's
+`list` or `read` action never reads are discarded before any check
+(`Tool::normalise_call`, `swage-tool/src/normalisation.rs`); an argument
+the action does read is validated as sent. The call record keeps the
+arguments as raised; a call that discarded arguments and was not refused
+also records the arguments it ran with under `admitted_as`
+(`Admission::admitted_as` is absent when they equal the raised ones).
+
 Every applied change is one `configuration_change` event with `source` the
 tool's name and `session_id` the calling session (`config_change.rs`).
 Changes apply to turns that start after them; a session keeps a model or
@@ -1052,10 +1063,15 @@ conversation summary is written under, selected when a session first needs a
 summary), `prompts.request_judge` (the request judge's instruction),
 `turn.closing_account_request` (the request for a final account when the last
 round after tool rounds returns none; sets
-`AgentConfig::closing_account_request`) and `prompts.delivered_material_frame`
+`AgentConfig::closing_account_request`), `turn.reasoning_replay_default`
+(the earlier-reasoning reach for a model with no `reasoning_replay` of its
+own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
+`browser.snapshot_priority` (which subtrees an over-limit browser snapshot
+elides last) and `prompts.delivered_material_frame`
 (the frame around material another conversation wrote — a delegated agent's
 result, a platform notice — drawn once per session). Constants:
-`LOCATION_*` in `swage-gateway/src/experimentation.rs`.
+`LOCATION_*` in `swage-gateway/src/experimentation.rs`, and
+`SNAPSHOT_PRIORITY_LOCATION` in `swage-gateway/src/browser/lifecycle.rs`.
 
 The request judge is configured at install scope. Set
 `prompts.request_judge` in the install's experimentation settings. Topic
@@ -1133,6 +1149,17 @@ Outside `context.assembly`, use the choices registered by the gateway.
 `context.working_norms` offers `authored-v1` (default) and
 `family-fallback`. `task.prompt` offers only `definition`.
 `prompts.memory_curator` offers only `default`.
+`turn.reasoning_replay_default` offers only `provider_default`; selection
+runs at turn admission, so it binds when the session starts its first turn
+and later turns reuse the record. A model's own `reasoning_replay`
+overrides it.
+`browser.snapshot_priority` offers `page-outline` (default: subtrees holding
+a heading or navigation are elided last) and `interactive` (no outline
+preference). `interactive` is registered only while the resolved
+`experimentation.locations` has a `"browser.snapshot_priority"` key;
+otherwise only `page-outline` is registered. Selection runs only when a
+snapshot exceeds `max_snapshot_bytes`, and an invalid pin fails the
+snapshot call with "the browser snapshot settings are invalid".
 
 ### How the effect shows in operator history
 
@@ -1156,6 +1183,22 @@ When a turn's assembled message list exceeds the configured
 the older part of the conversation history is replaced by a summary, the newer
 part is kept verbatim, and every other context element — orientation, norms,
 prompts, briefings, skills — is rendered afresh from its sources.
+
+Kept history always opens on a message from the person
+(`ChatMessage::is_from_person`: a user-role message that is not a replayed
+tool result):
+
+- Succession moves its split forward to the next such message, falling back
+  to the nearest earlier one (`swage-context/src/succession.rs`); a split
+  recorded by an earlier pass that does not open on one is refused. The
+  wall-diagnosis readers' slices are exempt.
+- Budget truncation (`swage-context/src/compaction.rs`) drops the oldest
+  rounds until the kept part opens on one, and the protected latest
+  exchange reaches back past its tool rounds to the message that began it.
+- The agent's summarising and truncating tiers
+  (`swage-agent/src/compaction.rs`) carry the message that began a tool
+  loop ahead of the kept rounds; the last-resort tier keeps the latest such
+  message alone.
 
 ### Wall-triggered succession
 
@@ -1437,6 +1480,14 @@ Memory tab with that page selected. The `scope` parameter identifies
 whether the page belongs to the general memory or a specific topic;
 a reference alone does not identify a page across scopes.
 
+The curator cites a fact's source as `(conversation <uuid>, message <n>)`,
+`<n>` being the message's `position` (`transcript_brief` in
+`memory_curation.rs`). The Memory tab renders each citation in a page body
+as a link to `/conversations/<uuid>#message-<n>`. The conversation view
+gives each message of the conversation's root thread the id
+`message-<position>` (none while a branch is the active thread), scrolls a
+fragment's message into view on load and outlines it.
+
 ## Operator history
 
 The operator history pane reads `GET /api/operator/history`
@@ -1582,7 +1633,8 @@ history and lineage and refuses further turns.
 
 ### Message identity
 
-Every `MessageView` carries its own `id` and `thread_id`. The `id` is what
+Every `MessageView` carries its own `id`, its `thread_id` and its
+`position`, the recorded message number within its thread. The `id` is what
 a branch is taken from (`from_message_id` in the branch request).
 
 ### Audit
@@ -1742,6 +1794,41 @@ model_id = "<upstream-model-id>"
 Configure the provider and model before starting the first turn or handling
 sandbox/tool approvals. The [first-session procedure](first-session.md)
 starts after setup.
+
+### Earlier reasoning
+
+`models.entries.<id>.capabilities.reasoning_replay` (`ReasoningReplay` in
+`swage-protocol/src/client/settings.rs`) sets how far a model's earlier
+reasoning is sent back to it. Settings → Providers shows it on each model
+row as **Earlier reasoning**.
+
+| Value | Settings choice | Sent back |
+|---|---|---|
+| absent | Provider default | `every_request` for protocols `openai`, `openai-responses`, `anthropic`, `google`, `openrouter`; `off` for `codex` and `plugin` (`Protocol::default_reasoning_replay`) |
+| `every_request` | Sent back | On requests after a tool result and on every later turn |
+| `tool_rounds` | Within a turn only | Only within the producing turn, on requests after its tool results |
+| `off` | Not sent back | Never |
+
+- Resolution per turn (`turn_reasoning_replay` in
+  `turn/configuration.rs`): the model's own value; else the session's draw
+  at `turn.reasoning_replay_default`; else the protocol default. A model
+  whose `provider_id` names no configured provider gets `off`.
+- Reasoning is kept as `NativeReasoning` (`format`, `provider`, `model`,
+  `item`) and goes back only where all three match the turn's model entry's
+  provider id, upstream `model_id` and protocol form. Another model's
+  reasoning is dropped from history (`keep_reasoning_sent_back` in
+  `turn/history.rs`). A branch copies the reasoning of each turn it copies
+  (`provider_round_reasoning` rows), so its next request carries it.
+- Reasoning kept for sending back counts in the compaction estimate and the
+  context tokeniser, at a quarter of its stored length in tokens.
+- `openai-responses`: a value of `tool_rounds` or `every_request` adds
+  `include: ["reasoning.encrypted_content"]` to every request; `off` never
+  adds it; absent adds it only for a model the adapter recognises as
+  reasoning or a request that sets effort.
+- The setting does not change effort; see
+  [Effort](agents-and-permissions.md#effort).
+- A Settings save or a `model_provider` `update` applies from each
+  session's next turn; a hand edit of `config.toml` needs a restart.
 
 ## Provider credentials
 
@@ -2708,6 +2795,24 @@ turn's grants and installed capabilities.
 | `browser_select` | Choose an option in a page control. |
 | `browser_scroll` | Scroll the current page. |
 
+Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
+(`[tools.browser]`, default `40000`) the snapshot is elided
+(`truncate_snapshot` in `browser/render.rs`):
+
+- Each elided subtree becomes one line,
+  `... (N nodes elided - full snapshot saved)`, until the output fits; the
+  full snapshot is written as an artefact (see
+  [Workspace tool output](#workspace-tool-output)).
+- Never elided: the root, single-node subtrees, and any subtree holding
+  the opening paragraph of the `main` or `article` landmark.
+- Elision order: under the default `page-outline` priority, subtrees with
+  no heading or navigation before those with one; then subtrees with no
+  interactive element before those with one; then deeper first; then
+  heavier first. The `interactive` priority drops the first criterion (see
+  `browser.snapshot_priority` in
+  [Experimentation controls](agents-and-permissions.md#experimentation-controls)).
+- Output still over the limit is cut at the tail.
+
 ### Knowledge base
 
 | Tool | Use |
@@ -2802,9 +2907,10 @@ independently of attached workspace write permission:
 a non-truncated stream is reported inline and the artefact file is removed.
 `browser_click`, `browser_select`, and `browser_scroll` write a post-action
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. `browser_snapshot` writes a full accessibility snapshot as
-text only when the rendered snapshot is truncated; otherwise the result is
-inline with no artefact. `url_fetch` keeps every successfully fetched body
+never captures. Every browser tool writes the full accessibility snapshot
+as `snapshot.txt`, named by the result's `full_snapshot`, only when the
+returned snapshot was elided or cut; otherwise the result is inline with no
+artefact. `url_fetch` keeps every successfully fetched body
 whole, whatever its size — `raw-body.html` for HTML, `raw-body.txt` for
 other text — and reports the artefact even when the body fits inline.
 
@@ -2882,7 +2988,7 @@ The location names are `tools.<name>`,
 
 A provider entry with `protocol = "plugin"` names its adapter as
 `adapter = "<plugin>/<provider>"` and needs `base_url`; validation refuses
-either missing (`providers.entries.<id>.adapter`, `.base_url`). Settings
+an entry that lacks either (`providers.entries.<id>.adapter`, `.base_url`). Settings
 offers the `Plugin adapter` kind only while an installed plugin declares a
 provider. `swage_provider::TranslatedProvider` owns transport: it posts the
 body `request` returns to `<base_url>/<completion_path>` with

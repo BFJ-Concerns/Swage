@@ -141,6 +141,11 @@ clicking a notice opens the Memory tab with that page selected. The link
 carries both the scope (general or the topic's id) and the page reference,
 since a reference alone does not identify a page across scopes.
 
+The curator cites where each fact came from as
+`(conversation <id>, message <n>)`. In a page opened on the Memory tab, each
+such citation is a link: it opens that conversation scrolled to the message,
+outlined so you can find it.
+
 Memory is the only way the operator reads and edits pages from Settings; there
 is no direct page-editing interface — every change runs through the curator.
 
@@ -414,6 +419,51 @@ Use the reference exactly as returned, including its backend and ID.
 provider accepts. Restart the gateway after hand-editing `config.toml`.
 Complete provider setup before starting the [first session](first-session.md).
 Handle any sandbox or tool approvals during its turns.
+
+### Earlier reasoning
+
+A model that reasons before it answers returns that reasoning with its
+reply. Many such models work best when the reasoning is sent back to them on
+later requests of the same conversation. Each model has a setting for how
+far back that goes: **Earlier reasoning**, on the model's row in
+**Settings → Providers**.
+
+| Choice | `reasoning_replay` | What is sent back |
+|---|---|---|
+| Provider default | (unset) | `every_request` for the `openai`, `openai-responses`, `anthropic`, `google` and `openrouter` protocols; `off` for Codex and a plugin adapter |
+| Sent back | `every_request` | The reasoning on the requests that follow a tool result, and on every later turn |
+| Within a turn only | `tool_rounds` | The reasoning only within the turn that produced it, on the requests that follow its tool results |
+| Not sent back | `off` | Nothing |
+
+Choose **Within a turn only** for a provider that wants earlier turns'
+reasoning left out, and **Not sent back** for one that rejects requests
+carrying reasoning. The setting does not decide whether or how hard a model
+reasons; that is its default effort (see
+[Effort](agents-and-permissions.md#effort)).
+
+Reasoning goes back only to the model that produced it, on the same
+provider entry, in the form that provider returned it. A conversation that
+moves to another model sends that model none of the earlier model's
+reasoning. Reasoning sent back takes up room in every request that carries
+it, and counts towards the context budget and the compaction threshold.
+
+On `openai-responses`, a provider returns reasoning in a form that can be
+sent back only when the request asks for it. Under the provider default,
+Swage asks for it only from a model it recognises as one that reasons or
+one with an effort set. **Sent back** or **Within a turn only** asks for it
+from any model, and **Not sent back** asks for it from none.
+
+In `config.toml` the setting is the model's `capabilities.reasoning_replay`:
+
+```toml
+[models.entries.gpt.capabilities]
+reasoning_replay = "tool_rounds"
+```
+
+A change saved in Settings applies from the next turn of every session on
+that model; after hand-editing `config.toml`, restart the gateway. An agent
+granted `model_provider` can also read and change it (see
+[Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
 ## Provider credentials
 
@@ -1158,7 +1208,16 @@ runtime is found, the gateway logs why and the tool refuses each call with
 that reason.
 
 **Browser** — `browser_navigate`, `browser_snapshot`, `browser_click`,
-`browser_type`, `browser_select`, and `browser_scroll`.
+`browser_type`, `browser_select`, and `browser_scroll`. Each returns a text
+snapshot of the page's accessibility tree. A snapshot larger than
+`max_snapshot_bytes` under `[tools.browser]` (40,000 bytes by default) is
+cut down to fit: whole sections of the page collapse to one line,
+`... (N nodes elided - full snapshot saved)`, and the full snapshot is saved
+as a file (see [Workspace tool output](#workspace-tool-output)). Prose
+sections collapse first, then sections holding links or controls, and
+sections holding headings or navigation last, so the model keeps an outline
+of the page. The opening paragraph of the page's main content is never
+collapsed.
 
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
 `knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.
@@ -1227,9 +1286,9 @@ stream is reported whole beside a long one, and two long streams take half
 the limit each. Three browser action tools — `browser_click`,
 `browser_select`, and `browser_scroll` — write a post-action screenshot when
 the browser screenshot policy is not Off; `browser_type` never captures.
-`browser_snapshot` writes a full
-accessibility snapshot as text only when the rendered snapshot is truncated;
-otherwise the result is inline with no artefact file. `url_fetch` keeps
+Every browser tool writes the full
+accessibility snapshot as `snapshot.txt` only when the snapshot it returns
+was cut down; otherwise the result is inline with no artefact file. `url_fetch` keeps
 every body it fetches whole, whatever its size — `raw-body.html` for HTML,
 `raw-body.txt` for other text — and reports the file even when the body
 fits inline.
@@ -1542,7 +1601,7 @@ what it does: a `tool_result_read` reads a stored result only of the
 reply's own thread, and a `python_execute` program's calls run as calls of
 the action under the program's call. Pressing the control answers no
 question. A call that needs the person's approval, such as `file_write`
-under the default settings, or that reaches a location outside what the
+where `require_approval` lists it, or that reaches a location outside what the
 session may reach, is asked in the reply's conversation as the action's
 own question — the tool first, then the location, as for a turn's call.
 A Python program's call is asked about the same way, on its own: the

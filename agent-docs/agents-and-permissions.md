@@ -143,6 +143,17 @@ Each configurable domain is one tool whose name is also its grant and the
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section`; `save` with `plugin`, `section`, `revision`, `values` | One installed plugin's settings section, replaced whole; see [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
 
+`list` and `read` are observations (`Tool::effect` returns `Observe`): with
+the tool granted they run in a `read_only` session, where every other action
+is refused. On `model_provider`, `topic`, `security_settings`,
+`session_permission_preset` and `plugin_settings`, arguments the call's
+`list` or `read` action never reads are discarded before any check
+(`Tool::normalise_call`, `swage-tool/src/normalisation.rs`); an argument
+the action does read is validated as sent. The call record keeps the
+arguments as raised; a call that discarded arguments and was not refused
+also records the arguments it ran with under `admitted_as`
+(`Admission::admitted_as` is absent when they equal the raised ones).
+
 Every applied change is one `configuration_change` event with `source` the
 tool's name and `session_id` the calling session (`config_change.rs`).
 Changes apply to turns that start after them; a session keeps a model or
@@ -1051,10 +1062,15 @@ conversation summary is written under, selected when a session first needs a
 summary), `prompts.request_judge` (the request judge's instruction),
 `turn.closing_account_request` (the request for a final account when the last
 round after tool rounds returns none; sets
-`AgentConfig::closing_account_request`) and `prompts.delivered_material_frame`
+`AgentConfig::closing_account_request`), `turn.reasoning_replay_default`
+(the earlier-reasoning reach for a model with no `reasoning_replay` of its
+own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
+`browser.snapshot_priority` (which subtrees an over-limit browser snapshot
+elides last) and `prompts.delivered_material_frame`
 (the frame around material another conversation wrote — a delegated agent's
 result, a platform notice — drawn once per session). Constants:
-`LOCATION_*` in `swage-gateway/src/experimentation.rs`.
+`LOCATION_*` in `swage-gateway/src/experimentation.rs`, and
+`SNAPSHOT_PRIORITY_LOCATION` in `swage-gateway/src/browser/lifecycle.rs`.
 
 The request judge is configured at install scope. Set
 `prompts.request_judge` in the install's experimentation settings. Topic
@@ -1132,6 +1148,17 @@ Outside `context.assembly`, use the choices registered by the gateway.
 `context.working_norms` offers `authored-v1` (default) and
 `family-fallback`. `task.prompt` offers only `definition`.
 `prompts.memory_curator` offers only `default`.
+`turn.reasoning_replay_default` offers only `provider_default`; selection
+runs at turn admission, so it binds when the session starts its first turn
+and later turns reuse the record. A model's own `reasoning_replay`
+overrides it.
+`browser.snapshot_priority` offers `page-outline` (default: subtrees holding
+a heading or navigation are elided last) and `interactive` (no outline
+preference). `interactive` is registered only while the resolved
+`experimentation.locations` has a `"browser.snapshot_priority"` key;
+otherwise only `page-outline` is registered. Selection runs only when a
+snapshot exceeds `max_snapshot_bytes`, and an invalid pin fails the
+snapshot call with "the browser snapshot settings are invalid".
 
 ### How the effect shows in operator history
 
@@ -1155,6 +1182,22 @@ When a turn's assembled message list exceeds the configured
 the older part of the conversation history is replaced by a summary, the newer
 part is kept verbatim, and every other context element — orientation, norms,
 prompts, briefings, skills — is rendered afresh from its sources.
+
+Kept history always opens on a message from the person
+(`ChatMessage::is_from_person`: a user-role message that is not a replayed
+tool result):
+
+- Succession moves its split forward to the next such message, falling back
+  to the nearest earlier one (`swage-context/src/succession.rs`); a split
+  recorded by an earlier pass that does not open on one is refused. The
+  wall-diagnosis readers' slices are exempt.
+- Budget truncation (`swage-context/src/compaction.rs`) drops the oldest
+  rounds until the kept part opens on one, and the protected latest
+  exchange reaches back past its tool rounds to the message that began it.
+- The agent's summarising and truncating tiers
+  (`swage-agent/src/compaction.rs`) carry the message that began a tool
+  loop ahead of the kept rounds; the last-resort tier keeps the latest such
+  message alone.
 
 ### Wall-triggered succession
 
