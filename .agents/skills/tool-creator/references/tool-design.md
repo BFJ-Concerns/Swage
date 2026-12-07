@@ -126,15 +126,15 @@ arguments, its configuration or state it already holds has not started it.
 - **Failed or rejected after the work.** The work was attempted and the tool
   has its answer. Return the error with `.after_execution()`: a file that
   was not there to open, a service that answered with a refusal, a program
-  that raised, an offset beyond the result it indexes. The person is told the
-  call failed. The model reads the error alone, and where the error is a
-  rejected argument it first reads that the operation ran before its result
-  was rejected.
-- **Completion unconfirmed.** The work was started and the tool cannot say
-  how it ended: a request that got no answer, a worker that died, a time
-  limit that ran out. Return `ExecutionFailed` or `Timeout` as it is. The
-  person is told completion is unconfirmed, and the model reads, ahead of
-  the error, that the operation may have run.
+  that raised, an offset beyond the result it indexes. The tool card says the
+  call failed or that it ran and its result was rejected. For a rejected
+  argument, the model reads that the operation ran before its result was
+  rejected, followed by the error. For a failure it reads the error alone.
+- **Completion unconfirmed.** The tool cannot confirm whether the work ran
+  to completion. This can happen when a request gets no answer, a worker
+  dies or a time limit runs out. Return `ExecutionFailed` or `Timeout` as it
+  is. The person is told completion is unconfirmed, and the model reads,
+  ahead of the error, that the operation may have run.
 
 One tool often returns all three. A tool that sends a request to a
 configured service, as `web_search` does:
@@ -149,7 +149,7 @@ let config = self.provider_config.as_ref().ok_or_else(|| {
     .before_execution()
 })?;
 
-// Unconfirmed: the request was sent and no answer came back.
+// Unconfirmed: sending the request produced no response.
 let response = request.send().await.map_err(|error| {
     ToolError::ExecutionFailed {
         name: self.name().to_owned(),
@@ -182,11 +182,10 @@ work may have run, so neither is a neutral default.
   ran is wrapped by hand, as `ToolError::ExecutionUncertain { source:
   Box::new(error) }`. `.execution_uncertain()` leaves a parameter rejection
   as a refusal, and that would say nothing ran.
-- The marking is part of the typed error, and the sandbox channel returns a
-  tool's error as text. Every failure of a tool that runs in the sandbox
-  child is therefore told as unconfirmed, so a tool whose failures have to be
-  told as refused or as confirmed returns true from
-  `requires_device_execution()` (the skill's *Wiring a tool*).
+- The sandbox child sends a tool's error as text and dispatch reports the
+  error as unconfirmed. A tool that needs to preserve timing on its errors
+  returns true from `requires_device_execution()` (the skill's *Wiring a
+  tool*).
 
 Dispatch does the same for its own refusals: a call it stops at permission,
 rate limit, schema validation, `validate_call` or a hook's veto is told as
@@ -199,10 +198,10 @@ model reads.
 
 ### The message
 
-An error message is read by the model. Name what was wrong and how to fix
-the call, and leave out stack traces. The model is given the message's first
-line, shortened to a limit (`compact_tool_error_detail`, beside
-`format_tool_error_for_model`), so what the caller must know goes there.
+Put what went wrong and how to fix the call in the error message's first
+non-empty line. Keep it short enough for the model to see the whole detail
+within `MAX_MODEL_TOOL_ERROR_DETAIL_CHARS` (see `compact_tool_error_detail`
+in `crates/swage-agent/src/agent.rs`). Leave out stack traces.
 
 ## Permissions
 
