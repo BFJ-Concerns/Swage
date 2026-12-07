@@ -105,14 +105,14 @@ mod tests {
     use swage_core::{FinishReason, StreamChunk};
 
     use super::*;
-    use crate::turn::tests::{
+    use crate::test_support::{
         make_state_with_approval_gated_echo, make_state_with_config, make_state_with_session,
         sandboxed_turn_config,
     };
 
     #[tokio::test]
     async fn automated_turn_without_a_response_reports_a_runtime_failure() {
-        use crate::turn::tests::{
+        use crate::test_support::{
             EmptyPendingProvider, MockStorage, make_state_with_provider_and_root,
         };
         let polled = Arc::new(tokio::sync::Notify::new());
@@ -132,7 +132,7 @@ mod tests {
             let state = state.clone();
             async move { run_placeholder_turn(&state, session_id, "Work", turn_id).await }
         });
-        tokio::time::timeout(crate::turn::tests::HANG_BOUND, polled.notified())
+        tokio::time::timeout(crate::test_support::HANG_BOUND, polled.notified())
             .await
             .expect("automated turn reaches its provider");
         crate::turn::cancel_turn(&state, session_id).await.unwrap();
@@ -160,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn automated_turn_with_a_missing_record_reports_a_runtime_failure() {
-        use crate::turn::tests::{MockStorage, make_state_with_storage};
+        use crate::test_support::{MockStorage, make_state_with_storage};
         let storage = Arc::new(MockStorage::new());
         storage.remove_completed_turn_on_read();
         let (state, session_id) = make_state_with_storage(

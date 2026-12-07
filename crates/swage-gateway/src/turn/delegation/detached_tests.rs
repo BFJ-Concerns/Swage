@@ -1,0 +1,675 @@
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use futures::stream;
+use swage_core::{
+    ChatMessage, CompletionRequest, CompletionResponse, MessageStatus, ProviderError, StreamChunk,
+    ToolCompletionRequest, ToolCompletionResponse,
+};
+use swage_provider::LlmProvider;
+use swage_storage::fixtures::new_session;
+use swage_storage::model::{NewThread, NewTurn, NewWorkspaceAttachment, TurnState};
+use swage_storage::store::{
+    AgentMessageStore, SessionStore, ThreadStore, TopicStore, TurnStore, WorkspaceAttachmentStore,
+};
+use swage_tool::tool::Tool;
+use tokio::sync::{Mutex, Notify};
+
+use super::test_support::{DelegatedMarkerWriteTool, init_test_git_repository};
+use super::*;
+
+use crate::subscription::SubscriptionState;
+use crate::test_support::{HANG_BOUND, observe_until, register_test_agent};
+use crate::turn::process_turn;
+
+// -----------------------------------------------------------------------
+// Mock LLM providers
+// -----------------------------------------------------------------------
+
+struct DetachedGatedProvider {
+    child_started: Arc<Notify>,
+    child_release: Arc<Notify>,
+    child_answer: String,
+    initial_parent_request_seen: AtomicUsize,
+    child_round: AtomicUsize,
+    captured: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl DetachedGatedProvider {
+    fn new(
+        child_started: Arc<Notify>,
+        child_release: Arc<Notify>,
+        child_answer: String,
+    ) -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                child_started,
+                child_release,
+                child_answer,
+                initial_parent_request_seen: AtomicUsize::new(0),
+                child_round: AtomicUsize::new(0),
+                captured: captured.clone(),
+            },
+            captured,
+        )
+    }
+}
+
+#[async_trait]
+impl LlmProvider for DetachedGatedProvider {
+    fn model_id(&self) -> &str {
+        "mock-detached-gated"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!("streaming provider only")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("streaming provider only")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let request_text = request
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.captured.lock().unwrap().push(request_text.clone());
+
+        if request_text.contains("Delegated Task\n\nSummarise independently") {
+            if self.child_round.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Box::pin(stream::iter(vec![
+                    StreamChunk::ToolUse {
+                        call_id: "delegated-marker-write".into(),
+                        name: "delegated_marker_write".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ]));
+            }
+            let started = self.child_started.clone();
+            let release = self.child_release.clone();
+            let child_answer = self.child_answer.clone();
+            return Box::pin(stream::unfold(0_u8, move |state| {
+                let started = started.clone();
+                let release = release.clone();
+                let child_answer = child_answer.clone();
+                async move {
+                    match state {
+                        0 => {
+                            started.notify_one();
+                            release.notified().await;
+                            Some((
+                                StreamChunk::Delta {
+                                    content: child_answer,
+                                },
+                                1,
+                            ))
+                        }
+                        1 => Some((
+                            StreamChunk::Done {
+                                finish_reason: None,
+                            },
+                            2,
+                        )),
+                        _ => None,
+                    }
+                }
+            }));
+        }
+
+        if self
+            .initial_parent_request_seen
+            .fetch_add(1, Ordering::SeqCst)
+            > 0
+        {
+            return Box::pin(stream::iter(vec![
+                StreamChunk::Delta {
+                    content: "Parent continued without waiting".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]));
+        }
+
+        Box::pin(stream::iter(vec![
+            StreamChunk::ToolUse {
+                call_id: "delegate-detached".into(),
+                name: "delegate".into(),
+                arguments: serde_json::json!({
+                    "target_agent": "agent-b",
+                    "task": "Summarise independently",
+                    "completion_mode": "detach",
+                }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_detached_result_reaches_parent_next_turn() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let session_id = session.id;
+    let root_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create root thread");
+
+    let child_started = Arc::new(Notify::new());
+    let child_release = Arc::new(Notify::new());
+    let child_marker = Uuid::new_v4().to_string();
+    let (provider, captured_requests) = DetachedGatedProvider::new(
+        child_started.clone(),
+        child_release.clone(),
+        child_marker.clone(),
+    );
+
+    let dispatcher =
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn crate::tool::Tool>
+        ]);
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        dispatcher,
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Delegate independently".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("detached parent turn should complete before child release");
+
+    tokio::time::timeout(HANG_BOUND, child_started.notified())
+        .await
+        .expect("detached child provider stream should have started");
+
+    let root_turns = state
+        .storage
+        .list_turns_by_thread(root_thread.id)
+        .await
+        .expect("list root turns");
+    assert_eq!(root_turns.len(), 1, "expected one root turn");
+    let root_turn = &root_turns[0];
+    assert_eq!(root_turn.state, TurnState::Completed);
+    assert_eq!(
+        root_turn.assistant_response.as_deref(),
+        Some("Parent continued without waiting"),
+    );
+
+    let tool_calls = state
+        .storage
+        .list_tool_calls_by_turn(root_turn.id)
+        .await
+        .expect("list tool calls");
+    let delegate_tool_call = tool_calls
+        .iter()
+        .find(|call| call.tool == "delegate")
+        .expect("delegate tool call should be stored");
+    let detached_output: serde_json::Value = serde_json::from_str(
+        delegate_tool_call
+            .result
+            .as_deref()
+            .expect("delegate tool result should be stored"),
+    )
+    .expect("delegate tool result should be JSON");
+    // The returned state was sampled when the delegate call returned.
+    // The child can still be preparing its turn at that point.
+    assert!(
+        matches!(
+            detached_output["status"].as_str(),
+            Some("pending" | "processing")
+        ),
+        "the delegate returned a nonterminal state: {detached_output}"
+    );
+    assert_eq!(detached_output["completion_mode"], "detach");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(
+            detached_output["status_as_of"]
+                .as_str()
+                .expect("observation time")
+        )
+        .is_ok()
+    );
+    assert!(
+        detached_output.get("result_delivery").is_none(),
+        "no static claim about continued execution may contradict the observed state"
+    );
+
+    let delegate_message_id = detached_output["delegate_message_id"]
+        .as_str()
+        .expect("delegate message id should be a string")
+        .parse::<Uuid>()
+        .expect("delegate message id should be a uuid");
+    let delegate_message = state
+        .storage
+        .get_agent_message(delegate_message_id)
+        .await
+        .expect("get delegate message")
+        .expect("delegate message should exist");
+    assert_eq!(delegate_message.status, MessageStatus::Delivered);
+    assert_eq!(
+        state
+            .storage
+            .list_by_correlation(delegate_message_id)
+            .await
+            .expect("list correlated messages before release")
+            .len(),
+        0,
+        "child result should not exist until the gated provider is released"
+    );
+
+    let child_session_id = detached_output["child_session_id"]
+        .as_str()
+        .expect("child session id should be a string")
+        .parse::<Uuid>()
+        .expect("child session id should be a uuid");
+    let child_threads = state
+        .storage
+        .list_by_session(child_session_id)
+        .await
+        .expect("list child threads before release");
+    assert_eq!(child_threads.len(), 1, "expected one child thread");
+    let child_turns = state
+        .storage
+        .list_turns_by_thread(child_threads[0].id)
+        .await
+        .expect("list child turns before release");
+    assert_eq!(child_turns.len(), 1, "expected one child turn");
+    assert_eq!(
+        child_turns[0].state,
+        TurnState::Processing,
+        "the child is processing once its gated provider stream has started"
+    );
+    assert!(
+        state
+            .storage
+            .get_snapshot(child_turns[0].id)
+            .await
+            .expect("read child context snapshot before release")
+            .is_some(),
+        "delegated assembly snapshot should be persisted before provider execution finishes"
+    );
+
+    child_release.notify_one();
+
+    let result_messages = observe_until(async || {
+        let messages = state
+            .storage
+            .list_by_correlation(delegate_message_id)
+            .await
+            .expect("list correlated messages after release");
+        (!messages.is_empty()).then_some(messages)
+    })
+    .await
+    .unwrap_or_default();
+
+    assert_eq!(result_messages.len(), 1, "expected one result message");
+    let result_message = &result_messages[0];
+    assert_eq!(result_message.payload["response"], child_marker);
+    let pre_turn_result_status = result_message.status.clone();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Continue after the detached child completed".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("parent next turn should complete");
+
+    let child_turns = state
+        .storage
+        .list_turns_by_thread(child_threads[0].id)
+        .await
+        .expect("list child turns");
+    assert_eq!(child_turns.len(), 1, "expected one child turn");
+    assert_eq!(child_turns[0].state, TurnState::Completed);
+    assert_eq!(child_turns[0].parent_turn_id, Some(root_turn.id));
+
+    {
+        let captured = captured_requests.lock().unwrap();
+        assert!(
+            captured.len() >= 4,
+            "expected initial parent, detached child, resumed parent, and next-turn requests: {captured:?}"
+        );
+        let next_turn_request = captured.last().expect("next-turn provider request");
+        assert!(
+            next_turn_request.contains(&child_marker),
+            "completed detached result marker {child_marker} absent from parent next turn while result row status was {pre_turn_result_status:?}; request: {next_turn_request}"
+        );
+    }
+    let delivered_result = state
+        .storage
+        .get_agent_message(result_message.id)
+        .await
+        .expect("get result after parent next turn")
+        .expect("result should still exist");
+    assert_eq!(delivered_result.status, MessageStatus::Delivered);
+    assert!(delivered_result.delivered_at.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_delegate_can_be_cancelled_through_active_registry() {
+    exercise_detached_cancellation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_delegate_can_be_stopped_by_its_session() {
+    exercise_detached_cancellation(true).await;
+}
+
+async fn exercise_detached_cancellation(via_session_stop: bool) {
+    let scratch_parent = std::env::var_os("SWAGE_TEST_SCRATCH_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&scratch_parent).expect("create test scratch parent");
+    let disposable = || {
+        tempfile::Builder::new()
+            .prefix("swage-delegated-stop-")
+            .tempdir_in(&scratch_parent)
+    };
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let root_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create root thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: root_thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("start detached work".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create parent turn");
+
+    let child_started = Arc::new(Notify::new());
+    let child_release = Arc::new(Notify::new());
+    let (provider, _captured_requests) = DetachedGatedProvider::new(
+        child_started.clone(),
+        child_release,
+        "Detached child answer".to_string(),
+    );
+    let placement_fixture = disposable().expect("placement fixture");
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(DelegatedMarkerWriteTool) as Arc<dyn Tool>
+        ]),
+        None,
+        placement_fixture.path().join("swage-home"),
+    )
+    .with_worktree_root(placement_fixture.path().join("worker-worktrees"));
+    let handler = GatewayDelegationHandler::new(state.clone());
+    let delegated_cwd = disposable().expect("delegated cwd");
+    init_test_git_repository(delegated_cwd.path());
+    storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "delegated cwd".into(),
+            path: delegated_cwd.path().to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("grant delegated cwd");
+
+    let outcome = handler
+        .handle_delegation(
+            "agent-b",
+            "Summarise independently",
+            None,
+            None,
+            Some(delegated_cwd.path().to_string_lossy().into_owned()),
+            Some(swage_protocol::client::workflow::WorkerIsolation::Worktree),
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "detached-placement-delegate",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Detach,
+        )
+        .await
+        .expect("detached delegation should start");
+    let detached = match outcome {
+        DelegationOutcome::Detached(detached) => detached,
+        DelegationOutcome::Completed(_) => panic!("expected detached outcome"),
+    };
+
+    // The child session is available while the child prepares its turn.
+    tokio::time::timeout(std::time::Duration::from_secs(10), child_started.notified())
+        .await
+        .expect("detached child should enter provider stream");
+    let worktree_owner_id = delegate_worktree_owner(parent_turn.id, "detached-placement-delegate");
+    let provisioned = state.worktree_host.list_owner(worktree_owner_id).await;
+    assert_eq!(provisioned.len(), 1, "cancelled delegate worktree owner");
+    let delegated_worktree = provisioned[0].path.clone();
+    assert_eq!(
+        std::fs::read_to_string(delegated_worktree.join("delegated-marker"))
+            .expect("delegated tool should write at the resolved placement"),
+        "placed"
+    );
+
+    let denied_cwd = disposable().expect("denied cwd");
+    let denied = match handler
+        .handle_delegation(
+            "agent-b",
+            "This placement must be rejected",
+            None,
+            None,
+            Some(denied_cwd.path().to_string_lossy().into_owned()),
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "denied-placement-delegate",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("delegation must not expand the sender's filesystem authority"),
+    };
+    assert!(
+        denied
+            .to_string()
+            .contains("outside the dispatching context's permitted workspace roots"),
+        "unexpected placement rejection: {denied}"
+    );
+
+    assert!(
+        handler
+            .active_delegations
+            .cancellation_target(detached.delegate_message_id)
+            .await
+            .is_some(),
+        "detached child should be registered for precise cancellation"
+    );
+
+    if via_session_stop {
+        assert!(
+            crate::turn::cancel_turn(&state, detached.child_session_id)
+                .await
+                .is_ok(),
+            "session stop must reach the detached child's cancellation token"
+        );
+    } else {
+        let cancel = storage
+            .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "gateway".to_string(),
+                recipient_agent_id: "agent-b".to_string(),
+                kind: swage_core::MessageKind::Cancel,
+                correlation_id: Some(detached.delegate_message_id),
+                payload: serde_json::json!({}),
+            })
+            .await
+            .expect("create cancel message");
+        swage_agent::cancel::handle_cancel(
+            storage.as_ref(),
+            &cancel,
+            Some(&handler.active_delegations),
+        )
+        .await
+        .expect("active-registry cancel should succeed");
+    }
+
+    let mut child_turns = Vec::new();
+    for _ in 0..20 {
+        child_turns = state
+            .storage
+            .list_turns_by_thread(detached.child_thread_id)
+            .await
+            .expect("list child turns");
+        if child_turns
+            .iter()
+            .any(|turn| turn.state == TurnState::Cancelled)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(child_turns.len(), 1, "expected one child turn");
+    assert_eq!(child_turns[0].state, TurnState::Cancelled);
+
+    let delegate = state
+        .storage
+        .get_agent_message(detached.delegate_message_id)
+        .await
+        .expect("get delegate message")
+        .expect("delegate message should exist");
+    assert_eq!(delegate.status, MessageStatus::Delivered);
+    assert_eq!(
+        delegate.payload["placement"]["cwd"],
+        delegated_worktree.to_string_lossy().as_ref(),
+        "the child's durable delegate record must carry the resolved placement"
+    );
+    assert_eq!(
+        delegate.payload["placement"]["requested_cwd"],
+        delegated_cwd.path().to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        delegate.payload["placement"]["owner_id"],
+        worktree_owner_id.to_string()
+    );
+
+    let mut result_messages = Vec::new();
+    for _ in 0..20 {
+        result_messages = state
+            .storage
+            .list_by_correlation(detached.delegate_message_id)
+            .await
+            .expect("list correlated messages after cancellation");
+        if result_messages
+            .iter()
+            .any(|message| message.payload["error"] == "turn cancelled")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let cancellation_results = result_messages
+        .iter()
+        .filter(|message| message.kind == swage_core::MessageKind::Result)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cancellation_results.len(),
+        1,
+        "expected one cancellation result"
+    );
+    assert_eq!(cancellation_results[0].payload["error"], "turn cancelled");
+
+    for _ in 0..20 {
+        if handler
+            .active_delegations
+            .cancellation_target(detached.delegate_message_id)
+            .await
+            .is_none()
+        {
+            assert_eq!(
+                state
+                    .worktree_host
+                    .list_owner(worktree_owner_id)
+                    .await
+                    .len(),
+                1,
+                "cancelled delegation must retain its worktree until shutdown"
+            );
+            assert!(delegated_worktree.exists());
+            state.worktree_host.shutdown().await;
+            assert!(!delegated_worktree.exists());
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("detached delegation registry entry should be removed after cancellation");
+}

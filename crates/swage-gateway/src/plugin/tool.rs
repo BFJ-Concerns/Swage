@@ -406,7 +406,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(Vec::new())),
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
             swage_config::ResolvedConfig::default(),
             ToolDispatcher::allow_all(Vec::new()),
             None,
@@ -581,7 +581,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::with_failing_completions(
+            Arc::new(crate::test_support::MockProvider::with_failing_completions(
                 Vec::new(),
             )),
             swage_config::ResolvedConfig::default(),
@@ -715,7 +715,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(Vec::new())),
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
             swage_config::ResolvedConfig::default(),
             ToolDispatcher::allow_all(Vec::new()),
             None,

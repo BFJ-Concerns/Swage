@@ -732,3 +732,14 @@ pub(super) async fn record_failure_explanation(
         format!("failure explanation could not be persisted or recorded as missing: {gap_error}")
     })
 }
+
+#[cfg(test)]
+mod approval_routing_tests;
+#[cfg(test)]
+mod completion_event_tests;
+#[cfg(test)]
+mod context_report_tests;
+#[cfg(test)]
+mod operation_outcome_tests;
+#[cfg(test)]
+mod tool_round_tests;

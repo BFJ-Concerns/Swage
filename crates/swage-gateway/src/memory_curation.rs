@@ -831,8 +831,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_support::MultiRoundMockProvider;
     use crate::tool::memory::{MemoryReadTool, MemoryWriteTool};
-    use crate::turn::tests::MultiRoundMockProvider;
 
     /// A gateway over a real in-memory store, a temporary config root, the
     /// two memory tools, and a provider scripted round by round.

@@ -475,3 +475,8 @@ pub(crate) async fn redact_report_texts(
         );
     }
 }
+
+#[cfg(test)]
+mod attempt_tests;
+#[cfg(test)]
+mod capture_tests;

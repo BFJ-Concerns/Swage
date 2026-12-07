@@ -1,0 +1,773 @@
+//! A thread that keeps hitting walls continues on a diagnosed successor:
+//! which recorded failures count as walls, when a diagnosis is written
+//! afresh or carried again, and when the thread gets its full history back.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use async_trait::async_trait;
+use swage_core::{
+    ChatMessage, CompletionRequest, CompletionResponse, FinishReason, ProviderError, StreamChunk,
+    ToolCompletionRequest, ToolCompletionResponse,
+};
+use swage_provider::LlmProvider;
+use swage_storage::model::{AppendMessage, TurnState};
+use swage_storage::store::{MessageStore, ToolCallStore};
+use tokio::sync::{Mutex, mpsc};
+use uuid::Uuid;
+
+use super::test_support::{
+    SUCCESSOR_SUMMARY, SummarisingCapturingProvider, only_snapshot_records, run_continue_turn,
+    seed_history,
+};
+use super::*;
+use crate::subscription::SubscriptionState;
+use crate::test_support::{
+    InMemoryDb, MockProvider, MockStorage, make_state_with_provider_and_root,
+    make_state_with_storage, provider_witness_chunks,
+};
+use crate::turn::{TurnInput, process_turn};
+
+/// A finished earlier turn in `thread_id`, its tool calls recorded with the
+/// given status and, when `provider_failed`, a provider round that failed.
+/// Returns the turn's id and its tool calls' record ids.
+async fn seed_finished_turn(
+    storage: &MockStorage,
+    thread_id: Uuid,
+    state: swage_storage::TurnState,
+    calls: &[(&str, serde_json::Value, &str)],
+    provider_failed: bool,
+) -> (Uuid, Vec<Uuid>) {
+    use swage_storage::{ProviderRoundStore, ToolCallStore, TurnStore};
+    let turn = storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id,
+            agent_id: "gateway".to_string(),
+            state,
+            user_input: Some("try again".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("seed an earlier turn");
+    let mut call_ids = Vec::new();
+    for (position, (tool, arguments, status)) in calls.iter().enumerate() {
+        let call = storage
+            .create_tool_call(swage_storage::NewToolCall {
+                execution: None,
+                turn_id: turn.id,
+                agent_id: "gateway".to_string(),
+                call_id: format!("call-{position}"),
+                tool: tool.to_string(),
+                arguments: arguments.to_string(),
+                result: Some("no such file".to_string()),
+                model_result: None,
+                status: Some(status.to_string()),
+                duration_ms: Some(1),
+                truncated: false,
+                total_bytes: None,
+                provider_round: 1,
+                position: position as i32,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .expect("seed a tool call");
+        call_ids.push(call.id);
+    }
+    let outcome = if provider_failed {
+        serde_json::json!({"outcome": "failed", "message": "rate limited"})
+    } else {
+        serde_json::json!({"outcome": "responded", "tool_calls": calls.len()})
+    };
+    storage
+        .open_provider_round(turn.id, 1, outcome)
+        .await
+        .expect("seed a provider round");
+    (turn.id, call_ids)
+}
+
+#[tokio::test]
+async fn rejected_and_interrupted_calls_are_not_walls() {
+    let storage = Arc::new(MockStorage::new());
+    let (_state, session_id) =
+        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let thread_id = seed_history(&storage, session_id, 2).await;
+    let missing = serde_json::json!({"path": "notes/missing.md"});
+    for status in [
+        "rejected",
+        "interrupted",
+        "rejected",
+        "interrupted",
+        "success",
+    ] {
+        seed_finished_turn(
+            &storage,
+            thread_id,
+            swage_storage::TurnState::Completed,
+            &[
+                ("file_read", missing.clone(), status),
+                ("file_read", missing.clone(), status),
+            ],
+            false,
+        )
+        .await;
+    }
+    assert_eq!(
+        recent_degradation(storage.as_ref(), thread_id)
+            .await
+            .map(|degradation| degradation.signal),
+        None,
+        "the user's rejections and the host's interruptions are not the agent stuck"
+    );
+    seed_finished_turn(
+        &storage,
+        thread_id,
+        swage_storage::TurnState::Completed,
+        &[
+            ("file_read", missing.clone(), "error"),
+            ("file_read", missing.clone(), "error"),
+            ("file_read", missing.clone(), "error"),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(
+        recent_degradation(storage.as_ref(), thread_id)
+            .await
+            .map(|degradation| degradation.signal),
+        Some(WallSignal::RepeatedFailingCall {
+            tool: "file_read".to_string(),
+            failures: 3,
+        }),
+        "failed executions of the same call are"
+    );
+}
+
+/// Three turns that each failed the same read, so the detector fires;
+/// returns the walls they recorded, as the diagnosis names them.
+async fn seed_three_failed_reads(storage: &MockStorage, thread_id: Uuid) -> Vec<String> {
+    let missing = serde_json::json!({"path": "notes/missing.md"});
+    let mut walls = Vec::new();
+    for _ in 0..3 {
+        let (_, calls) = seed_finished_turn(
+            storage,
+            thread_id,
+            swage_storage::TurnState::Completed,
+            &[("file_read", missing.clone(), "error")],
+            false,
+        )
+        .await;
+        walls.extend(calls.iter().map(|id| format!("tool_call:{id}")));
+    }
+    walls.sort();
+    walls
+}
+
+const PRIOR_DIAGNOSIS: &str = "Reading notes/missing.md fails because the file does not exist.";
+
+/// Record in `turn_id`'s assembly report that it ran on a degradation
+/// successor answering `walls` with `PRIOR_DIAGNOSIS`, over the first
+/// `summarised` messages.
+async fn seed_diagnosed_report(
+    storage: &MockStorage,
+    turn_id: Uuid,
+    walls: Vec<String>,
+    summarised: usize,
+) {
+    use swage_protocol::client::context::{CompactionRecord, DiagnosisRecord};
+    use swage_storage::ContextSnapshotStore;
+    let record = CompactionRecord {
+        element: "history".to_string(),
+        requested_strategy: "succession-degradation".to_string(),
+        actual_strategy: "succession".to_string(),
+        messages_removed: summarised,
+        tokens_before: 100,
+        tokens_after: 40,
+        source_message_range: Some((0, summarised)),
+        budget: None,
+        failure_reason: None,
+        focus: None,
+        calls: Vec::new(),
+        diagnosis: Some(DiagnosisRecord {
+            signal: "The `file_read` tool failed three times.".to_string(),
+            walls,
+            synthesis: Some(PRIOR_DIAGNOSIS.to_string()),
+            reused_from_turn: None,
+        }),
+    };
+    storage
+        .store_snapshot(
+            turn_id,
+            &serde_json::json!({ "compaction_applied": [record] }).to_string(),
+        )
+        .await
+        .expect("seed the diagnosed turn's report");
+}
+
+/// The compaction records of the one snapshot not seeded as `earlier`'s.
+fn records_of_the_turn_after(db: &InMemoryDb, earlier: Uuid) -> Vec<serde_json::Value> {
+    let (report_json, _) = db
+        .snapshots
+        .iter()
+        .find(|(turn_id, _)| **turn_id != earlier)
+        .map(|(_, snapshot)| snapshot)
+        .expect("the turn's context snapshot");
+    let report: serde_json::Value = serde_json::from_str(report_json).expect("report JSON");
+    report["compaction_applied"]
+        .as_array()
+        .expect("compaction records")
+        .clone()
+}
+
+fn streamed_text(provider: &SummarisingCapturingProvider) -> String {
+    provider.streamed.lock().expect("streamed requests")[0]
+        .messages
+        .iter()
+        .map(ChatMessage::text_content)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let thread_id = seed_history(&storage, session_id, 8).await;
+    let walls = seed_three_failed_reads(&storage, thread_id).await;
+    // The previous turn ran on a diagnosis of these walls and hit none.
+    let (diagnosed, _) = seed_finished_turn(
+        &storage,
+        thread_id,
+        swage_storage::TurnState::Completed,
+        &[],
+        false,
+    )
+    .await;
+    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 7).await;
+
+    run_continue_turn(&state, session_id).await;
+
+    assert_eq!(
+        provider.completions.load(Ordering::SeqCst),
+        1,
+        "only the established-work summary runs; the diagnosis is reused"
+    );
+    let records = records_of_the_turn_after(&*storage.db.lock().await, diagnosed);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["requested_strategy"], "succession-degradation");
+    assert_eq!(records[0]["actual_strategy"], "succession");
+    assert_eq!(records[0]["messages_removed"], 7, "the previous split");
+    let diagnosis = &records[0]["diagnosis"];
+    assert_eq!(diagnosis["reused_from_turn"], diagnosed.to_string());
+    assert_eq!(diagnosis["synthesis"], PRIOR_DIAGNOSIS);
+    let calls = records[0]["calls"].as_array().expect("succession calls");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["stage"], "summary");
+    assert!(diagnosis.get("calls").is_none());
+    assert_eq!(diagnosis["walls"], serde_json::json!(walls));
+    let text = streamed_text(&provider);
+    assert!(text.contains(PRIOR_DIAGNOSIS), "the successor: {text}");
+    assert!(
+        text.contains("history message 7") && !text.contains("history message 6"),
+        "everything since the previous split is kept: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_whose_walls_changed_is_diagnosed_afresh_on_the_configured_models() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let mut config = state.active_config();
+    config.providers.entries.insert(
+        "mock".to_string(),
+        swage_config::ProviderEndpointConfig::default(),
+    );
+    config.models.entries.insert(
+        "cheap-reader".to_string(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "mock".to_string(),
+            model_id: "vendor/cheap-reader-1".to_string(),
+            aliases: vec!["reader".to_string()],
+            ..Default::default()
+        },
+    );
+    config.runtime.context.diagnosis_reader_model = Some("reader".to_string());
+    state.replace_runtime(
+        config,
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
+    let thread_id = seed_history(&storage, session_id, 8).await;
+    let walls = seed_three_failed_reads(&storage, thread_id).await;
+    // The previous turn ran on a diagnosis of those walls, then failed the
+    // same read again: a wall the diagnosis never saw.
+    let (diagnosed, again) = seed_finished_turn(
+        &storage,
+        thread_id,
+        swage_storage::TurnState::Completed,
+        &[(
+            "file_read",
+            serde_json::json!({"path": "notes/missing.md"}),
+            "error",
+        )],
+        false,
+    )
+    .await;
+    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 7).await;
+
+    run_continue_turn(&state, session_id).await;
+
+    let records = records_of_the_turn_after(&*storage.db.lock().await, diagnosed);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["actual_strategy"], "succession");
+    assert_eq!(
+        records[0]["messages_removed"], 8,
+        "a fresh diagnosis keeps only the newest message"
+    );
+    let diagnosis = &records[0]["diagnosis"];
+    assert_eq!(diagnosis["reused_from_turn"], serde_json::Value::Null);
+    assert_eq!(diagnosis["synthesis"], SUCCESSOR_SUMMARY);
+    let mut now = walls;
+    now.push(format!("tool_call:{}", again[0]));
+    now.sort();
+    assert_eq!(diagnosis["walls"], serde_json::json!(now));
+    let calls: Vec<(&str, &str)> = records[0]["calls"]
+        .as_array()
+        .expect("the diagnosis calls")
+        .iter()
+        .map(|call| {
+            (
+                call["stage"].as_str().expect("stage"),
+                call["model"].as_str().expect("model"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("reader", "vendor/cheap-reader-1"),
+            ("reader", "vendor/cheap-reader-1"),
+            ("reader", "vendor/cheap-reader-1"),
+            ("synthesis", "mock-summarising-capturing"),
+            ("summary", "mock-summarising-capturing"),
+        ],
+        "the readers go to the configured alias's model, the synthesis to the session's"
+    );
+    let text = streamed_text(&provider);
+    assert!(text.contains(SUCCESSOR_SUMMARY) && !text.contains(PRIOR_DIAGNOSIS));
+}
+
+#[tokio::test]
+async fn a_turn_whose_window_no_longer_shows_a_wall_gets_its_full_history() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let thread_id = seed_history(&storage, session_id, 8).await;
+    let walls = seed_three_failed_reads(&storage, thread_id).await;
+    let (diagnosed, _) = seed_finished_turn(
+        &storage,
+        thread_id,
+        swage_storage::TurnState::Completed,
+        &[],
+        false,
+    )
+    .await;
+    seed_diagnosed_report(&storage, diagnosed, walls, 7).await;
+    // Three clean turns later the first failed read has left the window of
+    // six, and two identical failures are not a wall.
+    for _ in 0..3 {
+        seed_finished_turn(
+            &storage,
+            thread_id,
+            swage_storage::TurnState::Completed,
+            &[],
+            false,
+        )
+        .await;
+    }
+    let unsuccessed: Vec<(swage_core::Role, String)> = storage
+        .list_messages_by_thread(thread_id)
+        .await
+        .expect("the thread's history")
+        .into_iter()
+        .map(|message| (message.role, message.content))
+        .chain([(swage_core::Role::User, "continue".to_string())])
+        .collect();
+
+    run_continue_turn(&state, session_id).await;
+
+    let records = records_of_the_turn_after(&*storage.db.lock().await, diagnosed);
+    assert!(records.is_empty(), "{records:?}");
+    let conversation: Vec<(swage_core::Role, String)> =
+        provider.streamed.lock().expect("streamed requests")[0]
+            .messages
+            .iter()
+            .filter(|message| message.role() != swage_core::Role::System)
+            .map(|message| (message.role(), message.text_content()))
+            .collect();
+    assert_eq!(
+        conversation, unsuccessed,
+        "every history message returns, in order and verbatim, then the new input"
+    );
+    let text = streamed_text(&provider);
+    assert!(
+        !text.contains(PRIOR_DIAGNOSIS),
+        "without the diagnosis: {text}"
+    );
+}
+
+/// The summary is derived from the actual transcript sent by the product;
+/// readers and synthesis deliberately return no established facts.
+#[derive(Default)]
+struct TranscriptSummarisingProvider(SummarisingCapturingProvider);
+
+#[async_trait]
+impl LlmProvider for TranscriptSummarisingProvider {
+    fn model_id(&self) -> &str {
+        "transcript-summary"
+    }
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let material = request
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        // A summary request carries the history in its own tags; echoing it
+        // back stands in for notes that keep what the conversation settled.
+        let summary = material
+            .split_once("<conversation_to_summarise>\n")
+            .and_then(|(_, rest)| rest.split_once("\n</conversation_to_summarise>"))
+            .map(|(history, _)| history.to_owned())
+            .unwrap_or_else(|| "The missing-file reads failed repeatedly.".into());
+        Ok(CompletionResponse {
+            content: summary,
+            input_tokens: 10,
+            output_tokens: 10,
+            usage_reported: true,
+            finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+            model: None,
+        })
+    }
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("turns stream")
+    }
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        self.0.stream(request)
+    }
+}
+
+#[tokio::test]
+async fn continuity_degradation_successor_keeps_established_facts_beside_the_diagnosis() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(TranscriptSummarisingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let thread_id = seed_history(&storage, session_id, 8).await;
+    storage
+        .append_message(AppendMessage {
+            client_id: None,
+            thread_id,
+            attachments: vec![],
+            turn_id: None,
+            role: swage_core::Role::User,
+            origin: swage_storage::MessageOrigin::User,
+            delivered: false,
+            content:
+                "CHECKS: compile passed; render passed; fixture validated. Current work: dashboard."
+                    .into(),
+            agent_id: "gateway".into(),
+        })
+        .await
+        .unwrap();
+    let (validated_turn, calls) = seed_finished_turn(
+        &storage,
+        thread_id,
+        TurnState::Completed,
+        &[(
+            "file_write",
+            serde_json::json!({"path": "fixture"}),
+            "success",
+        )],
+        false,
+    )
+    .await;
+    storage
+        .update_tool_call_result(
+            calls[0],
+            "FIXTURE_WRITTEN_AND_VALIDATED",
+            "FIXTURE_WRITTEN_AND_VALIDATED",
+            "success",
+            1,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    storage
+        .append_message(AppendMessage {
+            client_id: None,
+            thread_id,
+            attachments: vec![],
+            turn_id: Some(validated_turn),
+            role: swage_core::Role::Assistant,
+            origin: swage_storage::MessageOrigin::Assistant,
+            delivered: false,
+            content: "Fixture work completed.".into(),
+            agent_id: "gateway".into(),
+        })
+        .await
+        .unwrap();
+    for index in 0..5 {
+        seed_finished_turn(
+            &storage,
+            thread_id,
+            TurnState::Completed,
+            &[(
+                "file_read",
+                serde_json::json!({"path": format!("missing-{index}")}),
+                "error",
+            )],
+            false,
+        )
+        .await;
+    }
+    run_continue_turn(&state, session_id).await;
+    let records = only_snapshot_records(&*storage.db.lock().await);
+    assert_eq!(records[0]["requested_strategy"], "succession-degradation");
+    assert_eq!(records[0]["actual_strategy"], "succession");
+    let text = streamed_text(&provider.0);
+    assert!(
+        text.contains(
+            "CHECKS: compile passed; render passed; fixture validated. Current work: dashboard."
+        ),
+        "established work must reach the successor independently of its diagnosis: {text}"
+    );
+    assert!(text.contains("The missing-file reads failed repeatedly."));
+    assert!(
+        text.contains("FIXTURE_WRITTEN_AND_VALIDATED"),
+        "completed tool outcome: {text}"
+    );
+    run_continue_turn(&state, session_id).await;
+    let requests = provider.0.streamed.lock().unwrap();
+    let next = requests[1]
+        .messages
+        .iter()
+        .map(ChatMessage::text_content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        next.contains("CHECKS: compile passed; render passed; fixture validated."),
+        "reused diagnosis must retain established work: {next}"
+    );
+    assert!(
+        next.contains("FIXTURE_WRITTEN_AND_VALIDATED"),
+        "reused diagnosis must retain completed tool outcomes: {next}"
+    );
+}
+
+#[tokio::test]
+async fn a_thread_that_keeps_failing_the_same_call_continues_on_a_diagnosed_successor() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) =
+        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let thread_id = seed_history(&storage, session_id, 8).await;
+    let missing = serde_json::json!({"path": "notes/missing.md"});
+    for _ in 0..3 {
+        seed_finished_turn(
+            &storage,
+            thread_id,
+            swage_storage::TurnState::Completed,
+            &[("file_read", missing.clone(), "error")],
+            false,
+        )
+        .await;
+    }
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("continue"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("the turn runs on its successor");
+
+    let db = storage.db.lock().await;
+    let records = only_snapshot_records(&db);
+    assert_eq!(records.len(), 1, "one degradation pass: {records:?}");
+    assert_eq!(records[0]["requested_strategy"], "succession-degradation");
+    assert_eq!(records[0]["actual_strategy"], "succession");
+    // 8 seeded messages plus the turn's own: all but the newest summarised.
+    assert_eq!(records[0]["messages_removed"], 8);
+}
+
+#[tokio::test]
+async fn a_diagnosis_that_cannot_be_written_is_recorded_and_the_turn_goes_on() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(MockProvider::with_failing_completions(
+            provider_witness_chunks(),
+        )),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let thread_id = seed_history(&storage, session_id, 8).await;
+    let missing = serde_json::json!({"path": "notes/missing.md"});
+    for _ in 0..3 {
+        seed_finished_turn(
+            &storage,
+            thread_id,
+            swage_storage::TurnState::Completed,
+            &[("file_read", missing.clone(), "error")],
+            false,
+        )
+        .await;
+    }
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("continue"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("the turn runs on its first assembly");
+
+    let db = storage.db.lock().await;
+    let records = only_snapshot_records(&db);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["requested_strategy"], "succession-degradation");
+    assert_eq!(records[0]["actual_strategy"], "none");
+    assert_eq!(records[0]["messages_removed"], 0);
+    let diagnosis = &records[0]["diagnosis"];
+    assert_eq!(diagnosis["synthesis"], serde_json::Value::Null);
+    let calls = records[0]["calls"]
+        .as_array()
+        .expect("the succession calls");
+    assert_eq!(calls.len(), 3, "every reader that was sent: {calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|call| call["stage"] == "reader" && call["failure_reason"].is_string()),
+        "each with why it failed: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn provider_failures_are_not_walls_so_no_diagnosis_runs() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) =
+        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let thread_id = seed_history(&storage, session_id, 8).await;
+    for _ in 0..5 {
+        seed_finished_turn(
+            &storage,
+            thread_id,
+            swage_storage::TurnState::Failed,
+            &[],
+            true,
+        )
+        .await;
+    }
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("continue"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("the turn runs");
+
+    let db = storage.db.lock().await;
+    let records = only_snapshot_records(&db);
+    assert!(
+        records.is_empty(),
+        "five turns failed at the provider, which is transport trouble: {records:?}"
+    );
+}
+
+#[tokio::test]
+async fn turns_that_failed_on_their_own_are_walls() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) =
+        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let thread_id = seed_history(&storage, session_id, 8).await;
+    for _ in 0..5 {
+        seed_finished_turn(
+            &storage,
+            thread_id,
+            swage_storage::TurnState::Failed,
+            &[],
+            false,
+        )
+        .await;
+    }
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("continue"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("the turn runs on its successor");
+
+    let db = storage.db.lock().await;
+    let records = only_snapshot_records(&db);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["requested_strategy"], "succession-degradation");
+}

@@ -513,8 +513,8 @@ mod tests {
             other => panic!("expected a refusal before execution, got {other:?}"),
         }
     }
+    use crate::test_support::MockProvider;
     use crate::tool_executor::GatewayToolContext;
-    use crate::turn::tests::MockProvider;
 
     const CONFIGURED_MODEL: &str = "local-small";
 

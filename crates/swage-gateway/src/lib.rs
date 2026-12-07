@@ -115,6 +115,11 @@ pub mod workflow;
 mod workflow_delivery;
 pub mod worktree;
 
+/// What tests across the gateway share: the in-memory storage, scripted
+/// providers, tools and gateway states of the files beneath
+/// `test_support/`, each reached as `crate::test_support::<name>`, and the
+/// guards that keep a test's data root and runtime directory its own. A
+/// fixture one area's tests alone use lives in that area's `test_support`.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::{
@@ -127,6 +132,18 @@ pub(crate) mod test_support {
     use swage_core::ToolError;
     use swage_tool::{context::ToolContext, tool::Tool};
 
+    mod gateway_state;
+    mod mock_providers;
+    mod mock_storage;
+    mod mock_tools;
+    mod waiting;
+
+    pub(crate) use gateway_state::*;
+    pub(crate) use mock_providers::*;
+    pub(crate) use mock_storage::*;
+    pub(crate) use mock_tools::*;
+    pub(crate) use waiting::*;
+
     /// Gateway state for tests of storage-backed surfaces with no provider turns.
     pub(crate) fn state(
         storage: std::sync::Arc<swage_storage::SqliteStorage>,
@@ -136,7 +153,7 @@ pub(crate) mod test_support {
         crate::state::AppState::for_test(
             std::sync::Arc::clone(&storage) as std::sync::Arc<dyn Storage>,
             storage as std::sync::Arc<dyn TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,

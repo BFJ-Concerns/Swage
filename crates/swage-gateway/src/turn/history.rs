@@ -426,3 +426,8 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod rebuild_tests;
+#[cfg(test)]
+mod tool_replay_tests;

@@ -1,0 +1,454 @@
+use swage_core::StreamChunk;
+use swage_provider::LlmProvider;
+use swage_storage::store::SessionStore;
+use tokio::sync::Mutex;
+
+use super::*;
+
+use crate::subscription::SubscriptionState;
+use crate::test_support::{
+    CapturingProvider, MockProvider, make_storage_with_session, make_storage_with_session_metadata,
+};
+use crate::turn::{TurnInput, process_turn};
+
+async fn capture_provider_effort_for_session(
+    metadata: Option<serde_json::Value>,
+    config: swage_config::ResolvedConfig,
+) -> Option<swage_core::Effort> {
+    Box::pin(capture_provider_effort_for_selected_model(
+        metadata, None, config,
+    ))
+    .await
+}
+
+async fn capture_provider_effort_for_selected_model(
+    metadata: Option<serde_json::Value>,
+    selected_model_id: Option<String>,
+    config: swage_config::ResolvedConfig,
+) -> Option<swage_core::Effort> {
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Hello".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (provider, captured_request) = CapturingProvider::new(chunks);
+    let (storage, session_id) = make_storage_with_session_metadata(metadata).await;
+    if selected_model_id.is_some() {
+        storage
+            .set_session_selected_model(session_id, selected_model_id)
+            .await
+            .expect("select session model");
+    }
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("hi"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn ok");
+
+    captured_request
+        .lock()
+        .unwrap()
+        .take()
+        .expect("provider should receive the turn request")
+        .effort
+        .map(|resolved| resolved.requested)
+}
+
+#[tokio::test]
+async fn process_turn_forwards_persisted_session_effort_to_provider() {
+    assert_eq!(
+        capture_provider_effort_for_session(
+            Some(serde_json::json!({"effort": "high"})),
+            swage_config::ResolvedConfig::default(),
+        )
+        .await,
+        Some(swage_core::Effort::High)
+    );
+    assert_eq!(
+        capture_provider_effort_for_session(None, swage_config::ResolvedConfig::default()).await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn process_turn_uses_effective_models_default_effort_without_session_metadata() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "model-a".to_string();
+    config.models.entries.insert(
+        "model-a".to_string(),
+        swage_config::ModelEndpointConfig {
+            default_effort: Some(swage_core::Effort::Medium),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(
+        capture_provider_effort_for_session(None, config).await,
+        Some(swage_core::Effort::Medium)
+    );
+}
+
+#[tokio::test]
+async fn process_turn_omits_default_effort_for_unknown_selected_model() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "model-a".to_string();
+    config.models.entries.insert(
+        "model-a".to_string(),
+        swage_config::ModelEndpointConfig {
+            default_effort: Some(swage_core::Effort::Medium),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(
+        Box::pin(capture_provider_effort_for_selected_model(
+            None,
+            Some("unknown-model".to_string()),
+            config,
+        ))
+        .await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn process_turn_uses_selected_model_default_effort_without_session_metadata() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "model-a".to_string();
+    config.models.entries.insert(
+        "model-a".to_string(),
+        swage_config::ModelEndpointConfig::default(),
+    );
+    config.models.entries.insert(
+        "model-b".to_string(),
+        swage_config::ModelEndpointConfig {
+            default_effort: Some(swage_core::Effort::Medium),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(
+        Box::pin(capture_provider_effort_for_selected_model(
+            None,
+            Some("model-b".to_string()),
+            config,
+        ))
+        .await,
+        Some(swage_core::Effort::Medium)
+    );
+}
+
+#[tokio::test]
+async fn process_turn_uses_aliased_model_default_effort_without_session_metadata() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "model-a".to_string();
+    config.models.entries.insert(
+        "model-a".to_string(),
+        swage_config::ModelEndpointConfig {
+            default_effort: Some(swage_core::Effort::Low),
+            ..Default::default()
+        },
+    );
+    config.models.entries.insert(
+        "model-b".to_string(),
+        swage_config::ModelEndpointConfig {
+            aliases: vec!["friendly-b".to_string()],
+            default_effort: Some(swage_core::Effort::Medium),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(
+        Box::pin(capture_provider_effort_for_selected_model(
+            None,
+            Some("friendly-b".to_string()),
+            config,
+        ))
+        .await,
+        Some(swage_core::Effort::Medium)
+    );
+}
+
+/// The effort exemplar's turn seam: the intent resolves once against the
+/// effective model's declared capability, the provider receives the resolved
+/// control, and the turn's audit snapshot records the outcome — a clamp
+/// included.
+#[tokio::test]
+async fn process_turn_resolves_effort_against_the_declared_capability_and_records_it() {
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Hello".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (provider, captured_request) = CapturingProvider::new(chunks);
+    let (storage, session_id) =
+        make_storage_with_session_metadata(Some(serde_json::json!({"effort": "max"}))).await;
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "local".into();
+    config.models.entries.insert(
+        "local".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "local".into(),
+            model_id: "local-reasoner".into(),
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                reasoning_replay: false,
+                effort: Some(swage_core::EffortCapability::Levels {
+                    levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                    can_disable: false,
+                }),
+                output_limit: None,
+            },
+            ..Default::default()
+        },
+    );
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("hi"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn ok");
+
+    let resolved = captured_request
+        .lock()
+        .unwrap()
+        .take()
+        .expect("provider request")
+        .effort
+        .expect("effort reached the provider");
+    assert_eq!(resolved.requested, swage_core::Effort::Max);
+    assert_eq!(
+        resolved.control,
+        swage_core::EffortControl::Level {
+            level: swage_core::Effort::High
+        }
+    );
+    assert_eq!(resolved.clamped_to, Some(swage_core::Effort::High));
+
+    let snapshot = storage
+        .db
+        .lock()
+        .await
+        .snapshots
+        .values()
+        .next()
+        .map(|(report, _)| report.clone())
+        .expect("context snapshot recorded");
+    let report: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(report["provider_visible"]["effort"]["requested"], "max");
+    assert_eq!(report["provider_visible"]["effort"]["clamped_to"], "high");
+    assert_eq!(
+        report["provider_visible"]["effort"]["note"],
+        "max unsupported; clamped to high"
+    );
+}
+
+/// With no catalogue declaration, the provider adapter's own account of the
+/// documented control resolves the intent.
+#[test]
+fn effort_capability_falls_back_from_the_catalogue_to_the_adapter() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "claude".into();
+    config.models.entries.insert(
+        "claude".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "anthropic".into(),
+            model_id: "claude-opus-5".into(),
+            ..Default::default()
+        },
+    );
+    let anthropic = swage_provider::anthropic::AnthropicProvider::new("key", "claude-opus-5");
+    let capability = effort_capability_for_model(&config, "claude", Some(&anthropic));
+    assert!(matches!(
+        capability,
+        swage_core::EffortCapability::Levels {
+            can_disable: true,
+            ..
+        }
+    ));
+
+    let declared = swage_core::EffortCapability::None;
+    config
+        .models
+        .entries
+        .get_mut("claude")
+        .unwrap()
+        .capabilities
+        .effort = Some(declared.clone());
+    assert_eq!(
+        effort_capability_for_model(&config, "claude", Some(&anthropic)),
+        declared,
+        "the catalogue's own declaration wins over the adapter's"
+    );
+
+    let mock = MockProvider::new(vec![]);
+    assert_eq!(
+        effort_capability_for_model(&config, "unknown", Some(&mock)),
+        swage_core::EffortCapability::None
+    );
+}
+
+/// The output limit resolves beside the effort: the caller's own value
+/// first, then the catalogue entry's declaration, then the adapter's account
+/// of the documented limit.
+#[test]
+fn output_limit_falls_back_from_the_caller_to_the_catalogue_to_the_adapter() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "claude".into();
+    config.models.entries.insert(
+        "claude".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "anthropic".into(),
+            model_id: "claude-opus-5-5".into(),
+            ..Default::default()
+        },
+    );
+    let anthropic = swage_provider::anthropic::AnthropicProvider::new("key", "claude-opus-5-5");
+    assert_eq!(
+        output_limit_for_model(None, &config, "claude", &anthropic),
+        Some(swage_core::ResolvedOutputLimit {
+            tokens: 128_000,
+            source: swage_core::OutputLimitSource::Adapter,
+        })
+    );
+
+    config
+        .models
+        .entries
+        .get_mut("claude")
+        .unwrap()
+        .capabilities
+        .output_limit = Some(50_000);
+    assert_eq!(
+        output_limit_for_model(None, &config, "claude", &anthropic),
+        Some(swage_core::ResolvedOutputLimit {
+            tokens: 50_000,
+            source: swage_core::OutputLimitSource::Catalogue,
+        }),
+        "the catalogue's own declaration wins over the adapter's"
+    );
+    assert_eq!(
+        output_limit_for_model(Some(512), &config, "claude", &anthropic),
+        Some(swage_core::ResolvedOutputLimit {
+            tokens: 512,
+            source: swage_core::OutputLimitSource::Caller,
+        }),
+        "a caller's own limit is sent as it is"
+    );
+
+    let mock = MockProvider::new(vec![]);
+    assert_eq!(
+        output_limit_for_model(None, &config, "unknown", &mock),
+        None
+    );
+}
+
+/// An interactive turn with no preset limit carries the model's declared
+/// output limit to the provider, and the turn's snapshot names its source.
+#[tokio::test]
+async fn process_turn_carries_the_declared_output_limit_and_records_its_source() {
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Hello".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (provider, captured_request) = CapturingProvider::new(chunks);
+    let (storage, session_id) = make_storage_with_session().await;
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "local".into();
+    config.models.entries.insert(
+        "local".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "local".into(),
+            model_id: "local-model".into(),
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                output_limit: Some(50_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("hi"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn ok");
+
+    let request = captured_request
+        .lock()
+        .unwrap()
+        .take()
+        .expect("provider request");
+    assert_eq!(request.max_tokens, Some(50_000));
+
+    let snapshot = storage
+        .db
+        .lock()
+        .await
+        .snapshots
+        .values()
+        .next()
+        .map(|(report, _)| report.clone())
+        .expect("context snapshot recorded");
+    let report: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(report["provider_visible"]["output_limit"]["tokens"], 50_000);
+    assert_eq!(
+        report["provider_visible"]["output_limit"]["source"],
+        "catalogue"
+    );
+}

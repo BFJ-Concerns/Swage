@@ -121,3 +121,6 @@ pub(super) fn render_delegation_result(result: &swage_storage::model::AgentMessa
     }
     text
 }
+
+#[cfg(test)]
+mod delivery_tests;

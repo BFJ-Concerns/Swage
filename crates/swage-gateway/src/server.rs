@@ -736,7 +736,7 @@ mod tests {
     use swage_storage::store::{SecretStore, Storage, TopicStore};
 
     use super::build_router;
-    use crate::{state::AppState, turn::tests::MockProvider};
+    use crate::{state::AppState, test_support::MockProvider};
 
     /// A binding beyond loopback admits an unpaired request only to liveness
     /// and pairing; a paired request, or one from the gateway's own machine,
@@ -746,7 +746,7 @@ mod tests {
         use axum::extract::ConnectInfo;
         use std::net::SocketAddr;
 
-        let storage = Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = Arc::new(crate::test_support::MockStorage::new());
         let mut state = AppState::for_test(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,

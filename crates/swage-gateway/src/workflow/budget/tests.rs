@@ -306,7 +306,7 @@ async fn token_reservation_refuses_a_concurrent_call_at_admission() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::PendingProvider),
+        Arc::new(crate::test_support::PendingProvider),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -754,7 +754,7 @@ async fn replayed_started_calls_hold_token_reservations_until_settlement() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::PendingProvider),
+        Arc::new(crate::test_support::PendingProvider),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -1451,7 +1451,7 @@ async fn resumed_run_excludes_journalled_refusal_from_agent_call_count() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![
+        Arc::new(crate::test_support::MockProvider::new(vec![
             swage_core::StreamChunk::Delta {
                 content: "admitted".into(),
             },
@@ -1826,7 +1826,7 @@ async fn terminal_budget_audit_failure_preserves_the_engine_outcome() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -2968,7 +2968,7 @@ async fn resumed_route_keeps_its_recorded_closing_limit() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         config,
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -3326,7 +3326,7 @@ async fn resumed_unconfigured_route_spend_uses_the_fallback_ledger() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         config,
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -3830,7 +3830,7 @@ async fn a_configured_default_route_keeps_its_own_spend_across_replay() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         route_test_config("plain", "default"),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,

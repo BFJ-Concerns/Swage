@@ -1,0 +1,198 @@
+use std::sync::Arc;
+
+use swage_core::StreamChunk;
+use swage_storage::fixtures::new_session;
+use swage_storage::model::NewWorkspaceAttachment;
+use swage_storage::store::{SessionStore, TopicStore, WorkspaceAttachmentStore};
+use tokio::sync::{Mutex, mpsc};
+
+use super::*;
+
+use crate::subscription::SubscriptionState;
+use crate::test_support::{CapturingMultiRoundProvider, make_state_with_tool_provider_and_storage};
+use crate::turn::{
+    TrustedWorkspacePath, TrustedWorkspacePolicy, load_trusted_workspace_policy, process_turn,
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn orientation_environment_carries_every_readable_workspace_from_resolved_policy() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    for (path, trusted, permissions, is_default) in [
+        ("/projects/source", true, vec!["read", "write"], true),
+        ("/references/pack", true, vec!["read"], false),
+        ("/references/other", true, vec!["read"], false),
+        ("/private/untrusted", false, vec!["read"], false),
+        ("/write-only", true, vec!["write"], false),
+    ] {
+        let attachment = storage
+            .create_workspace_attachment(NewWorkspaceAttachment {
+                topic_id: topic.id,
+                label: path.into(),
+                path: path.into(),
+                permissions: permissions.into_iter().map(str::to_string).collect(),
+                is_trusted: trusted,
+            })
+            .await
+            .unwrap();
+        if is_default {
+            storage
+                .set_topic_default_workspace(topic.id, Some(attachment.id))
+                .await
+                .unwrap();
+        }
+    }
+    let policy = load_trusted_workspace_policy(
+        &(storage as Arc<dyn swage_storage::store::Storage>),
+        topic.id,
+        None,
+    )
+    .await;
+    let tool_root = ResolvedToolRoot {
+        path: "/projects/source".into(),
+        source: ToolRootSource::AttachedWorkspace,
+    };
+    let environment = build_session_environment(&topic, &tool_root, &session, &policy);
+    let mut actual = environment
+        .workspaces
+        .iter()
+        .map(|workspace| (workspace.path.as_str(), workspace.can_write))
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        vec![
+            ("/projects/source", true),
+            ("/references/other", false),
+            ("/references/pack", false)
+        ],
+        "an attachment the operator has not trusted is not listed"
+    );
+    let mut placed_session = session.clone();
+    placed_session.metadata = Some(serde_json::json!({ "worker_placement_can_write": false }));
+    let placement = ResolvedToolRoot::worker_placement("/projects/source".into());
+    let placed = build_session_environment(&topic, &placement, &placed_session, &policy);
+    assert_eq!(
+        placed.workspaces,
+        vec![swage_context::orientation::ReadableWorkspace {
+            path: "/projects/source".into(),
+            can_write: false,
+        }],
+        "a placed worker must not advertise sibling topic workspaces"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn orientation_environment_includes_subdirectory_placement_with_its_write_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("repo");
+    let placement = parent.join("task");
+    std::fs::create_dir_all(&placement).unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let mut session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let policy = TrustedWorkspacePolicy {
+        read_only_limits: Vec::new(),
+        remembered_locations: Vec::new(),
+        attachments: vec![TrustedWorkspacePath {
+            path: parent,
+            is_trusted: true,
+            can_read: true,
+            can_write: false,
+        }],
+        ..Default::default()
+    };
+    for can_write in [true, false] {
+        session.metadata = Some(serde_json::json!({
+            "worker_placement_can_write": can_write,
+        }));
+        let environment = build_session_environment(
+            &topic,
+            &ResolvedToolRoot::worker_placement(placement.clone()),
+            &session,
+            &policy,
+        );
+        assert_eq!(
+            environment.workspaces,
+            vec![swage_context::orientation::ReadableWorkspace {
+                path: placement.display().to_string(),
+                can_write,
+            }],
+            "the placement must inherit parent trust and advertise its own write grant"
+        );
+    }
+}
+
+#[tokio::test]
+async fn orientation_each_turn_carries_current_seconds_and_keeps_orientation_identical() {
+    let reply = vec![
+        StreamChunk::Delta {
+            content: "done".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![reply.clone(), reply]);
+    let (state, session_id, _) =
+        make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+    let mut times = Vec::new();
+    let mut orientations = Vec::new();
+    for index in 0..2 {
+        if index > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        }
+        let before = chrono::Utc::now();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            "What time is it?".to_string(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        let after = chrono::Utc::now();
+        let requests = captured.lock().unwrap();
+        let request = requests.last().unwrap();
+        let texts = request
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>();
+        let text = texts.iter().find(|text| text.starts_with("Current time: "));
+        assert!(
+            text.is_some(),
+            "provider context has no current time: {texts:?}"
+        );
+        let time = chrono::NaiveDateTime::parse_from_str(
+            text.unwrap().trim_start_matches("Current time: "),
+            "%Y-%m-%d %H:%M:%S UTC",
+        )
+        .expect("UTC time to the second")
+        .and_utc();
+        assert!(
+            time >= before && time < after + chrono::Duration::seconds(1),
+            "{time} must be at or after {before} and less than one second after {after}"
+        );
+        times.push(time);
+        orientations.push(
+            texts
+                .into_iter()
+                .find(|text| text.contains("## Where you are"))
+                .expect("orientation"),
+        );
+    }
+    assert!(
+        times[1] > times[0],
+        "a later turn must refresh the clock: {times:?}"
+    );
+    assert_eq!(
+        orientations[0], orientations[1],
+        "orientation must remain byte-identical"
+    );
+}

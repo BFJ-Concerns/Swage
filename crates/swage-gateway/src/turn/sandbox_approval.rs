@@ -218,3 +218,6 @@ pub(super) async fn request_sandbox_degradation_approval(
     }
     Ok(outcome)
 }
+
+#[cfg(test)]
+mod degradation_approval_tests;

@@ -1,0 +1,719 @@
+use std::time::Duration;
+
+use swage_agent::fixtures::TraceRecorder;
+use swage_core::StreamChunk;
+use swage_provider::LlmProvider;
+use swage_storage::store::SessionStore;
+
+use super::*;
+
+use crate::test_support::{
+    CapturingProvider, MockStorage, SwageHomeGuard, make_state_with_config,
+    make_state_with_config_and_storage, make_state_with_provider_and_root, make_state_with_session,
+    make_storage_with_session,
+};
+use crate::turn::{TurnInput, process_turn};
+
+#[tokio::test]
+async fn provider_retry_events_name_the_requested_turn_model() {
+    let (provider, captured_request) = CapturingProvider::new(vec![StreamChunk::Error {
+        message: "provider overloaded".into(),
+    }]);
+    let provider = swage_provider::retry::RetryProvider::new(
+        provider,
+        swage_provider::retry::RetryConfig {
+            max_retries: 3,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        },
+    );
+    let (storage, session_id) = make_storage_with_session().await;
+    storage
+        .set_session_selected_model(session_id, Some("selected-catalogue-entry".into()))
+        .await
+        .expect("select session model");
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "agent-default".into();
+    for (id, model_id) in [
+        ("agent-default", "claude-sonnet-5-5"),
+        (
+            "selected-catalogue-entry",
+            "gpt-model-access-does-not-exist",
+        ),
+    ] {
+        config.models.entries.insert(
+            id.into(),
+            swage_config::ModelEndpointConfig {
+                model_id: model_id.into(),
+                ..Default::default()
+            },
+        );
+    }
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider),
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("Hi"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("provider failure is surfaced as an event");
+
+    let requested_model = captured_request
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("provider received a request")
+        .model
+        .clone()
+        .expect("turn selected a model");
+    assert_eq!(requested_model, "gpt-model-access-does-not-exist");
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let retry_models: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::ProviderRetryStarted { provider, .. }
+            | ServerEvent::ProviderRetrySettled { provider, .. } => Some(provider.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_models.len(),
+        4,
+        "three retry starts and final settlement"
+    );
+    for model in retry_models {
+        assert_eq!(
+            model, requested_model,
+            "retry status must name the request model"
+        );
+    }
+    let live_failure = events
+        .iter()
+        .find_map(|event| match event {
+            ServerEvent::Error { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(live_failure.contains(&requested_model));
+    let conversation =
+        crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone())
+            .get_conversation(session_id)
+            .await
+            .unwrap();
+    assert_eq!(conversation.messages.len(), 1);
+    assert_eq!(
+        conversation.messages[0].failure_message.as_deref(),
+        Some(live_failure)
+    );
+}
+
+// -----------------------------------------------------------------------
+// Token usage structured log tests
+// -----------------------------------------------------------------------
+
+/// Verifies that process_turn emits an INFO-level tracing event at turn
+/// completion that includes input_tokens, output_tokens, and
+/// cost_microcents as structured fields. This event extends the turn span
+/// with cost-visibility for operators reading JSON logs.
+#[tokio::test]
+async fn process_turn_logs_token_usage_at_completion() {
+    use swage_core::TokenUsage;
+
+    let recorder = TraceRecorder::default();
+    recorder
+        .capture(async {
+            let chunks = vec![
+                StreamChunk::Delta {
+                    content: "ok".to_string(),
+                },
+                StreamChunk::Usage(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                }),
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ];
+            let (state, session_id) = make_state_with_session(chunks).await;
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "test".to_string(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+            .expect("turn should complete");
+        })
+        .await;
+
+    let events = recorder.events();
+    let usage = events
+        .iter()
+        .find(|event| {
+            *event.metadata.level() == tracing::Level::INFO
+                && event.metadata.fields().field("input_tokens").is_some()
+        })
+        .unwrap_or_else(|| {
+            panic!("expected an INFO event with input_tokens; saw events: {events:?}")
+        });
+    assert!(usage.metadata.fields().field("output_tokens").is_some());
+    assert!(usage.metadata.fields().field("cost_microcents").is_some());
+}
+
+#[tokio::test]
+async fn completion_without_usage_reports_absence_in_logs_and_subscribed_event() {
+    let recorder = TraceRecorder::default();
+    recorder
+        .capture(async {
+            let (state, session_id) = make_state_with_session(vec![
+                StreamChunk::Delta {
+                    content: "ok".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ])
+            .await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "test".to_string(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut completed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let ServerEvent::TurnComplete {
+                    input_tokens,
+                    output_tokens,
+                    cost_microcents,
+                    ..
+                } = event
+                {
+                    completed = Some((input_tokens, output_tokens, cost_microcents));
+                }
+            }
+            assert_eq!(
+                completed,
+                Some((None, None, None)),
+                "completion must not invent zero usage"
+            );
+        })
+        .await;
+    let events = recorder.messages();
+    let completion = &events
+        .iter()
+        .find(|event| event.message() == Some("turn_complete"))
+        .unwrap_or_else(|| panic!("completion must be logged; saw events: {events:?}"))
+        .fields;
+    assert_eq!(completion.get("input_tokens"), None);
+    assert_eq!(completion.get("output_tokens"), None);
+    assert_eq!(
+        completion
+            .get("input_unavailable_reason")
+            .map(String::as_str),
+        Some("provider reported no input count")
+    );
+    assert_eq!(
+        completion
+            .get("output_unavailable_reason")
+            .map(String::as_str),
+        Some("provider reported no output count")
+    );
+    assert_eq!(
+        completion.get("cost_microcents").map(String::as_str),
+        Some("None")
+    );
+    assert_eq!(
+        completion
+            .get("cost_unavailable_reason")
+            .map(String::as_str),
+        Some("provider reported no cost and token usage is incomplete")
+    );
+}
+
+// -----------------------------------------------------------------------
+// Token usage persistence tests
+// -----------------------------------------------------------------------
+
+/// When the provider returns a Usage chunk, the turn record should have
+/// non-null input_tokens and output_tokens in storage after completion.
+#[tokio::test]
+async fn token_usage_persisted_to_turn_record() {
+    use swage_core::TokenUsage;
+
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Hello".to_string(),
+        },
+        StreamChunk::Usage(TokenUsage {
+            input_tokens: 42,
+            output_tokens: 17,
+        }),
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (state, session_id) = make_state_with_session(chunks).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Hi".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let threads = state.storage.list_by_session(session_id).await.unwrap();
+    let thread_id = threads[0].id;
+    let turns = state.storage.list_turns_by_thread(thread_id).await.unwrap();
+    assert_eq!(turns.len(), 1);
+
+    let turn = &turns[0];
+    assert_eq!(
+        turn.input_tokens,
+        Some(42),
+        "input_tokens should be persisted from provider usage"
+    );
+    assert_eq!(
+        turn.output_tokens,
+        Some(17),
+        "output_tokens should be persisted from provider usage"
+    );
+}
+
+/// When the provider does not return a Usage chunk, token fields should
+/// remain NULL (None) in the turn record.
+#[tokio::test]
+async fn token_usage_remains_null_when_provider_sends_no_usage() {
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Hello".to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (state, session_id) = make_state_with_session(chunks).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Hi".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let threads = state.storage.list_by_session(session_id).await.unwrap();
+    let thread_id = threads[0].id;
+    let turns = state.storage.list_turns_by_thread(thread_id).await.unwrap();
+
+    // No provider round reported usage, so the counts stay unset. A zero
+    // here would be a spend claim the provider never made, and budget
+    // reconstruction would read it as "this turn cost nothing".
+    let turn = &turns[0];
+    assert_eq!(
+        turn.input_tokens, None,
+        "input_tokens should stay unset when no usage was reported, not read as zero"
+    );
+    assert_eq!(
+        turn.output_tokens, None,
+        "output_tokens should stay unset when no usage was reported, not read as zero"
+    );
+}
+
+#[tokio::test]
+async fn provider_reply_usage_reaches_the_turn_record() {
+    use axum::{Router, http::header::CONTENT_TYPE, routing::post};
+    use swage_provider::{ProviderConfig, anthropic::AnthropicProvider, openai::OpenAiProvider};
+
+    let anthropic_sse = concat!(
+        "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":19,\"output_tokens\":1}}}\n\n",
+        "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+        "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        "event: message_stop\ndata: {}\n\n",
+    );
+    let openai_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":3}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    for (is_anthropic, path, sse) in [
+        (true, "/v1/messages", anthropic_sse),
+        (false, "/chat/completions", openai_sse),
+    ] {
+        let router = Router::new()
+            .route(
+                path,
+                post(move || async move { ([(CONTENT_TYPE, "text/event-stream")], sse) }),
+            )
+            .route(
+                "/v1/messages/count_tokens",
+                post(|| async { axum::Json(serde_json::json!({"input_tokens": 19})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ProviderConfig::new(
+            "test-key",
+            "test-model",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let provider: Arc<dyn LlmProvider> = if is_anthropic {
+            Arc::new(AnthropicProvider::from_config(config))
+        } else {
+            Arc::new(OpenAiProvider::from_config(config))
+        };
+        let storage = Arc::new(MockStorage::new());
+        let (state, session_id) = make_state_with_provider_and_root(provider, storage, None).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::from("Hi"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+        let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+        assert_eq!(turn.assistant_response.as_deref(), Some("Hello"), "{path}");
+        assert_eq!(
+            (turn.input_tokens, turn.output_tokens),
+            (Some(19), Some(3)),
+            "{path}"
+        );
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                event,
+                ServerEvent::TurnComplete {
+                    input_tokens: Some(19),
+                    output_tokens: Some(3),
+                    ..
+                }
+            )),
+            "{path} must publish the stored counts on turn completion"
+        );
+    }
+}
+
+// -----------------------------------------------------------------------
+// TurnComplete usage field tests
+// -----------------------------------------------------------------------
+
+/// When subscribed to context channel, TurnComplete includes token usage.
+#[tokio::test]
+async fn turn_complete_includes_usage_when_context_subscribed() {
+    use swage_core::TokenUsage;
+
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Hi".to_string(),
+        },
+        StreamChunk::Usage(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+        }),
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (state, session_id) = make_state_with_session(chunks).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    // force_on = true means all channels are subscribed.
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Hello".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+
+    let complete = events
+        .iter()
+        .find(|e| matches!(e, ServerEvent::TurnComplete { .. }))
+        .expect("expected TurnComplete event");
+
+    match complete {
+        ServerEvent::TurnComplete {
+            input_tokens,
+            output_tokens,
+            ..
+        } => {
+            assert_eq!(*input_tokens, Some(100), "input_tokens should be populated");
+            assert_eq!(
+                *output_tokens,
+                Some(50),
+                "output_tokens should be populated"
+            );
+        }
+        other => panic!("expected TurnComplete, got: {other:?}"),
+    }
+}
+
+// -----------------------------------------------------------------------
+// Output schema wiring tests
+// -----------------------------------------------------------------------
+
+/// When the config has an output schema and the provider returns valid JSON,
+/// TurnComplete carries structured_output and the turn record is persisted.
+#[tokio::test]
+async fn turn_complete_carries_structured_output_when_schema_passes() {
+    let _guard = SwageHomeGuard::isolate();
+    use swage_config::OutputConfig;
+    use swage_core::FinishReason;
+
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: r#"{"result":"ok"}"#.to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ];
+
+    // Build a config with an output schema requiring {"result": <string>}.
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "result": { "type": "string" } },
+        "required": ["result"]
+    });
+    let config = swage_config::ResolvedConfig {
+        output: OutputConfig {
+            schema: Some(schema),
+            max_retries: 1,
+        },
+        ..Default::default()
+    };
+
+    let (state, session_id) = make_state_with_config(chunks, config).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "give me json".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let events: Vec<ServerEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    let complete = events
+        .iter()
+        .find(|e| matches!(e, ServerEvent::TurnComplete { .. }))
+        .expect("expected TurnComplete");
+
+    match complete {
+        ServerEvent::TurnComplete {
+            structured_output, ..
+        } => {
+            assert!(
+                structured_output.is_some(),
+                "TurnComplete should carry structured_output when schema passes"
+            );
+            assert_eq!(structured_output.as_ref().unwrap()["result"], "ok");
+        }
+        other => panic!("expected TurnComplete, got: {other:?}"),
+    }
+}
+
+/// A consumer can read structured output from storage as soon as it receives
+/// TurnComplete; the event must not outrun the durable projection.
+#[tokio::test]
+async fn structured_output_is_persisted_before_turn_complete() {
+    let _guard = SwageHomeGuard::isolate();
+    use swage_config::OutputConfig;
+    use swage_core::FinishReason;
+    use swage_storage::store::TurnStore;
+
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: r#"{"x":42}"#.to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ];
+
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "x": { "type": "integer" } },
+        "required": ["x"]
+    });
+    let config = swage_config::ResolvedConfig {
+        output: OutputConfig {
+            schema: Some(schema),
+            max_retries: 1,
+        },
+        ..Default::default()
+    };
+
+    let storage = Arc::new(MockStorage::new());
+    storage.pause_structured_output_writes();
+    let (state, session_id) =
+        make_state_with_config_and_storage(chunks, config, Arc::clone(&storage)).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    let state_for_turn = state.clone();
+    let turn = tokio::spawn(async move {
+        process_turn(
+            &state_for_turn,
+            session_id,
+            None,
+            "give me x".to_string(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(false))),
+            None,
+        )
+        .await
+    });
+
+    storage.wait_for_structured_output_write().await;
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(event, ServerEvent::TurnComplete { .. }),
+            "TurnComplete became observable before structured-output persistence completed"
+        );
+    }
+    storage.release_structured_output_write();
+
+    loop {
+        if matches!(rx.recv().await, Some(ServerEvent::TurnComplete { .. })) {
+            break;
+        }
+    }
+
+    // Look up the turn in storage and verify structured_output was persisted.
+    let threads = state.storage.list_by_session(session_id).await.unwrap();
+    let thread_id = threads[0].id;
+    let turns = TurnStore::list_turns_by_thread(&*state.storage, thread_id)
+        .await
+        .unwrap();
+    assert_eq!(turns.len(), 1);
+    assert!(
+        turns[0].structured_output.is_some(),
+        "turn record should have structured_output persisted"
+    );
+    assert_eq!(turns[0].structured_output.as_ref().unwrap()["x"], 42);
+    turn.await
+        .expect("turn task should not panic")
+        .expect("turn should complete");
+}
+
+/// When NOT subscribed to context channel, TurnComplete omits usage fields.
+#[tokio::test]
+async fn turn_complete_omits_usage_when_not_subscribed() {
+    use swage_core::TokenUsage;
+
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Hi".to_string(),
+        },
+        StreamChunk::Usage(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+        }),
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (state, session_id) = make_state_with_session(chunks).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    // force_on = false, no subscriptions.
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Hello".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(false))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+
+    let complete = events
+        .iter()
+        .find(|e| matches!(e, ServerEvent::TurnComplete { .. }))
+        .expect("expected TurnComplete event");
+
+    match complete {
+        ServerEvent::TurnComplete {
+            input_tokens,
+            output_tokens,
+            cost_microcents,
+            ..
+        } => {
+            assert_eq!(
+                *input_tokens, None,
+                "input_tokens should be None when unsubscribed"
+            );
+            assert_eq!(
+                *output_tokens, None,
+                "output_tokens should be None when unsubscribed"
+            );
+            assert_eq!(
+                *cost_microcents, None,
+                "cost_microcents should be None when unsubscribed"
+            );
+        }
+        other => panic!("expected TurnComplete, got: {other:?}"),
+    }
+}

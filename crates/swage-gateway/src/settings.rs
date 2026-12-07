@@ -1448,7 +1448,7 @@ mod tests {
         let state = AppState::for_test(
             storage.clone(),
             storage,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1501,7 +1501,7 @@ mod tests {
         let state = AppState::for_test(
             storage.clone(),
             storage,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1565,7 +1565,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage.clone(),
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1688,7 +1688,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage.clone(),
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1778,7 +1778,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage.clone(),
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1821,7 +1821,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1869,7 +1869,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1933,7 +1933,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage.clone() as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2001,11 +2001,11 @@ mod tests {
     #[tokio::test]
     async fn provider_settings_preserve_display_names_across_save_and_reload() {
         let home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2038,7 +2038,7 @@ mod tests {
     #[tokio::test]
     async fn provider_settings_serialise_catalogues_in_key_order() {
         let home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let mut config = swage_config::ResolvedConfig::default();
         // Many reversed keys make iteration order observable independently of
         // whichever random seed each HashMap receives.
@@ -2061,7 +2061,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2084,11 +2084,11 @@ mod tests {
         use swage_agent::fixtures::TraceRecorder;
 
         let home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2132,7 +2132,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2188,11 +2188,11 @@ mod tests {
     #[tokio::test]
     async fn provider_url_updates_refuse_invalid_endpoints_without_writing_and_allow_clearing() {
         let home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2249,11 +2249,11 @@ mod tests {
     #[tokio::test]
     async fn removing_a_model_retained_by_context_is_rejected_without_writing() {
         let home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2275,11 +2275,11 @@ mod tests {
     #[tokio::test]
     async fn valid_succession_settings_are_written_and_reload() {
         let home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2317,11 +2317,11 @@ mod tests {
     #[tokio::test]
     async fn invalid_succession_settings_are_rejected_before_any_config_write() {
         let home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2442,11 +2442,11 @@ mod tests {
             swage_config::load_resolved_config_from(home.path(), &ScopeLocation::General, "default")
                 .expect("the loader accepts a missing path for disabled Python")
         };
-        let storage = Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             reload(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -2627,11 +2627,11 @@ mod tests {
 
     #[test]
     fn settings_response_from_saved_config_echoes_secret_refs_without_raw_keys() {
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::for_test(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as std::sync::Arc<dyn swage_provider::LlmProvider>,
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -2678,11 +2678,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_save_binding_a_model_to_a_missing_preset_is_refused_as_the_loader_refuses_it() {
         let swage_home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as std::sync::Arc<dyn swage_provider::LlmProvider>,
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -2741,7 +2741,7 @@ mod tests {
     async fn save_settings_hot_applies_model_runtime_without_restart() {
         let swage_home = SwageHomeGuard::new();
 
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let mut initial_config = swage_config::ResolvedConfig::default();
         initial_config.models.default = "local:fast".to_string();
         initial_config.models.entries.insert(
@@ -2763,7 +2763,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as std::sync::Arc<dyn swage_provider::LlmProvider>,
             initial_config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -2941,11 +2941,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let storage = Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::for_test(
             storage.clone(),
             storage,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -3073,11 +3073,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn save_settings_hot_applies_a_declared_section_and_refuses_by_its_own_rule() {
         let swage_home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as std::sync::Arc<dyn swage_provider::LlmProvider>,
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -3136,11 +3136,11 @@ mod tests {
 
     #[tokio::test]
     async fn delegation_depth_saves_hot_applies_reloads_and_refuses_zero() {
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::for_test(
             storage.clone(),
             storage,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -3202,11 +3202,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn save_settings_hot_applies_voice_model_routes() {
         let swage_home = SwageHomeGuard::new();
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as std::sync::Arc<dyn swage_provider::LlmProvider>,
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -3280,7 +3280,7 @@ mod tests {
     async fn saving_settings_keeps_each_route_staleness_threshold() {
         let swage_home = SwageHomeGuard::new();
 
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let mut initial_config = swage_config::ResolvedConfig::default();
         initial_config.providers.default = "patient".to_string();
         for (id, threshold) in [("patient", Some(600_000u64)), ("unset", None)] {
@@ -3303,7 +3303,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as std::sync::Arc<dyn swage_provider::LlmProvider>,
             initial_config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -3396,7 +3396,7 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let mut config = swage_config::ResolvedConfig::default();
         config.runtime.tools.search = Some(swage_config::SearchProviderConfig {
             provider_type: swage_protocol::client::settings::SearchBackend::SearxNg,
@@ -3405,7 +3405,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as std::sync::Arc<dyn swage_provider::LlmProvider>,
             config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -3544,11 +3544,11 @@ mod tests {
     async fn save_settings_hot_applies_observability_pricing_and_communication() {
         let _swage_home = SwageHomeGuard::new();
 
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::for_test(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as std::sync::Arc<dyn swage_provider::LlmProvider>,
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -3836,11 +3836,11 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn image_scheme_settings_save_hot_apply_reload_and_refuse() {
-        let storage = std::sync::Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::for_test(
             storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
             storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as std::sync::Arc<dyn swage_provider::LlmProvider>,
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),

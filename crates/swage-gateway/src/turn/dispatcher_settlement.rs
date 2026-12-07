@@ -336,3 +336,6 @@ fn unsandboxed_question(state: &AppState, error: &swage_core::SandboxError) -> S
         ),
     }
 }
+
+#[cfg(test)]
+mod isolation_tests;

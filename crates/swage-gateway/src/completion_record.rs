@@ -993,7 +993,7 @@ mod tests {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let backend = Arc::clone(&storage) as Arc<dyn Storage>;
         let provider = RecordingProvider::new(
-            Arc::new(crate::turn::tests::MockProvider::new(vec![
+            Arc::new(crate::test_support::MockProvider::new(vec![
                 StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
                     http_status: 200,
                     terminal_event: Some("error".into()),

@@ -478,7 +478,7 @@ mod tests {
     use super::super::{GatewayDispatcherRequest, build_gateway_dispatcher};
     use super::*;
     use crate::service::{CreateWorkspaceAttachmentRequest, WorkspaceAttachmentService};
-    use crate::turn::tests::{MockProvider, SandboxedFileTool, sandboxed_turn_config};
+    use crate::test_support::{MockProvider, SandboxedFileTool, sandboxed_turn_config};
     use swage_storage::store::TopicStore;
     use swage_tool::tool::Tool;
     use tokio::sync::mpsc;
@@ -894,3 +894,6 @@ mod tests {
         sandbox.shutdown().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod preset_change_tests;

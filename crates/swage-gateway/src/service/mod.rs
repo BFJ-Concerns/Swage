@@ -39,7 +39,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::turn::tests::{MockProvider, MockStorage};
+    use crate::test_support::{MockProvider, MockStorage};
 
     fn make_service() -> ConversationService {
         let storage = Arc::new(MockStorage::new());

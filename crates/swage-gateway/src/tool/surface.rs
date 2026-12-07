@@ -811,8 +811,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::state::AppState;
+    use crate::test_support::MockProvider;
     use crate::tool_executor::GatewayToolContext;
-    use crate::turn::tests::MockProvider;
 
     use super::*;
 

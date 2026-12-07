@@ -94,7 +94,7 @@ async fn the_wake_pass_resumes_interrupted_and_due_parked_runs() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::PendingProvider),
+        Arc::new(crate::test_support::PendingProvider),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -134,7 +134,7 @@ async fn the_wake_pass_resumes_interrupted_and_due_parked_runs() {
 async fn startup_recovery_redrives_a_continuation_after_its_worker_turn_was_orphaned() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
-    crate::turn::tests::register_test_agent(storage.as_ref(), "worker").await;
+    crate::test_support::register_test_agent(storage.as_ref(), "worker").await;
     let source = r#"
         const worker = agentStart("restate", { agent: "worker" });
         await worker.result;

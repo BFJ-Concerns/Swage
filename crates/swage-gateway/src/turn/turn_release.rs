@@ -479,3 +479,6 @@ pub(super) async fn record_failed_turn_on_error<T>(
         }
     }
 }
+
+#[cfg(test)]
+mod failed_turn_tests;

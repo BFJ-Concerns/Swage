@@ -1,0 +1,170 @@
+use swage_protocol::client::question::RememberedFor;
+use swage_provider::LlmProvider;
+use swage_storage::store::TopicStore;
+
+use super::*;
+
+use crate::state::AppState;
+use crate::test_support::{MockProvider, make_state_with_session};
+use crate::turn::test_support::{location_question, remember_for_test};
+use crate::turn::{
+    WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY, WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY,
+    WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY, WORKER_PLACEMENT_CWD_METADATA_KEY,
+};
+
+#[tokio::test]
+async fn session_scoped_location_grant_only_authorises_granting_sessions_workers() {
+    let location = tempfile::tempdir().expect("approved location");
+    let (state, granting_session_id) = make_state_with_session(vec![]).await;
+    let granting_session = state
+        .storage
+        .get_session(granting_session_id)
+        .await
+        .expect("session query")
+        .expect("granting session");
+    let other_session_id = Uuid::new_v4();
+    remember_for_test(
+        &state,
+        location_question(location.path(), LocationAccess::Write),
+        RememberedFor::Session {
+            session_id: granting_session_id,
+        },
+    )
+    .await;
+
+    let authorised = resolve_authorised_worker_directory(
+        &state,
+        granting_session.topic_id,
+        Uuid::new_v4(),
+        Some(granting_session_id),
+        None,
+        None,
+        &location.path().to_string_lossy(),
+    )
+    .await
+    .expect("granting session should retain its worker location authority");
+    assert!(authorised.can_write);
+
+    let error = resolve_authorised_worker_directory(
+        &state,
+        granting_session.topic_id,
+        Uuid::new_v4(),
+        Some(other_session_id),
+        None,
+        None,
+        &location.path().to_string_lossy(),
+    )
+    .await
+    .expect_err("another session must not inherit the location grant");
+    assert!(error.contains("outside the dispatching context"));
+}
+
+#[tokio::test]
+async fn durable_worker_placement_rederives_write_and_fails_closed_after_revocation() {
+    let placement = tempfile::tempdir().expect("placement");
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let mut session = state
+        .storage
+        .get_session(session_id)
+        .await
+        .expect("session query")
+        .expect("session");
+    let authority_context_id = Uuid::new_v4();
+    session.metadata = Some(serde_json::json!({
+        WORKER_PLACEMENT_CWD_METADATA_KEY: placement.path(),
+        WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+        WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: placement.path(),
+        WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY: authority_context_id,
+    }));
+    let write_answer = remember_for_test(
+        &state,
+        location_question(placement.path(), LocationAccess::Write),
+        RememberedFor::Session {
+            session_id: session.id,
+        },
+    )
+    .await;
+
+    reauthorise_worker_placement_for_turn(&state, &mut session)
+        .await
+        .expect("write placement remains authorised");
+    assert_eq!(
+        session
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+
+    state
+        .storage
+        .forget_answer(write_answer)
+        .await
+        .expect("forget the write answer");
+    let read_answer = remember_for_test(
+        &state,
+        location_question(placement.path(), LocationAccess::Read),
+        RememberedFor::Session {
+            session_id: session.id,
+        },
+    )
+    .await;
+    reauthorise_worker_placement_for_turn(&state, &mut session)
+        .await
+        .expect("read-only placement remains authorised");
+    assert_eq!(
+        session
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
+            .and_then(serde_json::Value::as_bool),
+        Some(false),
+        "the recorded write bit must be replaced by current authority"
+    );
+
+    state
+        .storage
+        .forget_answer(read_answer)
+        .await
+        .expect("forget the read answer");
+    let error = reauthorise_worker_placement_for_turn(&state, &mut session)
+        .await
+        .expect_err("revoked placement must fail closed");
+    assert!(error.to_string().contains("no longer authorised"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn general_scratch_authorises_worker_placement() {
+    let root = tempfile::tempdir().expect("scratch root");
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
+    let general = storage.general_scope().await.expect("general scope");
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+    let context_id = Uuid::new_v4();
+    let permitted = root
+        .path()
+        .join("scratch/general/sessions")
+        .join(context_id.to_string());
+    std::fs::create_dir_all(&permitted).expect("create prospective worker directory");
+    let placement = resolve_authorised_worker_directory(
+        &state,
+        general.id,
+        context_id,
+        None,
+        None,
+        None,
+        permitted.to_str().expect("UTF-8 scratch path"),
+    )
+    .await
+    .expect("general scratch is authorised");
+    assert_eq!(placement.path, permitted);
+    assert!(placement.can_write);
+}
