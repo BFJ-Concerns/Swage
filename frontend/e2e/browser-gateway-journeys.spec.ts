@@ -1197,7 +1197,14 @@ test("keeps a long topic heading compact and all workspace controls visible", as
   await expect(heading).toBeVisible();
   const bounds = await heading.boundingBox();
   expect(bounds!.height).toBeLessThanOrEqual(80);
-  await expect(page.getByRole("button", { name: "Attach workspace", exact: true })).toBeInViewport({ ratio: 1 });
+  for (const control of [
+    page.getByRole("textbox", { name: "Repository folder" }),
+    page.getByRole("textbox", { name: "Label (optional)" }),
+    page.getByRole("checkbox", { name: "Allow file changes" }),
+    page.getByRole("button", { name: "Attach workspace", exact: true }),
+  ]) {
+    await expect(control).toBeInViewport({ ratio: 1 });
+  }
   const rows = page.locator(".record-row");
   await expect(rows).toHaveCount(3);
   for (const row of await rows.all()) {
