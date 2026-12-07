@@ -845,6 +845,47 @@ mod tests {
         );
     }
 
+    /// A replacement handed over and then stopped before its execution
+    /// began ran nothing: the event keeps what it was handed over as without
+    /// saying it ran as that tool.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_stopped_before_it_started_is_not_said_to_have_run() {
+        use swage_protocol::client::conversation::{ToolExecution, ToolInvocation};
+
+        let (storage, turn_id) = make_turn().await;
+        let raised = storage
+            .create_tool_call(new_call(turn_id, "rewritten", 0))
+            .await
+            .unwrap();
+        storage
+            .update_tool_call_result(
+                raised.id,
+                "cancelled",
+                "cancelled",
+                "cancelled",
+                1,
+                false,
+                None,
+                Some(ToolExecution::cancelled(false)),
+                Some(ToolInvocation {
+                    tool: "file_read".into(),
+                    arguments: serde_json::json!({"path": "/srv/notes"}),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let events = tool_call_events(&storage).await;
+        let [event] = events.as_slice() else {
+            panic!("one settled event: {events:?}");
+        };
+        assert_eq!(
+            event.summary,
+            "tool shell handed over as file_read cancelled"
+        );
+        assert_eq!(event.metadata["admitted_as"]["tool"], "file_read");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn settling_a_call_records_one_tool_call_event_attributed_to_its_session() {
         let (storage, turn_id) = make_turn().await;
