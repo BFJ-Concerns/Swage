@@ -1,0 +1,653 @@
+use swage_core::{ApprovalTimeoutPolicy, DispatchContextComposition, StreamChunk};
+use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+use tokio::sync::Mutex;
+
+use super::*;
+
+use crate::subscription::SubscriptionState;
+use crate::test_support::{
+    CapturingMultiRoundProvider, SwageHomeGuard, codex_turn_config,
+    make_state_with_approval_gated_echo, make_state_with_config, make_state_with_session,
+    sandboxed_turn_config,
+};
+use crate::turn::{TurnInput, process_person_turn, process_turn, process_turn_with_composition};
+
+// -----------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn fresh_codex_turn_completes_without_degraded_execution_opt_in_or_audit() {
+    let _guard = SwageHomeGuard::isolate();
+    let mut config = codex_turn_config();
+    config.sandbox.enabled = true;
+    // A read-only session keeps Codex's own sandbox read-only, whatever the
+    // grants would otherwise open.
+    config.permission_preset = swage_protocol::client::permission::PermissionPreset::ReadOnly;
+    assert!(!config.sandbox.allow_degraded_execution);
+    let (mut state, session_id) = make_state_with_config(Vec::new(), config).await;
+
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_side);
+    let (server_read, server_write) = tokio::io::split(server_side);
+    let client = swage_codex::AppServerClient::new(
+        client_write,
+        client_read,
+        std::time::Duration::from_secs(2),
+    );
+    state.codex_supervisor = swage_codex::AppServerSupervisor::with_client(
+        swage_codex::AppServerConfig::codex("/tmp/swage-codex-turn-scenario".into()),
+        client,
+    );
+    let scenario = serde_json::json!({"keepOpen":true,"steps":[
+        {
+            "receive":{"method":"thread/start"},
+            "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+        },
+        {
+            "receive":{"method":"turn/start","params":{"sandboxPolicy":{"type":"readOnly","networkAccess":false}}},
+            "send":[
+                {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"done"}},
+                {"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"fake-turn","status":"completed","error":null}}}
+            ]
+        }
+    ]});
+    let server = tokio::spawn(async move {
+        swage_codex::fake::run_scenario(
+            &scenario,
+            tokio::io::BufReader::new(server_read),
+            server_write,
+        )
+        .await
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("Hello Codex"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("a fresh Codex turn should complete under App Server sandbox policy");
+
+    let events: Vec<ServerEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::TurnComplete { .. })),
+        "expected a completed Codex turn, got {events:?}"
+    );
+    let audit_events = state.storage.list_audit_events().await.unwrap();
+    assert!(
+        audit_events
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "App Server policy must not be recorded as degraded execution: {audit_events:?}"
+    );
+    server.abort();
+    assert!(
+        server
+            .await
+            .expect_err("fake App Server should be stopped after the turn")
+            .is_cancelled()
+    );
+}
+
+#[tokio::test]
+async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    let (state, session_id) = make_state_with_config(vec![], sandboxed_turn_config()).await;
+    state
+        .storage
+        .set_session_permission_preset(session_id, PermissionPreset::ReadOnly)
+        .await
+        .unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![]);
+    state.replace_provider(Arc::new(provider));
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        process_turn(
+            &state,
+            session_id,
+            None,
+            "Read the workspace".to_owned(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        ),
+    )
+    .await
+    .expect("the read-only turn must settle without waiting for an answer")
+    .expect_err("the failed sandbox must block execution");
+    assert!(
+        error
+            .to_string()
+            .contains("injected dispatcher build failure")
+    );
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ServerEvent::Error { code, .. } if code == "sandbox_unavailable"
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::ApprovalRequired { .. }))
+    );
+    assert!(state.storage.list_all_pending().await.unwrap().is_empty());
+    assert!(captured.lock().unwrap().is_empty());
+    assert!(
+        state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .is_some()
+    );
+
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].state, TurnState::Failed);
+}
+
+#[tokio::test]
+async fn approved_sandbox_fallback_build_failure_clears_active_turn() {
+    let (state, session_id) = make_state_with_config(vec![], sandboxed_turn_config()).await;
+    state.fail_next_dispatcher_builds(2);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let approval_channels = Arc::clone(&state.approval_channels);
+    let state_for_task = state.clone();
+    let task = tokio::spawn(async move {
+        process_turn(
+            &state_for_task,
+            session_id,
+            None,
+            "message".to_string(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+
+    let approval_id = match rx.recv().await.expect("approval event should be sent") {
+        ServerEvent::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got: {other:?}"),
+    };
+    approval_channels
+        .lock()
+        .unwrap()
+        .remove(&approval_id)
+        .expect("approval channel should be registered")
+        .send(swage_agent::ApprovalDecision {
+            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+            scope: swage_agent::approval::AnswerScope::Once,
+            reason: None,
+        })
+        .expect("approval decision should be delivered");
+
+    let error = task
+        .await
+        .expect("turn task should finish")
+        .expect_err("the injected fallback dispatcher build must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("injected dispatcher build failure"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !state.session_is_occupied(session_id).await,
+        "fallback dispatcher failure must release the turn guard"
+    );
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].state, TurnState::Failed);
+}
+
+#[tokio::test]
+async fn approved_sandbox_degradation_resumes_to_tool_approval_and_completion() {
+    let rounds = vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "fallback-echo".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({ "text": "continued without isolation" }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "The fallback turn completed.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ];
+    let (state, session_id) = make_state_with_approval_gated_echo(rounds).await;
+    state.runtime_config.write().unwrap().sandbox.enabled = true;
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task_state = state.clone();
+    let task = tokio::spawn(async move {
+        process_turn(
+            &task_state,
+            session_id,
+            None,
+            TurnInput::from("Use echo after accepting degraded execution"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+
+    let mut saw_degradation_approval = false;
+    let mut saw_tool_approval = false;
+    let mut saw_tool_start = false;
+    let mut saw_tool_end = false;
+    let mut saw_token = false;
+    let mut saw_complete = false;
+    while !saw_complete {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("turn should continue emitting events after each approval")
+            .expect("turn event channel should stay open until completion");
+        match event {
+            ServerEvent::ApprovalRequired {
+                approval_id,
+                subject: QuestionSubject::Unsandboxed,
+                offered,
+                tool_name,
+                ..
+            } => {
+                assert_eq!(
+                    offered,
+                    [AnswerScope::Session],
+                    "running without the sandbox is answered for the session"
+                );
+                assert!(
+                    !saw_degradation_approval,
+                    "the sandbox fallback should require one degradation approval"
+                );
+                assert_eq!(tool_name, None, "the fallback approval is not a tool call");
+                saw_degradation_approval = true;
+                state
+                    .approval_channels
+                    .lock()
+                    .unwrap()
+                    .remove(&approval_id)
+                    .expect("degradation approval channel should be registered")
+                    .send(swage_agent::ApprovalDecision {
+                        decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                        scope: swage_agent::approval::AnswerScope::Once,
+                        reason: None,
+                    })
+                    .expect("degradation approval should resume the turn");
+            }
+            ServerEvent::ApprovalRequired {
+                approval_id,
+                subject: QuestionSubject::ToolCall { .. },
+                tool_name,
+                ..
+            } => {
+                assert!(
+                    saw_degradation_approval,
+                    "ordinary tool approval must follow the accepted degradation approval"
+                );
+                assert_eq!(tool_name.as_deref(), Some("echo"));
+                saw_tool_approval = true;
+                state
+                    .approval_channels
+                    .lock()
+                    .unwrap()
+                    .remove(&approval_id)
+                    .expect("tool approval channel should be registered")
+                    .send(swage_agent::ApprovalDecision {
+                        decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                        scope: swage_agent::approval::AnswerScope::Once,
+                        reason: None,
+                    })
+                    .expect("tool approval should resume execution");
+            }
+            ServerEvent::ToolStart { tool, .. } if tool == "echo" => saw_tool_start = true,
+            ServerEvent::ToolEnd { tool, status, .. } if tool == "echo" && status == "success" => {
+                saw_tool_end = true
+            }
+            ServerEvent::Token { content } if content.contains("fallback turn completed") => {
+                saw_token = true
+            }
+            ServerEvent::TurnComplete { .. } => saw_complete = true,
+            ServerEvent::Error { message, .. } => panic!("fallback turn must not fail: {message}"),
+            _ => {}
+        }
+    }
+
+    task.await
+        .expect("turn task should finish")
+        .expect("accepted degradation should continue the turn");
+    assert!(
+        saw_tool_approval,
+        "ordinary tool approval should be rendered"
+    );
+    assert!(saw_tool_start, "approved tool should execute");
+    assert!(saw_tool_end, "tool execution should finish successfully");
+    assert!(saw_token, "the final assistant output should stream");
+
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Completed);
+    assert_eq!(
+        turn.assistant_response.as_deref(),
+        Some("The fallback turn completed."),
+        "the assistant result should persist after the approved fallback"
+    );
+    let calls = state
+        .storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1, "the approved echo call should persist");
+    assert_eq!(calls[0].status.as_deref(), Some("success"));
+}
+
+#[tokio::test]
+async fn attended_sandbox_failure_records_interactive_attendance() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect_err("disabled sandbox build failure should block the attended turn");
+
+    let audit = state.storage.list_audit_events().await.unwrap();
+    assert!(audit.iter().any(|event| {
+        event.event_kind == "sandbox_setup_failed"
+            && event.metadata["execution_context"] == "interactive turn"
+    }));
+    assert!(
+        audit
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "a turn that did not run records no degraded execution"
+    );
+}
+
+#[tokio::test]
+async fn declined_unsandboxed_start_records_its_failure_without_claiming_execution() {
+    let (state, session_id) = make_state_with_config(vec![], sandboxed_turn_config()).await;
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let approval_channels = Arc::clone(&state.approval_channels);
+    let state_for_task = state.clone();
+    let task = tokio::spawn(async move {
+        process_turn(
+            &state_for_task,
+            session_id,
+            None,
+            "message".to_string(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+
+    let approval_id = match rx.recv().await.expect("approval event should be sent") {
+        ServerEvent::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got: {other:?}"),
+    };
+    let before_answer = state.storage.list_audit_events().await.unwrap();
+    assert!(
+        before_answer
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "nothing has run without the sandbox before the person answers"
+    );
+    assert!(
+        before_answer
+            .iter()
+            .any(|event| event.event_kind == "sandbox_setup_failed")
+    );
+    approval_channels
+        .lock()
+        .unwrap()
+        .remove(&approval_id)
+        .expect("approval channel should be registered")
+        .send(swage_agent::ApprovalDecision {
+            decision: swage_agent::approval::ApprovalDecisionValue::Rejected,
+            scope: swage_agent::approval::AnswerScope::Once,
+            reason: None,
+        })
+        .expect("approval decision should be delivered");
+    task.await
+        .expect("turn task should finish")
+        .expect_err("a declined unsandboxed start fails the turn");
+
+    let audit = state.storage.list_audit_events().await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "a declined start records no degraded execution"
+    );
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    assert!(
+        turn.failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("declined")),
+        "the failed turn says why it did not run: {:?}",
+        turn.failure_message
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_unsandboxed_question_that_expires_is_not_recorded_as_declined() {
+    let mut config = sandboxed_turn_config();
+    config.runtime.hitl.timeout = Some(0);
+    config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Reject;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
+    state.fail_next_dispatcher_builds(1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect_err("an expired question under the reject policy fails the turn");
+
+    let mut expired = false;
+    while let Ok(event) = rx.try_recv() {
+        expired |= matches!(event, ServerEvent::ApprovalExpired { .. });
+    }
+    assert!(expired, "the question expired unanswered");
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    let message = turn.failure_message.unwrap_or_default();
+    assert!(
+        !message.contains("declined"),
+        "nobody declined an unanswered question: {message}"
+    );
+    assert!(message.contains("unanswered"), "{message}");
+    assert!(
+        state
+            .storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "nothing ran without the sandbox"
+    );
+}
+
+#[tokio::test]
+async fn unattended_sandbox_failure_records_unattended_attendance() {
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    state.fail_next_dispatcher_builds(1);
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    process_turn_with_composition(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+        None,
+        None,
+        crate::turn::TurnAuthority::New(None),
+        TurnAttendance::Unattended,
+        DispatchContextComposition::default(),
+        None,
+    )
+    .await
+    .expect_err("unattended degradation should fail closed");
+
+    let audit = state.storage.list_audit_events().await.unwrap();
+    assert!(audit.iter().any(|event| {
+        event.event_kind == "sandbox_setup_failed"
+            && event.metadata["execution_context"] == "unattended turn"
+    }));
+    assert!(
+        audit
+            .iter()
+            .all(|event| event.event_kind != "execution_isolation_degraded"),
+        "a refused unattended turn records no degraded execution"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
+    let mut config = sandboxed_turn_config();
+    config.runtime.hitl.timeout = Some(0);
+    config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
+    state.fail_next_dispatcher_builds(1);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+    let mut input = TurnInput::text("wait for sandbox approval");
+    input.client_id = Some(client_id);
+    process_person_turn(
+        &state,
+        session_id,
+        None,
+        input,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await
+    .unwrap();
+
+    let mut ending = None;
+    let mut request = None;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ServerEvent::Cancelled { .. } => panic!("sandbox expiry published cancellation"),
+            ServerEvent::TurnInterrupted {
+                turn_id, message, ..
+            } => {
+                assert!(ending.replace((turn_id, message)).is_none());
+            }
+            ServerEvent::RequestRecorded { message, .. } => {
+                assert_eq!(message.client_id, Some(client_id));
+                request = Some(message);
+            }
+            _ => {}
+        }
+    }
+    let (turn_id, explanation) = ending.expect("the interrupted turn must reach the socket");
+    let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(turn.state, TurnState::Interrupted);
+    assert_eq!(turn.failure_message.as_deref(), Some(explanation.as_str()));
+    let request = request.expect("the recorded request must reach open views");
+    assert_eq!(request.turn_id, Some(turn_id));
+    assert_eq!(
+        request.turn_state,
+        Some(crate::service::turn_state_to_wire(&turn.state))
+    );
+    assert_eq!(
+        request.failure_message.as_deref(),
+        Some(explanation.as_str())
+    );
+}

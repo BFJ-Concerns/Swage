@@ -1,0 +1,845 @@
+use std::sync::Arc;
+
+use swage_agent::fixtures::TraceRecorder;
+use swage_core::{FinishReason, Role, StreamChunk};
+use swage_provider::LlmProvider;
+use swage_storage::model::{NewTurn, TurnState};
+use swage_storage::store::ContextSnapshotStore;
+use swage_tool::session_policy::TurnAttendance;
+use tokio::sync::{Mutex, mpsc};
+
+use super::*;
+
+use crate::subscription::SubscriptionState;
+use crate::test_support::{
+    MockStorage, MultiRoundMockProvider, make_state_with_session, make_state_with_storage,
+    provider_witness_chunks,
+};
+use crate::turn::{
+    TurnInput, delegation_snapshot_recorder_for_state, process_turn,
+    process_turn_with_existing_turn,
+};
+
+#[test]
+fn provider_response_witness_is_appended_without_content_fields() {
+    let mut report = serde_json::json!({});
+    append_provider_visible_response(
+        &mut report,
+        2,
+        swage_core::ProviderResponseWitness {
+            http_status: 200,
+            request_id: Some("req-123".into()),
+            terminal_event: Some("message_stop".into()),
+            stop_reason: Some("end_turn".into()),
+            usage: Some(swage_core::TokenUsage {
+                input_tokens: 9,
+                output_tokens: 0,
+            }),
+            content_blocks: vec![swage_core::ProviderContentBlockWitness {
+                block_type: "thinking".into(),
+                count: 1,
+                bytes: 42,
+            }],
+        },
+    );
+
+    let response = &report["provider_visible"]["responses"][0];
+    assert_eq!(response["round"], 2);
+    assert_eq!(response["witness"]["request_id"], "req-123");
+    assert_eq!(response["witness"]["content_blocks"][0]["bytes"], 42);
+    assert!(response["witness"].get("content").is_none());
+    assert!(response["witness"].get("thinking").is_none());
+}
+
+#[tokio::test]
+async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identically() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let ordinary_turn_id = Uuid::new_v4();
+    let delegated_turn_id = Uuid::new_v4();
+    let mut ordinary_report = serde_json::json!({"assembly": "same input"});
+    let delegated_report = serde_json::json!({"assembly": "same input"});
+
+    let witness = swage_core::ProviderResponseWitness {
+        http_status: 200,
+        request_id: Some("request-3".into()),
+        terminal_event: Some("message_stop".into()),
+        stop_reason: Some("end_turn".into()),
+        usage: Some(swage_core::TokenUsage {
+            input_tokens: 11,
+            output_tokens: 7,
+        }),
+        content_blocks: vec![swage_core::ProviderContentBlockWitness {
+            block_type: "text".into(),
+            count: 1,
+            bytes: 7,
+        }],
+    };
+    let expected_provider_visible = serde_json::json!({
+        "requests": [{
+            "round": 3,
+            "request": {"messages": ["same request"]},
+        }],
+        "responses": [{
+            "round": 3,
+            "witness": witness,
+        }],
+        "reasoning": [{
+            "round": 3,
+            "content": "same reasoning",
+            "details": {"source": "provider"},
+        }],
+    });
+
+    for event in [
+        AgentEvent::ProviderRequestPrepared {
+            turn_id: ordinary_turn_id,
+            round: 3,
+            request: serde_json::json!({"messages": ["same request"]}),
+        },
+        AgentEvent::ProviderResponseCaptured {
+            turn_id: ordinary_turn_id,
+            round: 3,
+            witness: witness.clone(),
+        },
+        AgentEvent::ProviderReasoningCaptured {
+            turn_id: ordinary_turn_id,
+            round: 3,
+            content: "same reasoning".into(),
+            details: Some(serde_json::json!({"source": "provider"})),
+        },
+    ] {
+        apply_provider_snapshot_event(
+            &state,
+            &mut ordinary_report,
+            event,
+            ProviderSnapshotCapturePath::Ordinary,
+        )
+        .await;
+    }
+
+    storage
+        .store_snapshot(delegated_turn_id, &delegated_report.to_string())
+        .await
+        .expect("seed delegated snapshot");
+    for event in [
+        AgentEvent::ProviderRequestPrepared {
+            turn_id: delegated_turn_id,
+            round: 3,
+            request: serde_json::json!({"messages": ["same request"]}),
+        },
+        AgentEvent::ProviderResponseCaptured {
+            turn_id: delegated_turn_id,
+            round: 3,
+            witness,
+        },
+        AgentEvent::ProviderReasoningCaptured {
+            turn_id: delegated_turn_id,
+            round: 3,
+            content: "same reasoning".into(),
+            details: Some(serde_json::json!({"source": "provider"})),
+        },
+    ] {
+        delegation_snapshot_recorder_for_state(state.clone())
+            .record_event(session_id, event)
+            .await
+            .expect("record delegated provider event");
+    }
+    let delegated_report: serde_json::Value = serde_json::from_str(
+        &storage
+            .get_snapshot(delegated_turn_id)
+            .await
+            .expect("read delegated snapshot")
+            .expect("delegated snapshot"),
+    )
+    .expect("delegated snapshot JSON");
+
+    assert_eq!(
+        ordinary_report["provider_visible"],
+        expected_provider_visible
+    );
+    assert_eq!(
+        delegated_report["provider_visible"],
+        expected_provider_visible
+    );
+}
+
+/// Provider stop reasons and succession call texts are masked of registered
+/// secret values, and left out when the secrets cannot be read.
+#[tokio::test]
+async fn provider_reply_texts_are_masked_or_left_out() {
+    use swage_protocol::client::context::{
+        AssemblyReport, CompactionRecord, SuccessionCall, SuccessionStage,
+    };
+
+    let storage = Arc::new(MockStorage::new());
+    let (state, _session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let secret = "sk-stop-reason-secret";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Stop reason test secret".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("stop-reason-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    let witness_event = || AgentEvent::ProviderResponseCaptured {
+        turn_id: Uuid::new_v4(),
+        round: 1,
+        witness: swage_core::ProviderResponseWitness {
+            http_status: 200,
+            stop_reason: Some(format!("blocked because of {secret}")),
+            ..Default::default()
+        },
+    };
+    let report = || {
+        let mut report = AssemblyReport::default();
+        report.compaction_applied.push(CompactionRecord {
+            element: "history".into(),
+            requested_strategy: "succession".into(),
+            actual_strategy: "none".into(),
+            messages_removed: 0,
+            tokens_before: 0,
+            tokens_after: 0,
+            source_message_range: None,
+            budget: None,
+            failure_reason: None,
+            focus: None,
+            calls: vec![SuccessionCall {
+                stage: SuccessionStage::Summary,
+                model: "m".into(),
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                cost: None,
+                report: None,
+                failure_reason: Some("filtered".into()),
+                request: Some(serde_json::json!({ "messages": [{ "content": secret }] })),
+                response: Some(format!("echo {secret}")),
+                provider_stop_reason: Some(format!("blocked because of {secret}")),
+            }],
+            diagnosis: None,
+        });
+        report
+    };
+
+    let mut masked = report();
+    redact_report_texts(&state, &mut masked).await;
+    let call = &masked.compaction_applied[0].calls[0];
+    assert_eq!(
+        call.provider_stop_reason.as_deref(),
+        Some("blocked because of [REDACTED_SECRET]")
+    );
+    assert!(!serde_json::to_string(&masked).unwrap().contains(secret));
+
+    let mut visible = serde_json::json!({});
+    apply_provider_snapshot_event(
+        &state,
+        &mut visible,
+        witness_event(),
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+    assert_eq!(
+        visible["provider_visible"]["responses"][0]["witness"]["stop_reason"],
+        "blocked because of [REDACTED_SECRET]"
+    );
+
+    storage.fail_secret_reads();
+    let mut visible = serde_json::json!({});
+    apply_provider_snapshot_event(
+        &state,
+        &mut visible,
+        witness_event(),
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+    assert!(visible["provider_visible"]["responses"][0]["witness"]["stop_reason"].is_null());
+    assert_eq!(
+        visible["provider_visible"]["capture_errors"][0]["kind"],
+        "secret_redaction_unavailable"
+    );
+
+    let mut omitted = report();
+    redact_report_texts(&state, &mut omitted).await;
+    let call = &omitted.compaction_applied[0].calls[0];
+    assert_eq!(call.provider_stop_reason, None);
+    assert_eq!(call.response, None);
+    assert_eq!(call.request, None);
+}
+
+/// The request an attempt was recorded with when it left stays in the record
+/// when its settlement cannot be redacted: the failure is named beside it,
+/// and the redacted request already held is not replaced with nothing.
+#[tokio::test]
+async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it_left() {
+    use swage_protocol::client::context::{
+        ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord,
+    };
+
+    let storage = Arc::new(MockStorage::new());
+    let (state, _session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let secret = "registered-destination-token";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Destination token".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("destination-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    let turn_id = Uuid::new_v4();
+    let mut report = serde_json::json!({});
+    let request = serde_json::json!({ "path": "/v1/messages", "body": { "model": "m" } });
+    let mut record = ProviderAttemptRecord {
+        id: "attempt-1".into(),
+        round: 2,
+        attempt: 1,
+        provider: "anthropic".into(),
+        model_id: "m".into(),
+        route_id: "direct".into(),
+        destination: Some(ProviderAttemptDestination {
+            url: format!("https://proxy.example/v1/messages?key={secret}"),
+        }),
+        request: Some(request.clone()),
+        started_at_ms: 1,
+        ended_at_ms: None,
+        outcome: ProviderAttemptOutcome::Outstanding,
+        usage: None,
+        error: None,
+    };
+    apply_provider_snapshot_event(
+        &state,
+        &mut report,
+        AgentEvent::ProviderAttempt {
+            turn_id,
+            record: record.clone(),
+        },
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+
+    assert_eq!(
+        report["provider_attempts"][0]["destination"]["url"],
+        "https://proxy.example/v1/messages?key=[REDACTED_SECRET]"
+    );
+    assert!(!report.to_string().contains(secret));
+
+    storage.fail_secret_reads();
+    record.ended_at_ms = Some(2);
+    record.outcome = ProviderAttemptOutcome::Succeeded;
+    apply_provider_snapshot_event(
+        &state,
+        &mut report,
+        AgentEvent::ProviderAttempt { turn_id, record },
+        ProviderSnapshotCapturePath::Ordinary,
+    )
+    .await;
+
+    assert_eq!(
+        report["provider_visible"]["requests"][0]["request"],
+        request
+    );
+    assert_eq!(report["provider_attempts"][0]["request"], request);
+    assert!(report["provider_attempts"][0]["destination"].is_null());
+    assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");
+    assert_eq!(
+        report["provider_visible"]["capture_errors"],
+        serde_json::json!([{ "round": 2, "kind": "secret_redaction_unavailable" }])
+    );
+}
+
+#[tokio::test]
+async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_wording() {
+    let recorder = TraceRecorder::default();
+
+    recorder
+        .capture(async {
+            let storage = Arc::new(MockStorage::new());
+            let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+            let ordinary_turn_id = Uuid::new_v4();
+            let delegated_turn_id = Uuid::new_v4();
+            let mut ordinary_report = serde_json::json!({"assembly": "same input"});
+            let delegated_report = serde_json::json!({"assembly": "same input"});
+            let expected_provider_visible = serde_json::json!({
+                "capture_errors": [{
+                    "round": 4,
+                    "kind": "secret_redaction_unavailable",
+                }],
+            });
+
+            storage
+                .store_snapshot(delegated_turn_id, &delegated_report.to_string())
+                .await
+                .expect("seed delegated snapshot");
+            storage.fail_secret_reads();
+
+            apply_provider_snapshot_event(
+                &state,
+                &mut ordinary_report,
+                AgentEvent::ProviderRequestPrepared {
+                    turn_id: ordinary_turn_id,
+                    round: 4,
+                    request: serde_json::json!({"messages": ["secret request"]}),
+                },
+                ProviderSnapshotCapturePath::Ordinary,
+            )
+            .await;
+            delegation_snapshot_recorder_for_state(state.clone())
+                .record_event(
+                    session_id,
+                    AgentEvent::ProviderRequestPrepared {
+                        turn_id: delegated_turn_id,
+                        round: 4,
+                        request: serde_json::json!({"messages": ["secret request"]}),
+                    },
+                )
+                .await
+                .expect("record delegated redaction failure");
+            let delegated_report: serde_json::Value = serde_json::from_str(
+                &storage
+                    .get_snapshot(delegated_turn_id)
+                    .await
+                    .expect("read delegated snapshot")
+                    .expect("delegated snapshot"),
+            )
+            .expect("delegated snapshot JSON");
+
+            assert_eq!(
+                ordinary_report["provider_visible"],
+                expected_provider_visible
+            );
+            assert_eq!(
+                delegated_report["provider_visible"],
+                expected_provider_visible
+            );
+            assert!(ordinary_report["provider_visible"]["requests"].is_null());
+            assert!(delegated_report["provider_visible"]["requests"].is_null());
+        })
+        .await;
+
+    let messages = recorder.messages();
+    assert!(messages.iter().any(|event| {
+        event.message()
+            == Some(
+                "provider-visible request capture omitted because secret redaction was unavailable",
+            )
+    }));
+    assert!(messages.iter().any(|event| {
+        event.message() == Some("delegated provider-visible request capture omitted because secret redaction was unavailable")
+    }));
+}
+
+#[tokio::test]
+async fn provider_response_event_persists_witness_through_gateway_turn() {
+    let (state, session_id) = make_state_with_session(provider_witness_chunks()).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    let snapshot = state
+        .storage
+        .get_snapshot(turn.id)
+        .await
+        .unwrap()
+        .expect("provider response event should persist a snapshot");
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let response = &snapshot["provider_visible"]["responses"][0];
+    assert_eq!(response["round"], 1);
+    assert_eq!(response["witness"]["request_id"], "req-123");
+}
+
+#[tokio::test]
+async fn provider_response_snapshot_failure_records_reconstruction_gap() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_snapshot_writes();
+    let (state, session_id) =
+        make_state_with_storage(provider_witness_chunks(), Arc::clone(&storage)).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("a recorded reconstruction gap should allow the turn to complete");
+
+    let db = storage.db.lock().await;
+    assert!(db.audit_events.iter().any(|event| {
+        event.event_kind == "turn_record_degraded"
+            && event.metadata["record"] == "provider_response_witness"
+    }));
+}
+
+#[tokio::test]
+async fn existing_placeholder_turn_receives_provider_visible_snapshot() {
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Async answer".to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (state, session_id) = make_state_with_session(chunks).await;
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("session should have a thread");
+    let placeholder = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Pending,
+            user_input: Some("Async hello".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create placeholder turn");
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    process_turn_with_existing_turn(
+        &state,
+        session_id,
+        Some(thread.id),
+        "Async hello".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+        None,
+        None,
+        crate::turn::TurnAuthority::Recorded(placeholder.id),
+        TurnAttendance::Attended,
+    )
+    .await
+    .expect("placeholder turn should complete");
+
+    let turns = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("list turns");
+    assert_eq!(turns.len(), 1, "existing placeholder must be reused");
+    assert_eq!(turns[0].id, placeholder.id);
+    assert_eq!(turns[0].state, TurnState::Completed);
+    assert_eq!(turns[0].assistant_response.as_deref(), Some("Async answer"));
+
+    let snapshot = state
+        .storage
+        .get_snapshot(placeholder.id)
+        .await
+        .expect("get snapshot")
+        .expect("provider-visible snapshot should be persisted on placeholder turn");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&snapshot).expect("snapshot should be valid JSON");
+    let provider_request = &parsed["provider_visible"]["requests"][0];
+    assert_eq!(provider_request["round"], serde_json::json!(1));
+    assert!(
+        provider_request["request"]["body"]["messages"].is_array(),
+        "provider-visible request should be attached to the reused turn"
+    );
+}
+
+#[tokio::test]
+async fn provider_reasoning_is_persisted_in_context_snapshot_not_visible_response() {
+    let chunks = vec![
+        StreamChunk::Reasoning {
+            content: "private thought".to_string(),
+            details: Some(serde_json::json!({"kind": "summary"})),
+        },
+        StreamChunk::Delta {
+            content: "Visible answer".to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (state, session_id) = make_state_with_session(chunks).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Hello".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let threads = state.storage.list_by_session(session_id).await.unwrap();
+    let messages = state
+        .storage
+        .list_messages_by_thread(threads[0].id)
+        .await
+        .unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == Role::Assistant && message.content == "Visible answer"),
+        "visible assistant transcript should contain only visible content"
+    );
+    assert!(
+        messages
+            .iter()
+            .all(|message| !message.content.contains("private thought")),
+        "reasoning side channel must not be persisted as transcript text"
+    );
+
+    let turns = state
+        .storage
+        .list_turns_by_thread(threads[0].id)
+        .await
+        .unwrap();
+    let snapshot = state
+        .storage
+        .get_snapshot(turns[0].id)
+        .await
+        .expect("get_snapshot should succeed")
+        .expect("snapshot should be persisted");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&snapshot).expect("snapshot should be valid JSON");
+    let reasoning = &parsed["provider_visible"]["reasoning"][0];
+    assert_eq!(reasoning["round"], serde_json::json!(1));
+    assert_eq!(reasoning["content"], "private thought");
+    assert_eq!(reasoning["details"]["kind"], "summary");
+}
+
+#[tokio::test]
+async fn secret_refs_stay_out_of_snapshots_and_persisted_tool_arguments() {
+    struct SecretEchoTool;
+
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for SecretEchoTool {
+        fn name(&self) -> &str {
+            "secret_echo"
+        }
+
+        fn description(&self) -> &str {
+            "returns a resolved secret"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "secret": { "type": "string" }
+                },
+                "required": ["secret"]
+            })
+        }
+
+        fn device_secret_keys(&self) -> &[&str] {
+            &["secret"]
+        }
+
+        async fn execute(
+            &self,
+            arguments: serde_json::Value,
+            _ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, swage_core::ToolError> {
+            Ok(serde_json::json!({
+                "resolved": arguments["secret"].as_str().unwrap_or_default()
+            }))
+        }
+    }
+
+    let secret_value = "host-only-secret";
+    let round_2 = vec![
+        StreamChunk::Delta {
+            content: "done".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let secret = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Turn secret".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("turn-test".into()),
+            metadata: None,
+            value: Some(secret_value.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    state.replace_runtime(
+        state.active_config(),
+        Arc::new(MultiRoundMockProvider::new(vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "secret-call".into(),
+                    name: "secret_echo".into(),
+                    arguments: serde_json::json!({
+                        "secret": secret.reference
+                    }),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            round_2.clone(),
+        ])) as Arc<dyn LlmProvider>,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(SecretEchoTool) as Arc<dyn crate::tool::Tool>
+        ]),
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Use the governed secret".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let threads = state.storage.list_by_session(session_id).await.unwrap();
+    let turns = state
+        .storage
+        .list_turns_by_thread(threads[0].id)
+        .await
+        .unwrap();
+    let tool_calls = state
+        .storage
+        .list_tool_calls_by_turn(turns[0].id)
+        .await
+        .unwrap();
+    let snapshot = state
+        .storage
+        .get_snapshot(turns[0].id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(tool_calls.len(), 1);
+    assert!(tool_calls[0].arguments.contains("secret://"));
+    assert!(!tool_calls[0].arguments.contains(secret_value));
+    assert!(!snapshot.contains(secret_value));
+}
+
+#[tokio::test]
+async fn provider_visible_capture_fails_closed_when_secret_inventory_is_unavailable() {
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "Safe response".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage(chunks, Arc::clone(&storage)).await;
+    let secret_value = "must-not-reach-context-snapshot";
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Snapshot guard".into(),
+            material_kind: "provider_secret".into(),
+            owner_kind: "provider".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some(secret_value.into()),
+            external_reference: None,
+        })
+        .await
+        .expect("create managed secret");
+    storage.fail_secret_reads();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        format!("Never persist {secret_value}"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("redaction degradation should not abort the model turn");
+
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .expect("list threads")
+        .into_iter()
+        .next()
+        .expect("session should have a thread");
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("list turns")
+        .into_iter()
+        .next()
+        .expect("turn should exist");
+    let snapshot = state
+        .storage
+        .get_snapshot(turn.id)
+        .await
+        .expect("get snapshot")
+        .expect("safe degradation marker should be persisted");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&snapshot).expect("snapshot should remain valid JSON");
+
+    assert!(!snapshot.contains(secret_value));
+    assert_eq!(
+        parsed["provider_visible"]["capture_errors"][0]["kind"],
+        "secret_redaction_unavailable"
+    );
+    assert_eq!(
+        parsed["provider_visible"]["capture_errors"][0]["round"],
+        serde_json::json!(1)
+    );
+}

@@ -75,28 +75,18 @@ pub(crate) use workspace::expand_require_approval_entries;
 
 pub(crate) use configuration::*;
 pub(crate) use context::*;
-#[cfg(test)]
-use context_selection::WORKING_NORMS_FAMILY_FALLBACK;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
 pub(crate) use delegation::*;
 use detached_delivery::deliver_detached_results;
-#[cfg(test)]
-use detached_delivery::render_delegation_result;
 pub(crate) use dispatcher::*;
 use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn_dispatcher};
 pub use entry_points::process_turn;
 pub(crate) use entry_points::*;
-#[cfg(test)]
-use history::compact_tool_replay_messages;
 pub(crate) use inbound_hooks::*;
 pub(crate) use operator_guidance::*;
-#[cfg(test)]
-pub(crate) use projection::route_approval_agent_event;
 use projection::{ProjectedTurn, TurnProjection, project_agent_events};
 pub(crate) use provider_record::*;
 pub(crate) use runtime_launch::effort_capability_for_model;
-#[cfg(test)]
-use runtime_launch::output_limit_for_model;
 use runtime_launch::{RuntimeLaunch, launch_turn_runtime};
 pub(crate) use runtime_launch::{requested_effort, served_effort};
 use sandbox_approval::{
@@ -1581,14 +1571,16 @@ pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), Gatew
     }
 }
 
-// ---------------------------------------------------------------------------
-// Approval event routing
-// ---------------------------------------------------------------------------
-
+#[cfg(test)]
+mod approval_decision_tests;
+#[cfg(test)]
+mod cancellation_tests;
+#[cfg(test)]
+mod completed_turn_tests;
+#[cfg(test)]
+mod succession_slot_tests;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-mod tests;
 
 // ---------------------------------------------------------------------------
 // Tests

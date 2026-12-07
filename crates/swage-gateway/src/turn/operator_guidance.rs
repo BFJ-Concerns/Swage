@@ -64,3 +64,6 @@ fn push_guidance_rule(rules: &mut Vec<PromptRule>, root: &Path, source_level: Hi
         }
     }
 }
+
+#[cfg(test)]
+mod rule_tests;

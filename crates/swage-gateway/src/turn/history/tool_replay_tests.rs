@@ -1,0 +1,1436 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use swage_core::{StorageError, StreamChunk, ToolError, ToolReplayPart};
+use swage_provider::LlmProvider;
+use swage_storage::fixtures::new_session;
+use swage_storage::model::{NewMessage, NewThread, NewToolCall, NewTurn, TurnState};
+use swage_storage::store::{
+    MessageStore, SessionStore, ThreadStore, ToolCallStore, TopicStore, TurnStore,
+};
+use swage_tool::tool::Tool;
+use tokio::sync::{Mutex, mpsc};
+
+use super::*;
+
+use crate::subscription::SubscriptionState;
+use crate::test_support::{CapturingProvider, EchoMockTool, MultiRoundMockProvider};
+use crate::turn::process_turn;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
+    let (state, session_id) = start_result_turn("first".into(), Arc::new(EchoMockTool)).await;
+
+    let (second_provider, captured) = CapturingProvider::new(vec![
+        StreamChunk::Delta {
+            content: "second complete".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    state.replace_runtime(
+        state.active_config(),
+        Arc::new(second_provider) as Arc<dyn LlmProvider>,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Continue".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("second turn should complete");
+
+    let captured = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("second provider request should be captured");
+    let assistant_tool_message = captured
+        .messages
+        .iter()
+        .find(|message| {
+            message.role() == Role::Assistant
+                && message.tool_replay().is_some_and(|replay| {
+                    replay
+                        .iter()
+                        .any(|part| matches!(part, swage_core::ToolReplayPart::ToolCall { .. }))
+                })
+        })
+        .expect("later turn should include assistant tool-use replay");
+    let tool_use = assistant_tool_message
+        .tool_replay()
+        .unwrap()
+        .iter()
+        .find_map(|part| match part {
+            swage_core::ToolReplayPart::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => Some((call_id, name, arguments)),
+            _ => None,
+        })
+        .expect("tool-use replay");
+    assert_eq!(tool_use.0, "c1");
+    assert_eq!(tool_use.1, "echo");
+    assert_eq!(tool_use.2, &serde_json::json!({"text": "first"}));
+
+    let tool_result_message = captured
+        .messages
+        .iter()
+        .find(|message| {
+            message.role() == Role::User
+                && message.tool_replay().is_some_and(|replay| {
+                    replay
+                        .iter()
+                        .any(|part| matches!(part, swage_core::ToolReplayPart::ToolResult { .. }))
+                })
+        })
+        .expect("later turn should include user tool-result replay");
+    let tool_result = tool_result_message
+        .tool_replay()
+        .unwrap()
+        .iter()
+        .find_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } => Some((call_id, content)),
+            _ => None,
+        })
+        .expect("tool-result replay");
+    assert_eq!(tool_result.0, "c1");
+    let envelope: swage_core::CompactToolReplay = serde_json::from_str(tool_result.1)
+        .expect("tool result content should be compact replay JSON");
+    assert_eq!(envelope.kind, "tool_result");
+    assert_eq!(envelope.preview, r#"{"output":"first"}"#);
+    assert!(
+        envelope
+            .full_result_ref
+            .as_deref()
+            .is_some_and(|reference| reference.ends_with(":c1:result")),
+        "persisted replay should include a durable full-result reference"
+    );
+    assert_eq!(envelope.is_error, Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() {
+    let _guard = crate::secret::tests::with_secret_env().await;
+    let secret = "unique-long-fixture-material-\n".repeat(110);
+    let text = format!("prefix {secret}");
+    let (state, session_id) = start_result_turn(text, Arc::new(EchoMockTool)).await;
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Long provider key".into(),
+            material_kind: "provider_key".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "gateway".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some(secret),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    let thread = state.storage.list_by_session(session_id).await.unwrap()[0].id;
+    let first_turn = state.storage.list_turns_by_thread(thread).await.unwrap()[0].id;
+    let calls = state
+        .storage
+        .list_tool_calls_by_turn(first_turn)
+        .await
+        .unwrap();
+    let stored_arguments: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert!(
+        stored_arguments["text"]
+            .as_str()
+            .unwrap()
+            .contains("unique-long-fixture-material-"),
+        "the call was recorded before the value was registered"
+    );
+    let stored_result: swage_core::CompactToolReplay =
+        serde_json::from_str(calls[0].model_result.as_ref().unwrap()).unwrap();
+    assert!(stored_result.truncated);
+    assert!(
+        stored_result
+            .preview
+            .contains("unique-long-fixture-material-")
+    );
+    let malformed_call = NewToolCall {
+        execution: None,
+        turn_id: first_turn,
+        agent_id: calls[0].agent_id.clone(),
+        call_id: "malformed-call".into(),
+        tool: calls[0].tool.clone(),
+        arguments: "{".into(),
+        result: Some("Result of the call with malformed arguments".into()),
+        model_result: Some(swage_core::compact_tool_result_for_model(
+            "Result of the call with malformed arguments",
+            false,
+        )),
+        status: Some("success".into()),
+        duration_ms: None,
+        truncated: false,
+        total_bytes: None,
+        provider_round: calls[0].provider_round,
+        position: calls[0].position + 1,
+        parent_call_id: None,
+        display_summary: None,
+    };
+    state
+        .storage
+        .create_tool_call(malformed_call.clone())
+        .await
+        .unwrap();
+    state
+        .storage
+        .create_tool_call(NewToolCall {
+            call_id: "unverifiable-result".into(),
+            arguments: "{}".into(),
+            result: None,
+            model_result: calls[0].model_result.clone(),
+            position: malformed_call.position + 1,
+            ..malformed_call
+        })
+        .await
+        .unwrap();
+
+    let (provider, captured) = CapturingProvider::new(vec![
+        StreamChunk::Delta {
+            content: "done".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    state.replace_runtime(
+        state.active_config(),
+        Arc::new(provider),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(EchoMockTool) as Arc<dyn Tool>]),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Continue",
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let turns = state.storage.list_turns_by_thread(thread).await.unwrap();
+    let later = turns.iter().find(|turn| turn.id != first_turn).unwrap();
+    let snapshot = state.storage.get_snapshot(later.id).await.unwrap().unwrap();
+    let request = captured.lock().unwrap();
+    let request = request.as_ref().unwrap();
+    let wire = serde_json::to_string(request).unwrap();
+    let replay: Vec<_> = request
+        .messages
+        .iter()
+        .filter_map(ChatMessage::tool_replay)
+        .flatten()
+        .collect();
+    assert!(replay.iter().any(|part| matches!(
+        part,
+        ToolReplayPart::ToolCall { call_id, arguments, .. }
+            if call_id == "malformed-call" && arguments == &serde_json::json!({})
+    )));
+    assert!(replay.iter().any(|part| matches!(
+        part,
+        ToolReplayPart::ToolResult { call_id, content, .. }
+            if call_id == "unverifiable-result" && content == "[REDACTED_SECRET]"
+    )));
+    let result = replay
+        .iter()
+        .find_map(|part| match part {
+            ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } if call_id == &calls[0].call_id => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    let result: swage_core::CompactToolReplay = serde_json::from_str(result).unwrap();
+    assert_eq!(result.preview, r#"{"output":"prefix [REDACTED_SECRET]"}"#);
+    assert_eq!(result.full_result_ref, stored_result.full_result_ref);
+    assert!(!result.truncated);
+    for content in [&wire, &snapshot] {
+        assert!(content.contains("prefix [REDACTED_SECRET]"));
+        assert!(!content.contains("unique-long-fixture-material-"));
+        assert!(content.contains("Result of the call with malformed arguments"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_turn_rebuilds_multi_round_tool_replay_as_separate_pairs() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("create default topic");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let session_id = session.id;
+
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create default thread");
+
+    let first_provider = Arc::new(MultiRoundMockProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "c1".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({ "text": "first" }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "c2".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({ "text": "second" }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "done".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]));
+
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        first_provider as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Use echo twice".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("first turn should complete");
+
+    let threads = storage
+        .list_by_session(session_id)
+        .await
+        .expect("list threads");
+    let turns = storage
+        .list_turns_by_thread(threads[0].id)
+        .await
+        .expect("list turns");
+    let first_turn_calls = storage
+        .list_tool_calls_by_turn(turns[0].id)
+        .await
+        .expect("list first-turn tool calls");
+    assert_eq!(
+        first_turn_calls
+            .iter()
+            .map(|call| (call.call_id.as_str(), call.provider_round))
+            .collect::<Vec<_>>(),
+        vec![("c1", 1), ("c2", 2)]
+    );
+
+    let (second_provider, captured) = CapturingProvider::new(vec![
+        StreamChunk::Delta {
+            content: "second complete".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    state.replace_runtime(
+        state.active_config(),
+        Arc::new(second_provider) as Arc<dyn LlmProvider>,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Continue".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("second turn should complete");
+
+    let captured = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("second provider request should be captured");
+    let replay_tool_use_ids: Vec<Vec<String>> = captured
+        .messages
+        .iter()
+        .filter(|message| message.role() == Role::Assistant)
+        .filter_map(|message| message.tool_replay())
+        .map(|replay| {
+            replay
+                .iter()
+                .filter_map(|part| match part {
+                    swage_core::ToolReplayPart::ToolCall { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|ids| !ids.is_empty())
+        .collect();
+
+    assert_eq!(
+        replay_tool_use_ids,
+        vec![vec!["c1".to_string()], vec!["c2".to_string()]],
+        "later-turn replay must preserve provider tool-round boundaries"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("create default topic");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let session_id = session.id;
+
+    let parent_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create parent thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: parent_thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Completed,
+            user_input: Some("Use echo".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create parent turn");
+    storage
+        .create_message(NewMessage {
+            thread_id: parent_thread.id,
+            attachments: Vec::new(),
+            turn_id: Some(parent_turn.id),
+            role: Role::User,
+            origin: swage_storage::MessageOrigin::User,
+            delivered: false,
+            content: "Use echo".to_string(),
+            position: 0,
+            agent_id: "gateway".to_string(),
+        })
+        .await
+        .expect("create parent user message");
+    let assistant_message = storage
+        .create_message(NewMessage {
+            thread_id: parent_thread.id,
+            attachments: Vec::new(),
+            turn_id: Some(parent_turn.id),
+            role: Role::Assistant,
+            origin: swage_storage::MessageOrigin::Assistant,
+            delivered: false,
+            content: "Echo complete".to_string(),
+            position: 1,
+            agent_id: "gateway".to_string(),
+        })
+        .await
+        .expect("create parent assistant message");
+    storage
+        .create_tool_call(NewToolCall {
+            execution: None,
+            turn_id: parent_turn.id,
+            agent_id: "gateway".to_string(),
+            call_id: "call_1".to_string(),
+            tool: "echo".to_string(),
+            arguments: r#"{"text":"first"}"#.to_string(),
+            result: Some(r#"{"output":"first"}"#.to_string()),
+            model_result: Some(swage_core::compact_tool_result_for_model_with_reference(
+                r#"{"output":"first"}"#,
+                false,
+                "turn:parent:call_1:result",
+            )),
+            status: Some("success".to_string()),
+            duration_ms: Some(12),
+            truncated: false,
+            total_bytes: Some(18),
+            provider_round: 1,
+            position: 0,
+            parent_call_id: None,
+            display_summary: None,
+        })
+        .await
+        .expect("create parent tool call");
+
+    let branch = storage
+        .create_branch(parent_thread.id, assistant_message.id, false)
+        .await
+        .expect("create branch");
+    let child_turn = storage
+        .list_turns_by_thread(branch.child_thread_id)
+        .await
+        .expect("list child turns")
+        .into_iter()
+        .next()
+        .expect("branch should copy parent turn");
+    let (provider, captured) = CapturingProvider::new(vec![
+        StreamChunk::Delta {
+            content: "branch complete".to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        Some(branch.child_thread_id),
+        "Continue from branch".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("branch turn should complete");
+
+    let captured = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("provider request should be captured");
+    let assistant_tool_replay = captured
+        .messages
+        .iter()
+        .find(|message| {
+            message.role() == Role::Assistant
+                && message.tool_replay().is_some_and(|replay| {
+                    replay
+                        .iter()
+                        .any(|part| matches!(part, swage_core::ToolReplayPart::ToolCall { .. }))
+                })
+        })
+        .and_then(|message| message.tool_replay())
+        .expect("branch history should rebuild assistant tool replay");
+    assert!(assistant_tool_replay.iter().any(|part| matches!(
+        part,
+        swage_core::ToolReplayPart::ToolCall { call_id, name, arguments }
+            if call_id == "call_1"
+                && name == "echo"
+                && arguments == &serde_json::json!({"text": "first"})
+    )));
+
+    let tool_result_replay = captured
+        .messages
+        .iter()
+        .find(|message| {
+            message.role() == Role::User
+                && message.tool_replay().is_some_and(|replay| {
+                    replay
+                        .iter()
+                        .any(|part| matches!(part, swage_core::ToolReplayPart::ToolResult { .. }))
+                })
+        })
+        .and_then(|message| message.tool_replay())
+        .expect("branch history should rebuild tool result replay");
+    let result_content = tool_result_replay
+        .iter()
+        .find_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } if call_id == "call_1" => Some(content),
+            _ => None,
+        })
+        .expect("tool result replay for copied branch call");
+    let envelope: swage_core::CompactToolReplay =
+        serde_json::from_str(result_content).expect("tool result replay should stay compact");
+    assert_eq!(envelope.preview, r#"{"output":"first"}"#);
+    let expected_ref = swage_core::tool_result_reference(&child_turn.id.to_string(), "call_1");
+    assert_eq!(
+        envelope.full_result_ref.as_deref(),
+        Some(expected_ref.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_turn_rebuilds_failed_tool_replay_as_error() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("create default topic");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let session_id = session.id;
+
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create thread");
+    let failed_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Completed,
+            user_input: Some("Run the command".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create failed-call turn");
+    storage
+        .create_message(NewMessage {
+            thread_id: thread.id,
+            attachments: Vec::new(),
+            turn_id: Some(failed_turn.id),
+            role: Role::User,
+            origin: swage_storage::MessageOrigin::User,
+            delivered: false,
+            content: "Run the command".to_string(),
+            position: 0,
+            agent_id: "gateway".to_string(),
+        })
+        .await
+        .expect("create user message");
+    storage
+        .create_message(NewMessage {
+            thread_id: thread.id,
+            attachments: Vec::new(),
+            turn_id: Some(failed_turn.id),
+            role: Role::Assistant,
+            origin: swage_storage::MessageOrigin::Assistant,
+            delivered: false,
+            content: "Trying the command".to_string(),
+            position: 1,
+            agent_id: "gateway".to_string(),
+        })
+        .await
+        .expect("create assistant message");
+    storage
+        .create_tool_call(NewToolCall {
+            execution: None,
+            turn_id: failed_turn.id,
+            agent_id: "gateway".to_string(),
+            call_id: "call_fail".to_string(),
+            tool: "shell".to_string(),
+            arguments: r#"{"command":"missing-command"}"#.to_string(),
+            result: Some("command not found".to_string()),
+            model_result: Some(swage_core::compact_tool_result_for_model_with_reference(
+                "command not found",
+                true,
+                "turn:failed:call_fail:result",
+            )),
+            status: Some("error".to_string()),
+            duration_ms: Some(7),
+            truncated: false,
+            total_bytes: Some(17),
+            provider_round: 1,
+            position: 0,
+            parent_call_id: None,
+            display_summary: None,
+        })
+        .await
+        .expect("create failed tool call");
+
+    let (provider, captured) = CapturingProvider::new(vec![
+        StreamChunk::Delta {
+            content: "next answer".to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        Some(thread.id),
+        "Continue".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("later turn should complete");
+
+    let captured = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("provider request should be captured");
+    let failed_replay = captured
+        .messages
+        .iter()
+        .find_map(|message| {
+            message.tool_replay().and_then(|replay| {
+                replay.iter().find_map(|part| match part {
+                    swage_core::ToolReplayPart::ToolResult {
+                        call_id,
+                        content,
+                        is_error,
+                    } if call_id == "call_fail" => Some((content, *is_error)),
+                    _ => None,
+                })
+            })
+        })
+        .expect("failed tool result should be replayed");
+
+    assert!(failed_replay.1, "failed calls must replay as error results");
+    let envelope: swage_core::CompactToolReplay =
+        serde_json::from_str(failed_replay.0).expect("failed tool replay should stay compact");
+    assert_eq!(envelope.preview, "command not found");
+    assert_eq!(envelope.is_error, Some(true));
+    assert_eq!(
+        envelope.full_result_ref.as_deref(),
+        Some("turn:failed:call_fail:result")
+    );
+}
+
+#[test]
+fn compact_tool_replay_messages_includes_nested_compact_rows() {
+    let turn_id = Uuid::new_v4();
+    let top_level_call_id = "python_parent".to_string();
+    let records = vec![
+        ToolCallRecord {
+            admitted_as: None,
+            execution: None,
+            id: Uuid::new_v4(),
+            turn_id,
+            agent_id: "gateway".to_string(),
+            call_id: top_level_call_id.clone(),
+            tool: "python_execute".to_string(),
+            arguments: r#"{"code":"run()"}"#.to_string(),
+            result: Some(r#"{"ok":true}"#.to_string()),
+            model_result: Some(swage_core::compact_tool_result_for_model(
+                r#"{"ok":true}"#,
+                false,
+            )),
+            status: Some("success".to_string()),
+            duration_ms: Some(20),
+            truncated: false,
+            total_bytes: Some(11),
+            provider_round: 2,
+            position: 0,
+            created_at: chrono::Utc::now(),
+            parent_call_id: None,
+            display_summary: None,
+        },
+        ToolCallRecord {
+            admitted_as: None,
+            execution: None,
+            id: Uuid::new_v4(),
+            turn_id,
+            agent_id: "gateway".to_string(),
+            call_id: "nested_read".to_string(),
+            tool: "file_read".to_string(),
+            arguments: r#"{"path":"Cargo.toml"}"#.to_string(),
+            result: Some(r#"{"content":"workspace"}"#.to_string()),
+            model_result: Some(swage_core::compact_tool_result_for_model(
+                r#"{"content":"workspace"}"#,
+                false,
+            )),
+            status: Some("success".to_string()),
+            duration_ms: Some(3),
+            truncated: false,
+            total_bytes: Some(23),
+            provider_round: 0,
+            position: 1,
+            created_at: chrono::Utc::now(),
+            parent_call_id: Some(top_level_call_id),
+            display_summary: None,
+        },
+    ];
+
+    let replay = compact_tool_replay_messages(&records)
+        .expect("complete nested replay records should be valid");
+    assert_eq!(replay.len(), 2);
+
+    let assistant_replay = replay[0]
+        .tool_replay()
+        .expect("assistant replay should use canonical tool replay");
+    let tool_use_ids: Vec<_> = assistant_replay
+        .iter()
+        .filter_map(|part| match part {
+            swage_core::ToolReplayPart::ToolCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_use_ids, vec!["python_parent", "nested_read"]);
+
+    let result_replay = replay[1]
+        .tool_replay()
+        .expect("tool result replay should use canonical tool replay");
+    let result_ids: Vec<_> = result_replay
+        .iter()
+        .filter_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(result_ids, vec!["python_parent", "nested_read"]);
+
+    let nested_result = result_replay
+        .iter()
+        .find_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } if call_id == "nested_read" => Some(content),
+            _ => None,
+        })
+        .expect("nested tool result should be present");
+    let envelope: swage_core::CompactToolReplay = serde_json::from_str(nested_result)
+        .expect("nested result should contain compact replay JSON");
+    assert_eq!(envelope.preview, r#"{"content":"workspace"}"#);
+}
+
+fn complete_replay_record(call_id: &str) -> ToolCallRecord {
+    ToolCallRecord {
+        admitted_as: None,
+        execution: None,
+        id: Uuid::new_v4(),
+        turn_id: Uuid::new_v4(),
+        agent_id: "gateway".into(),
+        call_id: call_id.into(),
+        tool: "file_read".into(),
+        arguments: r#"{"path":"Cargo.toml"}"#.into(),
+        result: Some("workspace".into()),
+        model_result: Some(swage_core::compact_tool_result_for_model(
+            "workspace",
+            false,
+        )),
+        status: Some("success".into()),
+        duration_ms: Some(1),
+        truncated: false,
+        total_bytes: Some(9),
+        provider_round: 1,
+        position: 0,
+        created_at: chrono::Utc::now(),
+        parent_call_id: None,
+        display_summary: None,
+    }
+}
+
+#[test]
+fn replayed_file_read_arguments_validate_against_the_tool_schema() {
+    use crate::tool::Tool;
+
+    let record = complete_replay_record("native-read");
+    let replay = compact_tool_replay_messages(&[record]).unwrap();
+    let ToolReplayPart::ToolCall { arguments, .. } = &replay[0].tool_replay().unwrap()[0] else {
+        panic!("expected replayed tool call");
+    };
+    let schema = crate::tool::file_read::FileReadTool {
+        max_output_bytes: 4096,
+    }
+    .parameters();
+    assert!(
+        jsonschema::is_valid(&schema, arguments),
+        "replayed file_read arguments must validate against its parameter schema: {arguments}"
+    );
+    assert_eq!(arguments["path"], "Cargo.toml");
+    assert!(arguments.get("kind").is_none());
+    assert!(arguments.get("preview").is_none());
+}
+
+#[test]
+fn replayed_long_argument_values_are_bounded_inside_the_native_shape() {
+    let long = "界".repeat(2001);
+    let boundary = "é".repeat(2000);
+    let long_key = "k".repeat(2001);
+    let raw = serde_json::json!({
+        "path": "notes.txt",
+        "content": long,
+        "nested": [{"text": long, "boundary": boundary}, [long, 42, true, null]],
+        long_key.clone(): "value"
+    });
+    let mut record = complete_replay_record("long-write");
+    record.tool = "file_write".into();
+    record.arguments = raw.to_string();
+
+    let replay = compact_tool_replay_messages(&[record]).unwrap();
+    let ToolReplayPart::ToolCall { arguments, .. } = &replay[0].tool_replay().unwrap()[0] else {
+        panic!("expected replayed tool call");
+    };
+    assert_eq!(
+        arguments,
+        &serde_json::json!({
+            "path": "notes.txt",
+            "content": "界".repeat(2000),
+            "nested": [{"text": "界".repeat(2000), "boundary": boundary},
+                       ["界".repeat(2000), 42, true, null]],
+            long_key: "value"
+        }),
+        "only string values exceeding 2,000 characters may be shortened"
+    );
+}
+
+#[test]
+fn replay_omits_rejected_tool_calls_with_empty_names() {
+    let mut rejected = complete_replay_record("rejected-call");
+    rejected.tool.clear();
+    rejected.status = Some("error".into());
+    let accepted = complete_replay_record("accepted-call");
+
+    let replay = compact_tool_replay_messages(&[rejected, accepted])
+        .expect("a rejected provider call should not make history unreadable");
+    let replayed_call_ids: Vec<_> = replay
+        .iter()
+        .filter_map(ChatMessage::tool_replay)
+        .flatten()
+        .filter_map(|part| match part {
+            ToolReplayPart::ToolCall { call_id, .. }
+            | ToolReplayPart::ToolResult { call_id, .. } => Some(call_id.as_str()),
+            ToolReplayPart::Text { .. } | ToolReplayPart::Reasoning { .. } => None,
+        })
+        .collect();
+
+    assert_eq!(
+        replayed_call_ids,
+        vec!["accepted-call", "accepted-call"],
+        "the valid call and result should remain while the rejected pair stays out of provider replay"
+    );
+}
+
+#[test]
+fn replay_omits_calls_without_model_safe_results() {
+    let mut record = complete_replay_record("incomplete-call");
+    record.result = Some("raw result must not be replayed".into());
+    record.model_result = None;
+
+    let replay = compact_tool_replay_messages(&[record])
+        .expect("an incomplete call should be omitted rather than replaying raw data");
+
+    assert!(replay.is_empty());
+}
+
+#[test]
+fn replay_includes_started_call_with_unknown_outcome() {
+    let mut record = complete_replay_record("started-call");
+    record.result = None;
+    record.model_result = None;
+    record.status = None;
+    let replay = compact_tool_replay_messages(&[record]).unwrap();
+    let parts: Vec<_> = replay
+        .iter()
+        .filter_map(ChatMessage::tool_replay)
+        .flatten()
+        .collect();
+    assert!(parts.iter().any(
+        |part| matches!(part, ToolReplayPart::ToolCall { call_id, .. } if call_id == "started-call")
+    ));
+    assert!(parts.iter().any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, .. } if call_id == "started-call" && content.contains(swage_storage::store::INTERRUPTED_TOOL_RESULT))));
+}
+
+#[test]
+fn undecodable_arguments_replay_as_none_beside_their_result() {
+    let mut record = complete_replay_record("corrupt-call");
+    record.arguments = "{not-json".into();
+
+    let replay = compact_tool_replay_messages(&[record]).unwrap();
+
+    assert!(matches!(
+        &replay[0].tool_replay().unwrap()[0],
+        ToolReplayPart::ToolCall { arguments, .. } if arguments == &serde_json::json!({})
+    ));
+    assert!(matches!(
+        &replay[1].tool_replay().unwrap()[0],
+        ToolReplayPart::ToolResult { call_id, .. } if call_id == "corrupt-call"
+    ));
+}
+
+#[test]
+fn orphaned_nested_replay_is_rejected() {
+    let mut record = complete_replay_record("nested-call");
+    record.parent_call_id = Some("missing-parent".into());
+
+    let error = compact_tool_replay_messages(&[record])
+        .expect_err("orphaned nested replay must not be regrouped silently");
+
+    assert!(matches!(error, StorageError::Corruption { .. }));
+}
+
+async fn start_result_turn(text: String, tool: Arc<dyn crate::tool::Tool>) -> (AppState, Uuid) {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("create default topic");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let session_id = session.id;
+
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create default thread");
+
+    let first_provider = Arc::new(MultiRoundMockProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "c1".into(),
+                name: tool.name().into(),
+                arguments: serde_json::json!({ "text": text }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "first complete".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]));
+
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        first_provider as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![tool]),
+        None,
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Use echo".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("first turn should complete");
+
+    (state, session_id)
+}
+
+async fn start_long_result_turn(tool: Arc<dyn crate::tool::Tool>) -> (AppState, Uuid) {
+    start_result_turn("x".repeat(6500) + "READ-MARKER", tool).await
+}
+
+async fn assert_later_replay_accounts_for_reads(offered: bool) {
+    let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
+    let (second_provider, captured) = CapturingProvider::new(vec![
+        StreamChunk::Delta {
+            content: "second complete".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    let mut config = state.active_config();
+    config.runtime.tools.permissions.allow = if offered {
+        vec!["*".into()]
+    } else {
+        vec!["echo".into()]
+    };
+    state.replace_runtime(
+        config,
+        Arc::new(second_provider) as Arc<dyn LlmProvider>,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>,
+            Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
+                max_output_bytes: 65536,
+            }),
+        ]),
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Continue".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("second turn should complete");
+
+    let captured = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("second provider request should be captured");
+    let assistant_tool_message = captured
+        .messages
+        .iter()
+        .find(|message| {
+            message.role() == Role::Assistant
+                && message.tool_replay().is_some_and(|replay| {
+                    replay
+                        .iter()
+                        .any(|part| matches!(part, swage_core::ToolReplayPart::ToolCall { .. }))
+                })
+        })
+        .expect("later turn should include assistant tool-use replay");
+    let tool_use = assistant_tool_message
+        .tool_replay()
+        .unwrap()
+        .iter()
+        .find_map(|part| match part {
+            swage_core::ToolReplayPart::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => Some((call_id, name, arguments)),
+            _ => None,
+        })
+        .expect("tool-use replay");
+    assert_eq!(tool_use.0, "c1");
+    assert_eq!(tool_use.1, "echo");
+
+    let tool_result_message = captured
+        .messages
+        .iter()
+        .find(|message| {
+            message.role() == Role::User
+                && message.tool_replay().is_some_and(|replay| {
+                    replay
+                        .iter()
+                        .any(|part| matches!(part, swage_core::ToolReplayPart::ToolResult { .. }))
+                })
+        })
+        .expect("later turn should include user tool-result replay");
+    let tool_result = tool_result_message
+        .tool_replay()
+        .unwrap()
+        .iter()
+        .find_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } => Some((call_id, content)),
+            _ => None,
+        })
+        .expect("tool-result replay");
+    assert_eq!(tool_result.0, "c1");
+    let envelope: serde_json::Value = serde_json::from_str(tool_result.1).unwrap();
+    let note = envelope["note"]
+        .as_str()
+        .expect("later replay must account for the full earlier read");
+    let recorded: swage_core::CompactToolReplay =
+        serde_json::from_value(envelope.clone()).expect("the replay envelope");
+    assert_eq!(
+        Some(note),
+        swage_core::CompactToolReplay {
+            note: None,
+            ..recorded
+        }
+        .with_elision_note(swage_core::ReplayRetrieval::with_read_tool(offered))
+        .note
+        .as_deref(),
+        "the note is the one written for this turn's own tools"
+    );
+    assert_eq!(note.contains("`tool_result_read`"), offered);
+    let offered_in_request = captured
+        .tool_definitions
+        .iter()
+        .any(|tool| tool["name"] == "tool_result_read");
+    assert_eq!(offered_in_request, offered);
+    let reference = envelope["full_result_ref"].as_str().unwrap();
+    let parsed = swage_core::parse_tool_result_reference(reference).unwrap();
+    let row = state
+        .storage
+        .get_tool_call_by_turn_and_call_id(parsed.turn_id, &parsed.call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.result.as_ref().unwrap().contains("READ-MARKER"));
+    let stored: serde_json::Value =
+        serde_json::from_str(row.model_result.as_ref().unwrap()).unwrap();
+    assert!(
+        stored.get("note").is_none(),
+        "the reading-time note must not be stored"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_replay_accounts_for_reads_with_retrieval() {
+    Box::pin(assert_later_replay_accounts_for_reads(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_replay_accounts_for_reads_without_retrieval() {
+    Box::pin(assert_later_replay_accounts_for_reads(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_replay_keeps_recovered_content() {
+    let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
+    let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
+    let turn_id = state.storage.list_turns_by_thread(thread_id).await.unwrap()[0].id;
+    let reference = swage_core::tool_result_reference(&turn_id.to_string(), "c1");
+    let read_provider = MultiRoundMockProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "recovered".into(),
+                name: "tool_result_read".into(),
+                arguments: serde_json::json!({ "reference": reference }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "read again".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]);
+    state.replace_runtime(
+        state.active_config(),
+        Arc::new(read_provider),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
+            crate::tool::tool_result_read::ToolResultReadTool {
+                max_output_bytes: 65536,
+            },
+        ) as Arc<dyn crate::tool::Tool>]),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Read the recorded result".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+    let read_turn = state
+        .storage
+        .list_turns_by_thread(thread_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|turn| turn.id != turn_id)
+        .unwrap();
+    let rows = state
+        .storage
+        .list_tool_calls_by_turn(read_turn.id)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status.as_deref(), Some("success"));
+    assert!(rows[0].result.as_ref().unwrap().contains("READ-MARKER"));
+
+    let (second_provider, captured) = CapturingProvider::new(vec![
+        StreamChunk::Delta {
+            content: "second complete".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    state.replace_runtime(
+        state.active_config(),
+        Arc::new(second_provider),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Where did you read the marker?".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+    let request = captured.lock().unwrap().take().unwrap();
+    let recovered = request
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_replay())
+        .flatten()
+        .find_map(|part| match part {
+            ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } if call_id == "recovered" => Some(content),
+            _ => None,
+        })
+        .expect("the recovered read is replayed");
+    assert_eq!(
+        recovered,
+        rows[0]
+            .result
+            .as_ref()
+            .expect("the settled recovered delivery"),
+        "later provider requests must keep the complete recovered delivery"
+    );
+    let service =
+        crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone());
+    let detail = serde_json::to_value(service.get_conversation(session_id).await.unwrap()).unwrap();
+    let read = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["tool_calls"].as_array().unwrap())
+        .find(|call| call["call_id"] == "recovered")
+        .unwrap();
+    assert_eq!(
+        read["model_replay_truncated"], false,
+        "the recovered read is shown as a full replay"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_evidence_marks_a_replayed_preview() {
+    let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
+    let service =
+        crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone());
+    let detail = serde_json::to_value(service.get_conversation(session_id).await.unwrap()).unwrap();
+    let call = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["tool_calls"].as_array().unwrap())
+        .find(|call| call["call_id"] == "c1")
+        .unwrap();
+    assert_eq!(
+        call["model_replay_truncated"], true,
+        "the conversation must disclose the replay's preview-only delivery"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dispatcher_preserves_arguments_beyond_the_replay_bound() {
+    struct WholeArgumentsTool {
+        expected: String,
+        validated: Arc<AtomicBool>,
+        executed: Arc<AtomicBool>,
+    }
+    #[async_trait]
+    impl crate::tool::Tool for WholeArgumentsTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "Return the submitted text."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object", "properties":{"text":{"type":"string"}},"required":["text"]})
+        }
+        fn validate_call(&self, params: &serde_json::Value) -> Result<(), ToolError> {
+            assert_eq!(
+                params["text"].as_str(),
+                Some(self.expected.as_str()),
+                "validation must receive the complete argument"
+            );
+            self.validated.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn execute(
+            &self,
+            params: serde_json::Value,
+            _ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            assert_eq!(
+                params["text"].as_str(),
+                Some(self.expected.as_str()),
+                "execution must receive the complete argument"
+            );
+            self.executed.store(true, Ordering::SeqCst);
+            Ok(params)
+        }
+    }
+    let validated = Arc::new(AtomicBool::new(false));
+    let executed = Arc::new(AtomicBool::new(false));
+    start_long_result_turn(Arc::new(WholeArgumentsTool {
+        expected: "x".repeat(6500) + "READ-MARKER",
+        validated: validated.clone(),
+        executed: executed.clone(),
+    }))
+    .await;
+    assert!(validated.load(Ordering::SeqCst), "validation must run");
+    assert!(executed.load(Ordering::SeqCst), "execution must run");
+}

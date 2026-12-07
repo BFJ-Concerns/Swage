@@ -1652,3 +1652,8 @@ mod tests {
         assert_eq!(applied.output.max_retries, 2);
     }
 }
+
+#[cfg(test)]
+mod session_config_tests;
+#[cfg(test)]
+mod tool_root_tests;

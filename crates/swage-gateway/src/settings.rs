@@ -2132,7 +2132,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage,
-            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,

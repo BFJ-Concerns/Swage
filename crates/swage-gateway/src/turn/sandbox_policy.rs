@@ -894,3 +894,6 @@ mod tests {
         sandbox.shutdown().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod preset_change_tests;

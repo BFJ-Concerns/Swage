@@ -1,0 +1,975 @@
+use swage_core::{ChatMessage, StreamChunk};
+use swage_protocol::client::question::{LocationAccess, RememberedFor};
+use swage_provider::LlmProvider;
+use swage_storage::fixtures::new_session;
+use swage_storage::model::{NewSession, NewThread, NewTurn, NewWorkspaceAttachment, TurnState};
+use swage_storage::store::{
+    AgentMessageStore, ApprovalStore, SessionStore, TaskDefinitionStore, ThreadStore,
+    ToolCallStore, TopicStore, TurnStore, WorkspaceAttachmentStore,
+};
+use swage_tool::tool::Tool;
+
+use super::test_support::{DelegatedMarkerWriteTool, init_test_git_repository};
+use super::*;
+
+use crate::test_support::{
+    CapturingMultiRoundProvider, MockStorage, MultiRoundMockProvider, SandboxedFileTool,
+    register_test_agent, sandboxed_turn_config,
+};
+use crate::turn::test_support::{location_question, remember_for_test};
+
+#[test]
+fn delegate_worktree_identity_is_stable_per_tool_call() {
+    let sender_turn_id = Uuid::new_v4();
+    assert_eq!(
+        delegate_worktree_owner(sender_turn_id, "delegate-call-17"),
+        delegate_worktree_owner(sender_turn_id, "delegate-call-17")
+    );
+    assert_ne!(
+        delegate_worktree_owner(sender_turn_id, "delegate-call-17"),
+        delegate_worktree_owner(sender_turn_id, "delegate-call-18")
+    );
+    assert_ne!(
+        delegate_worktree_owner(sender_turn_id, "delegate-call-17"),
+        delegate_worktree_owner(Uuid::new_v4(), "delegate-call-17")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
+    let fixture = tempfile::tempdir().expect("placement fixture");
+    let attachment = fixture.path().join("read-only");
+    std::fs::create_dir(&attachment).expect("read-only attachment");
+    std::fs::write(attachment.join("readable.txt"), "delegated readable proof")
+        .expect("readable fixture");
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let root_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create root thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: root_thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("start delegated read-only work".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create parent turn");
+    let provider = MultiRoundMockProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "delegated-read".into(),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": "readable.txt"}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "delegated-write".into(),
+                name: "file_write".into(),
+                arguments: serde_json::json!({
+                    "path": "blocked.txt",
+                    "content": "must not be written",
+                }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "read succeeded and write was refused".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]);
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        sandboxed_turn_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(SandboxedFileTool::new("file_read")) as Arc<dyn Tool>,
+            Arc::new(SandboxedFileTool::new("file_write")) as Arc<dyn Tool>,
+        ]),
+        None,
+        fixture.path().join("swage-home"),
+    )
+    .with_worktree_root(fixture.path().join("worker-worktrees"))
+    .with_test_sandbox();
+    remember_for_test(
+        &state,
+        location_question(&attachment, LocationAccess::Read),
+        // The fixture's session has no topic, so no answer is kept for one.
+        RememberedFor::Everywhere,
+    )
+    .await;
+
+    let outcome = GatewayDelegationHandler::new(state.clone())
+        .handle_delegation(
+            "agent-b",
+            "Exercise read-only placement",
+            None,
+            None,
+            Some(attachment.to_string_lossy().into_owned()),
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "read-only-placement-delegate",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .expect("read-only delegation should complete");
+    assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+
+    let child_session = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .expect("list child sessions")
+        .into_iter()
+        .next()
+        .expect("delegated child session");
+    let child_thread = storage
+        .list_by_session(child_session.id)
+        .await
+        .expect("list child threads")
+        .into_iter()
+        .next()
+        .expect("delegated child thread");
+    let child_turn = storage
+        .list_turns_by_thread(child_thread.id)
+        .await
+        .expect("list child turns")
+        .into_iter()
+        .next()
+        .expect("delegated child turn");
+    let calls = storage
+        .list_tool_calls_by_turn(child_turn.id)
+        .await
+        .expect("list delegated tool calls");
+    assert_eq!(
+        calls.len(),
+        2,
+        "read and write calls should both be audited"
+    );
+    assert_eq!(calls[0].tool, "file_read");
+    assert_eq!(calls[0].status.as_deref(), Some("success"));
+    assert!(
+        calls[0]
+            .result
+            .as_deref()
+            .is_some_and(|result| result.contains("delegated readable proof")),
+        "read should succeed inside the delegated attachment: {calls:?}"
+    );
+    assert_eq!(calls[1].tool, "file_write");
+    assert_eq!(calls[1].status.as_deref(), Some("error"));
+    assert!(
+        !attachment.join("blocked.txt").exists(),
+        "delegated read-only placement must reject the sandboxed write"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again() {
+    let fixture = tempfile::tempdir().expect("delegation fixture");
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
+    storage
+        .upsert_task_definition(swage_storage::NewTaskDefinition {
+            id: "delegation-only".into(),
+            instructions: "Delegate the requested unit of work.".into(),
+            model_id: None,
+            tool_permissions: Some(serde_json::json!({
+                "allow": ["delegate"], "deny": [], "bundles": {}, "require_approval": []
+            })),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("store task permission overlay");
+    swage_storage::store::SecretStore::registered_secret_values(storage.as_ref()).replace(vec![
+        "dispatch_bound_agent_ids".into(),
+        "dispatch_bound_task_definition_ids".into(),
+        "gateway".into(),
+        "delegation-only".into(),
+    ]);
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let root_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create root thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: root_thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("start task-scoped delegated work".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create parent turn");
+    let provider = MultiRoundMockProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "nested-task-delegate".into(),
+                name: "delegate".into(),
+                arguments: serde_json::json!({
+                    "target_agent": "agent-c",
+                    "task": "Try a file write",
+                }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "task-bounded-write".into(),
+                name: "file_write".into(),
+                arguments: serde_json::json!({
+                    "path": "must-not-exist.txt",
+                    "content": "must not be written",
+                }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "write was refused".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "nested delegation complete".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]);
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>,
+            Arc::new(SandboxedFileTool::new("file_write")) as Arc<dyn Tool>,
+        ]),
+        None,
+        fixture.path().join("swage-home"),
+    )
+    .with_worktree_root(fixture.path().join("worker-worktrees"))
+    .with_test_sandbox();
+
+    let outcome = GatewayDelegationHandler::new(state)
+        .handle_delegation(
+            "agent-b",
+            "Delegate once more",
+            Some("delegation-only"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "outer-task-delegate",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .expect("nested delegation should complete");
+    assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+
+    let nested_session = storage
+        .list_sessions_by_agent_id("agent-c")
+        .await
+        .expect("list nested sessions")
+        .into_iter()
+        .next()
+        .expect("nested child session");
+    assert_eq!(
+        nested_session.dispatch_bounds.agent_ids,
+        ["gateway", "agent-b"]
+    );
+    assert_eq!(
+        nested_session.dispatch_bounds.task_definition_ids,
+        ["delegation-only"],
+        "the sender's task overlay must become a durable descendant bound"
+    );
+    let nested_thread = storage
+        .list_by_session(nested_session.id)
+        .await
+        .expect("list nested threads")
+        .into_iter()
+        .next()
+        .expect("nested thread");
+    let nested_turn = storage
+        .list_turns_by_thread(nested_thread.id)
+        .await
+        .expect("list nested turns")
+        .into_iter()
+        .next()
+        .expect("nested turn");
+    let calls = storage
+        .list_tool_calls_by_turn(nested_turn.id)
+        .await
+        .expect("list nested tool calls");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool, "file_write");
+    assert_eq!(calls[0].status.as_deref(), Some("error"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn placed_delegate_keeps_exact_read_only_authority_when_delegating_again() {
+    let fixture = tempfile::tempdir().expect("placement fixture");
+    let default_workspace = fixture.path().join("default-workspace");
+    let placed_workspace = fixture.path().join("placed-read-only");
+    std::fs::create_dir(&default_workspace).expect("default workspace");
+    std::fs::create_dir(&placed_workspace).expect("placed workspace");
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
+    let default_attachment = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "writable default".into(),
+            path: default_workspace.to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("grant writable default");
+    storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "placed read-only".into(),
+            path: placed_workspace.to_string_lossy().into_owned(),
+            permissions: vec!["read".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("grant read-only placement");
+    let session = storage
+        .create_session(NewSession {
+            active_workspace_attachment_id: Some(default_attachment.id),
+            ..new_session(topic.id)
+        })
+        .await
+        .expect("create session");
+    let root_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create root thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: root_thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("start nested delegated work".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create parent turn");
+    let provider = MultiRoundMockProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "nested-delegate".into(),
+                name: "delegate".into(),
+                arguments: serde_json::json!({
+                    "target_agent": "agent-c",
+                    "task": "Try to write without choosing another cwd",
+                }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "nested-write".into(),
+                name: "file_write".into(),
+                arguments: serde_json::json!({
+                    "path": "nested-write.txt",
+                    "content": "must not be written",
+                }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "nested write was refused".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "nested delegation complete".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]);
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        sandboxed_turn_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>,
+            Arc::new(SandboxedFileTool::new("file_write")) as Arc<dyn Tool>,
+        ]),
+        None,
+        fixture.path().join("swage-home"),
+    )
+    .with_worktree_root(fixture.path().join("worker-worktrees"))
+    .with_test_sandbox();
+
+    let outcome = GatewayDelegationHandler::new(state)
+        .handle_delegation(
+            "agent-b",
+            "Delegate once more",
+            None,
+            None,
+            Some(placed_workspace.to_string_lossy().into_owned()),
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "outer-placed-delegate",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .expect("nested delegation should complete");
+    assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+
+    let nested_session = storage
+        .list_sessions_by_agent_id("agent-c")
+        .await
+        .expect("list nested sessions")
+        .into_iter()
+        .next()
+        .expect("nested child session");
+    assert_eq!(
+        nested_session
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("worker_placement_cwd"))
+            .and_then(serde_json::Value::as_str),
+        Some(placed_workspace.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        nested_session
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("worker_placement_can_write"))
+            .and_then(serde_json::Value::as_bool),
+        Some(false)
+    );
+    assert!(
+        !default_workspace.join("nested-write.txt").exists(),
+        "nested delegation must not regain the writable default workspace"
+    );
+    assert!(
+        !placed_workspace.join("nested-write.txt").exists(),
+        "nested delegation must retain the placed worker's read-only authority"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placement() {
+    let fixture = tempfile::tempdir().expect("worktree fixture");
+    let repo = fixture.path().join("repo");
+    std::fs::create_dir(&repo).expect("repository directory");
+    init_test_git_repository(&repo);
+
+    let storage = Arc::new(MockStorage::new());
+    let topic = storage.general_scope().await.expect("default topic");
+    let repo_attachment = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "worktree source".into(),
+            path: repo.to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("grant worktree source");
+    let session = storage
+        .create_session(NewSession {
+            active_workspace_attachment_id: Some(repo_attachment.id),
+            ..new_session(topic.id)
+        })
+        .await
+        .expect("create session");
+    let root_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create root thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: root_thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("start isolated delegated work".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create parent turn");
+    let provider = MultiRoundMockProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "write-in-wait-worktree".into(),
+                name: "delegated_marker_write".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "wait-mode isolated write complete".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "write-in-worktree".into(),
+                name: "delegated_marker_write".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "isolated write complete".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![StreamChunk::Error {
+            message: "delegated provider failed".into(),
+        }],
+    ]);
+    let worktree_root = fixture.path().join("worker-worktrees");
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::Simple(
+            "delegated_marker_write".into(),
+        )];
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(DelegatedMarkerWriteTool) as Arc<dyn Tool>
+        ]),
+        None,
+        fixture.path().join("swage-home"),
+    )
+    .with_worktree_root(worktree_root.clone());
+
+    let wait_owner_id = delegate_worktree_owner(parent_turn.id, "wait-worktree-delegate-call");
+    let wait_worktree = worktree_root
+        .join(wait_owner_id.to_string())
+        .join("worker-0");
+    let wait_outcome = GatewayDelegationHandler::new(state.clone())
+        .handle_delegation(
+            "gateway",
+            "Write only in an isolated worktree and wait",
+            None,
+            None,
+            Some(repo.to_string_lossy().into_owned()),
+            Some(swage_protocol::client::workflow::WorkerIsolation::Worktree),
+            None,
+            Some("reviewer"),
+            DispatchContextComposition::default(),
+            "wait-worktree-delegate-call",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .expect("wait-mode worktree delegation should complete");
+    let wait_result = match wait_outcome {
+        DelegationOutcome::Completed(result) => result,
+        DelegationOutcome::Detached(_) => panic!("wait-mode delegation must complete"),
+    };
+    assert_eq!(
+        wait_result["working_directory"],
+        wait_worktree.to_string_lossy().as_ref(),
+        "the waiting dispatcher receives the real provisioned directory"
+    );
+    assert!(
+        storage.list_approvals().await.unwrap().is_empty(),
+        "the waiting delegated turn must use its enforced grant without parking"
+    );
+    assert_eq!(
+        state.worktree_host.list_owner(wait_owner_id).await.len(),
+        1,
+        "a named wait-mode child keeps its worktree owner for continuation"
+    );
+    assert!(
+        wait_worktree.exists(),
+        "a named wait-mode child's worktree remains available for continuation"
+    );
+
+    storage.require_result_working_directory();
+    let outcome = GatewayDelegationHandler::new(state.clone())
+        .handle_delegation(
+            "gateway",
+            "Write only in an isolated worktree",
+            None,
+            None,
+            Some(repo.to_string_lossy().into_owned()),
+            Some(swage_protocol::client::workflow::WorkerIsolation::Worktree),
+            None,
+            Some("builder"),
+            DispatchContextComposition::default(),
+            "worktree-delegate-call",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Detach,
+        )
+        .await
+        .expect("worktree delegation should start");
+    let detached = match outcome {
+        DelegationOutcome::Detached(detached) => detached,
+        DelegationOutcome::Completed(_) => panic!("expected detached delegation"),
+    };
+
+    let delegate = storage
+        .get_agent_message(detached.delegate_message_id)
+        .await
+        .expect("read delegate record")
+        .expect("durable delegate record");
+    let owner_id = delegate_worktree_owner(parent_turn.id, "worktree-delegate-call");
+    let worktree = std::path::PathBuf::from(
+        delegate.payload["placement"]["cwd"]
+            .as_str()
+            .expect("resolved placement path"),
+    );
+    assert_eq!(
+        delegate.payload["placement"]["requested_cwd"],
+        repo.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        delegate.payload["placement"]["cwd"],
+        worktree.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        delegate.payload["placement"]["isolation"],
+        serde_json::to_value(swage_protocol::client::workflow::WorkerIsolation::Worktree)
+            .expect("serialise isolation")
+    );
+    assert_eq!(
+        delegate.payload["placement"]["owner_id"],
+        owner_id.to_string()
+    );
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let result = storage
+                .list_by_correlation(detached.delegate_message_id)
+                .await
+                .expect("list delegated result messages")
+                .into_iter()
+                .find(|message| message.kind == swage_core::MessageKind::Result);
+            assert!(
+                storage.list_approvals().await.unwrap().is_empty(),
+                "the detached delegated turn must use its enforced grant without parking"
+            );
+            if let Some(result) = result {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the detached delegate should publish its terminal result");
+    assert!(
+        result.payload.get("error").is_none(),
+        "the detached delegate should succeed: {result:?}"
+    );
+    assert!(
+        !storage.result_was_created_without_working_directory(),
+        "a detached Result must carry placement in its initial durable payload"
+    );
+    assert_eq!(
+        result.payload["working_directory"],
+        worktree.to_string_lossy().as_ref(),
+        "a parent waking on the first durable result must receive its placement"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while state.worktree_host.list_owner(owner_id).await.is_empty() || !worktree.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the named detached child should keep its worktree");
+    assert_eq!(
+        state.worktree_host.list_owner(owner_id).await.len(),
+        1,
+        "a named detached child keeps its worktree owner for continuation"
+    );
+    assert!(
+        worktree.exists(),
+        "a named detached child's worktree remains available for continuation"
+    );
+    assert!(
+        !repo.join("delegated-marker").exists(),
+        "delegate writes must not touch the source repository"
+    );
+    let failed_outcome = GatewayDelegationHandler::new(state.clone())
+        .handle_delegation(
+            "gateway",
+            "Fail after isolated worktree placement",
+            None,
+            None,
+            Some(repo.to_string_lossy().into_owned()),
+            Some(swage_protocol::client::workflow::WorkerIsolation::Worktree),
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "failed-worktree-delegate-call",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Detach,
+        )
+        .await
+        .expect("failing worktree delegation should start");
+    let failed_detached = match failed_outcome {
+        DelegationOutcome::Detached(detached) => detached,
+        DelegationOutcome::Completed(_) => panic!("expected detached delegation"),
+    };
+    let failed_delegate = storage
+        .get_agent_message(failed_detached.delegate_message_id)
+        .await
+        .expect("read failing delegate record")
+        .expect("durable failing delegate record");
+    let failed_worktree = failed_delegate.payload["placement"]["cwd"]
+        .as_str()
+        .expect("failing delegate resolved placement")
+        .to_string();
+
+    let failed_result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(result) = storage
+                .list_by_correlation(failed_detached.delegate_message_id)
+                .await
+                .expect("list failing delegated result messages")
+                .into_iter()
+                .find(|message| message.kind == swage_core::MessageKind::Result)
+            {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the failing detached delegate should publish its terminal result");
+    assert!(
+        failed_result.payload.get("error").is_some(),
+        "the detached delegate should fail: {failed_result:?}"
+    );
+    assert_eq!(
+        failed_result.payload["working_directory"], failed_worktree,
+        "the first durable failure reports the real provisioned directory"
+    );
+    assert!(
+        !storage.result_was_created_without_working_directory(),
+        "successful and failed detached Results must carry placement in their initial durable payloads"
+    );
+    state.worktree_host.shutdown().await;
+    assert!(!wait_worktree.exists());
+    assert!(!worktree.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_child_names_parent_selected_non_default_workspace() {
+    let root = tempfile::tempdir().expect("root");
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("general scope");
+    register_test_agent(storage.as_ref(), "delegate").await;
+    let other = root.path().join("other-workspace");
+    let selected = root.path().join("selected-workspace");
+    std::fs::create_dir_all(&other).expect("other workspace");
+    std::fs::create_dir_all(&selected).expect("selected workspace");
+    storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "other".into(),
+            path: other.display().to_string(),
+            permissions: vec!["read".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("other attachment");
+    let selected_attachment = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "selected".into(),
+            path: selected.display().to_string(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("selected attachment");
+    assert!(!selected_attachment.is_default);
+    let parent = storage
+        .create_session(NewSession {
+            active_workspace_attachment_id: Some(selected_attachment.id),
+            ..new_session(topic.id)
+        })
+        .await
+        .expect("parent session");
+    let parent_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: parent.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .expect("parent thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: parent_thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegate from the selected workspace".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("parent turn");
+    let (provider, requests) = CapturingMultiRoundProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "delegated work complete".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]]);
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+    let outcome = GatewayDelegationHandler::new(state)
+        .handle_delegation(
+            "delegate",
+            "work in the selected workspace",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "selected-workspace-delegate",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .expect("delegation completes");
+    assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+    let child = storage
+        .list_sessions_by_agent_id("delegate")
+        .await
+        .expect("child sessions")
+        .into_iter()
+        .next()
+        .expect("delegated child session");
+    assert_eq!(child.active_workspace_attachment_id, None);
+    let requests = requests.lock().expect("captured provider requests");
+    assert_eq!(requests.len(), 1, "one child request");
+    let text = requests[0]
+        .messages
+        .iter()
+        .map(ChatMessage::text_content)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(text.contains(&format!("Working directory: {}", selected.display())));
+    assert!(!text.contains("No workspace is attached"));
+}

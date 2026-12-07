@@ -2372,3 +2372,18 @@ mod settlement_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod child_run_tests;
+#[cfg(test)]
+mod child_selection_tests;
+#[cfg(test)]
+mod depth_bound_tests;
+#[cfg(test)]
+mod detached_tests;
+#[cfg(test)]
+mod named_child_tests;
+#[cfg(test)]
+mod placement_tests;
+#[cfg(test)]
+mod test_support;

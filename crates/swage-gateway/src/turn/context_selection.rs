@@ -444,3 +444,8 @@ impl AssemblySettings<'_> {
         )
     }
 }
+
+#[cfg(test)]
+mod program_step_tests;
+#[cfg(test)]
+mod variant_tests;

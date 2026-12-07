@@ -1,0 +1,492 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use swage_hook::{Hook, HookEvent, HookOutcome, HookRegistration, HookRegistry};
+use swage_provider::LlmProvider;
+use swage_storage::fixtures::new_session;
+use swage_storage::model::{NewSession, NewThread, NewTurn, TurnState};
+use swage_storage::store::{MessageStore, SessionStore, ThreadStore, TopicStore, TurnStore};
+
+use super::*;
+
+use crate::test_support::{MockProvider, MockStorage};
+
+#[test]
+fn delegation_result_renders_response_and_structured_output() {
+    let message = swage_storage::model::AgentMessage {
+        topic_id: None,
+        expires_at_ms: None,
+        id: Uuid::new_v4(),
+        sender_agent_id: "researcher".into(),
+        recipient_agent_id: "gateway".into(),
+        kind: swage_core::MessageKind::Result,
+        correlation_id: Some(Uuid::new_v4()),
+        payload: serde_json::json!({
+            "response": "Gathered 3 sources.",
+            "structured_output": {"sources": 3},
+            "input_tokens": 10,
+            "output_tokens": 20,
+        }),
+        status: swage_core::MessageStatus::Pending,
+        failure_reason: None,
+        created_at: chrono::Utc::now(),
+        delivered_at: None,
+    };
+
+    let rendered = render_delegation_result(&message);
+    assert!(rendered.contains("researcher"));
+    assert!(rendered.contains("Gathered 3 sources."));
+    assert!(rendered.contains("\"sources\": 3"));
+}
+
+#[test]
+fn delegation_result_renders_failure_and_unknown_shapes() {
+    let base = |payload| swage_storage::model::AgentMessage {
+        topic_id: None,
+        expires_at_ms: None,
+        id: Uuid::new_v4(),
+        sender_agent_id: "researcher".into(),
+        recipient_agent_id: "gateway".into(),
+        kind: swage_core::MessageKind::Result,
+        correlation_id: None,
+        payload,
+        status: swage_core::MessageStatus::Pending,
+        failure_reason: None,
+        created_at: chrono::Utc::now(),
+        delivered_at: None,
+    };
+
+    let failed = render_delegation_result(&base(serde_json::json!({"error": "budget exhausted"})));
+    assert!(failed.contains("failed"));
+    assert!(failed.contains("budget exhausted"));
+
+    // An unrecognised payload is still delivered, never dropped.
+    let unknown = render_delegation_result(&base(serde_json::json!({"verdict": "unclear"})));
+    assert!(unknown.contains("verdict"));
+}
+
+/// A child's result is read from its fate, the error before any text it
+/// carries: a refusal that carried text reads as refused, a failure as
+/// failed, and only a result with no error as completed.
+#[tokio::test]
+async fn a_delegation_result_reads_its_fate_before_its_text() {
+    use swage_core::MessageKind;
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::AgentMessageStore;
+
+    let storage = MockStorage::new();
+    let result = |payload: serde_json::Value| async {
+        storage
+            .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "worker".to_string(),
+                recipient_agent_id: "lead".to_string(),
+                kind: MessageKind::Result,
+                correlation_id: Some(Uuid::new_v4()),
+                payload,
+            })
+            .await
+            .unwrap()
+    };
+    let refused = result(serde_json::json!({
+        "error": "the delegated agent refused the task",
+        "refused": true,
+        "response": "I will not do that.",
+    }))
+    .await;
+    let rendered = render_delegation_result(&refused);
+    assert!(
+        rendered.starts_with("Delegated agent worker refused the task:\nI will not do that."),
+        "{rendered}"
+    );
+    let failed =
+        result(serde_json::json!({ "error": "the tool broke", "response": "partial" })).await;
+    let rendered = render_delegation_result(&failed);
+    assert!(
+        rendered.starts_with("Delegated agent worker failed: the tool broke:\npartial"),
+        "{rendered}"
+    );
+    let completed = result(serde_json::json!({ "response": "done" })).await;
+    assert!(
+        render_delegation_result(&completed).starts_with("Delegated agent worker completed:\ndone")
+    );
+}
+
+/// A child's Result readdressed to its parent's session after a restart is
+/// delivered by that session's next turn and by no other session of the
+/// same agent: the other session's turn leaves it in the mailbox.
+/// A recovered Result names the parent's thread as well as its session: a
+/// sibling thread of the same session turning first — a queued message on
+/// it drains before the continuation — takes nothing, and the parent's
+/// thread takes it.
+#[tokio::test]
+async fn a_readdressed_result_is_delivered_only_on_the_parents_thread() {
+    use swage_core::{MessageKind, MessageStatus};
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::AgentMessageStore;
+
+    let storage = Arc::new(MockStorage::new());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(NewSession {
+            agent_id: "lead".to_string(),
+            ..new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let mut threads = Vec::new();
+    for _ in 0..2 {
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: "lead".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "lead".to_string(),
+                state: TurnState::Pending,
+                user_input: Some("next".to_string()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        threads.push((thread.id, turn.id));
+    }
+    let (parent_thread, parent_turn) = threads[0];
+    let (sibling_thread, sibling_turn) = threads[1];
+    let delegate = storage
+        .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "lead".to_string(),
+            recipient_agent_id: "scout".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({ "task": "work" }),
+        })
+        .await
+        .unwrap();
+    let result = storage
+        .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "scout".to_string(),
+            recipient_agent_id: "lead".to_string(),
+            kind: MessageKind::Result,
+            correlation_id: Some(delegate.id),
+            payload: serde_json::json!({
+                "response": "Scouted.",
+                "parent_session_id": session.id,
+                "parent_thread_id": parent_thread,
+            }),
+        })
+        .await
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+
+    deliver_detached_results(&state, session.id, "lead", sibling_thread, sibling_turn)
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .list_messages_by_thread(sibling_thread)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the sibling thread's turn takes nothing"
+    );
+    assert_eq!(
+        storage
+            .get_agent_message(result.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MessageStatus::Pending
+    );
+
+    deliver_detached_results(&state, session.id, "lead", parent_thread, parent_turn)
+        .await
+        .unwrap();
+    let delivered = storage
+        .list_messages_by_thread(parent_thread)
+        .await
+        .unwrap();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert!(delivered[0].content.contains("Scouted."));
+    assert_eq!(
+        storage
+            .get_agent_message(result.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MessageStatus::Delivered
+    );
+}
+
+/// A Result carried from the mailbox into a thread is put to the same
+/// delivery hooks as one handed straight to its parent: a receive hook
+/// that blocks it fails it with the reason, nothing of it enters the
+/// thread, and the thread is told the result was blocked.
+#[tokio::test]
+async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivered() {
+    use swage_core::{MessageKind, MessageStatus};
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::AgentMessageStore;
+
+    struct BlockResultReceipt;
+
+    #[async_trait]
+    impl Hook for BlockResultReceipt {
+        fn name(&self) -> &str {
+            "block-result-receipt"
+        }
+
+        async fn execute(&self, event: &HookEvent) -> HookOutcome {
+            match event {
+                HookEvent::MessageReceive { kind, .. } if kind == "result" => {
+                    HookOutcome::Block("results from scouts are quarantined".into())
+                }
+                _ => HookOutcome::Continue,
+            }
+        }
+    }
+
+    let storage = Arc::new(MockStorage::new());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(NewSession {
+            agent_id: "lead".to_string(),
+            ..new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "lead".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "lead".to_string(),
+            state: TurnState::Pending,
+            user_input: Some("next".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let delegate = storage
+        .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "lead".to_string(),
+            recipient_agent_id: "scout".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({ "task": "work" }),
+        })
+        .await
+        .unwrap();
+    let result = storage
+        .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "scout".to_string(),
+            recipient_agent_id: "lead".to_string(),
+            kind: MessageKind::Result,
+            correlation_id: Some(delegate.id),
+            payload: serde_json::json!({ "response": "The quarantined text." }),
+        })
+        .await
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+    let mut hook_registry = HookRegistry::new();
+    hook_registry.register(HookRegistration::new(Arc::new(BlockResultReceipt)));
+    state.hook_registry = Some(Arc::new(hook_registry));
+
+    deliver_detached_results(&state, session.id, "lead", thread.id, turn.id)
+        .await
+        .unwrap();
+
+    let delivered = storage.list_messages_by_thread(thread.id).await.unwrap();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(
+        delivered[0].origin,
+        swage_storage::MessageOrigin::Delegation
+    );
+    assert!(
+        delivered[0]
+            .content
+            .contains("Delegated agent scout's result was blocked before delivery (results from scouts are quarantined)"),
+        "{}",
+        delivered[0].content
+    );
+    assert!(!delivered[0].content.contains("The quarantined text."));
+    let blocked = storage.get_agent_message(result.id).await.unwrap().unwrap();
+    assert_eq!(blocked.status, MessageStatus::Failed);
+    assert_eq!(
+        blocked.failure_reason.as_deref(),
+        Some("results from scouts are quarantined")
+    );
+    // Nothing waits: a second turn delivers nothing more.
+    deliver_detached_results(&state, session.id, "lead", thread.id, turn.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
+    use swage_core::{MessageKind, MessageStatus};
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::AgentMessageStore;
+
+    let storage = Arc::new(MockStorage::new());
+    let topic = storage.general_scope().await.unwrap();
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let session = storage
+            .create_session(NewSession {
+                agent_id: "lead".to_string(),
+                ..new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: "lead".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "lead".to_string(),
+                state: TurnState::Pending,
+                user_input: Some("next".to_string()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        sessions.push((session.id, thread.id, turn.id));
+    }
+    let (parent_session, parent_thread, parent_turn) = sessions[0];
+    let (other_session, other_thread, other_turn) = sessions[1];
+    let delegate = storage
+        .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "lead".to_string(),
+            recipient_agent_id: "scout".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({ "task": "work" }),
+        })
+        .await
+        .unwrap();
+    let result = storage
+        .create_agent_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "scout".to_string(),
+            recipient_agent_id: "lead".to_string(),
+            kind: MessageKind::Result,
+            correlation_id: Some(delegate.id),
+            payload: serde_json::json!({
+                "response": "Scouted.",
+                "parent_session_id": parent_session,
+            }),
+        })
+        .await
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+
+    deliver_detached_results(&state, other_session, "lead", other_thread, other_turn)
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .list_messages_by_thread(other_thread)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the other session's turn takes nothing"
+    );
+    assert_eq!(
+        storage
+            .get_agent_message(result.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MessageStatus::Pending
+    );
+
+    deliver_detached_results(&state, parent_session, "lead", parent_thread, parent_turn)
+        .await
+        .unwrap();
+    let delivered = storage
+        .list_messages_by_thread(parent_thread)
+        .await
+        .unwrap();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert!(delivered[0].content.contains("Scouted."));
+    assert_eq!(
+        storage
+            .get_agent_message(result.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MessageStatus::Delivered
+    );
+}

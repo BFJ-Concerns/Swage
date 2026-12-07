@@ -436,3 +436,6 @@ mod tests {
         assert!(refusal.reason.contains("does not accept image"));
     }
 }
+
+#[cfg(test)]
+mod image_admission_tests;

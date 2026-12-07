@@ -1,0 +1,188 @@
+use swage_protocol::client::question::{QuestionPlace, RememberedFor};
+
+use super::*;
+
+use crate::test_support::WorkingDirReadTool;
+use crate::turn::test_support::{answers_at, location_question, tool_question};
+
+fn registered_remote_host(
+    capabilities: Vec<String>,
+    workspace_roots: Vec<std::path::PathBuf>,
+) -> crate::device::RegisteredDevice {
+    crate::device::RegisteredDevice {
+        device_id: "device-a".into(),
+        label: None,
+        kind: crate::device::DeviceKind::AttachedDevice,
+        shared_token_secret_ref: Some("secret://device/device-a".into()),
+        workspace_root: workspace_roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp")),
+        workspace_roots,
+        capabilities,
+        registered_at: chrono::Utc::now(),
+    }
+}
+
+#[test]
+fn gateway_advertisement_filter_hides_tools_absent_from_remote_host_capabilities() {
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let agent_config = AgentConfig::new("agent")
+        .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+    let host = registered_remote_host(
+        vec!["other_tool".into()],
+        vec![workspace.path().to_path_buf()],
+    );
+    let filter = build_gateway_advertisement_filter(Some(&host), &agent_config)
+        .expect("remote host should produce an advertisement filter");
+
+    assert!(
+        !filter(&WorkingDirReadTool),
+        "tools the selected remote host cannot execute must not be advertised"
+    );
+}
+
+#[test]
+fn gateway_advertisement_filter_keeps_remote_capability_with_matching_workspace() {
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let agent_config = AgentConfig::new("agent")
+        .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
+    let host = registered_remote_host(
+        vec!["working_dir_read".into()],
+        vec![workspace.path().to_path_buf()],
+    );
+    let filter = build_gateway_advertisement_filter(Some(&host), &agent_config)
+        .expect("remote host should produce an advertisement filter");
+
+    assert!(
+        filter(&WorkingDirReadTool),
+        "remote-capable tools inside the host workspace should remain advertised"
+    );
+}
+
+// -----------------------------------------------------------------------
+// Workspace permission gate
+// -----------------------------------------------------------------------
+
+/// Convenience for invoking the private build_permission_config from tests
+/// without having to repeat the full ResolvedConfig wiring.
+fn build_permission_config_for_test(config: &swage_config::ResolvedConfig) -> PermissionConfig {
+    build_permission_config(config, config, &crate::question::SessionAnswers::default())
+}
+
+#[test]
+fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
+    let matching_topic_id = Uuid::new_v4();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::Simple(
+            "file_write".into(),
+        )];
+    let remembered_for = RememberedFor::Topic {
+        topic_id: matching_topic_id,
+    };
+    let permissions_at = |topic_id: Option<Uuid>| {
+        let place = QuestionPlace {
+            session_id: Uuid::new_v4(),
+            topic_id,
+        };
+        build_permission_config(
+            &config,
+            &config,
+            &answers_at(&place, tool_question("file_write"), remembered_for),
+        )
+    };
+
+    assert!(
+        permissions_at(Some(matching_topic_id))
+            .require_approval
+            .is_empty()
+    );
+    assert_eq!(
+        permissions_at(Some(Uuid::new_v4())).require_approval.len(),
+        1
+    );
+    assert_eq!(permissions_at(None).require_approval.len(), 1);
+}
+
+#[test]
+fn a_tool_allowed_for_a_session_is_asked_about_in_every_other_session() {
+    let granting_session_id = Uuid::new_v4();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::Simple(
+            "file_write".into(),
+        )];
+    let remembered_for = RememberedFor::Session {
+        session_id: granting_session_id,
+    };
+    let permissions_in = |session_id: Uuid| {
+        let place = QuestionPlace {
+            session_id,
+            topic_id: None,
+        };
+        build_permission_config(
+            &config,
+            &config,
+            &answers_at(&place, tool_question("file_write"), remembered_for),
+        )
+    };
+
+    assert!(
+        permissions_in(granting_session_id)
+            .require_approval
+            .is_empty()
+    );
+    assert_eq!(permissions_in(Uuid::new_v4()).require_approval.len(), 1);
+}
+
+#[test]
+fn allowing_a_location_leaves_every_tool_gate_in_place() {
+    let place = QuestionPlace {
+        session_id: Uuid::new_v4(),
+        topic_id: None,
+    };
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::Simple(
+            "shell".into(),
+        )];
+
+    let permissions = build_permission_config(
+        &config,
+        &config,
+        &answers_at(
+            &place,
+            location_question(std::path::Path::new("/srv/data"), LocationAccess::Read),
+            RememberedFor::Everywhere,
+        ),
+    );
+
+    assert_eq!(permissions.require_approval.len(), 1);
+}
+
+#[test]
+fn permission_config_inherits_global_defaults_when_workspace_grants_are_missing() {
+    let config = swage_config::ResolvedConfig::default();
+    let policy = build_permission_config_for_test(&config);
+
+    assert!(
+        policy.deny.is_empty(),
+        "missing topic workspace grants must inherit global permissions rather than denying"
+    );
+}
+
+#[test]
+fn permission_config_does_not_duplicate_already_denied_tools() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.deny = vec!["file_write".into()];
+
+    let policy = build_permission_config_for_test(&config);
+
+    let file_write_count = policy
+        .deny
+        .iter()
+        .filter(|entry| entry.as_str() == "file_write")
+        .count();
+    assert_eq!(file_write_count, 1, "file_write should appear once in deny");
+}

@@ -4037,3 +4037,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod offered_tool_tests;
+#[cfg(test)]
+mod sandbox_config_tests;
+#[cfg(test)]
+mod sandbox_guard_tests;

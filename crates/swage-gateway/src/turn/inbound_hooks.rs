@@ -122,3 +122,6 @@ pub(crate) async fn admit_queued_message(
         .map_err(InboundRefusal::Refused)?;
     pass_inbound_hooks(state.hook_registry.as_ref(), plugin_hooks, &message.content).await
 }
+
+#[cfg(test)]
+mod refusal_tests;

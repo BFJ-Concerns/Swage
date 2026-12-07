@@ -1,0 +1,984 @@
+use swage_core::{ChatMessage, Role, StreamChunk};
+use swage_protocol::client::question::{LocationAccess, RememberedFor};
+use swage_provider::LlmProvider;
+use swage_storage::fixtures::new_session;
+use swage_storage::model::{NewSession, NewThread, NewTurn, TurnState};
+use swage_storage::store::{
+    AgentDefinitionStore, AuditStore, ContextSnapshotStore, SessionStore, TaskDefinitionStore,
+    ThreadStore, ToolCallStore, TopicStore, TurnStore,
+};
+use swage_tool::tool::Tool;
+
+use super::test_support::{DelegationBoundsFixture, delegation_answer, delegation_bounds_state};
+use super::*;
+
+use crate::test_support::{
+    CapturingMultiRoundProvider, EchoMockTool, SwageHomeGuard, make_state_with_session,
+};
+use crate::turn::test_support::{location_question, remember_for_test};
+
+async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
+    let _swage_home = SwageHomeGuard::isolate();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegate twice".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "reader".into(),
+            topic_id: Some(topic.id),
+            display_name: "Reader".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: Some(serde_json::json!({
+                "allow": if offered { vec!["echo", "tool_result_read"] } else { vec!["echo"] },
+                "deny": [], "bundles": {}, "require_approval": []
+            })),
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+    let done = || StreamChunk::Done {
+        finish_reason: None,
+    };
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "long-read".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({"text": "x".repeat(6500) + "READ-MARKER"}),
+            },
+            done(),
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "first complete".into(),
+            },
+            done(),
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "continued".into(),
+            },
+            done(),
+        ],
+    ]);
+    let state = AppState::for_test(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn Tool>,
+            Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
+                max_output_bytes: 65536,
+            }),
+        ]),
+        None,
+    );
+    let handler = GatewayDelegationHandler::new(state.clone());
+    for call_id in ["first", "continue"] {
+        let outcome = handler
+            .handle_delegation(
+                "reader",
+                "report what you read",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("reader"),
+                DispatchContextComposition::default(),
+                call_id,
+                "gateway",
+                parent_turn.id,
+                topic.id,
+                CancellationToken::new(),
+                DelegateCompletionMode::Wait,
+            )
+            .await
+            .expect("named child completes");
+        assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+    }
+    let captured = captured.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        3,
+        "initial call, full result, and continuation"
+    );
+    let request = &captured[2];
+    assert_eq!(
+        request
+            .tool_definitions
+            .iter()
+            .any(|tool| tool["name"] == "tool_result_read"),
+        offered
+    );
+    let replay = request
+        .messages
+        .iter()
+        .filter_map(ChatMessage::tool_replay)
+        .flatten()
+        .find_map(|part| match part {
+            swage_core::ToolReplayPart::ToolResult {
+                call_id, content, ..
+            } if call_id == "long-read" => Some(content),
+            _ => None,
+        })
+        .expect("continued child receives earlier tool result");
+    let envelope: serde_json::Value = serde_json::from_str(replay).unwrap();
+    assert_eq!(envelope["truncated"], true);
+    assert!(
+        !envelope["preview"]
+            .as_str()
+            .unwrap()
+            .contains("READ-MARKER")
+    );
+    assert!(captured[1].messages.iter().filter_map(ChatMessage::tool_replay).flatten().any(|part| matches!(
+        part, swage_core::ToolReplayPart::ToolResult { content, .. } if content.contains("READ-MARKER")
+    )), "the earlier turn received the whole result");
+    assert!(
+        envelope["note"].is_string(),
+        "continued named child must receive an elision note matching its offering: {envelope}"
+    );
+    let expected: swage_core::CompactToolReplay = serde_json::from_str(replay).unwrap();
+    assert_eq!(
+        envelope["note"],
+        serde_json::to_value(
+            expected.with_elision_note(swage_core::ReplayRetrieval::with_read_tool(offered))
+        )
+        .unwrap()["note"]
+    );
+    assert_eq!(
+        envelope["note"]
+            .as_str()
+            .unwrap()
+            .contains("`tool_result_read`"),
+        offered,
+        "the note names the read tool only where the child is offered it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn named_child_replay_accounts_for_reads_with_retrieval() {
+    assert_named_child_replay_accounts_for_reads(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn named_child_replay_accounts_for_reads_without_retrieval() {
+    assert_named_child_replay_accounts_for_reads(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before() {
+    let _swage_home = SwageHomeGuard::isolate();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    let session = storage
+        .create_session(NewSession {
+            agent_id: "agent-a".into(),
+            ..new_session(topic.id)
+        })
+        .await
+        .expect("create parent session");
+    let root_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "agent-a".into(),
+        },
+    )
+    .await
+    .expect("create parent thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: root_thread.id,
+            agent_id: "agent-a".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegate twice to the same child".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create parent turn");
+    for agent_id in ["agent-a", "agent-b", "agent-c"] {
+        storage
+            .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                id: agent_id.into(),
+                topic_id: Some(topic.id),
+                display_name: agent_id.into(),
+                description: String::new(),
+                instructions: String::new(),
+                model_id: None,
+                tool_permissions: Some(serde_json::json!({
+                    "allow": ["delegate"], "deny": [], "bundles": {},
+                    "require_approval": []
+                })),
+                skills: vec![],
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .expect("store agent definition");
+    }
+    storage
+        .upsert_task_definition(swage_storage::NewTaskDefinition {
+            id: "scouting".into(),
+            instructions: "Report your findings.".into(),
+            model_id: None,
+            tool_permissions: None,
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+    let (provider, captured_requests) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::Delta {
+                content: "the eastern approach is clear".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "as I said, the eastern approach".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "final scouting summary".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]);
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>
+        ]),
+        None,
+    );
+    let handler = GatewayDelegationHandler::new(state.clone());
+
+    handler
+        .handle_delegation(
+            "agent-b",
+            "scout the eastern approach",
+            Some("scouting"),
+            Some(
+                serde_json::to_value(vec![ChatMessage::new(
+                    Role::User,
+                    "the bridge is unsafe after dusk",
+                )])
+                .expect("serialise transferred context"),
+            ),
+            None,
+            None,
+            None,
+            Some("scout"),
+            DispatchContextComposition::default(),
+            "delegate-first",
+            "agent-a",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .expect("first delegation completes");
+
+    let sessions_after_first = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .expect("list child sessions");
+    assert_eq!(sessions_after_first.len(), 1);
+    let child_session_id = sessions_after_first[0].id;
+    let creation_draws = storage
+        .list_audit_events_by_session(child_session_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.entity_id == crate::experimentation::LOCATION_TASK_PROMPT)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        creation_draws.len(),
+        1,
+        "the creation draw belongs to the child session"
+    );
+    let creation_turn =
+        Uuid::parse_str(creation_draws[0].metadata["turn_id"].as_str().unwrap()).unwrap();
+    assert_ne!(
+        creation_turn, parent_turn.id,
+        "the child's draw must not activate its parent turn"
+    );
+    let recorded_turn = storage.get_turn(creation_turn).await.unwrap().unwrap();
+    let recorded_thread = ThreadStore::get(&*storage, recorded_turn.thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recorded_thread.session_id, child_session_id,
+        "selection attribution uses an actual child turn"
+    );
+    let child_thread = storage
+        .list_by_session(child_session_id)
+        .await
+        .expect("list child threads")
+        .into_iter()
+        .next()
+        .expect("named child thread");
+    for active_state in [
+        TurnState::Pending,
+        TurnState::Processing,
+        TurnState::Delegating,
+        TurnState::AwaitingApproval,
+    ] {
+        let active_turn = storage
+            .create_turn(NewTurn {
+                thread_id: child_thread.id,
+                agent_id: "agent-b".into(),
+                state: active_state.clone(),
+                user_input: Some("simulated active detached task".into()),
+                parent_turn_id: Some(parent_turn.id),
+            })
+            .await
+            .expect("create active child turn");
+        let concurrent = handler
+            .handle_delegation(
+                "agent-b",
+                "must wait for the active turn",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("scout"),
+                DispatchContextComposition::default(),
+                "delegate-concurrent",
+                "agent-a",
+                parent_turn.id,
+                topic.id,
+                CancellationToken::new(),
+                DelegateCompletionMode::Wait,
+            )
+            .await;
+        assert!(
+            concurrent
+                .err()
+                .is_some_and(|error| error.to_string().contains("sequential")),
+            "a named child cannot begin another turn while {active_state}"
+        );
+        assert_eq!(
+            captured_requests.lock().expect("captured requests").len(),
+            1,
+            "the {active_state} continuation is refused before provider dispatch"
+        );
+        storage
+            .update_turn_state(active_turn.id, TurnState::Completed)
+            .await
+            .expect("settle simulated child turn");
+    }
+
+    handler
+        .handle_delegation(
+            "agent-b",
+            "now report what you found",
+            Some("must-not-replace-the-original-task"),
+            None,
+            Some("/must/not/replace/the/original/location".into()),
+            Some(swage_protocol::client::workflow::WorkerIsolation::Worktree),
+            Some(vec!["must-not-replace-original-skills".into()]),
+            Some("scout"),
+            DispatchContextComposition {
+                elements: Some(vec!["must-not-replace-original-elements".into()]),
+                variables: None,
+                assembly: Some("must-not-replace-original-assembly".into()),
+                skills: Some(vec!["must-not-replace-original-composition-skills".into()]),
+            },
+            "delegate-second",
+            "agent-a",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .expect("second delegation completes");
+
+    let attributed = storage
+        .list_audit_events_by_session(child_session_id)
+        .await
+        .unwrap();
+    let continued_draws = attributed
+        .iter()
+        .filter(|event| event.entity_id == crate::experimentation::LOCATION_TASK_PROMPT)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        continued_draws.len(),
+        1,
+        "continuation does not redraw the task prompt"
+    );
+    assert_eq!(
+        continued_draws[0].id, creation_draws[0].id,
+        "continuation reuses the creation decision instead of recording a parent turn as child activity"
+    );
+    let sessions_after_second = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .expect("list child sessions");
+    assert_eq!(
+        sessions_after_second.len(),
+        1,
+        "naming a child already delegated to continues it rather than opening a second"
+    );
+    assert_eq!(sessions_after_second[0].id, child_session_id);
+
+    {
+        let requests = captured_requests.lock().expect("captured requests");
+        assert_eq!(requests.len(), 2, "two child turns ran");
+        let second = requests[1]
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            second.contains("scout the eastern approach")
+                && second.contains("the eastern approach is clear")
+                && second.contains("the bridge is unsafe after dusk"),
+            "the returned-to child still sees what it was told and what it answered: {second}"
+        );
+    }
+
+    handler
+        .handle_delegation(
+            "agent-b",
+            "give me the final summary",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("scout"),
+            DispatchContextComposition::default(),
+            "delegate-third",
+            "agent-a",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .expect("third delegation completes");
+    {
+        let requests = captured_requests.lock().expect("captured requests");
+        assert_eq!(requests.len(), 3, "three child turns ran");
+        let third = requests[2]
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for retained in [
+            "scout the eastern approach",
+            "the eastern approach is clear",
+            "now report what you found",
+            "as I said, the eastern approach",
+        ] {
+            assert!(
+                third.contains(retained),
+                "the third turn must retain every earlier task and response ({retained:?}): {third}"
+            );
+        }
+    }
+
+    let parent = storage
+        .get_session(session.id)
+        .await
+        .expect("session query")
+        .expect("parent session");
+    let registered = parent
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(DELEGATED_CHILDREN_METADATA_KEY))
+        .and_then(|children| children.get("scout"))
+        .expect("the parent records the child it named");
+    assert_eq!(registered["agent_id"], "agent-b");
+    assert_eq!(registered["session_id"], child_session_id.to_string());
+    let child_metadata = sessions_after_second[0]
+        .metadata
+        .as_ref()
+        .expect("named child keeps creation metadata");
+    assert_eq!(
+        child_metadata[DELEGATED_CHILD_REQUESTED_CWD_METADATA_KEY],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        child_metadata[DELEGATED_CHILD_SKILLS_METADATA_KEY],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        child_metadata[DELEGATED_CHILD_COMPOSITION_METADATA_KEY],
+        serde_json::json!({})
+    );
+
+    let mismatch = handler
+        .handle_delegation(
+            "agent-c",
+            "take over the scouting",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("scout"),
+            DispatchContextComposition::default(),
+            "delegate-mismatch",
+            "agent-a",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await;
+    let mismatch = match mismatch {
+        Err(error) => error,
+        Ok(_) => panic!("a name already used for another agent must be refused"),
+    };
+    assert!(
+        mismatch.to_string().contains("scout"),
+        "the refusal names the child: {mismatch}"
+    );
+    assert_eq!(
+        storage
+            .list_sessions_by_agent_id("agent-c")
+            .await
+            .expect("list agent-c sessions")
+            .len(),
+        0,
+        "a name collision must be refused before creating the replacement child"
+    );
+    assert_eq!(
+        captured_requests.lock().expect("captured requests").len(),
+        3,
+        "a name collision must be refused before provider dispatch"
+    );
+}
+
+#[tokio::test]
+async fn named_child_placement_rederives_revoked_write_access() {
+    let placement = tempfile::tempdir().expect("placement");
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await
+        .expect("session query")
+        .expect("session");
+    remember_for_test(
+        &state,
+        location_question(placement.path(), LocationAccess::Read),
+        RememberedFor::Session { session_id },
+    )
+    .await;
+    let authority_context_id = Uuid::new_v4();
+    let metadata = serde_json::json!({
+        WORKER_PLACEMENT_CWD_METADATA_KEY: placement.path(),
+        WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+        WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: placement.path(),
+        WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY: authority_context_id,
+    });
+
+    let current = reauthorise_named_child_placement(
+        &state,
+        session.topic_id,
+        Uuid::new_v4(),
+        session_id,
+        None,
+        None,
+        &metadata,
+    )
+    .await
+    .expect("read authority remains valid")
+    .expect("named child placement");
+
+    assert!(!current.can_write, "the creation-time write bit is revoked");
+    assert_eq!(current.authority_context_id, authority_context_id);
+}
+
+async fn continue_child_after_selection_change(invalid_pin: bool, registered: Option<&str>) {
+    let _home = SwageHomeGuard::isolate();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.models.default = "original-route".into();
+    config.providers.entries.insert(
+        "test".into(),
+        swage_config::ProviderEndpointConfig::default(),
+    );
+    config.providers.entries.insert(
+        "second".into(),
+        swage_config::ProviderEndpointConfig::default(),
+    );
+    for id in ["original", "changed"] {
+        config.models.entries.insert(
+            format!("{id}-route"),
+            swage_config::ModelEndpointConfig {
+                provider_id: if id == "original" { "test" } else { "second" }.into(),
+                model_id: id.into(),
+                default_effort: Some(swage_core::Effort::Low),
+                capabilities: swage_config::ModelCapabilitiesConfig {
+                    effort: Some(swage_core::EffortCapability::Levels {
+                        levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                        can_disable: false,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    let DelegationBoundsFixture {
+        state,
+        storage,
+        topic,
+        parent_turn,
+        captured,
+    } = delegation_bounds_state(
+        vec![
+            delegation_answer(),
+            delegation_answer(),
+            delegation_answer(),
+        ],
+        config,
+    )
+    .await;
+    if let Some(value) = registered {
+        let path = state.config_root.join("fixture-credential");
+        std::fs::write(&path, value).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "Fixture provider credential",
+            "material_kind": "provider_key",
+            "owner_kind": "service",
+            "backend_kind": "file",
+            "scope_kind": "gateway",
+            "external_reference": path,
+        }))
+        .unwrap();
+        crate::handlers::secrets::create_secret(
+            axum::extract::State(state.clone()),
+            crate::error::Json(request),
+        )
+        .await
+        .unwrap();
+    }
+    storage
+        .upsert_task_definition(swage_storage::NewTaskDefinition {
+            id: "retained".into(),
+            instructions: "Report the findings.".into(),
+            model_id: Some("original-route".into()),
+            tool_permissions: None,
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+    let handler = GatewayDelegationHandler::new(state.clone());
+    handler
+        .handle_delegation(
+            "a",
+            "first",
+            Some("retained"),
+            None,
+            None,
+            None,
+            None,
+            Some("held"),
+            DispatchContextComposition::default(),
+            "first",
+            "root",
+            parent_turn,
+            topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .unwrap();
+    {
+        let mut changed = state.runtime_config.write().unwrap();
+        changed.models.default = "changed-route".into();
+        changed
+            .models
+            .entries
+            .get_mut("original-route")
+            .unwrap()
+            .default_effort = Some(swage_core::Effort::High);
+        if invalid_pin {
+            changed.experimentation.enabled = true;
+            changed.experimentation.locations.insert(
+                crate::experimentation::LOCATION_TASK_PROMPT.into(),
+                swage_config::model::ExperimentLocationConfig {
+                    enabled: true,
+                    forced_variant: Some("unregistered".into()),
+                },
+            );
+        }
+    }
+    storage
+        .upsert_task_definition(swage_storage::NewTaskDefinition {
+            id: "retained".into(),
+            instructions: "Report the findings.".into(),
+            model_id: Some("changed-route".into()),
+            tool_permissions: None,
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+    let result = handler
+        .handle_delegation(
+            "a",
+            "continue",
+            Some("retained"),
+            None,
+            None,
+            None,
+            None,
+            Some("held"),
+            DispatchContextComposition::default(),
+            "second",
+            "root",
+            parent_turn,
+            topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await;
+    assert!(
+        result.is_ok(),
+        "an existing child ignores new forced pins: {:?}",
+        result.err()
+    );
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "both child turns reached the provider");
+        assert_eq!(
+            requests[1].model, requests[0].model,
+            "continuation retains its creation model"
+        );
+        assert_eq!(
+            requests[0].effort.as_ref().map(|effort| effort.requested),
+            Some(swage_core::Effort::Low),
+            "creation applies the configured effort"
+        );
+        assert_eq!(
+            requests[1].effort, requests[0].effort,
+            "continuation retains its creation effort"
+        );
+    }
+    if !invalid_pin {
+        handler
+            .handle_delegation(
+                "a",
+                "fresh",
+                Some("retained"),
+                None,
+                None,
+                None,
+                None,
+                Some("fresh"),
+                DispatchContextComposition::default(),
+                "fresh",
+                "root",
+                parent_turn,
+                topic,
+                CancellationToken::new(),
+                DelegateCompletionMode::Wait,
+            )
+            .await
+            .unwrap();
+        {
+            let requests = captured.lock().unwrap();
+            assert_eq!(
+                requests[2].model.as_deref(),
+                Some("changed"),
+                "fresh child uses the changed task model pin"
+            );
+        }
+        let children = storage.list_sessions_by_agent_id("a").await.unwrap();
+        assert!(
+            children
+                .iter()
+                .filter_map(|child| child.delegated_selection.as_ref())
+                .filter_map(|selection| selection.model.as_ref())
+                .any(|model| model.provider_id == "second")
+        );
+    }
+    let child = storage
+        .list_sessions_by_agent_id("a")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|child| {
+            child
+                .delegated_selection
+                .as_ref()
+                .is_some_and(|selection| selection.model_id == "original")
+        })
+        .unwrap();
+    let selection = child.delegated_selection.as_ref().unwrap();
+    let model = selection.model.as_ref().unwrap();
+    assert_eq!(model.provider_id, "test");
+    assert_eq!(model.default_effort, Some(swage_core::Effort::Low));
+    let turns = storage.list_by_session(child.id).await.unwrap();
+    let turns = storage.list_turns_by_thread(turns[0].id).await.unwrap();
+    assert_eq!(turns.len(), 2);
+    for turn in turns {
+        assert_eq!(turn.state, TurnState::Completed);
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            snapshot["selection"]["model_id"], "original",
+            "the actual child snapshot carries its fixed selection"
+        );
+        assert_eq!(snapshot["selection"]["model"]["default_effort"], "low");
+        assert_eq!(snapshot["selection"]["effort"]["requested"], "low");
+    }
+}
+
+/// A named child continued after its session was switched runs under the
+/// preset it was switched to: switched to read-only, its next acting call
+/// is refused, not run under the configuration's default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continued_named_child_runs_under_its_own_sessions_preset() {
+    let _home = SwageHomeGuard::isolate();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.permission_preset = swage_protocol::client::permission::PermissionPreset::Unrestricted;
+    let DelegationBoundsFixture {
+        state,
+        storage,
+        topic,
+        parent_turn,
+        ..
+    } = delegation_bounds_state(
+        vec![
+            delegation_answer(),
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "acting".into(),
+                    name: "delegate".into(),
+                    arguments: serde_json::json!({"agent_id": "b", "message": "go"}),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            delegation_answer(),
+        ],
+        config,
+    )
+    .await;
+    let handler = GatewayDelegationHandler::new(state.clone());
+    let delegate = |message: &'static str| {
+        handler.handle_delegation(
+            "a",
+            message,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("held"),
+            DispatchContextComposition::default(),
+            message,
+            "root",
+            parent_turn,
+            topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+    };
+    delegate("first").await.unwrap();
+    let child = storage
+        .list_sessions_by_agent_id("a")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the named child's session");
+    assert_eq!(
+        child.permission_preset,
+        Some(swage_protocol::client::permission::PermissionPreset::Unrestricted),
+        "the child stores the preset used by its first turn"
+    );
+    storage
+        .set_session_permission_preset(
+            child.id,
+            swage_protocol::client::permission::PermissionPreset::ReadOnly,
+        )
+        .await
+        .unwrap();
+    delegate("second").await.unwrap();
+
+    let thread = storage.list_by_session(child.id).await.unwrap()[0].id;
+    let turns = storage.list_turns_by_thread(thread).await.unwrap();
+    assert_eq!(turns.len(), 2);
+    let calls = storage.list_tool_calls_by_turn(turns[1].id).await.unwrap();
+    let acting = calls
+        .iter()
+        .find(|call| call.call_id == "acting")
+        .expect("the continued child's acting call is recorded");
+    assert_eq!(acting.status.as_deref(), Some("error"), "{acting:?}");
+    assert!(
+        acting
+            .result
+            .as_deref()
+            .is_some_and(|result| result.contains("read-only")),
+        "{acting:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_child_retains_model_and_effort_after_configuration_changes() {
+    continue_child_after_selection_change(false, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_child_continues_under_an_invalid_new_prompt_pin() {
+    continue_child_after_selection_change(true, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_matching_child_effort_preserves_creation_and_continuation() {
+    continue_child_after_selection_change(false, Some("low")).await;
+}

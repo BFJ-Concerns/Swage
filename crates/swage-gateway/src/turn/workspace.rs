@@ -565,3 +565,10 @@ pub(crate) fn expand_require_approval_entries(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod permission_config_tests;
+#[cfg(test)]
+mod trusted_workspace_tests;
+#[cfg(test)]
+mod worker_placement_tests;

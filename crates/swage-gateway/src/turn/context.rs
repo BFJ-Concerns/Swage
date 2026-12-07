@@ -623,3 +623,12 @@ mod shipped_skill_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod assembly_element_tests;
+#[cfg(test)]
+mod memory_guidance_tests;
+#[cfg(test)]
+mod orientation_tests;
+#[cfg(test)]
+mod skill_loading_tests;

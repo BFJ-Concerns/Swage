@@ -1,0 +1,505 @@
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use swage_core::{
+    CompletionRequest, CompletionResponse, FinishReason, ProviderError, StreamChunk,
+    ToolCompletionRequest, ToolCompletionResponse,
+};
+use swage_provider::LlmProvider;
+use swage_storage::store::{ContextSnapshotStore, ThreadStore, ToolCallStore, TurnStore};
+use tokio::sync::{Mutex, mpsc};
+
+use crate::subscription::SubscriptionState;
+use crate::test_support::{
+    MultiRoundMockProvider, PendingFinalRoundProvider, make_state_with_tool_provider_and_storage,
+};
+use crate::turn::{TurnInput, cancel_turn, process_turn};
+use crate::websocket::ServerEvent;
+
+#[tokio::test]
+async fn replayed_native_arguments_are_redacted_in_recorded_provider_requests() {
+    let secret = "registered-replayed-argument-secret";
+    let provider = InspectorProtocolProvider {
+        adapter: Box::new(swage_provider::openai::OpenAiProvider::from_config(
+            swage_provider::ProviderConfig::keyless("replay-test", "http://unused.invalid/v1"),
+        )),
+        stream: MultiRoundMockProvider::new(vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "secret-argument".into(),
+                    name: "echo".into(),
+                    arguments: serde_json::json!({"text": secret}),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "done".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "next turn".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+        ]),
+    };
+    let (state, session_id, storage) =
+        make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Replay capture secret".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("replay-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+
+    for input in ["Echo once", "Continue from history"] {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            input.to_owned(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns.len(), 2);
+    let stored_calls = storage.list_tool_calls_by_turn(turns[0].id).await.unwrap();
+    assert_eq!(stored_calls.len(), 1);
+    assert!(
+        stored_calls[0].arguments.contains(secret),
+        "the replay input must actually contain the registered secret"
+    );
+    let snapshot = storage.get_snapshot(turns[1].id).await.unwrap().unwrap();
+    let report: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let requests = report["provider_visible"]["requests"].as_array().unwrap();
+    assert!(
+        !requests.is_empty(),
+        "the next turn must record its provider request"
+    );
+    let request = &requests[0]["request"];
+    assert!(
+        !request.to_string().contains(secret),
+        "registered secret values must be absent from the recorded provider request"
+    );
+    let call = request["body"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["tool_calls"].as_array())
+        .flatten()
+        .find(|call| call["id"] == "secret-argument")
+        .expect("the earlier call must reach the next turn's recorded request");
+    let arguments: serde_json::Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(arguments, serde_json::json!({"text": "[REDACTED_SECRET]"}));
+}
+
+#[tokio::test]
+async fn inspector_snapshot_records_each_real_provider_attempt_and_redacts_its_error() {
+    let secret = "inspector-private-error-value";
+    let inner = MultiRoundMockProvider::new(vec![
+        vec![StreamChunk::Error {
+            message: format!("temporary failure {secret}"),
+        }],
+        vec![StreamChunk::Error {
+            message: "second temporary failure".into(),
+        }],
+        vec![
+            StreamChunk::Delta {
+                content: "recovered".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]);
+    let provider = swage_provider::retry::RetryProvider::new(
+        inner,
+        swage_provider::retry::RetryConfig {
+            max_retries: 2,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        },
+    );
+    let (state, session_id, storage) =
+        make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Inspector test secret".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "service".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "plugin".into(),
+            scope_id: Some("inspector-test".into()),
+            metadata: None,
+            value: Some(secret.into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from(format!("Read this {secret}")),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+    let turn_id = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|e| match e {
+            ServerEvent::ContextAssembled { turn_id, .. } => Some(turn_id),
+            _ => None,
+        })
+        .unwrap();
+    let snapshot = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+    let report: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let attempts = report["provider_attempts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        attempts.len(),
+        3,
+        "the stored turn must account for all actual provider calls"
+    );
+    for (index, attempt) in attempts.iter().enumerate() {
+        assert_eq!(attempt["attempt"], index + 1);
+        assert!(
+            attempt["started_at_ms"].as_u64().unwrap() <= attempt["ended_at_ms"].as_u64().unwrap()
+        );
+        assert_eq!(
+            attempt["outcome"],
+            if index < 2 { "failed" } else { "succeeded" }
+        );
+    }
+    assert_eq!(attempts[0]["error"], "temporary failure [REDACTED_SECRET]");
+    assert_eq!(attempts[1]["error"], "second temporary failure");
+    assert!(attempts[2]["error"].is_null());
+    let history = report["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "history")
+        .unwrap();
+    assert!(
+        history["full_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[REDACTED_SECRET]")
+    );
+    assert!(
+        !snapshot.contains(secret),
+        "element text and attempt errors share request redaction"
+    );
+}
+
+#[tokio::test]
+async fn inspector_snapshot_keeps_attempts_across_provider_failover() {
+    let config = swage_provider::retry::RetryConfig {
+        max_retries: 1,
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+    };
+    let primary = swage_provider::retry::RetryProvider::new(
+        MultiRoundMockProvider::new(vec![
+            vec![StreamChunk::Error {
+                message: "primary unavailable".into(),
+            }],
+            vec![StreamChunk::Error {
+                message: "primary still unavailable".into(),
+            }],
+        ]),
+        config.clone(),
+    );
+    let secondary = swage_provider::retry::RetryProvider::new(
+        MultiRoundMockProvider::new(vec![vec![
+            StreamChunk::Delta {
+                content: "secondary answer".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]]),
+        config,
+    );
+    let failover = swage_provider::failover::FailoverProvider::with_defaults(vec![
+        Arc::new(primary),
+        Arc::new(secondary),
+    ]);
+    let (state, session_id, storage) =
+        make_state_with_tool_provider_and_storage(Arc::new(failover)).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("answer through failover"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+    let turn_id = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|e| match e {
+            ServerEvent::ContextAssembled { turn_id, .. } => Some(turn_id),
+            _ => None,
+        })
+        .unwrap();
+    let snapshot = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+    let report: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let attempts = report["provider_attempts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        attempts.len(),
+        3,
+        "changing providers must not overwrite the first provider's attempts"
+    );
+    assert_eq!(attempts[0]["outcome"], "failed");
+    assert_eq!(attempts[1]["outcome"], "failed");
+    assert_eq!(attempts[2]["outcome"], "succeeded");
+    assert_eq!(attempts[0]["attempt"], attempts[2]["attempt"]);
+    assert_ne!(attempts[0]["id"], attempts[2]["id"]);
+    assert_eq!(attempts[0]["route_id"], attempts[1]["route_id"]);
+    assert_eq!(attempts[0]["route_id"], "0");
+    assert_eq!(attempts[2]["route_id"], "1");
+}
+
+#[tokio::test]
+async fn inspector_snapshot_settles_an_attempt_when_the_turn_is_cancelled() {
+    let provider = swage_provider::retry::RetryProvider::new(
+        PendingFinalRoundProvider::new(vec![vec![StreamChunk::Delta {
+            content: "partial".into(),
+        }]]),
+        swage_provider::retry::RetryConfig {
+            max_retries: 1,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        },
+    );
+    let (state, session_id, storage) =
+        make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+    let state = Arc::new(state);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let running_state = Arc::clone(&state);
+    let running = tokio::spawn(async move {
+        process_turn(
+            &running_state,
+            session_id,
+            None,
+            TurnInput::from("begin"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+    let mut turn_id = None;
+    loop {
+        match rx.recv().await.unwrap() {
+            ServerEvent::ContextAssembled { turn_id: id, .. } => turn_id = Some(id),
+            ServerEvent::Token { .. } => break,
+            _ => {}
+        }
+    }
+    cancel_turn(&state, session_id).await.unwrap();
+    running.await.unwrap().unwrap();
+    let snapshot = storage
+        .get_snapshot(turn_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let attempts = report["provider_attempts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        attempts.len(),
+        1,
+        "the interrupted request remains in the turn's record"
+    );
+    assert_eq!(attempts[0]["outcome"], "interrupted");
+    assert!(
+        attempts[0]["ended_at_ms"].as_u64().unwrap()
+            >= attempts[0]["started_at_ms"].as_u64().unwrap()
+    );
+}
+
+/// Real protocol conversion with controlled stream outcomes; no network calls.
+struct InspectorProtocolProvider {
+    adapter: Box<dyn LlmProvider>,
+    stream: MultiRoundMockProvider,
+}
+
+#[async_trait]
+impl LlmProvider for InspectorProtocolProvider {
+    fn model_id(&self) -> &str {
+        self.adapter.model_id()
+    }
+    fn provider_request_snapshot(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> serde_json::Value {
+        self.adapter.provider_request_snapshot(request, stream)
+    }
+    fn provider_request_destination(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> Option<swage_core::ProviderAttemptDestination> {
+        self.adapter.provider_request_destination(request, stream)
+    }
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unreachable!()
+    }
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!()
+    }
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        self.stream.stream(request)
+    }
+}
+
+async fn inspector_cross_protocol_failover_report() -> serde_json::Value {
+    let primary = InspectorProtocolProvider {
+        adapter: Box::new(swage_provider::openai::OpenAiProvider::from_config(
+            swage_provider::ProviderConfig::keyless("primary-model", "http://unused.invalid/v1"),
+        )),
+        stream: MultiRoundMockProvider::new(vec![vec![StreamChunk::Error {
+            message: "primary unavailable".into(),
+        }]]),
+    };
+    let secondary = InspectorProtocolProvider {
+        adapter: Box::new(swage_provider::anthropic::AnthropicProvider::new(
+            "unused-key",
+            "secondary-model",
+        )),
+        stream: MultiRoundMockProvider::new(vec![vec![
+            StreamChunk::Delta {
+                content: "secondary answer".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]]),
+    };
+    let retry = swage_provider::retry::RetryConfig {
+        max_retries: 0,
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+    };
+    let failover = swage_provider::failover::FailoverProvider::with_defaults(vec![
+        Arc::new(swage_provider::retry::RetryProvider::new(
+            primary,
+            retry.clone(),
+        )),
+        Arc::new(swage_provider::retry::RetryProvider::new(secondary, retry)),
+    ]);
+    let (state, session_id, storage) =
+        make_state_with_tool_provider_and_storage(Arc::new(failover)).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("answer through failover"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+    let turn_id = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|e| match e {
+            ServerEvent::ContextAssembled { turn_id, .. } => Some(turn_id),
+            _ => None,
+        })
+        .unwrap();
+    serde_json::from_str(&storage.get_snapshot(turn_id).await.unwrap().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn inspector_cross_protocol_failover_identifies_each_attempt() {
+    let report = inspector_cross_protocol_failover_report().await;
+    let attempts = report["provider_attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        attempts[0]["provider"], "openai",
+        "the primary attempt must identify its provider"
+    );
+    assert_eq!(attempts[1]["provider"], "anthropic");
+    assert_eq!(attempts[0]["model_id"], "primary-model");
+    assert_eq!(attempts[1]["model_id"], "secondary-model");
+    assert_eq!(
+        attempts[0]["destination"]["url"],
+        "http://unused.invalid/v1/chat/completions"
+    );
+    assert_eq!(
+        attempts[1]["destination"]["url"],
+        "https://api.anthropic.com/v1/messages?beta=true"
+    );
+    assert_ne!(attempts[0]["route_id"], attempts[1]["route_id"]);
+    assert!(attempts[0]["route_id"].is_string());
+    assert!(attempts[1]["route_id"].is_string());
+}
+
+#[tokio::test]
+async fn inspector_cross_protocol_failover_records_each_request() {
+    let report = inspector_cross_protocol_failover_report().await;
+    let requests = report["provider_visible"]["requests"].as_array().unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "both concrete provider requests must be recorded"
+    );
+    assert_eq!(requests[0]["request"]["provider"], "openai");
+    assert_eq!(requests[1]["request"]["provider"], "anthropic");
+    assert_eq!(requests[0]["request"]["body"]["model"], "primary-model");
+    assert_eq!(requests[1]["request"]["body"]["model"], "secondary-model");
+    let attempts = report["provider_attempts"].as_array().unwrap();
+    for (attempt, request) in attempts.iter().zip(requests) {
+        assert_eq!(attempt["request"], request["request"]);
+        assert_eq!(attempt["id"], request["attempt_id"]);
+    }
+}

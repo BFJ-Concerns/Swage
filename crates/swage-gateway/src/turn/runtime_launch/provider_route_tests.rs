@@ -1,0 +1,689 @@
+use swage_storage::fixtures::new_session;
+use swage_storage::model::NewThread;
+use swage_storage::store::{ContextSnapshotStore, SessionStore, ThreadStore, TopicStore};
+use tokio::sync::Mutex;
+
+use super::*;
+
+use crate::subscription::SubscriptionState;
+use crate::test_support::{
+    MockStorage, make_storage_with_session, spawn_rejecting_capture_endpoint,
+};
+use crate::turn::{TurnInput, process_turn};
+
+#[tokio::test]
+async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_provider() {
+    let (chat_url, chat_bodies) = spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let (responses_url, responses_bodies) = spawn_rejecting_capture_endpoint("/v1/responses").await;
+    let (storage, session_id) = make_storage_with_session().await;
+    storage
+        .set_session_selected_model(session_id, Some("sol-responses".into()))
+        .await
+        .expect("select session model");
+
+    let mut config = swage_config::ResolvedConfig::default();
+    for (provider_id, protocol, base_url) in [
+        ("proxy-openai", swage_config::Protocol::OpenAi, &chat_url),
+        (
+            "proxy-responses",
+            swage_config::Protocol::OpenAiResponses,
+            &responses_url,
+        ),
+    ] {
+        config.providers.entries.insert(
+            provider_id.into(),
+            swage_config::ProviderEndpointConfig {
+                adapter: None,
+                display_name: None,
+                worker_staleness_threshold_ms: None,
+                protocol,
+                api_key_secret_ref: None,
+                api_key_env: None,
+                base_url: Some(base_url.clone()),
+                command: None,
+                state_dir: None,
+                plaintext_credentials: Default::default(),
+            },
+        );
+    }
+    config.providers.default = "proxy-openai".into();
+    // Both entries name the same upstream model; the runtime order puts
+    // `sol` first, so routing by upstream id alone reaches the chat endpoint.
+    for (entry, provider_id) in [
+        ("sol", "proxy-openai"),
+        ("sol-responses", "proxy-responses"),
+    ] {
+        config.models.entries.insert(
+            entry.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: provider_id.into(),
+                model_id: "gpt-6.1-sol".into(),
+                ..Default::default()
+            },
+        );
+    }
+    config.models.default = "sol".into();
+
+    let secret_manager = crate::secret::SecretManager::new(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+    );
+    let runtime_provider = crate::startup::create_provider(
+        &config,
+        &secret_manager,
+        &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+    )
+    .await;
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        runtime_provider,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("Hi"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("provider failure is surfaced as an event");
+
+    assert!(
+        chat_bodies.lock().unwrap().is_empty(),
+        "the chat completions endpoint of another entry must not be called: {:?}",
+        chat_bodies.lock().unwrap()
+    );
+    let responses_bodies = responses_bodies.lock().unwrap().clone();
+    assert!(
+        !responses_bodies.is_empty(),
+        "the selected entry's own endpoint receives the turn"
+    );
+    for body in &responses_bodies {
+        assert!(
+            body["input"].is_array() && body.get("messages").is_none(),
+            "a Responses request carries input items: {body}"
+        );
+    }
+
+    let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    let snapshot: serde_json::Value = serde_json::from_str(
+        &state
+            .storage
+            .get_snapshot(turn.id)
+            .await
+            .unwrap()
+            .expect("turn snapshot"),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot["provider_visible"]["requests"][0]["request"]["protocol"], "responses",
+        "the turn record names the protocol sent: {}",
+        snapshot["provider_visible"]
+    );
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            ServerEvent::Error { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .expect("the failed turn shows an error");
+    assert!(
+        error.contains(&format!("provider 'proxy-responses' at {responses_url}")),
+        "the error names the configured provider and endpoint: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boundary_hooks_default_to_the_session_model_on_the_reused_provider_chain() {
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
+    };
+    let (default_url, default_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let (scoped_url, scoped_requests) =
+        spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let session_id = session.id;
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .set_session_selected_model(session_id, Some("scoped".into()))
+        .await
+        .unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.models.default = "install".into();
+    for (key, model, base_url) in [
+        ("install", "install-model", default_url),
+        ("scoped", "scoped-model", scoped_url),
+    ] {
+        config.providers.entries.insert(
+            key.into(),
+            swage_config::ProviderEndpointConfig {
+                base_url: Some(base_url),
+                ..Default::default()
+            },
+        );
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: key.into(),
+                model_id: model.into(),
+                ..Default::default()
+            },
+        );
+    }
+    let storage_for_provider: Arc<dyn swage_storage::store::Storage> = storage.clone();
+    let secrets = crate::secret::SecretManager::new(storage_for_provider.clone());
+    let runtime = crate::startup::create_provider(&config, &secrets, &storage_for_provider).await;
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        runtime,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().join("home"),
+    );
+    let package = root.path().join("boundary-hooks");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        r#"
+        name = "boundary-hooks"
+        version = "1"
+        description = "Makes a completion at each boundary."
+        script = "plugin.js"
+        grants = ["model"]
+        [[provides.hooks]]
+        point = "turn_start"
+        mode = "observe"
+        [[provides.hooks]]
+        point = "turn_end"
+        mode = "observe"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("plugin.js"),
+        r#"
+        const complete = (content, model) =>
+            swage.complete({ messages: [{ role: "user", content }], model }).catch(() => {});
+        swage.provide.hook("turn_start", async () => {
+            await complete("start hook");
+            await complete("explicit model", "install-model");
+            return { action: "continue" };
+        });
+        swage.provide.hook("turn_end", async () => {
+            await complete("end hook");
+            return { action: "continue" };
+        });
+    "#,
+    )
+    .unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("boundary-hooks", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks = [HookPoint::TurnStart, HookPoint::TurnEnd]
+        .map(|point| HookAttachment {
+            plugin: "boundary-hooks".into(),
+            point,
+            mode: HookMode::Observe,
+            function: None,
+        })
+        .into();
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(revision.activation, RevisionActivation::Active);
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("conversation request"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let request_markers = |requests: &std::sync::Mutex<Vec<serde_json::Value>>, model| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| {
+                assert_eq!(body["model"], model, "{body}");
+                let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+                content.to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    let default = request_markers(&default_requests, "install-model");
+    let scoped = request_markers(&scoped_requests, "scoped-model");
+    assert_eq!(default.len(), 1, "installation endpoint: {default:?}");
+    assert!(default[0].contains("explicit model"), "{default:?}");
+    assert_eq!(scoped.len(), 3, "session endpoint: {scoped:?}");
+    for (content, expected) in scoped
+        .iter()
+        .zip(["start hook", "conversation request", "end hook"])
+    {
+        assert!(content.contains(expected), "{scoped:?}");
+    }
+}
+
+/// Records both request protocols at the same endpoint and rejects without retry.
+async fn spawn_route_capture_endpoint() -> (
+    String,
+    Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+) {
+    use axum::{Json, Router, extract::OriginalUri, http::StatusCode, routing::post};
+
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&bodies);
+    let handler = move |OriginalUri(uri): OriginalUri, Json(body): Json<serde_json::Value>| {
+        let captured = Arc::clone(&captured);
+        async move {
+            captured
+                .lock()
+                .unwrap()
+                .push((uri.path().to_string(), body));
+            (StatusCode::BAD_REQUEST, "endpoint rejected the model")
+        }
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler.clone()))
+        .route("/v1/responses", post(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/v1"), bodies)
+}
+
+async fn assert_topic_provider_route(override_kind: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let (runtime_url, runtime_bodies) = spawn_route_capture_endpoint().await;
+    let (topic_url, topic_bodies) = spawn_route_capture_endpoint().await;
+    let storage = Arc::new(MockStorage::new());
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::model::NewTopic {
+            name: "Configured route".into(),
+            slug: "configured-route".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let global = format!(
+        "[providers]\ndefault = \"configured\"\n[providers.entries.configured]\nprotocol = \"openai\"\nbase_url = {runtime_url:?}\n[providers.entries.alternative]\nprotocol = \"openai\"\nbase_url = {runtime_url:?}\n[models]\ndefault = \"startup\"\n[models.entries.startup]\nprovider_id = \"configured\"\nmodel_id = \"startup-wire\"\n[models.entries.alternative]\nprovider_id = \"alternative\"\nmodel_id = \"alternative-wire\"\n"
+    );
+    std::fs::write(root.path().join("config.toml"), global).unwrap();
+    let scope = topic.location();
+    let config = swage_config::load_resolved_config_from(root.path(), &scope, "gateway").unwrap();
+    let secret_manager = crate::secret::SecretManager::new(storage.clone());
+    let runtime_provider = crate::startup::create_provider(
+        &config,
+        &secret_manager,
+        &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+    )
+    .await;
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        runtime_provider,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+    let (overlay, expected_url, expected_path, expected_model, expected_protocol) =
+        match override_kind {
+            "url" => (
+                format!(
+                    "[providers.entries.configured]\nprotocol = \"openai\"\nbase_url = {topic_url:?}\n"
+                ),
+                &topic_url,
+                "/v1/chat/completions",
+                "startup-wire",
+                "chat_completions",
+            ),
+            "protocol" => (
+                format!(
+                    "[providers.entries.configured]\nprotocol = \"openai-responses\"\nbase_url = {runtime_url:?}\n"
+                ),
+                &runtime_url,
+                "/v1/responses",
+                "startup-wire",
+                "responses",
+            ),
+            "model" => (
+                format!(
+                    "[providers.entries.topic]\nprotocol = \"openai\"\nbase_url = {topic_url:?}\n[models]\ndefault = \"topic\"\n[models.entries.topic]\nprovider_id = \"topic\"\nmodel_id = \"topic-wire\"\n"
+                ),
+                &topic_url,
+                "/v1/chat/completions",
+                "topic-wire",
+                "chat_completions",
+            ),
+            _ => unreachable!(),
+        };
+    let topic_dir = scope.data_dir(root.path());
+    std::fs::create_dir_all(&topic_dir).unwrap();
+    std::fs::write(topic_dir.join("config.toml"), overlay).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hi"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let received = if override_kind == "protocol" {
+        &runtime_bodies
+    } else {
+        &topic_bodies
+    };
+    let received = received.lock().unwrap().clone();
+    let route_matches = !received.is_empty()
+        && received.iter().all(|(path, body)| {
+            path == expected_path
+                && body["model"] == expected_model
+                && (override_kind != "protocol"
+                    || (body["input"].is_array() && body.get("messages").is_none()))
+        })
+        && (override_kind == "protocol" || runtime_bodies.lock().unwrap().is_empty());
+    let thread = state.storage.list_by_session(session.id).await.unwrap()[0].clone();
+    let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            ServerEvent::Error { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("failed turn's visible error");
+    let provider_id = if override_kind == "model" {
+        "topic"
+    } else {
+        "configured"
+    };
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&state.storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
+    let request_routes: Vec<_> = received
+        .iter()
+        .map(|(path, body)| (path, &body["model"]))
+        .collect();
+    let startup_routes: Vec<_> = runtime_bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(path, body)| (path.clone(), body["model"].clone()))
+        .collect();
+    assert!(
+        route_matches
+            && turn.state == TurnState::Failed
+            && error.contains(&format!("provider '{provider_id}' at {expected_url}"))
+            && snapshot["provider_visible"]["requests"][0]["request"]["protocol"]
+                == expected_protocol,
+        "the topic's configured route must receive and record {expected_model} via {expected_path}, with its failure named: requests={request_routes:?}, startup_requests={startup_routes:?}, turn={:?}, error={error}, recorded_protocol={}",
+        turn.state,
+        snapshot["provider_visible"]["requests"][0]["request"]["protocol"],
+    );
+}
+
+#[tokio::test]
+async fn topic_provider_route_uses_overridden_url_and_names_it_on_failure() {
+    assert_topic_provider_route("url").await;
+}
+
+#[tokio::test]
+async fn topic_provider_route_uses_overridden_protocol_under_the_same_provider_id() {
+    assert_topic_provider_route("protocol").await;
+}
+
+#[tokio::test]
+async fn topic_provider_route_serves_a_model_absent_from_the_runtime_chain() {
+    assert_topic_provider_route("model").await;
+}
+
+/// Serves `{route}` on a fresh local port with a successful response of the
+/// given content type and body.
+async fn spawn_fixed_body_endpoint(
+    route: &'static str,
+    content_type: &'static str,
+    body: &'static str,
+) -> String {
+    use axum::{Router, http::header, routing::post};
+
+    let app = Router::new().route(
+        route,
+        post(move || async move { ([(header::CONTENT_TYPE, content_type)], body) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fixed-body endpoint");
+    let addr = listener.local_addr().expect("fixed-body endpoint address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve fixed-body endpoint");
+    });
+    format!("http://{addr}/v1")
+}
+
+/// Runs one turn against a single configured provider and returns the
+/// settled turn state with the error events the conversation showed.
+async fn turn_against_single_provider(
+    protocol: swage_config::Protocol,
+    base_url: &str,
+) -> (
+    TurnState,
+    Vec<String>,
+    swage_protocol::client::context::AssemblyReport,
+) {
+    let (storage, session_id) = make_storage_with_session().await;
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.entries.insert(
+        "configured-endpoint".into(),
+        swage_config::ProviderEndpointConfig {
+            adapter: None,
+            display_name: None,
+            worker_staleness_threshold_ms: None,
+            protocol,
+            api_key_secret_ref: None,
+            api_key_env: None,
+            base_url: Some(base_url.to_string()),
+            command: None,
+            state_dir: None,
+            plaintext_credentials: Default::default(),
+        },
+    );
+    config.providers.default = "configured-endpoint".into();
+    config.models.entries.insert(
+        "selected".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "configured-endpoint".into(),
+            model_id: "gpt-6-luna".into(),
+            ..Default::default()
+        },
+    );
+    config.models.default = "selected".into();
+    let secret_manager = crate::secret::SecretManager::new(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+    );
+    let runtime_provider = crate::startup::create_provider(
+        &config,
+        &secret_manager,
+        &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+    )
+    .await;
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        runtime_provider,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("Hi"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("provider failure is surfaced as an event");
+
+    let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    let errors = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ServerEvent::Error { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    let snapshot = storage.get_snapshot(turn.id).await.unwrap().unwrap();
+    (turn.state, errors, serde_json::from_str(&snapshot).unwrap())
+}
+
+#[tokio::test]
+async fn a_responses_failure_before_output_keeps_the_attempts_usage() {
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    let url = spawn_fixed_body_endpoint(
+        "/v1/responses",
+        "text/event-stream",
+        concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+            "\"error\":{\"code\":\"server_error\",\"message\":\"generation failed\"},",
+            "\"usage\":{\"input_tokens\":21,\"output_tokens\":0}}}\n\n"
+        ),
+    )
+    .await;
+    let (state, errors, report) =
+        turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &url).await;
+    assert_eq!(state, TurnState::Failed, "{errors:?}");
+    let attempts = &report.provider_attempts;
+    let attempt = attempts
+        .iter()
+        .find(|attempt| attempt.outcome == ProviderAttemptOutcome::Failed)
+        .unwrap_or_else(|| panic!("failed attempt missing from {attempts:?}: {errors:?}"));
+    assert_eq!(
+        attempt.usage,
+        Some(swage_core::TokenUsage {
+            input_tokens: 21,
+            output_tokens: 0
+        })
+    );
+    assert!(
+        attempt
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("generation failed")
+    );
+}
+
+#[tokio::test]
+async fn html_from_a_chat_completions_endpoint_fails_the_turn_naming_provider_and_endpoint() {
+    let base_url = spawn_fixed_body_endpoint(
+        "/v1/chat/completions",
+        "text/html",
+        "<!doctype html><html><body>Sign in</body></html>",
+    )
+    .await;
+
+    let (state, errors, _) =
+        turn_against_single_provider(swage_config::Protocol::OpenAi, &base_url).await;
+
+    assert_eq!(state, TurnState::Failed, "errors: {errors:?}");
+    let route = format!("provider 'configured-endpoint' at {base_url}");
+    assert!(
+        errors.iter().any(|error| error.contains(&route)),
+        "the failure names provider and endpoint: {errors:?}"
+    );
+    // The endpoint answered on its served route without model output; a 404
+    // from a wrong path would fail with an HTTP error instead.
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("returned no") && error.contains("model output")),
+        "the failure is the no-model-output anomaly: {errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_stream_at_a_responses_endpoint_fails_the_turn_naming_provider_and_endpoint()
+ {
+    let base_url = spawn_fixed_body_endpoint(
+        "/v1/responses",
+        "text/event-stream",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )
+    .await;
+
+    let (state, errors, _) =
+        turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &base_url).await;
+
+    assert_eq!(state, TurnState::Failed, "errors: {errors:?}");
+    let route = format!("provider 'configured-endpoint' at {base_url}");
+    assert!(
+        errors.iter().any(|error| error.contains(&route)),
+        "the failure names provider and endpoint: {errors:?}"
+    );
+    // The endpoint answered on its served route without model output; a 404
+    // from a wrong path would fail with an HTTP error instead.
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("returned no") && error.contains("model output")),
+        "the failure is the no-model-output anomaly: {errors:?}"
+    );
+}
