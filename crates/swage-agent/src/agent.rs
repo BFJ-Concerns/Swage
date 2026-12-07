@@ -1885,7 +1885,14 @@ impl Agent {
                     .expect("a validated JSON Schema value must serialise")
             )
         });
-        let mut assembled_context = assembled_context;
+        let mut assembled_context: Vec<ChatMessage> = if self.config.native_reasoning_replay {
+            assembled_context
+        } else {
+            assembled_context
+                .into_iter()
+                .map(|message| message.with_reasoning(Vec::new()))
+                .collect()
+        };
         if let Some(requirements) = &output_requirements {
             assembled_context.push(ChatMessage::new(Role::System, requirements));
         }
@@ -2427,11 +2434,16 @@ impl Agent {
             } else {
                 &[]
             };
+            let native_replay = if self.config.native_reasoning_replay {
+                round_native_reasoning.as_slice()
+            } else {
+                &[]
+            };
             let tool_messages = build_tool_round_messages_with_reasoning(
                 &round_tool_calls,
                 &tool_results,
                 &round_text,
-                &round_native_reasoning,
+                native_replay,
                 reasoning_replay,
             );
             let mut updated_messages = llm_request.messages.clone();
