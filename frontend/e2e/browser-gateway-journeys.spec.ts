@@ -477,7 +477,7 @@ test("shows a failed branched send beside its request", async ({ page }) => {
   await expect(error).toContainText("The gateway rejected this send.");
 });
 
-test("runs inbound admission once when asking again after a reload", async ({ page }) => {
+test("resends the submitted text after inbound admission, with or without a reload", async ({ page }) => {
   const directory = await mkdtemp(join(process.env.SWAGE_E2E_INVOCATION_DIR!, "inbound-rewrite-"));
   const plugin = "test-inbound-replay";
   const original = "Repeat this inbound fixture";
@@ -510,22 +510,60 @@ swage.provide.hook("message_inbound", (event) =>
   await expect(revision).toBeOK();
   expect(await revision.json()).toMatchObject({ activation: "active" });
 
-  // Wait for the reply rather than the optimistic request, whose pre-hook
-  // text can be replaced before the assertion first sees it.
-  await page.goto("/");
-  await openComposer(page);
-  await page.getByRole("textbox", { name: "Message" }).fill(original);
-  await page.getByRole("button", { name: "Send", exact: true }).click();
+  const composer = page.getByRole("textbox", { name: "Message" });
+  const sendButton = page.getByRole("button", { name: "Send", exact: true });
   const askAgain = page.getByRole("button", { name: "Ask again", exact: true });
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  const userMessages = page.getByLabel("Your message");
+  const recordedPrompt = async (text: string) => (await providerRequests())
+    .map(({ prompt }) => prompt)
+    .filter((prompt) => typeof prompt === "string" && prompt.startsWith(text));
+
+  async function sendRewritten(prompt: string) {
+    await page.goto("/");
+    await openComposer(page);
+    await composer.fill(prompt);
+    await sendButton.click();
+    await expect(userMessages.getByText(`${prompt} [rewritten]`, { exact: true })).toBeVisible();
+  }
+
+  await sendRewritten(original);
   await expect(askAgain).toBeEnabled();
-  await page.reload();
-  await expect(page.getByLabel("Your message").getByText(rewritten, { exact: true })).toBeVisible();
   await askAgain.click();
-  await expect(page.getByRole("combobox", { name: "Active thread" })).not.toHaveValue("");
+  await expect(threads).not.toHaveValue("");
   await expect(askAgain).toBeEnabled();
-  await expect.poll(async () => (await providerRequests()).map(({ prompt }) => prompt)
-    .filter((prompt) => typeof prompt === "string" && prompt.startsWith(original)))
-    .toEqual([rewritten, rewritten]);
+  expect(await recordedPrompt(original)).toEqual([rewritten, rewritten]);
+
+  await threads.selectOption({ label: "Main thread" });
+  await expect(threads).toHaveValue("");
+  await page.reload();
+  await expect(userMessages.getByText(rewritten, { exact: true })).toBeVisible();
+  await askAgain.click();
+  await expect(threads).not.toHaveValue("");
+  await expect(askAgain).toBeEnabled();
+  expect((await recordedPrompt(original)).at(-1)).toBe(rewritten);
+
+  const editOriginal = `${original}: edit`;
+  await sendRewritten(editOriginal);
+  await expect(askAgain).toBeEnabled();
+  await page.getByRole("button", { name: "Edit message", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "Edit message", exact: true });
+  await expect(editor).toHaveValue(editOriginal);
+  await editor.press("End");
+  await editor.pressSequentially(" with a correction");
+  await page.getByRole("button", { name: "Send edited message", exact: true }).click();
+  await expect(threads).not.toHaveValue("");
+  await expect(askAgain).toBeEnabled();
+  expect((await recordedPrompt(editOriginal)).at(-1)).toBe(`${editOriginal} with a correction [rewritten]`);
+
+  // The provider rejects this prompt with a terminal error, exposing Retry.
+  const failed = `${original}: failed batch second`;
+  await sendRewritten(failed);
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  await expect(retry).toBeEnabled();
+  await retry.click();
+  await expect(retry).toHaveCount(2);
+  expect(await recordedPrompt(failed)).toEqual([`${failed} [rewritten]`, `${failed} [rewritten]`]);
 });
 
 test("cancels an active turn from the rendered conversation", async ({ page }) => {
