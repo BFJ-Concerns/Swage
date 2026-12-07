@@ -342,13 +342,28 @@ describe("ambient channel control path", () => {
         await tick();
         expect(replies()).toHaveLength(1);
 
+        const toolStart = { type: "tool_start", call_id: "call-1", tool: "test_tool", arguments: {} } as const;
+        receive(toolStart);
+        await tick();
+        expect(document.querySelector(".tool-calls-live")).toBeNull();
+
+        receive({
+          type: "tool_end", call_id: "call-1", tool: "test_tool", result: "done",
+          status: "success", duration_ms: 1, truncated: false,
+        });
+        await tick();
+        expect(document.querySelector(".tool-calls-live")).toBeNull();
+        receive({ type: "turn_complete", turn_id: "turn-1" });
+
         await sendDraft();
         const nextClientId = wsClient.send.mock.lastCall![0].client_id;
         receive({ type: "turn_started", turn_id: "turn-2", thread_id: "root-1", client_id: nextClientId });
+        receive({ ...toolStart, call_id: "call-2" });
         receive({ type: "token", content: "A reply to the next request." });
         await tick();
         expect(replies()).toHaveLength(2);
         expect(replies()[1].textContent).toContain("A reply to the next request.");
+        expect(document.querySelector(".tool-calls-live")).not.toBeNull();
       }
     },
   );

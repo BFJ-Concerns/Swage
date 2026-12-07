@@ -561,11 +561,12 @@ export function createStreamingStore(
     handleServerEvent(event: ServerEvent, conversationId?: string, recovering: boolean = false): void {
       const ownerId = conversationId ?? currentConversationId();
       const stream = streamStateFor(ownerId);
+      // Tokens and tool frames carry no turn ID. Once HTTP settles the
+      // turn, wait for the socket to announce a new one before showing output.
+      if (stream.recoveredTurnId &&
+          (event.type === "token" || event.type === "tool_start" || event.type === "tool_end")) return;
       switch (event.type) {
         case "token":
-          // Tokens carry no turn ID. If HTTP has already settled the turn,
-          // only a new turn's start on this socket can make its tokens live.
-          if (stream.recoveredTurnId) break;
           stream.streamedContentStore.update((streamedContent) => streamedContent + event.content);
           break;
 
