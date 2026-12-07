@@ -809,10 +809,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_allowed_destination_is_502_and_a_bad_head_is_400() {
-        // A listener that is closed at once leaves a port nothing accepts on.
-        let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
+        // A socket bound but never listening holds a port for the whole test
+        // that refuses every connection; a closed listener's port could be
+        // taken by another test's server before the proxy dials it.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let port = held.local_addr().unwrap().port();
         let (setup, _) = setup(vec!["127.0.0.1"]);
         let proxy = EgressProxy::start(setup).unwrap();
         let response = send(

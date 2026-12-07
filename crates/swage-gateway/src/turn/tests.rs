@@ -57,6 +57,27 @@ use swage_protocol::client::question::{
     AnswerScope, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
 };
 
+/// How long a test waits for something another task does before it calls
+/// the wait a hang. It bounds a hang, not a speed: a test asserts on what
+/// it waited for, never on how quickly it came, and a heavily loaded host
+/// must never reach this bound.
+pub(crate) const HANG_BOUND: Duration = Duration::from_secs(30);
+
+/// Read `observe` until it reports what the test waits for, and return
+/// that; `None` once [`HANG_BOUND`] has passed without it.
+pub(crate) async fn observe_until<T>(mut observe: impl AsyncFnMut() -> Option<T>) -> Option<T> {
+    let deadline = tokio::time::Instant::now() + HANG_BOUND;
+    loop {
+        if let Some(observed) = observe().await {
+            return Some(observed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Keep an allowing answer in the test store, as the decision route does.
 async fn remember_for_test(
     state: &AppState,
@@ -14840,7 +14861,7 @@ async fn completed_detached_result_reaches_parent_next_turn() {
     .await
     .expect("detached parent turn should complete before child release");
 
-    tokio::time::timeout(std::time::Duration::from_secs(1), child_started.notified())
+    tokio::time::timeout(HANG_BOUND, child_started.notified())
         .await
         .expect("detached child provider stream should have started");
 
@@ -14953,18 +14974,16 @@ async fn completed_detached_result_reaches_parent_next_turn() {
 
     child_release.notify_one();
 
-    let mut result_messages = Vec::new();
-    for _ in 0..20 {
-        result_messages = state
+    let result_messages = observe_until(async || {
+        let messages = state
             .storage
             .list_by_correlation(delegate_message_id)
             .await
             .expect("list correlated messages after release");
-        if !result_messages.is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+        (!messages.is_empty()).then_some(messages)
+    })
+    .await
+    .unwrap_or_default();
 
     assert_eq!(result_messages.len(), 1, "expected one result message");
     let result_message = &result_messages[0];

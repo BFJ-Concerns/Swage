@@ -144,45 +144,33 @@ async fn account_for_response(
         turn["state"], expected_state,
         "the provider's cause must survive turn settlement: {turn}"
     );
-    let detail = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let detail: Value = client
-                .get(format!("{base}/api/conversations/{conversation_id}"))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if detail["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| m["origin"] == "platform")
-            {
-                break detail;
-            }
-            // The assertion, rather than a timeout, diagnoses a missing account.
-            if rounds.lock().unwrap().len() == 1 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let final_detail: Value = client
-                    .get(format!("{base}/api/conversations/{conversation_id}"))
-                    .send()
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
-                break final_detail;
-            }
+    // The agent records the turn's terminal state before it returns; the
+    // platform account is appended once the gateway has joined the agent
+    // task, so it can follow the settled state. Wait for the account
+    // itself, and at the deadline hand the last reading to the assertions,
+    // which diagnose a missing account better than a timeout would.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let detail = loop {
+        let detail: Value = client
+            .get(format!("{base}/api/conversations/{conversation_id}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let recorded = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["origin"] == "platform");
+        if recorded || tokio::time::Instant::now() >= deadline {
+            break detail;
         }
-    })
-    .await
-    .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     if tools_first {
         let records = storage
             .list_tool_calls_by_turn(turn_id.parse().unwrap())
@@ -251,20 +239,36 @@ async fn account_for_response(
                 && m["turn_state"] == "completed")
     );
     assert!(notice["content"].as_str().unwrap().contains("amend"));
-    let mut announced = false;
-    while let Ok(event) = announcements.try_recv() {
-        if let swage_protocol::client::websocket::ServerEvent::MessageAppended {
-            session_id,
-            message,
-        } = event
-            && session_id.to_string() == conversation_id
-            && message.id.to_string() == notice["id"].as_str().unwrap()
-        {
-            announced = true;
+    // The account is stored before it is broadcast, so reading it back does
+    // not mean the announcement has been sent yet: wait for it.
+    let notice_id = notice["id"].as_str().unwrap();
+    let mut skipped = 0;
+    let announced = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match announcements.recv().await {
+                Ok(swage_protocol::client::websocket::ServerEvent::MessageAppended {
+                    session_id,
+                    message,
+                }) if session_id.to_string() == conversation_id
+                    && message.id.to_string() == notice_id =>
+                {
+                    break true;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => skipped += count,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
+            }
         }
-    }
-    assert!(announced, "the recorded account must be broadcast");
-    let received = tokio::time::timeout(Duration::from_secs(2), async {
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        announced,
+        "the recorded account must be broadcast ({skipped} earlier events were overtaken)"
+    );
+    // The socket task relays the notice on its own schedule, after the
+    // broadcast above saw it: bound the wait against a hang, not a speed.
+    let received = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = ws_recv_lenient(&mut socket_stream).await {
             if event["type"] == "message_appended" {
                 return Some(event);
