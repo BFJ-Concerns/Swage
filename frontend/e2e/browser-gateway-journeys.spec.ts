@@ -477,6 +477,30 @@ test("shows a failed branched send beside its request", async ({ page }) => {
   await expect(error).toContainText("The gateway rejected this send.");
 });
 
+test("sends on Enter only after input-method composition ends", async ({ page }) => {
+  await send(page, "Start the composition fixture");
+  await expect(page.getByRole("button", { name: "Ask again", exact: true })).toBeEnabled();
+  const composer = page.getByRole("textbox", { name: "Message" });
+  const text = "変換";
+  const browser = await page.context().newCDPSession(page);
+  try {
+    await composer.focus();
+    await browser.send("Input.imeSetComposition", {
+      text, selectionStart: text.length, selectionEnd: text.length,
+    });
+    await composer.press("Enter");
+    await expect(composer).toHaveValue(new RegExp(text));
+    await expect(page.getByLabel("Your message")).toHaveCount(1);
+
+    await browser.send("Input.insertText", { text });
+    await composer.press("Enter");
+    await expect(page.getByLabel("Your message").last().getByText(text, { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Your message")).toHaveCount(2);
+  } finally {
+    await browser.detach();
+  }
+});
+
 test("resends the submitted text after inbound admission, with or without a reload", async ({ page }) => {
   const directory = await mkdtemp(join(process.env.SWAGE_E2E_INVOCATION_DIR!, "inbound-rewrite-"));
   const plugin = "test-inbound-replay";
