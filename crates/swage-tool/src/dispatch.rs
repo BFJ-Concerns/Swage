@@ -119,7 +119,9 @@ impl ToolExecutionStrategy for DefaultExecutionStrategy {
 /// may let it through, rewrite it or veto it; the gates then check what it
 /// left. Gates run in strict order:
 ///
-/// 1. **Registry lookup** — unknown tools short-circuit immediately.
+/// 1. **Registry lookup** — unknown tools short-circuit immediately. The
+///    tool found then puts the call's arguments in its canonical form
+///    (`crate::normalisation`), and every later gate checks those.
 /// 2. **Permission check** — denied calls short-circuit before rate-limit,
 ///    ensuring they never consume capacity.
 /// 3. **Rate limit** — calls that exceed the configured windows are rejected
@@ -455,6 +457,11 @@ impl ToolDispatcher {
                 name: tool_name.to_owned(),
             })?;
 
+        // The tool's own canonical form of the arguments, taken once, here:
+        // every gate below checks it, an approval is asked of it, and it is
+        // what is handed to execution (`crate::normalisation`).
+        let params = tool.normalise_call(params);
+
         // Step 2: Permission check — before rate limiting so denied calls
         // never consume a rate-limit slot.
         // The dispatcher's role is narrow: signal that approval is required.
@@ -490,10 +497,11 @@ impl ToolDispatcher {
     /// handed to execution once already that is run again with a location
     /// it asked for.
     ///
-    /// Identical to [`dispatch`] but skips the call hook and step 2 (the
-    /// permission check): `tool_name` and `params` are the call as the hook
-    /// left it and the review saw it, so the hook runs once for a call
-    /// however many times it is dispatched.
+    /// Identical to [`dispatch`] but skips the call hook, the tool's
+    /// normalisation and step 2 (the permission check): `tool_name` and
+    /// `params` are the call as the hook left it and the review saw it, so
+    /// the hook runs once for a call however many times it is dispatched,
+    /// and the arguments a person approved are the ones that run.
     pub async fn dispatch_approved(
         &self,
         tool_name: &str,
@@ -1671,6 +1679,200 @@ mod tests {
                 .admitted_as("hook_to_gated", &raised, &ran.execution),
             Some(from_hook("hook_gated"))
         );
+    }
+
+    /// A tool with a `list` that reads no other argument and an `update`
+    /// that reads them all, as its schema says, which discards from a `list`
+    /// what `list` never reads. It returns the arguments it was run with.
+    struct LabelsTool;
+
+    #[async_trait]
+    impl Tool for LabelsTool {
+        fn name(&self) -> &str {
+            "labels"
+        }
+        fn description(&self) -> &str {
+            "Lists labels or changes one."
+        }
+        fn parameters(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "update"] },
+                    "id": { "type": "string", "minLength": 1 },
+                    "label": { "type": "string" }
+                },
+                "required": ["action"],
+                "additionalProperties": false,
+                "oneOf": [
+                    { "properties": { "action": { "const": "list" } }, "maxProperties": 1 },
+                    { "properties": { "action": { "const": "update" } }, "required": ["id"] }
+                ]
+            })
+        }
+        fn normalise_call(&self, params: Value) -> Value {
+            const IGNORED: &[crate::normalisation::IgnoredArguments] =
+                &[crate::normalisation::IgnoredArguments {
+                    action: "list",
+                    arguments: &["id", "label"],
+                }];
+            crate::normalisation::without_ignored_arguments(params, "action", IGNORED)
+        }
+        fn effect(&self, params: &Value) -> crate::session_policy::CallEffect {
+            // Classifies by more than the action, so that the test below
+            // shows which arguments the review was given.
+            if params["action"] == "list" && params.get("id").is_none() {
+                crate::session_policy::CallEffect::Observe
+            } else {
+                crate::session_policy::CallEffect::Act
+            }
+        }
+        async fn execute(&self, params: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+            Ok(params)
+        }
+    }
+
+    fn labels_dispatcher(
+        preset: swage_protocol::client::permission::PermissionPreset,
+        require_approval: bool,
+    ) -> ToolDispatcher {
+        use crate::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        let mut registry = crate::registry::ToolRegistry::new();
+        registry.register(Arc::new(LabelsTool)).unwrap();
+        ToolDispatcher::new(
+            Arc::new(registry),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                require_approval: require_approval
+                    .then(|| RequireApprovalEntry {
+                        tool_name: "labels".into(),
+                        timeout_secs: None,
+                        timeout_policy: None,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..PermissionConfig::default()
+            },
+            Arc::new(RateLimiter::new()),
+            RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+        .with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset,
+                sandbox_enabled: false,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed: false,
+        })
+    }
+
+    /// Each case is one raised call, settled by reading its admission
+    /// against the call as raised.
+    #[tokio::test]
+    async fn a_tool_s_normalised_arguments_are_what_every_gate_checks_and_what_runs() {
+        use swage_protocol::client::conversation::ToolInvocation;
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let canonical = json!({ "action": "list" });
+        let padded = json!({ "action": "list", "id": "", "label": "List" });
+        let as_canonical = Some(ToolInvocation {
+            tool: "labels".into(),
+            arguments: canonical.clone(),
+        });
+
+        // A read-only session reviews the normalised call, which observes,
+        // and the schema, which allows `list` no other argument, passes it.
+        // The call settles with what ran beside what was raised.
+        let read_only = labels_dispatcher(PermissionPreset::ReadOnly, false);
+        let ctx = RaisedCallContext::raised_as("call-padded");
+        let ran = read_only
+            .dispatch("labels", padded.clone(), &ctx, "agent")
+            .await
+            .expect("the padded list runs as the canonical one");
+        assert_eq!(ran.result, canonical);
+        assert_eq!(
+            ctx.admission.admitted_as("labels", &padded, &ran.execution),
+            as_canonical
+        );
+
+        // A canonical call is handed over as raised.
+        let ctx = RaisedCallContext::raised_as("call-canonical");
+        let ran = read_only
+            .dispatch("labels", canonical.clone(), &ctx, "agent")
+            .await
+            .expect("the canonical list runs");
+        assert_eq!(
+            ctx.admission
+                .admitted_as("labels", &canonical, &ran.execution),
+            None
+        );
+
+        // An action with nothing to discard meets the gates as raised.
+        let update = json!({ "action": "update", "id": "a", "label": "" });
+        let refused = read_only
+            .dispatch("labels", update.clone(), &ctx, "agent")
+            .await
+            .expect_err("a read-only session refuses a change");
+        assert!(
+            matches!(refused, ToolError::PermissionDenied { .. }),
+            "{refused:?}"
+        );
+        let workspace = labels_dispatcher(PermissionPreset::Workspace, false);
+        let ran = workspace
+            .dispatch("labels", update.clone(), &ctx, "agent")
+            .await
+            .expect("the update runs with every argument it was given");
+        assert_eq!(ran.result, update);
+
+        // What the tool does not declare is not discarded, so it is refused.
+        let undeclared = workspace
+            .dispatch(
+                "labels",
+                json!({ "action": "list", "id": "", "colour": "red" }),
+                &ctx,
+                "agent",
+            )
+            .await
+            .expect_err("the schema refuses an undeclared argument");
+        assert!(
+            matches!(undeclared, ToolError::InvalidParameters { .. }),
+            "{undeclared:?}"
+        );
+
+        // An approval is asked of the normalised call, and the approved
+        // dispatch runs exactly the arguments the gate reported.
+        let gated = labels_dispatcher(PermissionPreset::Workspace, true);
+        let ctx = RaisedCallContext::raised_as("call-gated");
+        let ToolError::RequiresApproval {
+            name, arguments, ..
+        } = gated
+            .dispatch("labels", padded.clone(), &ctx, "agent")
+            .await
+            .expect_err("the gate pauses the call")
+        else {
+            panic!("the gate pauses the call");
+        };
+        assert_eq!(arguments, canonical);
+        assert_eq!(ctx.admission.admitted(), None);
+        let ran = gated
+            .dispatch_approved(&name, arguments, &ctx, "agent")
+            .await
+            .expect("the approved call runs");
+        assert_eq!(
+            ctx.admission.admitted_as("labels", &padded, &ran.execution),
+            as_canonical
+        );
+        gated
+            .dispatch_approved("labels", padded, &ctx, "agent")
+            .await
+            .expect_err(
+                "an approved dispatch runs what it is given, so the schema refuses padding",
+            );
     }
 
     /// A hook that tags what a tool returned.

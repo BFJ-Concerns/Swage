@@ -42,6 +42,14 @@ bounds, `additionalProperties` and the rest. So:
 - A provider adapter may send the model a reduced form of the schema, so a
   constraint the model must respect is also stated in that parameter's
   description.
+- Where one argument names an action and an action never reads some of the
+  other arguments, a model may still send them. The tool can discard them
+  from a call of that action by overriding `normalise_call`
+  (`crates/swage-tool/src/normalisation.rs`): dispatch then checks, asks
+  approval of and runs the call without them, and the call's record keeps
+  what the model sent. It only discards. A value the action reads is
+  validated as sent, and an argument the tool does not declare is still
+  refused.
 
 Name a parameter for exactly what it holds, so that a label cannot be passed
 where an identifier is wanted. List the required parameters in `required`.
