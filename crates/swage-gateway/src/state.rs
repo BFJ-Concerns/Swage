@@ -353,6 +353,7 @@ impl AppState {
                 &config.runtime.tools.browser,
                 &config_root,
             ),
+            Arc::clone(&storage),
         ));
         Self {
             #[cfg(feature = "test-fixtures")]

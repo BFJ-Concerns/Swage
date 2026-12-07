@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use chromiumoxide::cdp::browser_protocol::accessibility::{
-    AxNode, AxProperty, AxPropertyName, AxValue,
+    AxNode, AxNodeId, AxProperty, AxPropertyName, AxValue,
 };
 use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
 
@@ -21,7 +22,6 @@ pub struct RenderedSnapshot {
     pub output: String,
     pub full_output: Option<String>,
     pub refs: RefTable,
-    pub(crate) has_page_content: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +38,14 @@ struct RenderLineMeta {
     subtree_weight: usize,
     has_interactive: bool,
     has_opening: bool,
+    has_page_outline: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SnapshotPriority {
+    #[default]
+    PageOutline,
+    Interactive,
 }
 
 pub fn render_snapshot(
@@ -48,30 +56,73 @@ pub fn render_snapshot(
     max_bytes: usize,
     masked_backend_nodes: &HashSet<BackendNodeId>,
 ) -> RenderedSnapshot {
+    prepare_snapshot(nodes, url, title, snapshot_seq, masked_backend_nodes)
+        .finish(max_bytes, SnapshotPriority::default())
+}
+
+pub(super) struct PreparedSnapshot {
+    renderer: Renderer,
+    full_output: String,
+}
+
+impl PreparedSnapshot {
+    pub(super) fn has_page_content(&self) -> bool {
+        self.renderer.has_page_content
+    }
+
+    pub(super) fn exceeds(&self, max_bytes: usize) -> bool {
+        self.full_output.len() > max_bytes
+    }
+
+    pub(super) fn finish(self, max_bytes: usize, priority: SnapshotPriority) -> RenderedSnapshot {
+        let (output, full_output) = if self.exceeds(max_bytes) {
+            (
+                truncate_snapshot(
+                    &self.renderer.lines,
+                    self.full_output.len(),
+                    max_bytes,
+                    priority,
+                ),
+                Some(self.full_output),
+            )
+        } else {
+            (self.full_output, None)
+        };
+        RenderedSnapshot {
+            output,
+            full_output,
+            refs: self.renderer.refs,
+        }
+    }
+}
+
+pub(super) fn prepare_snapshot(
+    nodes: &[AxNode],
+    url: &str,
+    title: &str,
+    snapshot_seq: u64,
+    masked_backend_nodes: &HashSet<BackendNodeId>,
+) -> PreparedSnapshot {
     let header = snapshot_header(url, title, snapshot_seq);
     let mut renderer = Renderer::new(header, snapshot_seq, masked_backend_nodes);
-    let roots = root_nodes(nodes);
-    for node in &roots {
-        renderer.render_node(nodes, node, 0, false, false);
+    let tree = AxTree::new(nodes);
+    for node in nodes.iter().filter(|node| node.parent_id.is_none()) {
+        renderer.render_node(&tree, node, 0, false, false, false);
     }
     // A partial AX tree can omit the parent of a returned node.
     if !renderer.has_page_content {
-        let ids: HashSet<_> = nodes.iter().map(|node| &node.node_id).collect();
-        for node in nodes
-            .iter()
-            .filter(|node| node.parent_id.as_ref().is_some_and(|id| !ids.contains(id)))
-        {
-            renderer.render_node(nodes, node, 0, false, false);
+        for node in nodes.iter().filter(|node| {
+            node.parent_id
+                .as_ref()
+                .is_some_and(|id| !tree.by_id.contains_key(id))
+        }) {
+            renderer.render_node(&tree, node, 0, false, false, false);
         }
     }
     let full_output = join_render_lines(&renderer.lines);
-    let output = truncate_snapshot(&renderer.lines, max_bytes);
-    let full_spill = (output.len() < full_output.len()).then_some(full_output);
-    RenderedSnapshot {
-        output,
-        full_output: full_spill,
-        refs: renderer.refs,
-        has_page_content: renderer.has_page_content,
+    PreparedSnapshot {
+        renderer,
+        full_output,
     }
 }
 
@@ -104,11 +155,12 @@ impl Renderer {
 
     fn render_node(
         &mut self,
-        nodes: &[AxNode],
+        tree: &AxTree<'_>,
         node: &AxNode,
         depth: usize,
         in_main: bool,
         in_opening: bool,
+        in_navigation: bool,
     ) {
         if should_drop(node) {
             return;
@@ -117,8 +169,8 @@ impl Renderer {
         // wrappers without rendering them so content keeps its landmark ancestry.
         if node.ignored {
             if !self.is_masked(node) {
-                for child in child_nodes(nodes, node) {
-                    self.render_node(nodes, child, depth, in_main, in_opening);
+                for child in tree.children(node) {
+                    self.render_node(tree, child, depth, in_main, in_opening, in_navigation);
                 }
             }
             return;
@@ -126,6 +178,8 @@ impl Renderer {
         let role = ax_value_string(node.role.as_ref()).unwrap_or_else(|| "node".to_string());
         // Supporting content can contain paragraphs before the article's lead,
         // such as an infobox table or navigation within the main landmark.
+        let in_navigation = in_navigation || role == "navigation";
+        let has_page_outline = in_navigation || role == "heading";
         let in_main = (in_main || matches!(role.as_str(), "main" | "article"))
             && !matches!(
                 role.as_str(),
@@ -143,7 +197,7 @@ impl Renderer {
         let starts_opening = in_main
             && role == "paragraph"
             && !self.opening_started
-            && self.has_unmasked_text(nodes, node);
+            && self.has_unmasked_text(tree, node);
         self.opening_started |= starts_opening;
         let in_opening = in_opening || starts_opening;
         let name = ax_value_string(node.name.as_ref())
@@ -152,8 +206,8 @@ impl Renderer {
         let masked = self.is_masked(node);
         if role == "generic" && name.is_empty() && !has_interesting_state(node) {
             if !masked {
-                for child in child_nodes(nodes, node) {
-                    self.render_node(nodes, child, depth, in_main, in_opening);
+                for child in tree.children(node) {
+                    self.render_node(tree, child, depth, in_main, in_opening, in_navigation);
                 }
             }
             return;
@@ -162,11 +216,7 @@ impl Renderer {
             && node
                 .parent_id
                 .as_ref()
-                .and_then(|parent_id| {
-                    nodes
-                        .iter()
-                        .find(|candidate| &candidate.node_id == parent_id)
-                })
+                .and_then(|parent_id| tree.by_id.get(parent_id))
                 .and_then(|parent| ax_value_string(parent.name.as_ref()))
                 .is_some_and(|parent_name| parent_name == name)
         {
@@ -212,23 +262,23 @@ impl Renderer {
             meta: None,
         });
         if masked {
-            self.finish_render_line(line_index, actionable, in_opening);
+            self.finish_render_line(line_index, actionable, in_opening, has_page_outline);
             return;
         }
-        for child in child_nodes(nodes, node) {
-            self.render_node(nodes, child, depth + 1, in_main, in_opening);
+        for child in tree.children(node) {
+            self.render_node(tree, child, depth + 1, in_main, in_opening, in_navigation);
         }
-        self.finish_render_line(line_index, actionable, in_opening);
+        self.finish_render_line(line_index, actionable, in_opening, has_page_outline);
     }
 
-    fn has_unmasked_text(&self, nodes: &[AxNode], node: &AxNode) -> bool {
+    fn has_unmasked_text(&self, tree: &AxTree<'_>, node: &AxNode) -> bool {
         !should_drop(node)
             && !self.is_masked(node)
             && ((!node.ignored
                 && ax_value_string(node.name.as_ref()).is_some_and(|name| !name.trim().is_empty()))
-                || child_nodes(nodes, node)
-                    .into_iter()
-                    .any(|child| self.has_unmasked_text(nodes, child)))
+                || tree
+                    .children(node)
+                    .any(|child| self.has_unmasked_text(tree, child)))
     }
 
     fn is_masked(&self, node: &AxNode) -> bool {
@@ -236,28 +286,34 @@ impl Renderer {
             .is_some_and(|id| self.masked_backend_nodes.contains(&id))
     }
 
-    fn finish_render_line(&mut self, line_index: usize, is_interactive: bool, in_opening: bool) {
+    fn finish_render_line(
+        &mut self,
+        line_index: usize,
+        mut has_interactive: bool,
+        mut has_opening: bool,
+        mut has_page_outline: bool,
+    ) {
         let subtree_end = self.lines.len();
-        let mut subtree_nodes = 1;
         let mut subtree_weight = self.lines[line_index].text.len();
-        let mut has_interactive = is_interactive;
-        let mut has_opening = in_opening;
-        for child in &self.lines[line_index + 1..subtree_end] {
-            if child.meta.is_some() {
-                subtree_nodes += 1;
-                subtree_weight += child.text.len();
-            }
-            has_opening |= child.meta.as_ref().is_some_and(|meta| meta.has_opening);
-            if child.meta.as_ref().is_some_and(|meta| meta.has_interactive) {
-                has_interactive = true;
-            }
+        let mut child_index = line_index + 1;
+        while child_index < subtree_end {
+            let child = self.lines[child_index]
+                .meta
+                .as_ref()
+                .expect("child line has been rendered");
+            subtree_weight += child.subtree_weight;
+            has_interactive |= child.has_interactive;
+            has_opening |= child.has_opening;
+            has_page_outline |= child.has_page_outline;
+            child_index = child.subtree_end;
         }
         self.lines[line_index].meta = Some(RenderLineMeta {
             subtree_end,
-            subtree_nodes,
+            subtree_nodes: subtree_end - line_index,
             subtree_weight,
             has_interactive,
             has_opening,
+            has_page_outline,
         });
     }
 }
@@ -298,24 +354,37 @@ fn snapshot_header(url: &str, title: &str, snapshot_seq: u64) -> Vec<RenderLine>
     .collect()
 }
 
-fn root_nodes(nodes: &[AxNode]) -> Vec<&AxNode> {
-    nodes
-        .iter()
-        .filter(|node| node.parent_id.is_none())
-        .collect()
+struct AxTree<'a> {
+    by_id: HashMap<&'a AxNodeId, &'a AxNode>,
+    by_parent: HashMap<&'a AxNodeId, Vec<&'a AxNode>>,
 }
 
-fn child_nodes<'a>(nodes: &'a [AxNode], node: &AxNode) -> Vec<&'a AxNode> {
-    if let Some(ids) = &node.child_ids {
-        return ids
-            .iter()
-            .filter_map(|id| nodes.iter().find(|candidate| candidate.node_id == *id))
-            .collect();
+impl<'a> AxTree<'a> {
+    fn new(nodes: &'a [AxNode]) -> Self {
+        let mut by_id = HashMap::with_capacity(nodes.len());
+        let mut by_parent: HashMap<_, Vec<_>> = HashMap::new();
+        for node in nodes {
+            by_id.entry(&node.node_id).or_insert(node);
+            if let Some(parent) = &node.parent_id {
+                by_parent.entry(parent).or_default().push(node);
+            }
+        }
+        Self { by_id, by_parent }
     }
-    nodes
-        .iter()
-        .filter(|candidate| candidate.parent_id.as_ref() == Some(&node.node_id))
-        .collect()
+
+    fn children(&self, node: &'a AxNode) -> impl Iterator<Item = &'a AxNode> + '_ {
+        let listed = node
+            .child_ids
+            .iter()
+            .flatten()
+            .filter_map(|id| self.by_id.get(id).copied());
+        let inferred = if node.child_ids.is_none() {
+            self.by_parent.get(&node.node_id)
+        } else {
+            None
+        };
+        listed.chain(inferred.into_iter().flatten().copied())
+    }
 }
 
 fn should_drop(node: &AxNode) -> bool {
@@ -435,83 +504,81 @@ fn join_render_lines(lines: &[RenderLine]) -> String {
         .join("\n")
 }
 
-fn truncate_snapshot(lines: &[RenderLine], max_bytes: usize) -> String {
-    let full = join_render_lines(lines);
-    if full.len() <= max_bytes {
-        return full;
-    }
+fn truncate_snapshot(
+    lines: &[RenderLine],
+    full_bytes: usize,
+    max_bytes: usize,
+    priority: SnapshotPriority,
+) -> String {
     let mut rendered = lines
         .iter()
-        .map(|line| TruncLine {
-            text: line.text.clone(),
-            depth: line.depth,
-            meta: line.meta.clone(),
-            removed: false,
-        })
+        .map(|line| Some(Cow::Borrowed(line.text.as_str())))
         .collect::<Vec<_>>();
+    let mut remaining_bytes = full_bytes;
     let mut candidates = lines
         .iter()
         .enumerate()
         .filter_map(|(index, line)| {
             let meta = line.meta.as_ref()?;
-            (meta.subtree_nodes > 1 && !meta.has_opening).then_some(ElisionCandidate {
-                index,
-                depth: line.depth,
-                subtree_weight: meta.subtree_weight,
-                has_interactive: meta.has_interactive,
-            })
+            (line.depth > 0 && meta.subtree_nodes > 1 && !meta.has_opening).then_some(
+                ElisionCandidate {
+                    index,
+                    depth: line.depth,
+                    subtree_weight: meta.subtree_weight,
+                    has_interactive: meta.has_interactive,
+                    has_page_outline: meta.has_page_outline,
+                },
+            )
         })
         .collect::<Vec<_>>();
 
-    // Keep the opening paragraph of main content and its ancestors. Prefer
-    // large leaf-ish prose subtrees elsewhere. Interactive subtrees are a fallback
-    // only for pathological pages where text-only elision cannot reach budget.
-    candidates.sort_by(|left, right| {
-        left.has_interactive
-            .cmp(&right.has_interactive)
-            .then_with(|| right.depth.cmp(&left.depth))
-            .then_with(|| right.subtree_weight.cmp(&left.subtree_weight))
+    // The lead stays readable. Outline priority preserves headings and
+    // navigation before ordinary article links.
+    candidates.sort_by_key(|candidate| {
+        (
+            priority == SnapshotPriority::PageOutline && candidate.has_page_outline,
+            candidate.has_interactive,
+            std::cmp::Reverse(candidate.depth),
+            std::cmp::Reverse(candidate.subtree_weight),
+        )
     });
 
     for candidate in candidates {
-        if current_render_len(&rendered) <= max_bytes {
+        if remaining_bytes <= max_bytes {
             break;
         }
-        if rendered[candidate.index].removed {
+        let line = &lines[candidate.index];
+        if rendered[candidate.index].is_none() {
             continue;
         }
-        let Some(meta) = rendered[candidate.index].meta.clone() else {
-            continue;
-        };
-        if rendered[candidate.index + 1..meta.subtree_end]
-            .iter()
-            .any(|line| line.removed)
-        {
-            continue;
-        }
-        for line in &mut rendered[candidate.index + 1..meta.subtree_end] {
-            line.removed = true;
-        }
-        rendered[candidate.index].text = format!(
+        let meta = line.meta.as_ref().expect("candidate is a rendered node");
+        let replacement = format!(
             "{}... ({} nodes elided - full snapshot saved)",
-            "  ".repeat(rendered[candidate.index].depth),
-            meta.subtree_nodes.saturating_sub(1)
+            "  ".repeat(line.depth),
+            meta.subtree_nodes - 1
         );
+        let subtree = &mut rendered[candidate.index..meta.subtree_end];
+        // Earlier elisions may have shortened this subtree. Compare against
+        // what is still visible, including the line breaks that would go.
+        let visible_bytes: usize = subtree.iter().flatten().map(|line| line.len() + 1).sum();
+        if visible_bytes <= replacement.len() + 1 {
+            continue;
+        }
+        remaining_bytes -= visible_bytes - (replacement.len() + 1);
+        subtree[0] = Some(Cow::Owned(replacement));
+        subtree[1..].fill(None);
     }
 
-    let output = join_truncated_lines(&rendered);
+    let output = rendered
+        .iter()
+        .flatten()
+        .map(|line| line.as_ref())
+        .collect::<Vec<_>>()
+        .join("\n");
     if output.len() <= max_bytes {
         return output;
     }
     tail_truncate(&output, max_bytes)
-}
-
-#[derive(Debug, Clone)]
-struct TruncLine {
-    text: String,
-    depth: usize,
-    meta: Option<RenderLineMeta>,
-    removed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -520,19 +587,7 @@ struct ElisionCandidate {
     depth: usize,
     subtree_weight: usize,
     has_interactive: bool,
-}
-
-fn current_render_len(lines: &[TruncLine]) -> usize {
-    join_truncated_lines(lines).len()
-}
-
-fn join_truncated_lines(lines: &[TruncLine]) -> String {
-    lines
-        .iter()
-        .filter(|line| !line.removed)
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
+    has_page_outline: bool,
 }
 
 /// The one over-budget truncation contract both snapshot paths share — the
@@ -640,6 +695,70 @@ mod tests {
             rendered.full_output.is_some(),
             "full snapshot should still spill"
         );
+    }
+
+    #[test]
+    fn snapshot_priority_changes_which_group_survives_elision() {
+        let navigation_children = (4..13).map(|id| id.to_string()).collect::<Vec<_>>();
+        let related_children = (13..23).map(|id| id.to_string()).collect::<Vec<_>>();
+        let mut nodes = vec![
+            node("1", None, "RootWebArea", "Example", None, &["2", "3"]),
+            node(
+                "2",
+                Some("1"),
+                "navigation",
+                "Contents",
+                None,
+                &navigation_children
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            ),
+            node(
+                "3",
+                Some("1"),
+                "section",
+                "Related articles",
+                None,
+                &related_children
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            ),
+            node("4", Some("2"), "button", "Show contents", Some(4), &[]),
+        ];
+        for id in &navigation_children[1..] {
+            nodes.push(node(
+                id,
+                Some("2"),
+                "StaticText",
+                &"Details. ".repeat(9),
+                None,
+                &[],
+            ));
+        }
+        for (i, id) in (13..23).zip(&related_children) {
+            nodes.push(node(
+                id,
+                Some("3"),
+                "link",
+                &format!("Related article {i}"),
+                Some(i),
+                &[],
+            ));
+        }
+
+        let render = |priority| {
+            prepare_snapshot(&nodes, "https://fixture/", "Example", 1, &HashSet::new())
+                .finish(1_000, priority)
+        };
+        let outline = render(SnapshotPriority::PageOutline);
+        let interactive = render(SnapshotPriority::Interactive);
+        assert!(outline.output.contains("Show contents"));
+        assert!(!interactive.output.contains("Show contents"));
+        assert!(interactive.output.contains("Related article 22"));
+        assert_eq!(outline.full_output, interactive.full_output);
+        assert_eq!(outline.refs, interactive.refs);
     }
 
     #[test]
