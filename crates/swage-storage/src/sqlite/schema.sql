@@ -1347,7 +1347,10 @@ CREATE TRIGGER trg_tool_calls_settled_audit
             'tool_call',
             NEW.id,
             'tool_call',
-            'tool ' || NEW.tool || ' ' || NEW.status,
+            'tool ' || NEW.tool
+                || CASE WHEN NEW.admitted_tool IS NOT NULL AND NEW.admitted_tool <> NEW.tool
+                        THEN ' ran as ' || NEW.admitted_tool ELSE '' END
+                || ' ' || NEW.status,
             json_object(
                 'tool', NEW.tool,
                 'status', NEW.status,
@@ -1359,7 +1362,12 @@ CREATE TRIGGER trg_tool_calls_settled_audit
                 'display_summary', NEW.display_summary,
                 'arguments', NEW.arguments,
                 'result', NEW.result,
-                'truncated', NEW.truncated <> 0
+                'truncated', NEW.truncated <> 0,
+                'admitted_as', CASE WHEN NEW.admitted_tool IS NULL THEN NULL
+                    ELSE json_object(
+                        'tool', NEW.admitted_tool,
+                        'arguments', NEW.admitted_arguments
+                    ) END
             ),
             strftime('%Y-%m-%dT%H:%M:%fZ','now')
         );

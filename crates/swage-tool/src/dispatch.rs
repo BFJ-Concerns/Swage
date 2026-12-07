@@ -55,7 +55,7 @@ pub trait ToolCallHook: Send + Sync {
     ) -> CallHookDecision;
 }
 
-/// Abstracts the tool execution step (step 6 in the dispatch pipeline).
+/// Abstracts the tool execution step (step 5 in the dispatch pipeline).
 ///
 /// The default behaviour calls `tool.execute()` directly. Injecting a custom
 /// strategy lets the gateway layer interpose sandbox-aware execution, logging,
@@ -103,7 +103,9 @@ impl ToolExecutionStrategy for DefaultExecutionStrategy {
 
 /// Orchestrates the full tool invocation pipeline.
 ///
-/// Gates run in strict order:
+/// Before any gate, the call hook (where one is attached) sees the call and
+/// may let it through, rewrite it or veto it; the gates then check what it
+/// left. Gates run in strict order:
 ///
 /// 1. **Registry lookup** — unknown tools short-circuit immediately.
 /// 2. **Permission check** — denied calls short-circuit before rate-limit,
@@ -129,7 +131,7 @@ pub struct ToolDispatcher {
     /// When true, `ToolOutput.raw` is set to the pre-redaction output value.
     /// In normal operation this is false — raw output is never persisted.
     debug_mode: bool,
-    /// Optional strategy for executing tools at step 6.
+    /// Optional strategy for executing tools at step 5.
     /// When `None`, tools are executed directly via `tool.execute()`.
     execution_strategy: Option<Arc<dyn ToolExecutionStrategy>>,
     /// Optional caller-supplied effective-state filter for advertised tools.
@@ -300,18 +302,13 @@ impl ToolDispatcher {
         crate::tool::display_summary(&tool.display_hints(), arguments)
     }
 
-    /// Set a custom execution strategy for step 6 of the pipeline.
-    ///
-    /// When set, `dispatch()` delegates to `strategy.execute()` instead of
-    /// calling `tool.execute()` directly. This is the injection point for
-    /// sandbox-aware execution in the gateway layer.
-    /// Attach a hook that sees every call before the dispatcher's gates.
     /// Decide each call under the session's preset, within the grants.
     pub fn with_call_policy(mut self, policy: TurnCallPolicy) -> Self {
         self.call_policy = Some(policy);
         self
     }
 
+    /// The session's preset as this turn applies it, where one is set.
     pub fn call_policy(&self) -> Option<&TurnCallPolicy> {
         self.call_policy.as_ref()
     }
@@ -328,11 +325,17 @@ impl ToolDispatcher {
         enforced_approvals(&self.permissions, self.call_policy.as_ref(), &tools)
     }
 
+    /// Attach a hook that sees every call before the dispatcher's gates.
     pub fn with_call_hook(mut self, hook: Arc<dyn ToolCallHook>) -> Self {
         self.call_hook = Some(hook);
         self
     }
 
+    /// Set a custom execution strategy for step 5 of the pipeline.
+    ///
+    /// When set, `dispatch()` delegates to `strategy.execute()` instead of
+    /// calling `tool.execute()` directly. This is the injection point for
+    /// sandbox-aware execution in the gateway layer.
     pub fn with_execution_strategy(mut self, strategy: Arc<dyn ToolExecutionStrategy>) -> Self {
         self.execution_strategy = Some(strategy);
         self
@@ -470,11 +473,15 @@ impl ToolDispatcher {
             .await
     }
 
-    /// Execute a tool that has already been approved by a human reviewer.
+    /// Execute a call whose review is done: one a person approved after
+    /// `dispatch` paused it with `ToolError::RequiresApproval`, or one
+    /// handed to execution once already that is run again with a location
+    /// it asked for.
     ///
-    /// Identical to [`dispatch`] but skips step 2 (permission check). The
-    /// agent loop calls this after receiving an `Approved` decision for a
-    /// tool that returned `ToolError::RequiresApproval` from `dispatch`.
+    /// Identical to [`dispatch`] but skips the call hook and step 2 (the
+    /// permission check): `tool_name` and `params` are the call as the hook
+    /// left it and the review saw it, so the hook runs once for a call
+    /// however many times it is dispatched.
     pub async fn dispatch_approved(
         &self,
         tool_name: &str,
@@ -1575,7 +1582,7 @@ mod tests {
 
         // A call no hook touched is handed over as raised.
         let ctx = RaisedCallContext::raised_as("call-plain");
-        dispatcher
+        let ran = dispatcher
             .dispatch("hook_plain", raised.clone(), &ctx, "agent")
             .await
             .expect("an untouched call runs");
@@ -1583,7 +1590,11 @@ mod tests {
             ctx.admission.admitted().map(|admitted| admitted.tool),
             Some("hook_plain".into())
         );
-        assert_eq!(ctx.admission.admitted_as("hook_plain", &raised), None);
+        assert_eq!(
+            ctx.admission
+                .admitted_as("hook_plain", &raised, &ran.execution),
+            None
+        );
 
         // A rewrite that passes the gates is what the call was admitted as,
         // under the ID the call was raised with.
@@ -1594,7 +1605,8 @@ mod tests {
             .expect("the rewrite names an allowed tool");
         assert_eq!(ran.result, json!({ "ran": "hook_plain" }));
         assert_eq!(
-            ctx.admission.admitted_as("hook_to_plain", &raised),
+            ctx.admission
+                .admitted_as("hook_to_plain", &raised, &ran.execution),
             Some(from_hook("hook_plain"))
         );
         assert_eq!(ctx.call_id(), Some("call-rewritten"));
@@ -1624,12 +1636,13 @@ mod tests {
             panic!("the gate pauses the rewrite");
         };
         assert_eq!(ctx.admission.admitted(), None);
-        dispatcher
+        let ran = dispatcher
             .dispatch_approved(&name, arguments, &ctx, "agent")
             .await
             .expect("the approved call runs");
         assert_eq!(
-            ctx.admission.admitted_as("hook_to_gated", &raised),
+            ctx.admission
+                .admitted_as("hook_to_gated", &raised, &ran.execution),
             Some(from_hook("hook_gated"))
         );
     }

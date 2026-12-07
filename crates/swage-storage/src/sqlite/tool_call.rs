@@ -803,6 +803,49 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_settled_calls_event_names_what_ran_in_place_of_the_raised_call() {
+        use swage_protocol::client::conversation::{ToolExecution, ToolInvocation};
+
+        let (storage, turn_id) = make_turn().await;
+        let raised = storage
+            .create_tool_call(new_call(turn_id, "rewritten", 0))
+            .await
+            .unwrap();
+        storage
+            .update_tool_call_result(
+                raised.id,
+                "done",
+                "done",
+                "success",
+                1,
+                false,
+                None,
+                Some(ToolExecution::succeeded()),
+                Some(ToolInvocation {
+                    tool: "file_read".into(),
+                    arguments: serde_json::json!({"path": "/srv/notes"}),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let events = tool_call_events(&storage).await;
+        let [event] = events.as_slice() else {
+            panic!("one settled event: {events:?}");
+        };
+        assert_eq!(event.summary, "tool shell ran as file_read success");
+        assert_eq!(
+            event.metadata["tool"], "shell",
+            "the raised call stays named"
+        );
+        assert_eq!(event.metadata["admitted_as"]["tool"], "file_read");
+        assert_eq!(
+            event.metadata["admitted_as"]["arguments"],
+            serde_json::json!({"path": "/srv/notes"}).to_string()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn settling_a_call_records_one_tool_call_event_attributed_to_its_session() {
         let (storage, turn_id) = make_turn().await;
         let record = storage
