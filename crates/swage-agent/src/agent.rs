@@ -3213,7 +3213,8 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
             "Tool error: invalid parameters for `{name}`: {}. Correct the arguments and retry.",
             compact_tool_error_detail(message)
         ),
-        ToolError::ExecutionFailed { name, message } => format!(
+        ToolError::ExecutionFailed { name, message }
+        | ToolError::CompletedFailure { name, message } => format!(
             "Tool error: `{name}` failed: {}. Use the error detail to adjust the request or retry if appropriate.",
             compact_tool_error_detail(message)
         ),

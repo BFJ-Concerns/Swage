@@ -60,7 +60,7 @@ describe("queued input display", () => {
     const { streaming } = await openConversation();
     const contents = ["first input", "second input", "third input"];
     const rows: MessageView[] = contents.map((content, index) => ({
-      id: `recorded-${index}`, thread_id: "root-1", turn_id: "drained-turn",
+      id: `recorded-${index}`, position: index, thread_id: "root-1", turn_id: "drained-turn",
       role: "user", origin: "user", content, attachments: [],
       timestamp: "2026-10-04T20:24:30.049508158Z", turn_state: null, tool_calls: [],
     }));
@@ -93,7 +93,7 @@ describe("queued input display", () => {
     streaming.startTurn("/review the plan");
     const clientId = connection.sendMessage.mock.calls[0][5];
     const recorded: MessageView = {
-      id: "recorded", client_id: clientId, thread_id: "root-1", turn_id: "refused-turn", role: "user", origin: "user",
+      id: "recorded", client_id: clientId, position: 0, thread_id: "root-1", turn_id: "refused-turn", role: "user", origin: "user",
       content: "the plan", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed",
       tool_calls: [], failure_message: "config error: unreadable agent config",
     };
@@ -109,7 +109,7 @@ describe("queued input display", () => {
 
   it("reconciles a recorded request with the row a reopened view loaded, and takes its ended turn's account", async () => {
     const loaded: MessageView = {
-      id: "recorded", thread_id: "root-1", turn_id: "sent-turn", role: "user", origin: "user",
+      id: "recorded", thread_id: "root-1", turn_id: "sent-turn", position: 0, role: "user", origin: "user",
       content: "check the build", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
     };
     vi.mocked(api.getConversation).mockResolvedValue(makeConversationDetail({
@@ -140,7 +140,7 @@ describe("queued input display", () => {
     const clientId = connection.sendMessage.mock.calls[0][5];
     const before = conversation.activeConversation!.messages[0]!.turn_state;
     flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: clientId,
-      id: "recorded", thread_id: "root-1", turn_id: "live-turn", role: "user", origin: "user", content: "my [redacted] plan",
+      id: "recorded", thread_id: "root-1", turn_id: "live-turn", position: 0, role: "user", origin: "user", content: "my [redacted] plan",
       attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "processing", tool_calls: [],
     } }, "conv-1"));
     const [row] = conversation.activeConversation!.messages;
@@ -152,7 +152,7 @@ describe("queued input display", () => {
     const { conversation, streaming } = await openConversation();
     streaming.startTurn("mine");
     flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: "someone-else",
-      id: "theirs", thread_id: "root-1", turn_id: "their-turn", role: "user", origin: "user", content: "theirs",
+      id: "theirs", thread_id: "root-1", turn_id: "their-turn", position: 0, role: "user", origin: "user", content: "theirs",
       attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed", tool_calls: [],
     } }, "conv-1"));
     expect(conversation.activeConversation?.messages.map(({ content, turn_id }) => ({ content, turn_id })))
@@ -182,14 +182,14 @@ describe("queued input display", () => {
       streaming.startTurn("second");
       // Another view's request, still running, joins as the gateway records it.
       streaming.handleServerEvent({ type: "message_appended", session_id: "conv-1", message: {
-        id: "theirs", thread_id: "root-1", turn_id: "turn-3", role: "user", origin: "user", content: "theirs",
+        id: "theirs", thread_id: "root-1", turn_id: "turn-3", role: "user", origin: "user", content: "theirs", position: 2,
         attachments: [], timestamp: "2026-10-04T20:26:00Z", turn_state: "processing", tool_calls: [],
       } }, "conv-1");
     });
     vi.useRealTimers();
     const sent = conversation.activeConversation!.messages.find((message) => message.content === "second")!;
     const recorded = () => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: sent.client_id,
-      id: "second-row", thread_id: "root-1", turn_id: "turn-2", role: "user", origin: "user", content: "second",
+      id: "second-row", position: 1, thread_id: "root-1", turn_id: "turn-2", role: "user", origin: "user", content: "second",
       attachments: [], timestamp: "2026-10-04T20:27:00Z", turn_state: "failed", failure_message: "refused", tool_calls: [],
     } }, "conv-1");
     flushSync(() => {
@@ -210,7 +210,7 @@ describe("queued input display", () => {
     flushSync(() => streaming.handleServerEvent({
       type: "request_recorded", session_id: "conv-1", message: {
         id: "theirs", thread_id: "root-1", turn_id: "turn-3", role: "user", origin: "user", content: "theirs",
-        timestamp: "2026-10-04T20:26:00Z", turn_state: "cancelled", tool_calls: [],
+ position: 2,        timestamp: "2026-10-04T20:26:00Z", turn_state: "cancelled", tool_calls: [],
       },
     }, "conv-1"));
     expect(states()?.slice(1).map(({ turn_state }) => turn_state)).toEqual(["completed", "failed", "cancelled"]);
@@ -220,7 +220,7 @@ describe("queued input display", () => {
   it("shows a queued message as recorded once the hooks rewrite it, and how its failed turn ended", async () => {
     const { streaming } = await openConversation();
     const row: MessageView = {
-      id: "recorded", thread_id: "root-1", turn_id: "queued-turn", role: "user", origin: "user",
+      id: "recorded", thread_id: "root-1", turn_id: "queued-turn", position: 0, role: "user", origin: "user",
       content: "RAW queued request", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
     };
     flushSync(() => {
@@ -247,7 +247,7 @@ describe("queued input display", () => {
   it("drops a queued message an inbound hook vetoed, keeping the refusal notice", async () => {
     const { streaming } = await openConversation();
     const row: MessageView = {
-      id: "vetoed", thread_id: "root-1", turn_id: "queued-turn", role: "user", origin: "user",
+      id: "vetoed", thread_id: "root-1", turn_id: "queued-turn", position: 0, role: "user", origin: "user",
       content: "the refused text", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
     };
     const notice: MessageView = {
@@ -275,7 +275,7 @@ describe("queued input display", () => {
       origin: "user" as const, queued_at: "2026-10-04T20:25:00Z",
     };
     const message: MessageView = {
-      id: "recorded", thread_id: "root-1", turn_id: "next-turn", role: "user",
+      id: "recorded", thread_id: "root-1", turn_id: "next-turn", position: 0, role: "user",
       origin: "user", content: queued.content, timestamp: queued.queued_at,
       turn_state: "pending", tool_calls: [],
     };
@@ -341,7 +341,7 @@ describe("queued input display", () => {
 describe("recorded turn endings", () => {
   const timestamp = "2026-10-04T20:25:00Z";
   const request = {
-    id: "recorded-request", thread_id: "root-1", turn_id: "old-turn",
+    id: "recorded-request", position: 1, thread_id: "root-1", turn_id: "old-turn",
     role: "user", origin: "user", content: "Run the command",
     timestamp, turn_state: "awaiting_approval", tool_calls: [],
   } satisfies MessageView;
@@ -378,7 +378,7 @@ describe("recorded turn endings", () => {
     const clientId = connection.sendMessage.mock.calls[0][5];
     const recorded = { ...request, client_id: clientId, turn_state: "failed" } satisfies MessageView;
     const notice = {
-      ...recorded, client_id: undefined, id: "failure-notice", origin: "platform",
+      ...recorded, client_id: undefined, id: "failure-notice", position: 2, origin: "platform",
       content: "The provider could not complete this response.",
     } satisfies MessageView;
     const reconcile = () => streaming.handleServerEvent({
@@ -419,7 +419,7 @@ describe("recorded turn endings", () => {
       }, "conv-1");
       streaming.handleServerEvent({
         type: "message_appended", session_id: "conv-1", message: {
-          ...request, id: "stored-reply", role: "assistant", origin: "assistant", content: "Partial",
+          ...request, id: "stored-reply", position: 2, role: "assistant", origin: "assistant", content: "Partial",
           timestamp: "2026-10-04T20:26:00Z", turn_state: "cancelled", tool_calls: [tool],
         },
       }, "conv-1");
@@ -452,7 +452,7 @@ describe("recorded turn endings", () => {
       streaming.handleServerEvent({ type: "turn_complete", turn_id: "new-turn" }, "conv-1");
       streaming.handleServerEvent({
         type: "request_recorded", session_id: "conv-1", message: { client_id: clientId,
-          ...request, id: "new-request", turn_id: "new-turn", content: "New request", turn_state: "completed",
+          ...request, id: "new-request", position: 2, turn_id: "new-turn", content: "New request", turn_state: "completed",
         },
       }, "conv-1");
     });

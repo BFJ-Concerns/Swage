@@ -153,14 +153,14 @@ impl Tool for WebSearchTool {
 
     async fn execute(&self, params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         // Require search to be configured.
-        let config = self
-            .provider_config
-            .as_ref()
-            .ok_or_else(|| ToolError::ExecutionFailed {
+        let config = self.provider_config.as_ref().ok_or_else(|| {
+            ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
                 message: "Web search is not configured. Set [tools.search] in your topic config."
                     .to_owned(),
-            })?;
+            }
+            .before_execution()
+        })?;
 
         let query = params["query"]
             .as_str()
@@ -282,6 +282,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("[tools.search]"), "got: {err}");
+        assert_eq!(
+            err.execution_uncertain().execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
     }
 
     #[tokio::test]

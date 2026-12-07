@@ -5,7 +5,7 @@
 <script module lang="ts">
   import { marked, Tokenizer } from "marked";
   import DOMPurify from "dompurify";
-  import { conversationPath, parseRoute } from "../router";
+  import { conversationPath, messageAnchor, parseRoute } from "../router";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
 
   import { markedHighlight } from "marked-highlight";
@@ -193,6 +193,7 @@
   // ---- Auto-scroll ----------------------------------------------------------
 
   let scrollEl: HTMLDivElement | undefined = $state();
+  let fragment = $state(window.location.hash);
   let inspectorTarget: HTMLDivElement | undefined = $state();
 
   // Paused when the user has scrolled up to read earlier messages.
@@ -230,8 +231,9 @@
     if (userScrolledUp) return;
 
     const frame = requestAnimationFrame(() => {
-      const target = opened && element.querySelector(":target");
-      if (target) target.scrollIntoView({ block: "start" });
+      // On a direct link, the row arrives after the browser's fragment lookup.
+      const target = opened && (element.querySelector(":target") ?? document.getElementById(fragment.slice(1)));
+      if (target && element.contains(target)) target.scrollIntoView({ block: "start" });
       else element.scrollTop = element.scrollHeight;
     });
     return () => cancelAnimationFrame(frame);
@@ -539,6 +541,8 @@
   (UI audit f-1). A neutral region lets sighted users read the stream while a
   dedicated sr-only live region below announces only coarse status.
 -->
+<svelte:window onhashchange={() => { fragment = window.location.hash; }} />
+
 <div
   class="message-display"
   bind:this={scrollEl}
@@ -572,8 +576,11 @@
     <!-- ---- Committed messages from conversation history ---- -->
     {#each messages as message (message.id ?? message.timestamp)}
       {@const isReply = message.role === "assistant"}
+      {@const anchor = store?.activeThreadId || message.position == null ? undefined : messageAnchor(message.position)}
       <div
         class="message"
+        id={anchor}
+        class:source-target={anchor !== undefined && fragment === `#${anchor}`}
         class:user={isPersonsMessage(message)}
         class:assistant={!isPersonsMessage(message)}
         class:platform={!isPersonsMessage(message) && message.role === "user"}
@@ -971,6 +978,12 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+
+  .message.source-target {
+    outline: 1px solid var(--ink);
+    outline-offset: 4px;
+    scroll-margin-block-start: 8px;
   }
 
   /* User messages sit on the right; assistant messages on the left. The role

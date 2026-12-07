@@ -450,7 +450,7 @@ describe("durable local updates", () => {
     store.appendRecordedMessage(
       {
         id: "msg-brief",
-        thread_id: "thread-1",
+        thread_id: "thread-1", position: 0,
         turn_id: "turn-7",
         role: "user",
         origin: "schedule",
@@ -485,7 +485,7 @@ describe("durable local updates", () => {
       store[install]!({
         ...original,
         id: "msg-1",
-        thread_id: "thread-1",
+        thread_id: "thread-1", position: 0,
         role: "user",
         origin: "user",
         content: "Summarise the inbox. [rewritten]",
@@ -572,7 +572,7 @@ describe("durable local updates", () => {
     store.appendRecordedMessage(
       {
         id: "msg-notice",
-        thread_id: "thread-2",
+        thread_id: "thread-2", position: 0,
         role: "user",
         origin: "delegation",
         content: "Delegated agent worker completed: done.",
@@ -600,7 +600,7 @@ describe("durable local updates", () => {
     const lastActivity = store.activeConversation!.last_activity;
 
     store.appendRecordedMessage({
-      id: "refusal-notice", thread_id: "thread-1", turn_id: "refused-turn",
+      id: "refusal-notice", position: 0, thread_id: "thread-1", turn_id: "refused-turn",
       role: "user", origin: "platform", content: "The model refused this request.",
       timestamp: "2026-01-01T00:01:00Z", turn_state: "refused", tool_calls: [],
     }, "conv-1");

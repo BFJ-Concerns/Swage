@@ -485,7 +485,8 @@ impl Tool for BrowserScrollTool {
             return Err(ToolError::InvalidParameters {
                 name: self.name().into(),
                 message: "ref must be a non-empty string".into(),
-            });
+            }
+            .before_execution());
         }
         let direction = params.get("direction").and_then(Value::as_str);
         let reference = params.get("ref").and_then(Value::as_str);
@@ -493,7 +494,8 @@ impl Tool for BrowserScrollTool {
             return Err(ToolError::InvalidParameters {
                 name: self.name().to_string(),
                 message: "provide either direction or ref".to_string(),
-            });
+            }
+            .before_execution());
         }
         let browser = bound_browser(&self.browser)?.for_session(ctx.session_id());
         let (observation, audit) =
@@ -715,6 +717,23 @@ mod tests {
 
     use super::*;
     use crate::tool_executor::GatewayToolContext;
+
+    #[tokio::test]
+    async fn scroll_with_an_empty_ref_is_refused_before_browser_work() {
+        let context = MockToolContext::new("agent", "session");
+        let error = super::BrowserScrollTool::new(None)
+            .execute(
+                serde_json::json!({"direction": "down", "ref": ""}),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ref must be a non-empty string"));
+        assert_eq!(
+            error.execution_uncertain().execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
+    }
 
     /// Answers every question with `answer`, keeping what it was asked.
     struct Person {

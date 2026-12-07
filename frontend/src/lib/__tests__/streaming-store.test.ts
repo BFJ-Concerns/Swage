@@ -314,7 +314,7 @@ describe("startTurn", () => {
     const store = createStreamingStore({ conversationStore: conv });
     const message = {
       id: "msg-brief",
-      thread_id: "thread-1",
+      thread_id: "thread-1", position: 0,
       role: "user",
       origin: "schedule" as const,
       content: "Summarise the inbox.",

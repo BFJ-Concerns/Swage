@@ -93,10 +93,8 @@ impl Tool for FileReadTool {
 
         let max_bytes = self.max_output_bytes;
         tokio::task::spawn_blocking(move || {
-            // A file that cannot be opened is refused before anything of it
-            // is read.
             let file = std::fs::File::open(&resolved.path).map_err(|error| {
-                ToolError::ExecutionFailed {
+                ToolError::CompletedFailure {
                     name: "file_read".into(),
                     message: match error.kind() {
                         std::io::ErrorKind::NotFound => format!("File not found: {path_str}"),
@@ -106,17 +104,16 @@ impl Tool for FileReadTool {
                         _ => format!("Failed to read {path_str}: {error}"),
                     },
                 }
-                .before_execution()
             })?;
             let len = file
                 .metadata()
-                .map_err(|error| ToolError::ExecutionFailed {
+                .map_err(|error| ToolError::CompletedFailure {
                     name: "file_read".into(),
                     message: format!("Failed to inspect {path_str}: {error}"),
                 })?
                 .len();
-            // Window validation follows file inspection; I/O failures retain
-            // unknown completion rather than claiming the read finished.
+            // Window validation follows file inspection, so a bad offset
+            // discovered here was rejected after the tool ran.
             read_window(file, len, &path_str, offset_bytes, max_bytes).map_err(
                 |error| match error {
                     ToolError::InvalidParameters { .. } => error.after_execution(),
@@ -162,7 +159,7 @@ fn read_window(
     max_bytes: usize,
 ) -> Result<Value, ToolError> {
     use std::io::{Read, SeekFrom};
-    let failure = |message| ToolError::ExecutionFailed {
+    let failure = |message| ToolError::CompletedFailure {
         name: "file_read".into(),
         message,
     };
@@ -175,10 +172,13 @@ fn read_window(
         None => {
             // Refusing binary content is a refusal of the call, not a read
             // that went wrong: nothing of the file is returned.
-            return Err(failure(format!(
-                "File appears to be binary ({}). Cannot display binary content",
-                binary_size_description((total_bytes > 0).then_some(total_bytes))
-            ))
+            return Err(ToolError::ExecutionFailed {
+                name: "file_read".into(),
+                message: format!(
+                    "File appears to be binary ({}). Cannot display binary content",
+                    binary_size_description((total_bytes > 0).then_some(total_bytes))
+                ),
+            }
             .before_execution());
         }
     };
@@ -325,6 +325,10 @@ mod tests {
         assert!(
             err.to_string().contains("not found") || err.to_string().contains("No such"),
             "got: {err}"
+        );
+        assert_eq!(
+            err.execution_uncertain().execution(),
+            swage_protocol::client::conversation::ToolExecution::failed()
         );
     }
 

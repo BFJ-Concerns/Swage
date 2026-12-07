@@ -3721,6 +3721,11 @@
             "$ref": "#/components/schemas/MessageOrigin",
             "description": "Who authored it — what the author label is keyed on."
           },
+          "position": {
+            "description": "The recorded message number within its thread.",
+            "format": "int32",
+            "type": "integer"
+          },
           "role": {
             "type": "string"
           },
@@ -3765,6 +3770,7 @@
         },
         "required": [
           "id",
+          "position",
           "thread_id",
           "role",
           "origin",

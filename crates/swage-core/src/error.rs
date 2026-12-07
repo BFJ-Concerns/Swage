@@ -279,6 +279,10 @@ pub enum ToolError {
     #[error("tool {name} execution failed: {message}")]
     ExecutionFailed { name: String, message: String },
 
+    /// The attempted operation reached a definite failure.
+    #[error("tool {name} execution failed: {message}")]
+    CompletedFailure { name: String, message: String },
+
     /// Invalid parameters supplied to tool (permanent).
     #[error("invalid parameters for tool {name}: {message}")]
     InvalidParameters { name: String, message: String },
@@ -402,7 +406,8 @@ impl ToolError {
             | Self::RequiresDelegation { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
-            | Self::ExecutionUncertain { .. } => self,
+            | Self::ExecutionUncertain { .. }
+            | Self::CompletedFailure { .. } => self,
             _ => Self::ExecutionUncertain {
                 source: Box::new(self),
             },
@@ -418,7 +423,8 @@ impl ToolError {
             | Self::RequiresDelegation { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
-            | Self::ExecutionUncertain { .. } => self,
+            | Self::ExecutionUncertain { .. }
+            | Self::CompletedFailure { .. } => self,
             _ => Self::BeforeExecution {
                 source: Box::new(self),
             },
@@ -460,6 +466,7 @@ impl ToolError {
                 stage: ToolExecutionStage::Finished,
                 ..ToolExecution::failed()
             },
+            Self::CompletedFailure { .. } => ToolExecution::failed(),
             Self::ExecutionFailed { .. } | Self::Timeout { .. } => ToolExecution {
                 outcome: ToolOutcome::Failed,
                 stage: ToolExecutionStage::Unknown,
@@ -481,7 +488,9 @@ impl ToolError {
         // Approval and delegation variants are control flow, not transient failures.
         matches!(
             self,
-            ToolError::ExecutionFailed { .. } | ToolError::Timeout { .. }
+            ToolError::ExecutionFailed { .. }
+                | ToolError::CompletedFailure { .. }
+                | ToolError::Timeout { .. }
         )
     }
 }
