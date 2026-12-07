@@ -100,6 +100,15 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
             arguments: json!({"action": "read", "scope": "topic", "topic_id": "", "sandbox_network": ""}),
         },
         StreamChunk::ToolUse {
+            call_id: "security-empty-topic-at-install".into(),
+            name: "security_settings".into(),
+            arguments: json!({
+                "action": "read", "scope": "install", "topic_id": "",
+                "sandbox_enabled": null, "sandbox_network": "",
+                "require_approval": [], "access_gate": "", "permission_preset": ""
+            }),
+        },
+        StreamChunk::ToolUse {
             call_id: "topic-update".into(),
             name: "topic".into(),
             arguments: json!({"action": "update", "topic_id": topic.id, "description": "Updated description"}),
@@ -209,10 +218,20 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
     assert_eq!(all_empty.status.as_deref(), Some("success"));
     assert_eq!(all_empty.result, call("topic-canonical").result);
     assert_eq!(call("topic-unknown").status.as_deref(), Some("error"));
-    assert_eq!(
-        call("security-empty-topic").status.as_deref(),
-        Some("error")
-    );
+    for (id, guidance) in [
+        (
+            "security-empty-topic",
+            "Omit topic_id to use the current session's topic, or use a topic ID from the topic list.",
+        ),
+        (
+            "security-empty-topic-at-install",
+            "Omit topic_id for install scope.",
+        ),
+    ] {
+        let refused = call(id);
+        assert_eq!(refused.status.as_deref(), Some("error"));
+        assert!(refused.model_result.as_deref().unwrap().contains(guidance));
+    }
     let switched = call("switch");
     let refused = call("later");
     assert_eq!(switched.status.as_deref(), Some("success"));
