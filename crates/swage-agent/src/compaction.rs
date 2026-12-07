@@ -228,12 +228,16 @@ pub async fn compact_with_model(
 
 /// Return a safe byte upper bound for a text-only prompt.
 ///
-/// A BPE token occupies at least one byte. Image and tool payloads have
-/// provider-specific token costs outside this bound, so they deliberately
-/// bypass the fast path and are counted by the provider instead.
+/// A BPE token occupies at least one byte. Image, tool and replayed
+/// reasoning payloads have provider-specific token costs outside this bound,
+/// so they deliberately bypass the fast path and are counted by the provider
+/// instead.
 fn token_count_byte_upper_bound(messages: &[ChatMessage]) -> Option<u64> {
     messages.iter().try_fold(0_u64, |total, message| {
-        if message.tool_calls().is_some() || message.tool_replay().is_some() {
+        if message.tool_calls().is_some()
+            || message.tool_replay().is_some()
+            || !message.reasoning().is_empty()
+        {
             return None;
         }
 
@@ -471,8 +475,12 @@ fn estimated_tokens(messages: &[ChatMessage]) -> usize {
             ContentPart::ImageUrl { .. } => 0,
         })
         .sum();
+    let reasoning: usize = messages
+        .iter()
+        .map(ChatMessage::reasoning_token_estimate)
+        .sum();
 
-    character_count / 4
+    character_count / 4 + reasoning
 }
 
 fn compaction_record(
@@ -943,6 +951,24 @@ mod tests {
     // -----------------------------------------------------------------------
     // exceeds_threshold unit tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn replayed_reasoning_counts_towards_the_estimate_and_skips_the_byte_bound() {
+        let reply = text_msg(Role::Assistant, "Counted.");
+        let reasoning = swage_core::NativeReasoning {
+            format: swage_core::NativeReasoningFormat::OpenaiResponses,
+            model: "reasoning-model".into(),
+            item: serde_json::json!({"type": "reasoning", "encrypted_content": "x".repeat(4000)}),
+        };
+        let with_reasoning = reply.clone().with_reasoning(vec![reasoning]);
+        assert_eq!(
+            estimated_tokens(std::slice::from_ref(&with_reasoning)),
+            estimated_tokens(std::slice::from_ref(&reply))
+                + with_reasoning.reasoning_token_estimate()
+        );
+        assert!(token_count_byte_upper_bound(&[reply]).is_some());
+        assert_eq!(token_count_byte_upper_bound(&[with_reasoning]), None);
+    }
 
     #[tokio::test]
     async fn below_message_count_threshold_returns_false() {

@@ -210,6 +210,19 @@ impl ChatMessage {
         &self.0.reasoning
     }
 
+    /// An estimate of the tokens the reasoning this message carries adds to
+    /// a request that sends it back: a quarter of the length of its stored
+    /// form. The reasoning is signed or encrypted, so its text cannot be
+    /// tokenised; its stored form is at least as long as the text it holds,
+    /// so the estimate errs towards compacting early rather than overflowing.
+    pub fn reasoning_token_estimate(&self) -> usize {
+        self.0
+            .reasoning
+            .iter()
+            .map(|reasoning| reasoning.item.to_string().len() / 4)
+            .sum()
+    }
+
     /// This message with the reasoning that led to it, kept to be sent back
     /// to the model that produced it.
     #[must_use]
