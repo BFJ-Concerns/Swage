@@ -1,4 +1,4 @@
-<!-- generated from agent-docs/ by doc-indexes.sh; do not edit -->
+<!-- generated from agent-docs/ by the project-docs skill (doc-indexes.sh); do not edit -->
 
 
 <!-- source: agent-docs/agents-and-permissions.md -->
@@ -142,7 +142,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
-| `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section`; `save` with `plugin`, `section`, `revision`, `values` | One installed plugin's settings section, replaced whole; see [Reply controls and plugin settings](agent-docs/interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
+| `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section`; `save` with `plugin`, `section`, `revision`, `values` | One installed plugin's settings section, replaced whole; see [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
 
 `list` and `read` are observations (`Tool::effect` returns `Observe`): with
 the tool granted they run in a `read_only` session, where every other action
@@ -972,7 +972,7 @@ uses the chat model. When a capability is unavailable — because the default
 provider is absent, its credentials are unavailable, its protocol has no
 audio API, or a model id is unset — `GET /api/voice/capabilities` returns an
 `unavailable_reason` naming what to address
-(see [Interfaces and tooling — Voice capabilities](agent-docs/interfaces-and-tooling.md#voice-capabilities)).
+(see [Interfaces and tooling — Voice capabilities](interfaces-and-tooling.md#voice-capabilities)).
 
 Config example:
 
@@ -1065,7 +1065,7 @@ summary), `prompts.request_judge` (the request judge's instruction),
 round after tool rounds returns none; sets
 `AgentConfig::closing_account_request`), `turn.reasoning_replay_default`
 (the earlier-reasoning reach for a model with no `reasoning_replay` of its
-own; see [Earlier reasoning](agent-docs/interfaces-and-tooling.md#earlier-reasoning)),
+own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
 `browser.snapshot_priority` (which subtrees an over-limit browser snapshot
 elides last) and `prompts.delivered_material_frame`
 (the frame around material another conversation wrote — a delegated agent's
@@ -1255,7 +1255,7 @@ optional — they give agents their own memory, file access and
 project guidance, but a conversation can start without any of them.
 
 Configure a provider and choose its default model through
-[Provider setup](agent-docs/interfaces-and-tooling.md#provider-setup) before sending a
+[Provider setup](interfaces-and-tooling.md#provider-setup) before sending a
 message. Provider setup comes before any sandbox or tool approval. A small
 first tool request, such as asking the shell to print its working directory,
 checks that the configured route can answer and run a tool.
@@ -1358,7 +1358,7 @@ The picker queries `GET /api/topics/{topicId}/agent-definitions`, or
 default. Every conversation read (`ConversationResponse`,
 `ConversationSummary`, `ConversationDetail`) carries the `agent_id` the
 session runs under. See
-[Agents and permissions — Effective agent registry](agent-docs/agents-and-permissions.md#effective-agent-registry)
+[Agents and permissions — Effective agent registry](agents-and-permissions.md#effective-agent-registry)
 for what the registry contains and how definitions shadow.
 
 
@@ -1367,7 +1367,7 @@ for what the registry contains and how definitions shadow.
 # Interfaces and tooling
 
 CLI examples assume `swage` is on `PATH`; see the build and `PATH` steps in
-the [README quick start](README.md#quick-start).
+the [README quick start](../README.md#quick-start).
 
 ## Access gate beyond loopback
 
@@ -1416,7 +1416,7 @@ moved: `relaxed`, `relaxed further`, `relaxed differently`, `partly
 restored`, `restored`, or, for the approval list, `tightened`. A save that
 changes nothing records nothing. An edit made by hand is recorded by the
 first turn that runs under it, as described under *Sandbox configuration*
-in [agents-and-permissions](agent-docs/agents-and-permissions.md). The general
+in [agents-and-permissions](agents-and-permissions.md). The general
 settings save, the security save and that per-turn comparison hold
 `AppState::config_updates` for their read-modify-write.
 
@@ -1579,7 +1579,7 @@ their names match.
 imports the generated `AssemblyReport.ts` projection.
 
 The report's `provider_visible` object also records the resolved effort
-for the turn (see [Agents and permissions — Effort](agent-docs/agents-and-permissions.md#effort)):
+for the turn (see [Agents and permissions — Effort](agents-and-permissions.md#effort)):
 what was requested, what the adapter sent, and any clamp or substitution.
 The inspector panel shows it — requested effort, the level sent, any clamp
 and note — and `GET /api/turns/{id}/context` returns it.
@@ -1792,7 +1792,7 @@ model_id = "<upstream-model-id>"
 ```
 
 Configure the provider and model before starting the first turn or handling
-sandbox/tool approvals. The [first-session procedure](agent-docs/first-session.md)
+sandbox/tool approvals. The [first-session procedure](first-session.md)
 starts after setup.
 
 ### Earlier reasoning
@@ -1826,7 +1826,7 @@ row as **Earlier reasoning**.
   adds it; absent adds it only for a model the adapter recognises as
   reasoning or a request that sets effort.
 - The setting does not change effort; see
-  [Effort](agent-docs/agents-and-permissions.md#effort).
+  [Effort](agents-and-permissions.md#effort).
 - A Settings save or a `model_provider` `update` applies from each
   session's next turn; a hand edit of `config.toml` needs a restart.
 
@@ -2406,11 +2406,11 @@ Handlers construct refusals through `ApiError` rather than hand-built bodies.
 ## API reference
 
 The published client OpenAPI reference is
-[`client-openapi.json`](crates/swage-protocol/schema/client-openapi.json).
+[`client-openapi.json`](../crates/swage-protocol/schema/client-openapi.json).
 It covers a subset of client routes, including `GET /api/secrets`.
 See [Provider credentials](#provider-credentials) for registration requests.
 JSON Schema contracts for the client, hosting, device and channel surfaces
-are in [`crates/swage-protocol/schema/`](crates/swage-protocol/schema).
+are in [`crates/swage-protocol/schema/`](../crates/swage-protocol/schema/).
 HTTP failures use the [wire error contract](#wire-error-contract).
 
 ### Stream a conversation's events
@@ -2478,7 +2478,7 @@ events sent while it is disconnected.
 
 ## Build and test commands
 
-See [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands)
+See [Build and test commands](../docs/interfaces-and-tooling.md#build-and-test-commands)
 for test prerequisites, runner selection and scratch scope.
 
 ## Client-side route preservation
@@ -2690,7 +2690,7 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
 
-See the [client schema](crates/swage-protocol/schema/client.json)
+See the [client schema](../crates/swage-protocol/schema/client.json)
 (`$defs.ProposeTurnGraphRequest`).
 
 | Request | Response and behaviour |
@@ -2745,7 +2745,7 @@ unavailable credentials, an incompatible provider protocol, or an unset
 a reason directing the operator to check the model in Voice settings. A
 recorded speech failure returns its reason. Synthesis is advertised once
 the configured speech model's status is `Available`. See
-[Agents and permissions — Voice configuration](agent-docs/agents-and-permissions.md#voice-configuration)
+[Agents and permissions — Voice configuration](agents-and-permissions.md#voice-configuration)
 for the configuration keys.
 
 The voice routes (`POST /api/voice/transcriptions`, `POST /api/voice/speech`)
@@ -2810,7 +2810,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
   interactive element before those with one; then deeper first; then
   heavier first. The `interactive` priority drops the first criterion (see
   `browser.snapshot_priority` in
-  [Experimentation controls](agent-docs/agents-and-permissions.md#experimentation-controls)).
+  [Experimentation controls](agents-and-permissions.md#experimentation-controls)).
 - Output still over the limit is cut at the tail.
 
 ### Knowledge base
@@ -2856,14 +2856,14 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Purpose |
 |---|---|
-| `agent_definition` | Create, update, list or delete named agents selectable for future sessions; see [Creating and editing definitions](agent-docs/agents-and-permissions.md#creating-and-editing-definitions) for the grant, fields and limits |
+| `agent_definition` | Create, update, list or delete named agents selectable for future sessions; see [Creating and editing definitions](agents-and-permissions.md#creating-and-editing-definitions) for the grant, fields and limits |
 | `task_definition` | Create or replace (`upsert`), list or delete reusable delegated work contracts; these do not appear in the new-session picker. An upsert replaces the whole definition, so omitted fields are cleared. |
 
 ### Configuration
 
 `model_provider`, `topic`, `security_settings`,
 `session_permission_preset` and `plugin_settings`: see
-[Configuration in conversation](agent-docs/agents-and-permissions.md#configuration-in-conversation).
+[Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Session and memory
 
@@ -2879,7 +2879,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agent-docs/agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). |
 
 ### External
 
