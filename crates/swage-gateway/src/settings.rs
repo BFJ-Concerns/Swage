@@ -302,16 +302,35 @@ impl SettingsAudit<'_> {
             SettingsEntity::ModelProvider(id) => {
                 let include_default = default_provider == Some(id);
                 let rotation = self.rotations.get(id);
+                let mut prior = provider_snapshot(
+                    self.before,
+                    id,
+                    include_default,
+                    rotation.map(|pair| pair.0),
+                );
+                let mut new =
+                    provider_snapshot(self.after, id, include_default, rotation.map(|pair| pair.1));
+                if let (Some(before), Some(after), Some(prior), Some(new)) = (
+                    self.before.providers.get(id),
+                    self.after.providers.get(id),
+                    prior.as_mut(),
+                    new.as_mut(),
+                ) && before.base_url != after.base_url
+                    && prior["providers"][id]["base_url"] == new["providers"][id]["base_url"]
+                {
+                    // The visible endpoint stayed the same. Record the change
+                    // without retaining the hidden URL details.
+                    let visible = new["providers"][id]["base_url"].as_str();
+                    new["providers"][id]["base_url"] = json!(match visible {
+                        Some(url) => format!("{url} (redacted details changed)"),
+                        None => "Redacted URL details changed".to_owned(),
+                    });
+                }
                 (
                     swage_tool::configuration::MODEL_PROVIDER.kind(),
                     id,
-                    provider_snapshot(
-                        self.before,
-                        id,
-                        include_default,
-                        rotation.map(|pair| pair.0),
-                    ),
-                    provider_snapshot(self.after, id, include_default, rotation.map(|pair| pair.1)),
+                    prior,
+                    new,
                 )
             }
         };
@@ -2104,6 +2123,66 @@ mod tests {
             );
         }
         unsafe { std::env::remove_var("SWAGE_SETTINGS_WARNING_TEST_KEY") };
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changing_only_redacted_provider_url_details_is_recorded_once() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let request = |token: &str| {
+            let mut request = succession_settings_request(None);
+            request.providers.get_mut("local").unwrap().base_url =
+                Some(format!("https://127.0.0.1:65535/v1?token={token}"));
+            request
+        };
+        save_settings(&state, request("fixture-original"))
+            .await
+            .unwrap();
+        let mut signals = state.broadcast.subscribe();
+        for _ in 0..2 {
+            save_settings(&state, request("fixture-replacement"))
+                .await
+                .unwrap();
+        }
+
+        let events = state.storage.list_audit_events().await.unwrap();
+        let changes: Vec<_> = events
+            .iter()
+            .filter(|event| event.entity_kind == "model_provider" && event.entity_id == "local")
+            .collect();
+        assert_eq!(changes.len(), 2, "initial save and URL change");
+        let update = changes
+            .iter()
+            .find(|event| !event.metadata["prior_state"].is_null())
+            .unwrap();
+        assert_eq!(
+            update.metadata["changes"],
+            json!([{
+                "path": ["providers", "local", "base_url"],
+                "label": "Providers › local › Base URL",
+                "prior": "https://127.0.0.1:65535/v1",
+                "new": "https://127.0.0.1:65535/v1 (redacted details changed)",
+            }])
+        );
+        assert!(
+            changes
+                .iter()
+                .all(|event| !event.metadata.to_string().contains("fixture-"))
+        );
+        assert!(matches!(
+            signals.try_recv(),
+            Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
+        ));
+        assert!(signals.try_recv().is_err());
     }
 
     #[tokio::test]
