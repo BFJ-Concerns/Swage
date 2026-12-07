@@ -642,7 +642,7 @@ async fn shutdown_settles_a_reply_completion_after_the_request_is_dropped() {
 async fn a_failed_reply_completion_is_recorded_with_its_action() {
     let fixture = persistent_fixture(swage_config::ResolvedConfig::default()).await;
     fixture.state.replace_provider(Arc::new(
-        crate::turn::tests::MockProvider::with_failing_completions(vec![]),
+        crate::test_support::MockProvider::with_failing_completions(vec![]),
     ));
     invoke(
         &fixture.state,
@@ -719,7 +719,7 @@ async fn concurrent_reply_completions_name_the_control_and_the_action() {
     // The running completion uses the captured provider. The queued control
     // will catch a failure from the replacement when the isolate reaches it.
     fixture.state.replace_provider(Arc::new(
-        crate::turn::tests::MockProvider::with_failing_completions(Vec::new()),
+        crate::test_support::MockProvider::with_failing_completions(Vec::new()),
     ));
     use tokio::io::AsyncWriteExt;
     let mut connection = connection;

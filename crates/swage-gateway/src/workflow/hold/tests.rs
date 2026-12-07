@@ -73,7 +73,7 @@ async fn a_hold_is_invisible_and_unanswerable_from_another_topic() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -151,7 +151,7 @@ async fn a_held_run_parks_until_an_agent_answers_it_through_the_tool() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -246,7 +246,7 @@ async fn answering_either_concurrent_hold_advances_the_workflow() {
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -344,7 +344,7 @@ async fn answering_the_first_concurrent_hold_advances_the_workflow() {
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -418,7 +418,7 @@ async fn an_answer_outside_the_hold_s_set_is_refused_with_feedback_and_the_hold_
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -509,7 +509,7 @@ async fn a_rejected_answer_cannot_be_recorded_after_the_hold_closes() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -599,7 +599,7 @@ async fn run_detail_counts_what_is_still_waiting_what_was_decided_and_what_was_r
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -685,7 +685,7 @@ async fn a_hold_offering_fewer_than_two_verdicts_is_refused_at_raise() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -749,7 +749,7 @@ async fn cancelling_a_run_waiting_on_a_hold_closes_the_unanswered_decision() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -820,7 +820,7 @@ async fn an_answered_hold_reaches_its_script_after_a_crash_before_the_resume() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -860,7 +860,7 @@ async fn a_hold_recovered_behind_a_settled_sequential_hold_parks() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -962,7 +962,7 @@ async fn an_answer_that_loses_to_a_cancellation_launches_no_engine() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -1057,7 +1057,7 @@ async fn a_failed_run_closes_a_decision_it_can_no_longer_receive() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,

@@ -78,7 +78,7 @@ async fn a_wait_that_ends_before_its_run_returns_the_run_still_running() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::PendingProvider),
+        Arc::new(crate::test_support::PendingProvider),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,

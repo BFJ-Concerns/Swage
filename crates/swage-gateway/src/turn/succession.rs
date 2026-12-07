@@ -253,6 +253,13 @@ fn summary_text(value: serde_json::Value) -> Result<String, SuccessionError> {
 mod graph;
 pub(super) use graph::{SuccessionOutcome, SuccessionTurn, apply_succession};
 
+#[cfg(test)]
+mod degradation_tests;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod threshold_tests;
+
 /// The source of the instruction a conversation summary is written under.
 #[async_trait::async_trait]
 pub(super) trait SummaryInstructionSource: Sync {

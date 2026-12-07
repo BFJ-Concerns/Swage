@@ -696,7 +696,7 @@ mod tests {
         let state = crate::state::AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![]))
+            Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as Arc<dyn swage_provider::LlmProvider>,
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -1564,7 +1564,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_whose_settlement_fails_is_reported_as_unrecorded() {
-        let storage = Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = Arc::new(crate::test_support::MockStorage::new());
         let topic = storage.general_scope().await.unwrap();
         let session = storage.create_session(new_session(topic.id)).await.unwrap();
         let thread = ThreadStore::create(

@@ -770,7 +770,7 @@ mod tests {
     use swage_agent::approval::ApprovalDecisionValue;
 
     use super::*;
-    use crate::turn::tests::{MockProvider, MockStorage};
+    use crate::test_support::{MockProvider, MockStorage};
 
     fn make_minimal_state() -> AppState {
         let storage = Arc::new(MockStorage::new());

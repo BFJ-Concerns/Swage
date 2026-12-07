@@ -127,7 +127,7 @@ async fn run_held_worker_run(
     let topic = storage.general_scope().await.expect("topic");
     let swage_home = crate::test_support::SwageHomeGuard::new();
     for agent in ["lead", "worker"] {
-        crate::turn::tests::register_test_agent(storage.as_ref(), agent).await;
+        crate::test_support::register_test_agent(storage.as_ref(), agent).await;
         let agent_dir = swage_home.path().join("general/agents").join(agent);
         std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
         std::fs::write(
@@ -666,7 +666,7 @@ async fn worker_staleness_counts_idle_time_from_the_turn_that_settled() {
 async fn worker_staleness_uses_the_hot_applied_route_threshold() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
-    crate::turn::tests::register_test_agent(storage.as_ref(), "worker").await;
+    crate::test_support::register_test_agent(storage.as_ref(), "worker").await;
     let swage_home = crate::test_support::SwageHomeGuard::new();
     let worker_dir = swage_home.path().join("general/agents/worker");
     std::fs::create_dir_all(&worker_dir).expect("create worker config directory");
@@ -674,7 +674,7 @@ async fn worker_staleness_uses_the_hot_applied_route_threshold() {
     let state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         held_worker_route_config(None),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,

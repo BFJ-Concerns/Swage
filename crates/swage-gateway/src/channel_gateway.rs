@@ -942,7 +942,7 @@ fn parse_delivery_target(target: serde_json::Value) -> Option<DeliveryTarget> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turn::tests::make_state_with_session;
+    use crate::test_support::make_state_with_session;
     use swage_core::{FinishReason, StreamChunk};
     use swage_storage::{
         AuditStore, ChannelLinkStore, ScheduleStore, SessionStore, SurfaceStore, ThreadStore,
@@ -1026,7 +1026,7 @@ mod tests {
         let state = AppState::for_test(
             storage.clone(),
             storage.clone(),
-            Arc::new(crate::turn::tests::MockProvider::new(vec![
+            Arc::new(crate::test_support::MockProvider::new(vec![
                 swage_core::StreamChunk::Delta {
                     content: "shared reply".into(),
                 },
@@ -1129,7 +1129,7 @@ mod tests {
         let rebuilt = AppState::for_test(
             reopened.clone(),
             reopened,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![
+            Arc::new(crate::test_support::MockProvider::new(vec![
                 swage_core::StreamChunk::Delta {
                     content: "shared reply".into(),
                 },
@@ -1209,7 +1209,7 @@ mod tests {
         let mut state = AppState::for_test(
             storage.clone(),
             storage.clone(),
-            Arc::new(crate::turn::tests::MockProvider::new(vec![
+            Arc::new(crate::test_support::MockProvider::new(vec![
                 StreamChunk::Delta {
                     content: "shared reply".into(),
                 },
@@ -1352,7 +1352,7 @@ mod tests {
         let state = AppState::for_test(
             storage.clone(),
             storage.clone(),
-            Arc::new(crate::turn::tests::MockProvider::new(vec![
+            Arc::new(crate::test_support::MockProvider::new(vec![
                 StreamChunk::Delta {
                     content: "shared reply".into(),
                 },
@@ -1476,7 +1476,7 @@ mod tests {
         let state = AppState::for_test(
             storage.clone(),
             storage.clone(),
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             Default::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1598,7 +1598,7 @@ mod tests {
         let state = AppState::for_test(
             Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1695,7 +1695,7 @@ mod tests {
         let state = AppState::for_test(
             Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -1892,7 +1892,7 @@ mod tests {
         let state = AppState::for_test(
             storage.clone(),
             storage.clone(),
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             Default::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,

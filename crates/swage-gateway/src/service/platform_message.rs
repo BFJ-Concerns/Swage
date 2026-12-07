@@ -110,8 +110,8 @@ mod tests {
     use swage_storage::MessageOrigin;
 
     use super::*;
+    use crate::test_support::make_state_with_session;
     use crate::thread_selection::resolve_thread_for_session;
-    use crate::turn::tests::make_state_with_session;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_platform_message_is_recorded_by_its_origin_and_announced_to_its_conversation() {

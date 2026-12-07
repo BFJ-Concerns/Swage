@@ -322,7 +322,8 @@ impl DrainPermission {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turn::{TurnInput, cancel_turn, claim_person_turn, tests::make_state_with_session};
+    use crate::test_support::make_state_with_session;
+    use crate::turn::{TurnInput, cancel_turn, claim_person_turn};
     use swage_core::GatewayError;
     use swage_protocol::client::{turn::MessageAttachment, websocket::ServerEvent};
     use swage_storage::{MessageOrigin, NewQueuedTurnInput};

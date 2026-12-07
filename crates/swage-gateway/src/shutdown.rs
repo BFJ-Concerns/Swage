@@ -591,7 +591,7 @@ mod tests {
     use swage_storage::store::{SessionStore, ThreadStore, TopicStore, TurnStore};
 
     use super::*;
-    use crate::turn::tests::MockStorage;
+    use crate::test_support::MockStorage;
     use uuid::Uuid;
 
     // -----------------------------------------------------------------------
@@ -1215,7 +1215,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage.clone(),
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,

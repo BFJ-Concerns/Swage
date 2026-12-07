@@ -1,0 +1,70 @@
+//! Fixtures the tests of more than one turn module share.
+//!
+//! A turn module's tests sit beside it, in `<module>/<subject>_tests.rs`,
+//! one file for each thing the module does. A fixture lives at the narrowest
+//! place that covers the tests using it, and moves outward when a test
+//! further off needs it:
+//!
+//! - in the test module, private, while that module alone uses it;
+//! - in `<module>/test_support.rs`, `pub(super)`, once two of one turn
+//!   module's test modules use it (`succession/test_support.rs`);
+//! - here, `pub(super)`, once the tests of two turn modules use it;
+//! - in [`crate::test_support`], `pub(crate)`, when tests outside `turn`
+//!   use it, or it is one of the kinds kept whole there: the in-memory
+//!   storage, the scripted providers, the tools and the gateway states.
+
+use swage_protocol::client::question::{
+    LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
+};
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+/// Keep an allowing answer in the test store, as the decision route does.
+pub(super) async fn remember_for_test(
+    state: &AppState,
+    subject: QuestionSubject,
+    remembered_for: RememberedFor,
+) -> Uuid {
+    state
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject,
+                remembered_for,
+            },
+            None,
+        )
+        .await
+        .expect("remember the answer")
+        .id
+}
+
+pub(super) fn location_question(path: &std::path::Path, access: LocationAccess) -> QuestionSubject {
+    QuestionSubject::Location {
+        path: path.to_string_lossy().into_owned(),
+        access,
+    }
+}
+
+pub(super) fn tool_question(tool: &str) -> QuestionSubject {
+    QuestionSubject::ToolCall {
+        tool: tool.to_string(),
+    }
+}
+
+/// The answers a session at `place` runs under when the person has allowed
+/// `subject` for `remembered_for`.
+pub(super) fn answers_at(
+    place: &QuestionPlace,
+    subject: QuestionSubject,
+    remembered_for: RememberedFor,
+) -> crate::question::SessionAnswers {
+    crate::question::SessionAnswers::applying(
+        [RememberedAnswer {
+            subject,
+            remembered_for,
+        }],
+        place,
+    )
+}

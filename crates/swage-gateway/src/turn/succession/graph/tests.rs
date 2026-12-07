@@ -32,7 +32,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use crate::{state::AppState, turn::tests::CapturingMultiRoundProvider};
+use crate::{state::AppState, test_support::CapturingMultiRoundProvider};
 
 struct SummaryProvider {
     conversation: CapturingMultiRoundProvider,

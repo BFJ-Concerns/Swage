@@ -232,7 +232,7 @@ async fn completed_and_failed_journal_broadcasts_match_persisted_entries() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -990,7 +990,7 @@ async fn review_fix_3_overview_omits_worker_bodies() {
     let state = AppState::new_with_config_root(
         storage.clone(),
         storage.clone(),
-        Arc::new(crate::turn::tests::MockProvider::new(Vec::new())),
+        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,

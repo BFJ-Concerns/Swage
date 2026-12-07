@@ -93,7 +93,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::turn::tests::{MockProvider, MockStorage};
+    use crate::test_support::{MockProvider, MockStorage};
 
     fn state() -> AppState {
         let storage = Arc::new(MockStorage::new());

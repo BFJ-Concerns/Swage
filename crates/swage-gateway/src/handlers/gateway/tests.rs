@@ -17,7 +17,7 @@ use crate::{
     handlers::test_support::body_json,
     server::build_router,
     state::AppState,
-    turn::tests::{MockProvider, MockStorage},
+    test_support::{MockProvider, MockStorage},
     websocket::ServerEvent,
 };
 

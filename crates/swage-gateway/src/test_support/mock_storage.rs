@@ -1,0 +1,4536 @@
+//! `MockStorage`: every store the gateway uses, held in memory, with
+//! switches a test sets to make one read or write fail or wait.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use swage_core::{Role, StorageError};
+use swage_protocol::client::question::RememberedAnswer;
+use swage_storage::model::{
+    ActiveSkillRecord, AgentMessage, AppendMessage, ApprovalRequest, ApprovalState, Attachment,
+    AttachmentScopeKind, AttachmentStatus, BackgroundJob, ChannelLink, DeviceRegistration,
+    Material, MaterialStatus, Message, NewAgentMessage, NewApprovalRequest, NewAttachment,
+    NewAuditEvent, NewBackgroundJob, NewChannelLink, NewDeviceRegistration, NewMaterial,
+    NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun, NewSession, NewThread, NewToolCall,
+    NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord, PluginRevisionRecord,
+    PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState, ScheduleRunUpdate,
+    ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState, ToolCallRecord, Topic,
+    TopicSlug, Turn, TurnState, UpdateSchedule, WorkspaceAttachment,
+};
+use swage_storage::store::{
+    ApprovalStore, AttachmentStore, BackgroundJobStore, ChannelLinkStore, ContextSnapshotStore,
+    DeviceStore, MaterialStore, MessageStore, PluginStore, ScheduleStore, SessionStore,
+    SkillActivationStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore, TurnStore,
+    WorkspaceAttachmentStore,
+};
+use tokio::sync::{Mutex, Notify};
+use uuid::Uuid;
+
+/// In-memory storage for testing.
+pub(crate) struct MockStorage {
+    pub(crate) db: Mutex<InMemoryDb>,
+    remove_completed_turn_on_read: AtomicBool,
+    fail_turn_state_writes: AtomicBool,
+    turn_state_write_calls: AtomicUsize,
+    idle_thread_state_write_calls: AtomicUsize,
+    fail_inbound_audit_writes: AtomicBool,
+    fail_append_message_at: AtomicUsize,
+    append_message_calls: AtomicUsize,
+    fail_message_lists: AtomicBool,
+    fail_session_variable_lists: AtomicBool,
+    fail_secret_reads: AtomicBool,
+    fail_skill_activations: AtomicBool,
+    pub(crate) fail_audit_writes: AtomicBool,
+    pub(crate) fail_audit_reads: AtomicBool,
+    fail_snapshot_writes: AtomicBool,
+    fail_tool_call_settlement: AtomicBool,
+    fail_tool_call_creates: AtomicBool,
+    fail_provider_round_writes: AtomicBool,
+    fail_workflow_attempt_writes: AtomicBool,
+    last_snapshot_list_limit: AtomicUsize,
+    pub(crate) approval_read_barrier: std::sync::Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
+    pub(crate) fail_next_approval_write: AtomicBool,
+    pub(crate) pause_approved_writes: AtomicBool,
+    pub(crate) approved_write_release: Notify,
+    pub(crate) approved_write_started: Notify,
+    pub(crate) interrupted_turn_writes: AtomicUsize,
+    pause_structured_output_writes: AtomicBool,
+    structured_output_write_started: Notify,
+    structured_output_write_release: Notify,
+    require_result_working_directory: AtomicBool,
+    result_created_without_working_directory: AtomicBool,
+}
+
+#[async_trait]
+impl swage_storage::ProviderRoundStore for MockStorage {
+    async fn open_provider_round(
+        &self,
+        turn_id: Uuid,
+        round: i64,
+        outcome: serde_json::Value,
+    ) -> Result<swage_storage::ProviderRoundRecord, swage_core::StorageError> {
+        if self.fail_provider_round_writes.load(Ordering::SeqCst) {
+            return Err(swage_core::StorageError::QueryFailed(
+                "provider round write failed".into(),
+            ));
+        }
+        let mut db = self.db.lock().await;
+        if let Some(existing) = db
+            .provider_rounds
+            .iter()
+            .find(|record| record.turn_id == turn_id && record.round == round)
+        {
+            return Ok(existing.clone());
+        }
+        let record = swage_storage::ProviderRoundRecord {
+            id: Uuid::new_v4(),
+            turn_id,
+            round,
+            started_at: chrono::Utc::now(),
+            completed_at: None,
+            outcome,
+        };
+        db.provider_rounds.push(record.clone());
+        Ok(record)
+    }
+
+    async fn settle_provider_round(
+        &self,
+        turn_id: Uuid,
+        round: i64,
+        outcome: serde_json::Value,
+    ) -> Result<(), swage_core::StorageError> {
+        if self.fail_provider_round_writes.load(Ordering::SeqCst) {
+            return Err(swage_core::StorageError::QueryFailed(
+                "provider round write failed".into(),
+            ));
+        }
+        let mut db = self.db.lock().await;
+        if let Some(record) = db
+            .provider_rounds
+            .iter_mut()
+            .find(|record| record.turn_id == turn_id && record.round == round)
+        {
+            record.completed_at = Some(chrono::Utc::now());
+            record.outcome = outcome;
+        }
+        Ok(())
+    }
+
+    async fn interrupt_outstanding_provider_rounds(
+        &self,
+        turn_id: Uuid,
+        outcome: serde_json::Value,
+    ) -> Result<(), swage_core::StorageError> {
+        if self.fail_provider_round_writes.load(Ordering::SeqCst) {
+            return Err(swage_core::StorageError::QueryFailed(
+                "provider round write failed".into(),
+            ));
+        }
+        let mut db = self.db.lock().await;
+        for record in db
+            .provider_rounds
+            .iter_mut()
+            .filter(|record| record.turn_id == turn_id && record.completed_at.is_none())
+        {
+            record.outcome = outcome.clone();
+        }
+        Ok(())
+    }
+
+    async fn list_provider_rounds_by_turn(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Vec<swage_storage::ProviderRoundRecord>, swage_core::StorageError> {
+        let db = self.db.lock().await;
+        let mut rounds = db
+            .provider_rounds
+            .iter()
+            .filter(|record| record.turn_id == turn_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        rounds.sort_by_key(|record| record.round);
+        Ok(rounds)
+    }
+}
+
+#[async_trait]
+impl swage_storage::WorkflowStore for MockStorage {
+    async fn list_unacknowledged_workflow_runs(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<swage_storage::WorkflowRunRecord>, StorageError> {
+        Ok(vec![])
+    }
+    async fn acknowledge_workflow_runs(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: &[Uuid],
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn create_workflow_script(
+        &self,
+        _: swage_storage::NewWorkflowScript,
+    ) -> Result<
+        (
+            swage_storage::WorkflowScriptRecord,
+            swage_storage::WorkflowScriptVersion,
+        ),
+        StorageError,
+    > {
+        unimplemented!()
+    }
+    async fn append_workflow_script_version(
+        &self,
+        _: Uuid,
+        _: &str,
+    ) -> Result<swage_storage::WorkflowScriptVersion, StorageError> {
+        unimplemented!()
+    }
+    async fn get_workflow_script(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<swage_storage::WorkflowScriptRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn get_workflow_script_head(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<swage_storage::WorkflowScriptVersion>, StorageError> {
+        unimplemented!()
+    }
+    async fn get_workflow_script_version(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<swage_storage::WorkflowScriptVersion>, StorageError> {
+        unimplemented!()
+    }
+    async fn update_workflow_script(
+        &self,
+        _: Uuid,
+        _: Option<&str>,
+        _: Option<serde_json::Value>,
+        _: Option<bool>,
+        _: Option<Uuid>,
+    ) -> Result<swage_storage::WorkflowScriptRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn list_workflow_scripts(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::WorkflowScriptRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn create_workflow_run(
+        &self,
+        _: swage_storage::NewWorkflowRun,
+    ) -> Result<swage_storage::WorkflowRunRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn get_workflow_run(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<swage_storage::WorkflowRunRecord>, StorageError> {
+        Ok(None)
+    }
+    async fn find_child_workflow_run(
+        &self,
+        _: Uuid,
+        _: u64,
+    ) -> Result<Option<swage_storage::WorkflowRunRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn fail_workflow_journal_entry_with_request(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: Option<serde_json::Value>,
+    ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn record_workflow_call_dispatch(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+    async fn open_workflow_call_attempt(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+    ) -> Result<Vec<serde_json::Value>, StorageError> {
+        // The mock keeps no journal, so no attempt precedes this one.
+        Ok(Vec::new())
+    }
+    async fn resolve_workflow_call_attempt(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+    ) -> Result<(), StorageError> {
+        if self.fail_workflow_attempt_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected workflow attempt write failure".into(),
+            ));
+        }
+        Ok(())
+    }
+    async fn cut_short_workflow_journal_entry(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+        _: &str,
+    ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn list_workflow_runs(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::WorkflowRunRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn update_workflow_run_state(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: Option<serde_json::Value>,
+        _: Option<serde_json::Value>,
+        _: Option<&str>,
+    ) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    async fn set_workflow_run_terminal_account(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+    ) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    async fn try_cancel_parked_workflow_run(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+        _: Option<&str>,
+        _: Option<serde_json::Value>,
+    ) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    async fn record_gateway_interruption(
+        &self,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<swage_storage::model::GatewayInterruptionCounts, StorageError> {
+        unimplemented!()
+    }
+    async fn try_transition_workflow_run_state(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: &str,
+    ) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    async fn set_workflow_run_parked(
+        &self,
+        _: Uuid,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    async fn park_workflow_run_if_no_matching_events(
+        &self,
+        _: Uuid,
+        _: chrono::DateTime<chrono::Utc>,
+        _: &[String],
+    ) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    async fn make_parked_workflow_run_due(&self, _: Uuid) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    async fn list_due_parked_workflow_runs(
+        &self,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<swage_storage::WorkflowRunRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn list_parked_workflow_runs(
+        &self,
+    ) -> Result<Vec<swage_storage::WorkflowRunRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn list_interrupted_workflow_runs(
+        &self,
+    ) -> Result<Vec<swage_storage::WorkflowRunRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn create_workflow_run_event(
+        &self,
+        _: swage_storage::NewWorkflowRunEvent,
+    ) -> Result<swage_storage::WorkflowRunEventRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn list_pending_workflow_run_events(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::WorkflowRunEventRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn list_workflow_run_events(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::WorkflowRunEventRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn mark_workflow_run_events_delivered(
+        &self,
+        _: Uuid,
+        _: u64,
+        _: u64,
+    ) -> Result<u64, StorageError> {
+        unimplemented!()
+    }
+    async fn mark_workflow_run_event_delivered(
+        &self,
+        _: Uuid,
+        _: u64,
+        _: u64,
+    ) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    async fn create_workflow_run_hold(
+        &self,
+        _: swage_storage::NewWorkflowRunHold,
+    ) -> Result<swage_storage::WorkflowRunHoldRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn get_workflow_run_hold(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<swage_storage::WorkflowRunHoldRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn list_workflow_run_holds(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::WorkflowRunHoldRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn list_open_workflow_run_holds(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::WorkflowRunHoldRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn close_open_workflow_run_holds(&self, _: Uuid) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+    async fn answer_workflow_run_hold(
+        &self,
+        _: Uuid,
+        _: swage_storage::WorkflowRunHoldAnswer,
+    ) -> Result<swage_storage::WorkflowHoldSettlement, StorageError> {
+        unimplemented!()
+    }
+    async fn create_workflow_run_hold_rejection(
+        &self,
+        _: swage_storage::NewWorkflowRunHoldRejection,
+    ) -> Result<Option<swage_storage::WorkflowRunHoldRejectionRecord>, StorageError> {
+        unimplemented!()
+    }
+    async fn list_workflow_run_hold_rejections(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::WorkflowRunHoldRejectionRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn park_workflow_run_if_hold_open(
+        &self,
+        _: Uuid,
+        _: chrono::DateTime<chrono::Utc>,
+        _: Uuid,
+    ) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    async fn create_workflow_journal_intent(
+        &self,
+        _: swage_storage::NewWorkflowJournalIntent,
+    ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn create_failed_workflow_journal_entry(
+        &self,
+        _: swage_storage::NewWorkflowJournalIntent,
+        _: &str,
+    ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn complete_workflow_journal_entry(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+    ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn set_workflow_journal_terminal_metadata(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+    ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
+        unimplemented!()
+    }
+    async fn list_workflow_journal(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::WorkflowJournalRecord>, StorageError> {
+        // The mock keeps no journal: every call it dispatches is a first
+        // attempt, and nothing it is asked about has entries.
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait]
+impl swage_storage::SessionVariableStore for MockStorage {
+    async fn set_session_variable(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: &str,
+    ) -> Result<swage_storage::SessionVariable, StorageError> {
+        unimplemented!()
+    }
+
+    async fn list_session_variables(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<swage_storage::SessionVariable>, StorageError> {
+        if self.fail_session_variable_lists.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected session variable list failure".into(),
+            ));
+        }
+        Ok(self
+            .db
+            .lock()
+            .await
+            .session_variables
+            .iter()
+            .filter(|variable| variable.session_id == session_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn delete_session_variable(&self, _: Uuid, _: &str) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct InMemoryDb {
+    pub(crate) topics: HashMap<Uuid, Topic>,
+    pub(crate) thread_branches: Vec<swage_storage::ThreadBranch>,
+    pub(crate) remembered_answers: Vec<swage_storage::StoredRememberedAnswer>,
+    pub(crate) sessions: HashMap<Uuid, Session>,
+    pub(crate) devices: HashMap<String, DeviceRegistration>,
+    pub(crate) channel_links: HashMap<(String, String, String), ChannelLink>,
+    pub(crate) threads: HashMap<Uuid, Thread>,
+    pub(crate) codex_thread_ids: HashMap<Uuid, String>,
+    pub(crate) codex_tools_json: HashMap<Uuid, String>,
+    pub(crate) turns: HashMap<Uuid, Turn>,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) tool_calls: Vec<ToolCallRecord>,
+    pub(crate) snapshots: HashMap<Uuid, (String, chrono::DateTime<chrono::Utc>)>,
+    pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
+    pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
+    pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
+    pub(crate) schedules: HashMap<Uuid, Schedule>,
+    pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
+    pub(crate) attachments: HashMap<Uuid, Attachment>,
+    pub(crate) background_jobs: HashMap<Uuid, BackgroundJob>,
+    pub(crate) materials: HashMap<Uuid, Material>,
+    pub(crate) workspace_attachments: HashMap<Uuid, WorkspaceAttachment>,
+    pub(crate) secrets: HashMap<Uuid, swage_storage::SecretRecord>,
+    pub(crate) managed_secret_values: HashMap<Uuid, String>,
+    pub(crate) provider_rounds: Vec<swage_storage::ProviderRoundRecord>,
+    pub(crate) session_variables: Vec<swage_storage::SessionVariable>,
+    pub(crate) turn_queue: Vec<swage_storage::QueuedTurnInput>,
+    /// Each drained input's source and admission decision, keyed by the
+    /// batch turn that drained it, as the store's `turn_input_accounts`.
+    pub(crate) turn_input_accounts:
+        Vec<(Uuid, swage_storage::turn_input_account::TurnInputAccount)>,
+    pub(crate) channel_messages: Vec<swage_storage::ChannelInboundMessage>,
+}
+
+impl MockStorage {
+    pub(crate) fn new() -> Self {
+        Self {
+            db: Mutex::new(InMemoryDb::default()),
+            remove_completed_turn_on_read: AtomicBool::new(false),
+            fail_turn_state_writes: AtomicBool::new(false),
+            turn_state_write_calls: AtomicUsize::new(0),
+            idle_thread_state_write_calls: AtomicUsize::new(0),
+            fail_inbound_audit_writes: AtomicBool::new(false),
+            fail_append_message_at: AtomicUsize::new(0),
+            append_message_calls: AtomicUsize::new(0),
+            fail_message_lists: AtomicBool::new(false),
+            fail_session_variable_lists: AtomicBool::new(false),
+            fail_secret_reads: AtomicBool::new(false),
+            fail_skill_activations: AtomicBool::new(false),
+            fail_audit_writes: AtomicBool::new(false),
+            fail_audit_reads: AtomicBool::new(false),
+            fail_snapshot_writes: AtomicBool::new(false),
+            fail_tool_call_settlement: AtomicBool::new(false),
+            fail_tool_call_creates: AtomicBool::new(false),
+            fail_provider_round_writes: AtomicBool::new(false),
+            fail_workflow_attempt_writes: AtomicBool::new(false),
+            last_snapshot_list_limit: AtomicUsize::new(0),
+            approval_read_barrier: std::sync::Mutex::new(None),
+            fail_next_approval_write: AtomicBool::new(false),
+            pause_approved_writes: AtomicBool::new(false),
+            approved_write_release: Notify::new(),
+            approved_write_started: Notify::new(),
+            interrupted_turn_writes: AtomicUsize::new(0),
+            pause_structured_output_writes: AtomicBool::new(false),
+            structured_output_write_started: Notify::new(),
+            structured_output_write_release: Notify::new(),
+            require_result_working_directory: AtomicBool::new(false),
+            result_created_without_working_directory: AtomicBool::new(false),
+        }
+    }
+
+    /// Lose a real completed row when its state is reconstructed.
+    pub(crate) fn remove_completed_turn_on_read(&self) {
+        self.remove_completed_turn_on_read
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_skill_activations(&self) {
+        self.fail_skill_activations.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_turn_state_writes(&self) {
+        self.fail_turn_state_writes.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn turn_state_write_calls(&self) -> usize {
+        self.turn_state_write_calls.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn idle_thread_state_write_calls(&self) -> usize {
+        self.idle_thread_state_write_calls.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn fail_inbound_audit_writes(&self) {
+        self.fail_inbound_audit_writes.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_append_message_at(&self, call: usize) {
+        self.fail_append_message_at.store(call, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_message_lists(&self) {
+        self.fail_message_lists.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_session_variable_lists(&self) {
+        self.fail_session_variable_lists
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_secret_reads(&self) {
+        self.fail_secret_reads.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_audit_writes(&self) {
+        self.fail_audit_writes.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_workflow_attempt_writes(&self) {
+        self.fail_workflow_attempt_writes
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_snapshot_writes(&self) {
+        self.fail_snapshot_writes.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse every tool-call row creation from now on.
+    pub(crate) fn fail_tool_call_creates(&self) {
+        self.fail_tool_call_creates.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse every tool-call settlement from now on.
+    pub(crate) fn fail_tool_call_settlement(&self) {
+        self.fail_tool_call_settlement.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn pause_structured_output_writes(&self) {
+        self.pause_structured_output_writes
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn wait_for_structured_output_write(&self) {
+        self.structured_output_write_started.notified().await;
+    }
+
+    pub(crate) fn release_structured_output_write(&self) {
+        self.structured_output_write_release.notify_one();
+    }
+
+    pub(crate) fn require_result_working_directory(&self) {
+        self.require_result_working_directory
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn result_was_created_without_working_directory(&self) -> bool {
+        self.result_created_without_working_directory
+            .load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn last_snapshot_list_limit(&self) -> usize {
+        self.last_snapshot_list_limit.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl TopicStore for MockStorage {
+    async fn create(&self, topic: NewTopic) -> Result<Topic, StorageError> {
+        let p = Topic {
+            id: Uuid::new_v4(),
+            name: topic.name,
+            description: String::new(),
+            is_general: false,
+            slug: topic.slug,
+            tags: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        self.db.lock().await.topics.insert(p.id, p.clone());
+        Ok(p)
+    }
+
+    async fn get(&self, id: Uuid) -> Result<Option<Topic>, StorageError> {
+        Ok(self.db.lock().await.topics.get(&id).cloned())
+    }
+
+    async fn get_by_name(&self, name: &str) -> Result<Option<Topic>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .topics
+            .values()
+            .find(|p| p.name == name)
+            .cloned())
+    }
+
+    async fn list_scopes(&self) -> Result<Vec<Topic>, StorageError> {
+        let mut scopes: Vec<Topic> = self.db.lock().await.topics.values().cloned().collect();
+        scopes.sort_by_key(|topic| (!topic.is_general, topic.created_at));
+        Ok(scopes)
+    }
+
+    async fn general_scope(&self) -> Result<Topic, StorageError> {
+        if let Some(p) = self
+            .db
+            .lock()
+            .await
+            .topics
+            .values()
+            .find(|topic| topic.is_general)
+            .cloned()
+        {
+            return Ok(p);
+        }
+        let topic = Topic {
+            id: Uuid::new_v4(),
+            name: "general".to_string(),
+            description: String::new(),
+            is_general: true,
+            slug: "general".into(),
+            tags: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        self.db.lock().await.topics.insert(topic.id, topic.clone());
+        Ok(topic)
+    }
+
+    async fn list_all(&self) -> Result<Vec<Topic>, StorageError> {
+        let mut topics: Vec<Topic> = self
+            .db
+            .lock()
+            .await
+            .topics
+            .values()
+            .filter(|topic| !topic.is_general)
+            .cloned()
+            .collect();
+        topics.sort_by_key(|p| p.created_at);
+        Ok(topics)
+    }
+
+    async fn get_by_slug(&self, slug: &str) -> Result<Option<Topic>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .topics
+            .values()
+            .find(|p| p.slug == slug)
+            .cloned())
+    }
+
+    async fn update(
+        &self,
+        id: Uuid,
+        name: Option<String>,
+        description: Option<String>,
+        slug: Option<TopicSlug>,
+        tags: Option<Vec<String>>,
+    ) -> Result<Topic, StorageError> {
+        let mut db = self.db.lock().await;
+        match db.topics.get_mut(&id) {
+            None => Err(StorageError::NotFound {
+                entity: "Topic".into(),
+                id: id.to_string(),
+            }),
+            Some(p) => {
+                if let Some(n) = name {
+                    p.name = n;
+                }
+                if let Some(d) = description {
+                    p.description = d;
+                }
+                if let Some(s) = slug {
+                    p.slug = s;
+                }
+                if let Some(t) = tags {
+                    p.tags = t;
+                }
+                p.updated_at = chrono::Utc::now();
+                Ok(p.clone())
+            }
+        }
+    }
+
+    async fn delete(&self, id: Uuid) -> Result<bool, StorageError> {
+        let mut db = self.db.lock().await;
+        match db.topics.get(&id) {
+            None => Ok(false),
+            Some(p) if p.is_general => Err(StorageError::ConstraintViolation(
+                "the general scope is not a topic and cannot be deleted".into(),
+            )),
+            _ => Ok(db.topics.remove(&id).is_some()),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionStore for MockStorage {
+    async fn create_session_with_runtime(
+        &self,
+        session: NewSession,
+        runtime: swage_storage::SessionRuntime,
+    ) -> Result<Session, StorageError> {
+        let s = Session {
+            id: Uuid::new_v4(),
+            topic_id: session.topic_id,
+            agent_id: session.agent_id,
+            origin: session.origin,
+            dispatch_bounds: runtime.dispatch_bounds,
+            delegated_selection: runtime.delegated_selection,
+            archived_at: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            metadata: session.metadata,
+            selected_model_id: None,
+            active_workspace_attachment_id: session.active_workspace_attachment_id,
+            permission_preset: None,
+        };
+        self.db.lock().await.sessions.insert(s.id, s.clone());
+        Ok(s)
+    }
+
+    async fn list_recent_sessions(
+        &self,
+        listing: swage_storage::SessionListing,
+    ) -> Result<Vec<swage_storage::SessionActivity>, StorageError> {
+        let db = self.db.lock().await;
+        let mut activities: Vec<swage_storage::SessionActivity> = db
+            .sessions
+            .values()
+            .filter(|session| {
+                listing
+                    .topic_id
+                    .is_none_or(|topic| session.topic_id == topic)
+            })
+            .filter(|session| {
+                listing.include_archived || session.archived_at.is_some() == listing.archived
+            })
+            .map(|session| {
+                let thread_ids: Vec<Uuid> = db
+                    .threads
+                    .values()
+                    .filter(|thread| thread.session_id == session.id)
+                    .map(|thread| thread.id)
+                    .collect();
+                let latest = db
+                    .messages
+                    .iter()
+                    .filter(|message| thread_ids.contains(&message.thread_id))
+                    .filter(|message| matches!(message.role, Role::User | Role::Assistant))
+                    .max_by_key(|message| (message.created_at, message.position));
+                let has_interrupted_turn = db.turns.values().any(|turn| {
+                    thread_ids.contains(&turn.thread_id) && turn.state == TurnState::Interrupted
+                });
+                let mut turns: Vec<_> = db
+                    .turns
+                    .values()
+                    .filter(|turn| thread_ids.contains(&turn.thread_id))
+                    .collect();
+                turns.sort_by_key(|turn| {
+                    (
+                        std::cmp::Reverse(turn.created_at),
+                        db.threads[&turn.thread_id].created_at,
+                    )
+                });
+                let latest_turn = turns
+                    .first()
+                    .map(|turn| swage_storage::SessionTurnActivity {
+                        id: turn.id,
+                        state: turn.state.clone(),
+                    });
+                let active_turn = turns
+                    .iter()
+                    .find(|turn| {
+                        matches!(
+                            turn.state,
+                            TurnState::Processing
+                                | TurnState::Delegating
+                                | TurnState::AwaitingApproval
+                        )
+                    })
+                    .map(|turn| swage_storage::SessionTurnActivity {
+                        id: turn.id,
+                        state: turn.state.clone(),
+                    });
+                swage_storage::SessionActivity {
+                    has_processing_turn: active_turn.is_some(),
+                    active_turn,
+                    latest_turn,
+                    last_activity: latest.map_or(session.created_at, |message| message.created_at),
+                    latest_message: latest.map(|message| message.content.clone()),
+                    opening_message: None,
+                    has_interrupted_turn,
+                    session: session.clone(),
+                }
+            })
+            .collect();
+        activities.sort_by(|a, b| {
+            b.last_activity
+                .cmp(&a.last_activity)
+                .then(b.session.created_at.cmp(&a.session.created_at))
+        });
+        Ok(activities)
+    }
+
+    async fn get_session_activity(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<swage_storage::SessionActivity>, StorageError> {
+        let archived = self
+            .db
+            .lock()
+            .await
+            .sessions
+            .get(&id)
+            .map(|session| session.archived_at.is_some());
+        let Some(archived) = archived else {
+            return Ok(None);
+        };
+        Ok(self
+            .list_recent_sessions(swage_storage::SessionListing {
+                topic_id: None,
+                archived,
+                include_archived: false,
+            })
+            .await?
+            .into_iter()
+            .find(|activity| activity.session.id == id))
+    }
+
+    async fn archive_inactive_sessions(
+        &self,
+        inactive_before: chrono::DateTime<chrono::Utc>,
+        exempt: &[Uuid],
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let inactive: Vec<Uuid> = self
+            .list_recent_sessions(swage_storage::SessionListing::default())
+            .await?
+            .into_iter()
+            .filter(|activity| activity.last_activity < inactive_before)
+            .map(|activity| activity.session.id)
+            .filter(|id| !exempt.contains(id))
+            .collect();
+        let mut db = self.db.lock().await;
+        for id in &inactive {
+            if let Some(session) = db.sessions.get_mut(id) {
+                session.archived_at = Some(chrono::Utc::now());
+            }
+        }
+        Ok(inactive)
+    }
+
+    async fn unarchive_session(&self, id: Uuid) -> Result<bool, StorageError> {
+        let mut db = self.db.lock().await;
+        match db.sessions.get_mut(&id) {
+            Some(session) if session.archived_at.is_some() => {
+                session.archived_at = None;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn get_session(&self, id: Uuid) -> Result<Option<Session>, StorageError> {
+        Ok(self.db.lock().await.sessions.get(&id).cloned())
+    }
+
+    async fn list_by_topic(&self, topic_id: Uuid) -> Result<Vec<Session>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .sessions
+            .values()
+            .filter(|s| s.topic_id == topic_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_sessions_by_agent_id(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<Session>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .sessions
+            .values()
+            .filter(|s| s.agent_id == agent_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
+        Ok(self.db.lock().await.sessions.remove(&id).is_some())
+    }
+
+    async fn update_activity(&self, id: Uuid) -> Result<(), StorageError> {
+        if let Some(session) = self.db.lock().await.sessions.get_mut(&id) {
+            session.updated_at = chrono::Utc::now();
+        }
+        Ok(())
+    }
+
+    async fn set_session_metadata_key(
+        &self,
+        id: Uuid,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        let metadata = session
+            .metadata
+            .get_or_insert_with(|| serde_json::json!({}));
+        metadata[key] = value;
+        Ok(session.clone())
+    }
+
+    async fn set_session_metadata(
+        &self,
+        id: Uuid,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        session.metadata = metadata;
+        session.updated_at = chrono::Utc::now();
+        Ok(session.clone())
+    }
+
+    async fn set_session_active_workspace(
+        &self,
+        id: Uuid,
+        workspace_id: Option<Uuid>,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        session.active_workspace_attachment_id = workspace_id;
+        session.updated_at = chrono::Utc::now();
+        Ok(session.clone())
+    }
+
+    async fn set_session_selected_model(
+        &self,
+        id: Uuid,
+        selected_model_id: Option<String>,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        session.selected_model_id = selected_model_id;
+        session.updated_at = chrono::Utc::now();
+        Ok(session.clone())
+    }
+
+    async fn set_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        session.permission_preset = Some(preset);
+        Ok(session.clone())
+    }
+
+    async fn initialise_session_permission_preset(
+        &self,
+        id: Uuid,
+        preset: swage_protocol::client::permission::PermissionPreset,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        session.permission_preset.get_or_insert(preset);
+        Ok(session.clone())
+    }
+
+    async fn find_session_by_channel_origin(
+        &self,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<Option<Session>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .sessions
+            .values()
+            .find(|session| {
+                let Some(origin) = session
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("channel_origin"))
+                else {
+                    return false;
+                };
+                origin.get("integration").and_then(|value| value.as_str()) == Some(integration)
+                    && origin.get("account").and_then(|value| value.as_str()) == Some(account)
+                    && origin.get("conversation").and_then(|value| value.as_str())
+                        == Some(conversation)
+            })
+            .cloned())
+    }
+}
+
+#[async_trait]
+impl WorkspaceAttachmentStore for MockStorage {
+    async fn create_workspace_attachment(
+        &self,
+        workspace: NewWorkspaceAttachment,
+    ) -> Result<WorkspaceAttachment, StorageError> {
+        let now = chrono::Utc::now();
+        let record = WorkspaceAttachment {
+            id: Uuid::new_v4(),
+            topic_id: workspace.topic_id,
+            label: workspace.label,
+
+            path: workspace.path.clone(),
+            canonical_path: workspace.path,
+            is_missing: false,
+            is_default: false,
+            permissions: workspace.permissions,
+            is_trusted: workspace.is_trusted,
+            created_at: now,
+            updated_at: now,
+        };
+        self.db
+            .lock()
+            .await
+            .workspace_attachments
+            .insert(record.id, record.clone());
+        Ok(record)
+    }
+
+    async fn get_workspace_attachment(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<WorkspaceAttachment>, StorageError> {
+        Ok(self.db.lock().await.workspace_attachments.get(&id).cloned())
+    }
+
+    async fn list_workspace_attachments_by_topic(
+        &self,
+        topic_id: Uuid,
+    ) -> Result<Vec<WorkspaceAttachment>, StorageError> {
+        let mut workspaces = self
+            .db
+            .lock()
+            .await
+            .workspace_attachments
+            .values()
+            .filter(|workspace| workspace.topic_id == topic_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        workspaces.sort_by_key(|workspace| workspace.created_at);
+        Ok(workspaces)
+    }
+
+    async fn set_workspace_trust(
+        &self,
+        id: Uuid,
+        is_trusted: bool,
+    ) -> Result<WorkspaceAttachment, StorageError> {
+        let mut db = self.db.lock().await;
+        let workspace =
+            db.workspace_attachments
+                .get_mut(&id)
+                .ok_or_else(|| StorageError::NotFound {
+                    entity: "workspace_attachment".to_string(),
+                    id: id.to_string(),
+                })?;
+        workspace.is_trusted = is_trusted;
+        workspace.updated_at = chrono::Utc::now();
+        Ok(workspace.clone())
+    }
+
+    async fn relink_workspace_attachment(
+        &self,
+        id: Uuid,
+        path: String,
+    ) -> Result<WorkspaceAttachment, StorageError> {
+        let mut db = self.db.lock().await;
+        let workspace =
+            db.workspace_attachments
+                .get_mut(&id)
+                .ok_or_else(|| StorageError::NotFound {
+                    entity: "workspace_attachment".to_string(),
+                    id: id.to_string(),
+                })?;
+        workspace.path = path.clone();
+        workspace.canonical_path = path;
+        workspace.is_missing = false;
+        workspace.updated_at = chrono::Utc::now();
+        Ok(workspace.clone())
+    }
+
+    async fn set_workspace_missing_state(
+        &self,
+        id: Uuid,
+        is_missing: bool,
+    ) -> Result<WorkspaceAttachment, StorageError> {
+        let mut db = self.db.lock().await;
+        let workspace =
+            db.workspace_attachments
+                .get_mut(&id)
+                .ok_or_else(|| StorageError::NotFound {
+                    entity: "workspace_attachment".to_string(),
+                    id: id.to_string(),
+                })?;
+        workspace.is_missing = is_missing;
+        workspace.updated_at = chrono::Utc::now();
+        Ok(workspace.clone())
+    }
+
+    async fn set_topic_default_workspace(
+        &self,
+        topic_id: Uuid,
+        workspace_id: Option<Uuid>,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(workspace_id) = workspace_id {
+            let workspace = db.workspace_attachments.get(&workspace_id).ok_or_else(|| {
+                StorageError::NotFound {
+                    entity: "workspace_attachment".to_string(),
+                    id: workspace_id.to_string(),
+                }
+            })?;
+            if workspace.topic_id != topic_id {
+                return Err(StorageError::ConstraintViolation(format!(
+                    "workspace attachment {workspace_id} does not belong to topic {topic_id}"
+                )));
+            }
+        }
+        for workspace in db.workspace_attachments.values_mut() {
+            if workspace.topic_id == topic_id {
+                workspace.is_default = Some(workspace.id) == workspace_id;
+                workspace.updated_at = chrono::Utc::now();
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_workspace_attachment(&self, id: Uuid) -> Result<bool, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .workspace_attachments
+            .remove(&id)
+            .is_some())
+    }
+}
+
+#[async_trait]
+impl DeviceStore for MockStorage {
+    async fn upsert_device(
+        &self,
+        device: NewDeviceRegistration,
+    ) -> Result<DeviceRegistration, StorageError> {
+        let registration = DeviceRegistration {
+            device_id: device.device_id,
+            label: device.label,
+            kind: device.kind,
+            shared_token: device.shared_token,
+            workspace_root: device.workspace_root,
+            workspace_roots: device.workspace_roots,
+            capabilities: device.capabilities,
+            registered_at: chrono::Utc::now(),
+        };
+        self.db
+            .lock()
+            .await
+            .devices
+            .insert(registration.device_id.clone(), registration.clone());
+        Ok(registration)
+    }
+
+    async fn list_devices(&self) -> Result<Vec<DeviceRegistration>, StorageError> {
+        let mut devices: Vec<DeviceRegistration> =
+            self.db.lock().await.devices.values().cloned().collect();
+        devices.sort_by(|left, right| {
+            left.registered_at
+                .cmp(&right.registered_at)
+                .then_with(|| left.device_id.cmp(&right.device_id))
+        });
+        Ok(devices)
+    }
+
+    async fn set_device_capabilities(&self, _: &str, _: Vec<String>) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn delete_device(&self, device_id: &str) -> Result<bool, StorageError> {
+        Ok(self.db.lock().await.devices.remove(device_id).is_some())
+    }
+}
+
+#[async_trait]
+impl ChannelLinkStore for MockStorage {
+    async fn save_channel_link_code(
+        &self,
+        _: swage_storage::model::ChannelLinkCode,
+    ) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    async fn list_channel_link_codes(
+        &self,
+    ) -> Result<Vec<swage_storage::model::ChannelLinkCode>, StorageError> {
+        unimplemented!()
+    }
+    async fn redeem_channel_link_code(
+        &self,
+        _: &str,
+        _: NewChannelLink,
+    ) -> Result<Option<ChannelLink>, StorageError> {
+        unimplemented!()
+    }
+
+    async fn upsert_channel_link(&self, link: NewChannelLink) -> Result<ChannelLink, StorageError> {
+        let now = chrono::Utc::now();
+        let key = (
+            link.integration.clone(),
+            link.account.clone(),
+            link.conversation.clone(),
+        );
+        let linked_at = self
+            .db
+            .lock()
+            .await
+            .channel_links
+            .get(&key)
+            .map(|existing| existing.linked_at)
+            .unwrap_or(now);
+        let created = ChannelLink {
+            integration: link.integration,
+            account: link.account,
+            conversation: link.conversation,
+            topic_id: link.topic_id,
+            agent_id: link.agent_id,
+            session_id: link.session_id,
+            home_target: link.home_target,
+            linked_at,
+            updated_at: now,
+        };
+        self.db
+            .lock()
+            .await
+            .channel_links
+            .insert(key, created.clone());
+        Ok(created)
+    }
+
+    async fn get_channel_link(
+        &self,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<Option<ChannelLink>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .channel_links
+            .get(&(
+                integration.to_string(),
+                account.to_string(),
+                conversation.to_string(),
+            ))
+            .cloned())
+    }
+
+    async fn list_channel_links(&self) -> Result<Vec<ChannelLink>, StorageError> {
+        let mut links: Vec<ChannelLink> = self
+            .db
+            .lock()
+            .await
+            .channel_links
+            .values()
+            .cloned()
+            .collect();
+        links.sort_by_key(|link| link.linked_at);
+        Ok(links)
+    }
+
+    async fn delete_channel_link(
+        &self,
+        integration: &str,
+        account: &str,
+        conversation: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .channel_links
+            .remove(&(
+                integration.to_string(),
+                account.to_string(),
+                conversation.to_string(),
+            ))
+            .is_some())
+    }
+}
+
+#[async_trait]
+impl ScheduleStore for MockStorage {
+    async fn create_schedule(&self, schedule: NewSchedule) -> Result<Schedule, StorageError> {
+        let now = chrono::Utc::now();
+        let created = Schedule {
+            id: Uuid::new_v4(),
+            message: schedule.message,
+            status: schedule.status,
+            kind: schedule.kind,
+            expression: schedule.expression,
+            session_policy: schedule.session_policy,
+            creator: schedule.creator,
+            delivery_routing: schedule.delivery_routing,
+            gate: schedule.gate,
+            next_run_at: schedule.next_run_at,
+            last_run_at: schedule.last_run_at,
+            created_at: now,
+            updated_at: now,
+        };
+        self.db
+            .lock()
+            .await
+            .schedules
+            .insert(created.id, created.clone());
+        Ok(created)
+    }
+
+    async fn get_schedule(&self, id: Uuid) -> Result<Option<Schedule>, StorageError> {
+        Ok(self.db.lock().await.schedules.get(&id).cloned())
+    }
+
+    async fn list_schedules(&self) -> Result<Vec<Schedule>, StorageError> {
+        let mut schedules: Vec<Schedule> =
+            self.db.lock().await.schedules.values().cloned().collect();
+        schedules.sort_by_key(|schedule| schedule.created_at);
+        Ok(schedules)
+    }
+
+    async fn list_due_schedules(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<Schedule>, StorageError> {
+        let mut schedules: Vec<Schedule> = self
+            .db
+            .lock()
+            .await
+            .schedules
+            .values()
+            .filter(|schedule| {
+                schedule.status == ScheduleStatus::Active
+                    && schedule.next_run_at.is_some_and(|next| next <= now)
+            })
+            .cloned()
+            .collect();
+        schedules.sort_by_key(|schedule| schedule.next_run_at);
+        Ok(schedules)
+    }
+
+    async fn update_schedule(
+        &self,
+        id: Uuid,
+        update: UpdateSchedule,
+    ) -> Result<Schedule, StorageError> {
+        let mut db = self.db.lock().await;
+        let schedule = db
+            .schedules
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Schedule".into(),
+                id: id.to_string(),
+            })?;
+        if let Some(message) = update.message {
+            schedule.message = message;
+        }
+        if let Some(status) = update.status {
+            schedule.status = status;
+        }
+        if let Some(kind) = update.kind {
+            schedule.kind = kind;
+        }
+        if let Some(expression) = update.expression {
+            schedule.expression = expression;
+        }
+        if let Some(delivery_routing) = update.delivery_routing {
+            schedule.delivery_routing = delivery_routing;
+        }
+        if let Some(gate) = update.gate {
+            schedule.gate = gate;
+        }
+        if let Some(next_run_at) = update.next_run_at {
+            schedule.next_run_at = next_run_at;
+        }
+        if let Some(last_run_at) = update.last_run_at {
+            schedule.last_run_at = last_run_at;
+        }
+        schedule.updated_at = chrono::Utc::now();
+        Ok(schedule.clone())
+    }
+
+    async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError> {
+        Ok(self.db.lock().await.schedules.remove(&id).is_some())
+    }
+
+    async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
+        let terminal = matches!(
+            run.state,
+            ScheduleRunState::Completed
+                | ScheduleRunState::CompletedEmpty
+                | ScheduleRunState::Failed
+                | ScheduleRunState::Skipped
+        );
+        let created = ScheduleRun {
+            id: Uuid::new_v4(),
+            schedule_id: run.schedule_id,
+            trigger: run.trigger,
+            state: run.state,
+            skip_reason: run.skip_reason,
+            scheduled_for: run.scheduled_for,
+            session_id: None,
+            turn_id: None,
+            gate: None,
+            output_text: None,
+            error_message: run.error_message,
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            completed_at: terminal.then(chrono::Utc::now),
+        };
+        self.db
+            .lock()
+            .await
+            .schedule_runs
+            .insert(created.id, created.clone());
+        Ok(created)
+    }
+
+    async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError> {
+        Ok(self.db.lock().await.schedule_runs.get(&id).cloned())
+    }
+
+    async fn list_schedule_runs(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<ScheduleRun>, StorageError> {
+        let mut runs: Vec<ScheduleRun> = self
+            .db
+            .lock()
+            .await
+            .schedule_runs
+            .values()
+            .filter(|run| run.schedule_id == schedule_id)
+            .cloned()
+            .collect();
+        runs.sort_by_key(|run| run.created_at);
+        Ok(runs)
+    }
+
+    async fn update_schedule_run(
+        &self,
+        id: Uuid,
+        update: ScheduleRunUpdate,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        let run = db
+            .schedule_runs
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "ScheduleRun".into(),
+                id: id.to_string(),
+            })?;
+        if let Some(state) = update.state {
+            run.state = state;
+            if matches!(state, ScheduleRunState::Running) && run.started_at.is_none() {
+                run.started_at = Some(chrono::Utc::now());
+            }
+            if matches!(
+                state,
+                ScheduleRunState::Completed
+                    | ScheduleRunState::CompletedEmpty
+                    | ScheduleRunState::Failed
+                    | ScheduleRunState::Skipped
+            ) {
+                run.completed_at = Some(chrono::Utc::now());
+            }
+        }
+        if let Some(skip_reason) = update.skip_reason {
+            run.skip_reason = Some(skip_reason);
+        }
+        if let Some(session_id) = update.session_id {
+            run.session_id = Some(session_id);
+        }
+        if let Some(turn_id) = update.turn_id {
+            run.turn_id = Some(turn_id);
+        }
+        if let Some(gate) = update.gate {
+            run.gate = Some(gate);
+        }
+        if let Some(output_text) = update.output_text {
+            run.output_text = Some(output_text);
+        }
+        if let Some(error_message) = update.error_message {
+            run.error_message = Some(error_message);
+        }
+        Ok(())
+    }
+
+    async fn prune_schedule_runs(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        max_age: std::time::Duration,
+        max_per_schedule: u32,
+    ) -> Result<u64, StorageError> {
+        let cutoff = now
+            - chrono::Duration::from_std(max_age)
+                .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        let mut db = self.db.lock().await;
+        let mut terminal: Vec<(Uuid, Uuid, chrono::DateTime<chrono::Utc>)> = db
+            .schedule_runs
+            .values()
+            .filter(|run| {
+                matches!(
+                    run.state,
+                    ScheduleRunState::Completed
+                        | ScheduleRunState::CompletedEmpty
+                        | ScheduleRunState::Failed
+                        | ScheduleRunState::Skipped
+                )
+            })
+            .map(|run| (run.id, run.schedule_id, run.created_at))
+            .collect();
+
+        let mut remove: std::collections::HashSet<Uuid> = terminal
+            .iter()
+            .filter_map(|(id, _, created_at)| (*created_at < cutoff).then_some(*id))
+            .collect();
+
+        terminal.sort_by(|left, right| {
+            left.1
+                .cmp(&right.1)
+                .then_with(|| right.2.cmp(&left.2))
+                .then_with(|| right.0.cmp(&left.0))
+        });
+
+        let mut seen_by_schedule: std::collections::HashMap<Uuid, u32> =
+            std::collections::HashMap::new();
+        for (id, schedule_id, _) in terminal {
+            let seen = seen_by_schedule.entry(schedule_id).or_default();
+            *seen += 1;
+            if *seen > max_per_schedule {
+                remove.insert(id);
+            }
+        }
+
+        let count = remove.len() as u64;
+        for id in remove {
+            db.schedule_runs.remove(&id);
+        }
+        Ok(count)
+    }
+
+    async fn recover_incomplete_schedule_runs(
+        &self,
+        error_message: &str,
+    ) -> Result<u64, StorageError> {
+        let mut db = self.db.lock().await;
+        let now = chrono::Utc::now();
+        let mut recovered = 0;
+        for run in db.schedule_runs.values_mut() {
+            if matches!(
+                run.state,
+                ScheduleRunState::Pending | ScheduleRunState::Running
+            ) {
+                run.state = ScheduleRunState::Failed;
+                run.error_message = Some(error_message.to_string());
+                run.completed_at = Some(now);
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
+    }
+}
+
+#[async_trait]
+impl AttachmentStore for MockStorage {
+    async fn queue_attachment_ingestion(
+        &self,
+        attachment: NewAttachment,
+        job: NewBackgroundJob,
+    ) -> Result<(Attachment, BackgroundJob), StorageError> {
+        let mut db = self.db.lock().await;
+        let now = chrono::Utc::now();
+        let byte_count = i64::try_from(attachment.bytes.len()).unwrap_or(i64::MAX);
+        let attachment_record = Attachment {
+            id: attachment.id,
+            scope_kind: attachment.scope_kind,
+            session_id: attachment.session_id,
+            topic_id: attachment.topic_id,
+            kind: attachment.kind,
+            status: AttachmentStatus::Pending,
+            filename: attachment.filename,
+            mime_type: attachment.mime_type,
+            bytes: attachment.bytes,
+            byte_count,
+            created_at: now,
+            updated_at: now,
+        };
+        let job_record = BackgroundJob {
+            id: job.id,
+            kind: job.kind,
+            state: swage_storage::BackgroundJobState::Queued,
+            attachment_id: job.attachment_id,
+            payload: job.payload,
+            result: None,
+            error_message: None,
+            attempt_count: 0,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            completed_at: None,
+        };
+        db.attachments
+            .insert(attachment_record.id, attachment_record.clone());
+        db.background_jobs.insert(job_record.id, job_record.clone());
+        Ok((attachment_record, job_record))
+    }
+
+    async fn get_attachment(&self, id: Uuid) -> Result<Option<Attachment>, StorageError> {
+        Ok(self.db.lock().await.attachments.get(&id).cloned())
+    }
+
+    async fn list_attachments_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<Attachment>, StorageError> {
+        let mut attachments: Vec<Attachment> = self
+            .db
+            .lock()
+            .await
+            .attachments
+            .values()
+            .filter(|attachment| attachment.session_id == Some(session_id))
+            .cloned()
+            .collect();
+        attachments.sort_by_key(|attachment| attachment.created_at);
+        Ok(attachments)
+    }
+
+    async fn list_attachments_by_topic(
+        &self,
+        topic_id: Uuid,
+    ) -> Result<Vec<Attachment>, StorageError> {
+        let mut attachments: Vec<Attachment> = self
+            .db
+            .lock()
+            .await
+            .attachments
+            .values()
+            .filter(|attachment| attachment.topic_id == Some(topic_id))
+            .cloned()
+            .collect();
+        attachments.sort_by_key(|attachment| attachment.created_at);
+        Ok(attachments)
+    }
+
+    async fn update_attachment_ingestion(
+        &self,
+        id: Uuid,
+        status: AttachmentStatus,
+    ) -> Result<Attachment, StorageError> {
+        let mut db = self.db.lock().await;
+        let attachment = db
+            .attachments
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Attachment".into(),
+                id: id.to_string(),
+            })?;
+        attachment.status = status;
+        attachment.updated_at = chrono::Utc::now();
+        Ok(attachment.clone())
+    }
+}
+
+#[async_trait]
+impl BackgroundJobStore for MockStorage {
+    async fn get_background_job(&self, id: Uuid) -> Result<Option<BackgroundJob>, StorageError> {
+        Ok(self.db.lock().await.background_jobs.get(&id).cloned())
+    }
+
+    async fn list_runnable_background_jobs(&self) -> Result<Vec<BackgroundJob>, StorageError> {
+        let mut jobs: Vec<BackgroundJob> = self
+            .db
+            .lock()
+            .await
+            .background_jobs
+            .values()
+            .filter(|job| {
+                matches!(
+                    job.state,
+                    swage_storage::BackgroundJobState::Queued
+                        | swage_storage::BackgroundJobState::Retried
+                )
+            })
+            .cloned()
+            .collect();
+        jobs.sort_by_key(|job| job.created_at);
+        Ok(jobs)
+    }
+
+    async fn mark_background_job_running(&self, id: Uuid) -> Result<BackgroundJob, StorageError> {
+        let mut db = self.db.lock().await;
+        let job = db
+            .background_jobs
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "BackgroundJob".into(),
+                id: id.to_string(),
+            })?;
+        let now = chrono::Utc::now();
+        job.state = swage_storage::BackgroundJobState::Running;
+        job.attempt_count += 1;
+        job.started_at = Some(now);
+        job.completed_at = None;
+        job.updated_at = now;
+        Ok(job.clone())
+    }
+
+    async fn complete_background_job(
+        &self,
+        id: Uuid,
+        result: Option<&serde_json::Value>,
+    ) -> Result<BackgroundJob, StorageError> {
+        let mut db = self.db.lock().await;
+        let job = db
+            .background_jobs
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "BackgroundJob".into(),
+                id: id.to_string(),
+            })?;
+        let now = chrono::Utc::now();
+        job.state = swage_storage::BackgroundJobState::Completed;
+        job.result = result.cloned();
+        job.error_message = None;
+        job.completed_at = Some(now);
+        job.updated_at = now;
+        Ok(job.clone())
+    }
+
+    async fn fail_background_job(
+        &self,
+        id: Uuid,
+        error_message: &str,
+    ) -> Result<BackgroundJob, StorageError> {
+        let mut db = self.db.lock().await;
+        let job = db
+            .background_jobs
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "BackgroundJob".into(),
+                id: id.to_string(),
+            })?;
+        let now = chrono::Utc::now();
+        job.state = swage_storage::BackgroundJobState::Failed;
+        job.error_message = Some(error_message.to_string());
+        job.completed_at = Some(now);
+        job.updated_at = now;
+        Ok(job.clone())
+    }
+
+    async fn retry_background_job(&self, id: Uuid) -> Result<BackgroundJob, StorageError> {
+        let mut db = self.db.lock().await;
+        let job = db
+            .background_jobs
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "BackgroundJob".into(),
+                id: id.to_string(),
+            })?;
+        job.state = swage_storage::BackgroundJobState::Retried;
+        job.result = None;
+        job.error_message = None;
+        job.started_at = None;
+        job.completed_at = None;
+        job.updated_at = chrono::Utc::now();
+        Ok(job.clone())
+    }
+
+    async fn list_background_jobs_by_attachment(
+        &self,
+        attachment_id: Uuid,
+    ) -> Result<Vec<BackgroundJob>, StorageError> {
+        let mut jobs: Vec<BackgroundJob> = self
+            .db
+            .lock()
+            .await
+            .background_jobs
+            .values()
+            .filter(|job| job.attachment_id == Some(attachment_id))
+            .cloned()
+            .collect();
+        jobs.sort_by_key(|job| job.created_at);
+        Ok(jobs)
+    }
+
+    async fn recover_running_background_jobs(
+        &self,
+        error_message: &str,
+    ) -> Result<u64, StorageError> {
+        let mut db = self.db.lock().await;
+        let now = chrono::Utc::now();
+        let mut recovered = 0;
+        for job in db.background_jobs.values_mut() {
+            if job.state == swage_storage::BackgroundJobState::Running {
+                job.state = swage_storage::BackgroundJobState::Retried;
+                job.error_message = Some(error_message.to_string());
+                job.completed_at = None;
+                job.updated_at = now;
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
+    }
+}
+
+#[async_trait]
+impl MaterialStore for MockStorage {
+    async fn create_material(&self, material: NewMaterial) -> Result<Material, StorageError> {
+        let now = chrono::Utc::now();
+        let record = Material {
+            id: material.id,
+            scope_kind: material.scope_kind,
+            session_id: material.session_id,
+            topic_id: material.topic_id,
+            source_kind: material.source_kind,
+            source_attachment_id: material.source_attachment_id,
+            status: MaterialStatus::Active,
+            title: material.title,
+            relative_path: material.relative_path,
+            mime_type: material.mime_type,
+            content_text: material.content_text,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        };
+        self.db
+            .lock()
+            .await
+            .materials
+            .insert(record.id, record.clone());
+        Ok(record)
+    }
+
+    async fn get_material(&self, id: Uuid) -> Result<Option<Material>, StorageError> {
+        Ok(self.db.lock().await.materials.get(&id).cloned())
+    }
+
+    async fn get_material_by_source_attachment(
+        &self,
+        attachment_id: Uuid,
+    ) -> Result<Option<Material>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .materials
+            .values()
+            .find(|material| material.source_attachment_id == Some(attachment_id))
+            .cloned())
+    }
+
+    async fn list_materials_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<Material>, StorageError> {
+        let mut materials: Vec<Material> = self
+            .db
+            .lock()
+            .await
+            .materials
+            .values()
+            .filter(|material| material.session_id == Some(session_id))
+            .cloned()
+            .collect();
+        materials.sort_by_key(|material| material.created_at);
+        Ok(materials)
+    }
+
+    async fn list_materials_by_topic(&self, topic_id: Uuid) -> Result<Vec<Material>, StorageError> {
+        let mut materials: Vec<Material> = self
+            .db
+            .lock()
+            .await
+            .materials
+            .values()
+            .filter(|material| {
+                material.topic_id == Some(topic_id)
+                    && material.scope_kind == AttachmentScopeKind::Topic
+            })
+            .cloned()
+            .collect();
+        materials.sort_by_key(|material| material.created_at);
+        Ok(materials)
+    }
+
+    async fn update_material_content(
+        &self,
+        id: Uuid,
+        content_text: &str,
+        mime_type: &str,
+    ) -> Result<Material, StorageError> {
+        let mut db = self.db.lock().await;
+        let material = db
+            .materials
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Material".into(),
+                id: id.to_string(),
+            })?;
+        material.content_text = content_text.to_string();
+        material.mime_type = mime_type.to_string();
+        material.status = MaterialStatus::Active;
+        material.archived_at = None;
+        material.updated_at = chrono::Utc::now();
+        Ok(material.clone())
+    }
+
+    async fn archive_material(&self, id: Uuid) -> Result<Material, StorageError> {
+        let mut db = self.db.lock().await;
+        let material = db
+            .materials
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Material".into(),
+                id: id.to_string(),
+            })?;
+        material.status = MaterialStatus::Archived;
+        material.archived_at = Some(chrono::Utc::now());
+        material.updated_at = chrono::Utc::now();
+        Ok(material.clone())
+    }
+
+    async fn restore_material(&self, id: Uuid) -> Result<Material, StorageError> {
+        let mut db = self.db.lock().await;
+        let material = db
+            .materials
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Material".into(),
+                id: id.to_string(),
+            })?;
+        material.status = MaterialStatus::Active;
+        material.archived_at = None;
+        material.updated_at = chrono::Utc::now();
+        Ok(material.clone())
+    }
+
+    async fn promote_material(
+        &self,
+        id: Uuid,
+        scope_kind: AttachmentScopeKind,
+        session_id: Option<Uuid>,
+        topic_id: Option<Uuid>,
+        relative_path: &str,
+    ) -> Result<Material, StorageError> {
+        let mut db = self.db.lock().await;
+        let material = db
+            .materials
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Material".into(),
+                id: id.to_string(),
+            })?;
+        material.scope_kind = scope_kind;
+        material.session_id = session_id;
+        material.topic_id = topic_id;
+        material.relative_path = relative_path.to_string();
+        material.status = MaterialStatus::Active;
+        material.archived_at = None;
+        material.updated_at = chrono::Utc::now();
+        Ok(material.clone())
+    }
+}
+
+#[async_trait]
+impl ThreadStore for MockStorage {
+    async fn create(&self, thread: NewThread) -> Result<Thread, StorageError> {
+        let t = Thread {
+            id: Uuid::new_v4(),
+            session_id: thread.session_id,
+            agent_id: thread.agent_id,
+            state: ThreadState::Idle,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        self.db.lock().await.threads.insert(t.id, t.clone());
+        Ok(t)
+    }
+
+    async fn get(&self, id: Uuid) -> Result<Option<Thread>, StorageError> {
+        Ok(self.db.lock().await.threads.get(&id).cloned())
+    }
+
+    async fn list_by_session(&self, session_id: Uuid) -> Result<Vec<Thread>, StorageError> {
+        let mut threads: Vec<Thread> = self
+            .db
+            .lock()
+            .await
+            .threads
+            .values()
+            .filter(|t| t.session_id == session_id)
+            .cloned()
+            .collect();
+        threads.sort_by_key(|t| t.created_at);
+        Ok(threads)
+    }
+
+    async fn list_threads_by_agent_id(&self, agent_id: &str) -> Result<Vec<Thread>, StorageError> {
+        let mut threads: Vec<Thread> = self
+            .db
+            .lock()
+            .await
+            .threads
+            .values()
+            .filter(|t| t.agent_id == agent_id)
+            .cloned()
+            .collect();
+        threads.sort_by_key(|t| t.created_at);
+        Ok(threads)
+    }
+
+    async fn update_state(&self, id: Uuid, state: ThreadState) -> Result<(), StorageError> {
+        if state == ThreadState::Idle {
+            self.idle_thread_state_write_calls
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        let mut db = self.db.lock().await;
+        match db.threads.get_mut(&id) {
+            None => Err(StorageError::NotFound {
+                entity: "Thread".into(),
+                id: id.to_string(),
+            }),
+            Some(t) => {
+                if !t.state.can_transition_to(&state) {
+                    return Err(StorageError::ConstraintViolation(format!(
+                        "invalid thread state transition: {:?} → {:?}",
+                        t.state, state
+                    )));
+                }
+                t.state = state;
+                t.updated_at = chrono::Utc::now();
+                Ok(())
+            }
+        }
+    }
+
+    async fn get_codex_thread_id(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self.db.lock().await.codex_thread_ids.get(&id).cloned())
+    }
+
+    async fn set_codex_thread_id(
+        &self,
+        id: Uuid,
+        codex_thread_id: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        match codex_thread_id {
+            Some(value) => {
+                db.codex_thread_ids.insert(id, value.to_string());
+            }
+            None => {
+                db.codex_thread_ids.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_codex_tools_json(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self.db.lock().await.codex_tools_json.get(&id).cloned())
+    }
+
+    async fn set_codex_tools_json(
+        &self,
+        id: Uuid,
+        tools_json: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        match tools_json {
+            Some(value) => {
+                db.codex_tools_json.insert(id, value.to_string());
+            }
+            None => {
+                db.codex_tools_json.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, id: Uuid) -> Result<bool, StorageError> {
+        Ok(self.db.lock().await.threads.remove(&id).is_some())
+    }
+
+    async fn create_branch(
+        &self,
+        parent_thread_id: Uuid,
+        branched_from_message_id: Uuid,
+        before: bool,
+    ) -> Result<swage_storage::ThreadBranch, StorageError> {
+        let mut db = self.db.lock().await;
+        let parent =
+            db.threads
+                .get(&parent_thread_id)
+                .cloned()
+                .ok_or_else(|| StorageError::NotFound {
+                    entity: "Thread".into(),
+                    id: parent_thread_id.to_string(),
+                })?;
+        let source_position = db
+            .messages
+            .iter()
+            .find(|message| {
+                message.id == branched_from_message_id && message.thread_id == parent_thread_id
+            })
+            .map(|message| message.position)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "Message".into(),
+                id: branched_from_message_id.to_string(),
+            })?;
+        let branch = swage_storage::ThreadBranch {
+            child_thread_id: Uuid::new_v4(),
+            parent_thread_id,
+            branched_from_message_id,
+            created_at: chrono::Utc::now(),
+        };
+        db.threads.insert(
+            branch.child_thread_id,
+            Thread {
+                id: branch.child_thread_id,
+                session_id: parent.session_id,
+                agent_id: parent.agent_id,
+                state: ThreadState::Idle,
+                created_at: branch.created_at,
+                updated_at: branch.created_at,
+            },
+        );
+        let messages_to_copy: Vec<_> = db
+            .messages
+            .iter()
+            .filter(|message| {
+                message.thread_id == parent_thread_id
+                    && (message.position < source_position
+                        || (!before && message.position == source_position))
+            })
+            .cloned()
+            .collect();
+        for message in messages_to_copy {
+            let message_id = Uuid::new_v4();
+            db.messages.push(swage_storage::Message {
+                id: message_id,
+                client_id: message.client_id,
+                thread_id: branch.child_thread_id,
+                attachments: Vec::new(),
+                turn_id: message.turn_id,
+                role: message.role,
+                origin: message.origin,
+                delivered: message.delivered,
+                history: message.history,
+                content: message.content,
+                position: message.position,
+                agent_id: message.agent_id,
+                tool_call_id: message.tool_call_id,
+                tool_name: message.tool_name,
+                created_at: message.created_at,
+            });
+        }
+        db.thread_branches.push(branch.clone());
+        Ok(branch)
+    }
+
+    async fn list_branches_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<swage_storage::ThreadBranch>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .thread_branches
+            .iter()
+            .filter(|branch| {
+                db.threads
+                    .get(&branch.child_thread_id)
+                    .map(|thread| thread.session_id == session_id)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn get_branch(
+        &self,
+        child_thread_id: Uuid,
+    ) -> Result<Option<swage_storage::ThreadBranch>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .thread_branches
+            .iter()
+            .find(|branch| branch.child_thread_id == child_thread_id)
+            .cloned())
+    }
+}
+
+#[async_trait]
+impl swage_storage::SurfaceStore for MockStorage {
+    async fn rename_surface(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<Option<String>, StorageError> {
+        unimplemented!()
+    }
+    async fn create_page(
+        &self,
+        _: swage_storage::NewSurface,
+    ) -> Result<swage_storage::Surface, StorageError> {
+        unimplemented!()
+    }
+    async fn get_page(&self, _: Uuid) -> Result<Option<swage_storage::Surface>, StorageError> {
+        Ok(None)
+    }
+    async fn list_surfaces_by_session(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::Surface>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn create_surface_module(
+        &self,
+        _: swage_storage::NewSurfaceModule,
+    ) -> Result<swage_storage::SurfaceModule, StorageError> {
+        unimplemented!()
+    }
+    async fn get_surface_module(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<swage_storage::SurfaceModule>, StorageError> {
+        unimplemented!()
+    }
+    async fn append_surface_module(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: &str,
+        _: Option<swage_storage::model::ModuleDelivery>,
+    ) -> Result<swage_storage::SurfaceModule, StorageError> {
+        unimplemented!()
+    }
+    async fn list_surface_modules(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::SurfaceModule>, StorageError> {
+        unimplemented!()
+    }
+    async fn replace_surface_module_source(
+        &self,
+        _: Uuid,
+        _: i64,
+        _: &str,
+        _: Option<swage_storage::model::ModuleDelivery>,
+    ) -> Result<Option<swage_storage::ModuleSourceReplacement>, StorageError> {
+        unimplemented!()
+    }
+    async fn remove_surface_module(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<swage_storage::RemovedSurfaceModule>, StorageError> {
+        unimplemented!()
+    }
+    async fn move_surface_module(
+        &self,
+        _: Uuid,
+        _: i32,
+    ) -> Result<Option<Vec<swage_storage::SurfaceModule>>, StorageError> {
+        unimplemented!()
+    }
+    async fn create_library_entry(
+        &self,
+        _: swage_storage::NewLibraryEntry,
+        _: Vec<swage_storage::NewLibraryEntryModule>,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<swage_storage::LibraryEntry, StorageError> {
+        unimplemented!()
+    }
+    async fn get_library_entry(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<swage_storage::LibraryEntry>, StorageError> {
+        Ok(None)
+    }
+    async fn list_library_entries(&self) -> Result<Vec<swage_storage::LibraryEntry>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn list_library_entry_modules(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::LibraryEntryModule>, StorageError> {
+        unimplemented!()
+    }
+    async fn delete_library_entry(&self, _: Uuid) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+    async fn create_surface_from_library(
+        &self,
+        _: swage_storage::NewSurface,
+        _: Uuid,
+        _: swage_storage::LibrarySeeding,
+    ) -> Result<swage_storage::Surface, StorageError> {
+        unimplemented!()
+    }
+    async fn list_topic_default_entries(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::LibraryEntry>, StorageError> {
+        // A fresh mock session opens with no default surfaces.
+        Ok(Vec::new())
+    }
+    async fn add_topic_default_entry(&self, _: Uuid, _: Uuid) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    async fn remove_topic_default_entry(&self, _: Uuid, _: Uuid) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl swage_storage::SurfaceAnnotationStore for MockStorage {
+    async fn resolve_surface_annotation(
+        &self,
+        _: Uuid,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    async fn create_surface_annotation(
+        &self,
+        _: swage_storage::NewSurfaceAnnotation,
+    ) -> Result<swage_storage::SurfaceAnnotation, StorageError> {
+        unimplemented!()
+    }
+    async fn get_surface_annotation(
+        &self,
+        _: Uuid,
+    ) -> Result<Option<swage_storage::SurfaceAnnotation>, StorageError> {
+        unimplemented!()
+    }
+    async fn list_surface_annotations(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::SurfaceAnnotation>, StorageError> {
+        unimplemented!()
+    }
+    async fn update_surface_annotation(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: &[String],
+    ) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    async fn delete_surface_annotation_with_audit(
+        &self,
+        _: SurfaceAnnotation,
+        _: NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+}
+
+#[async_trait]
+impl TurnStore for MockStorage {
+    async fn create_attributed_turn(
+        &self,
+        turn: NewTurn,
+        attribution: swage_storage::model::TurnAttribution,
+    ) -> Result<Turn, StorageError> {
+        let t = Turn {
+            id: Uuid::new_v4(),
+            thread_id: turn.thread_id,
+            agent_id: turn.agent_id,
+            state: turn.state,
+            user_input: turn.user_input,
+            inbound_audit: None,
+            assistant_response: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_microcents: None,
+            structured_output: None,
+            parent_turn_id: turn.parent_turn_id,
+            created_at: chrono::Utc::now(),
+            completed_at: None,
+            delegated_input_tokens: None,
+            delegated_output_tokens: None,
+            execution_isolation: None,
+            failure_message: None,
+            attribution,
+            resume_delegation: false,
+        };
+        self.db.lock().await.turns.insert(t.id, t.clone());
+        Ok(t)
+    }
+
+    async fn update_structured_output(
+        &self,
+        id: Uuid,
+        output: &serde_json::Value,
+    ) -> Result<(), StorageError> {
+        if self.pause_structured_output_writes.load(Ordering::SeqCst) {
+            self.structured_output_write_started.notify_one();
+            self.structured_output_write_release.notified().await;
+        }
+        if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
+            t.structured_output = Some(output.clone());
+        }
+        Ok(())
+    }
+
+    async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError> {
+        let mut db = self.db.lock().await;
+        if db
+            .turns
+            .get(&id)
+            .is_some_and(|turn| turn.state == TurnState::Completed)
+            && self
+                .remove_completed_turn_on_read
+                .swap(false, Ordering::SeqCst)
+        {
+            db.turns.remove(&id);
+        }
+        Ok(db.turns.get(&id).cloned())
+    }
+
+    async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
+        let mut turns: Vec<Turn> = self
+            .db
+            .lock()
+            .await
+            .turns
+            .values()
+            .filter(|t| t.thread_id == thread_id)
+            .cloned()
+            .collect();
+        turns.sort_by_key(|t| t.created_at);
+        Ok(turns)
+    }
+
+    async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError> {
+        let mut turns: Vec<Turn> = self
+            .db
+            .lock()
+            .await
+            .turns
+            .values()
+            .filter(|t| t.parent_turn_id == Some(parent_turn_id))
+            .cloned()
+            .collect();
+        turns.sort_by_key(|t| t.created_at);
+        Ok(turns)
+    }
+
+    async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError> {
+        if state == TurnState::Interrupted {
+            self.interrupted_turn_writes.fetch_add(1, Ordering::SeqCst);
+        }
+        self.turn_state_write_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_turn_state_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected turn state write failure".into(),
+            ));
+        }
+        let mut db = self.db.lock().await;
+        if let Some(turn) = db.turns.get_mut(&id) {
+            if state.is_terminal() {
+                turn.completed_at = Some(chrono::Utc::now());
+            }
+            turn.state = state;
+        }
+        Ok(())
+    }
+
+    async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(turn) = db.turns.get_mut(&id) {
+            turn.completed_at.get_or_insert_with(chrono::Utc::now);
+            turn.state = TurnState::Failed;
+        }
+        Ok(())
+    }
+
+    async fn find_in_progress_by_agent(&self, agent_id: &str) -> Result<Vec<Turn>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .turns
+            .values()
+            .filter(|t| t.agent_id == agent_id && !t.state.is_terminal())
+            .cloned()
+            .collect())
+    }
+
+    async fn update_response(&self, id: Uuid, response: &str) -> Result<(), StorageError> {
+        if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
+            t.assistant_response = Some(response.to_string());
+        }
+        Ok(())
+    }
+
+    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+        if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
+            t.input_tokens = Some(input);
+            t.output_tokens = Some(output);
+        }
+        Ok(())
+    }
+
+    async fn add_delegated_tokens(
+        &self,
+        id: Uuid,
+        input: i64,
+        output: i64,
+    ) -> Result<(), StorageError> {
+        if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
+            t.delegated_input_tokens = Some(t.delegated_input_tokens.unwrap_or(0) + input);
+            t.delegated_output_tokens = Some(t.delegated_output_tokens.unwrap_or(0) + output);
+        }
+        Ok(())
+    }
+
+    async fn update_cost(&self, id: Uuid, cost: i64) -> Result<(), StorageError> {
+        if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
+            t.cost_microcents = Some(cost);
+        }
+        Ok(())
+    }
+
+    async fn record_turn_failure_message(
+        &self,
+        id: Uuid,
+        message: &str,
+    ) -> Result<(), StorageError> {
+        if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
+            t.failure_message.get_or_insert_with(|| message.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn record_turn_isolation(
+        &self,
+        id: Uuid,
+        isolation: &swage_storage::TurnIsolation,
+    ) -> Result<(), StorageError> {
+        if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
+            t.execution_isolation = Some(isolation.clone());
+        }
+        Ok(())
+    }
+
+    async fn update_inbound_audit(
+        &self,
+        id: Uuid,
+        audit: &swage_storage::InboundAudit,
+    ) -> Result<(), StorageError> {
+        if self.fail_inbound_audit_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected inbound audit write failure".into(),
+            ));
+        }
+        if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
+            t.inbound_audit = Some(audit.clone());
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ContextSnapshotStore for MockStorage {
+    async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
+        if self.fail_snapshot_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected snapshot write failure".into(),
+            ));
+        }
+        self.db
+            .lock()
+            .await
+            .snapshots
+            .insert(turn_id, (report_json.to_string(), chrono::Utc::now()));
+        Ok(())
+    }
+
+    async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .snapshots
+            .get(&turn_id)
+            .map(|(report_json, _)| report_json.clone()))
+    }
+
+    async fn list_snapshots_by_topic(
+        &self,
+        topic_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<swage_storage::ContextSnapshotRecord>, StorageError> {
+        self.last_snapshot_list_limit.store(limit, Ordering::SeqCst);
+        let db = self.db.lock().await;
+        let mut records = Vec::new();
+        for (turn_id, (report_json, created_at)) in &db.snapshots {
+            let Some(turn) = db.turns.get(turn_id) else {
+                continue;
+            };
+            let Some(thread) = db.threads.get(&turn.thread_id) else {
+                continue;
+            };
+            let Some(session) = db.sessions.get(&thread.session_id) else {
+                continue;
+            };
+            if session.topic_id != topic_id {
+                continue;
+            }
+            records.push(swage_storage::ContextSnapshotRecord {
+                turn_id: *turn_id,
+                session_id: session.id,
+                topic_id,
+                created_at: *created_at,
+                report_json: report_json.clone(),
+            });
+        }
+        records.sort_by_key(|record| std::cmp::Reverse(record.created_at));
+        records.truncate(limit);
+        Ok(records)
+    }
+}
+
+#[async_trait]
+impl MessageStore for MockStorage {
+    async fn create_message(&self, message: NewMessage) -> Result<Message, StorageError> {
+        let m = Message {
+            id: Uuid::new_v4(),
+            client_id: None,
+            thread_id: message.thread_id,
+            attachments: message.attachments,
+            turn_id: message.turn_id,
+            role: message.role,
+            origin: message.origin,
+            delivered: message.delivered,
+            history: swage_storage::MessageHistory::Replay,
+            content: message.content,
+            position: message.position,
+            agent_id: message.agent_id,
+            tool_call_id: None,
+            tool_name: None,
+            created_at: chrono::Utc::now(),
+        };
+        self.db.lock().await.messages.push(m.clone());
+        Ok(m)
+    }
+
+    async fn settle_queued_input(
+        &self,
+        turn_id: Uuid,
+        admission: swage_storage::QueuedInputAdmission,
+    ) -> Result<(), StorageError> {
+        use swage_storage::turn_input_account::InputOutcome;
+        let mut db = self.db.lock().await;
+        let awaiting = |message: &Message| {
+            message.turn_id == Some(turn_id)
+                && message.role == Role::User
+                && message.history == swage_storage::MessageHistory::TranscriptOnly
+        };
+        let refused = !matches!(admission, swage_storage::QueuedInputAdmission::Admitted(_));
+        match admission {
+            swage_storage::QueuedInputAdmission::Admitted(rows) => {
+                for (id, content) in rows {
+                    if let Some(message) = db
+                        .messages
+                        .iter_mut()
+                        .find(|message| message.id == id && awaiting(message))
+                    {
+                        message.content = content;
+                        message.history = swage_storage::MessageHistory::Replay;
+                        if let Some((_, account)) =
+                            db.turn_input_accounts.iter_mut().find(|(batch, account)| {
+                                *batch == turn_id
+                                    && account.message_id == id
+                                    && account.outcome == InputOutcome::AwaitingAdmission
+                            })
+                        {
+                            account.outcome = InputOutcome::Admitted;
+                        }
+                    }
+                }
+            }
+            swage_storage::QueuedInputAdmission::Refused => {
+                for message in db.messages.iter_mut().filter(|message| awaiting(message)) {
+                    message.attachments.clear();
+                }
+            }
+            swage_storage::QueuedInputAdmission::Discarded => {
+                db.messages.retain(|message| !awaiting(message));
+            }
+        }
+        if refused {
+            for (_, account) in db
+                .turn_input_accounts
+                .iter_mut()
+                .filter(|(batch, account)| {
+                    *batch == turn_id && account.outcome == InputOutcome::AwaitingAdmission
+                })
+            {
+                account.outcome = InputOutcome::Refused;
+            }
+        }
+        Ok(())
+    }
+
+    async fn refuse_queued_message(
+        &self,
+        message_id: Uuid,
+        refusal: swage_storage::QueuedMessageRefusal,
+    ) -> Result<Option<Uuid>, StorageError> {
+        let awaiting = {
+            let db = self.db.lock().await;
+            db.messages
+                .iter()
+                .find(|message| {
+                    message.id == message_id
+                        && message.role == Role::User
+                        && message.history == swage_storage::MessageHistory::TranscriptOnly
+                })
+                .cloned()
+        };
+        let Some(message) = awaiting else {
+            return Ok(None);
+        };
+        let Some(draining) = self.get_turn(message.turn_id.unwrap_or_default()).await? else {
+            return Ok(None);
+        };
+        if draining.state.is_terminal() {
+            return Ok(None);
+        }
+        let refused = self
+            .create_attributed_turn(
+                swage_storage::NewTurn {
+                    thread_id: message.thread_id,
+                    agent_id: draining.agent_id.clone(),
+                    state: swage_storage::TurnState::Failed,
+                    user_input: Some(message.content.clone()),
+                    parent_turn_id: None,
+                },
+                swage_storage::model::TurnAttribution {
+                    attended: draining.attribution.attended,
+                    client_id: None,
+                    automation_owned: draining.attribution.automation_owned,
+                    delivery_targets: Vec::new(),
+                },
+            )
+            .await?;
+        {
+            let mut db = self.db.lock().await;
+            if let Some((_, account)) = db.turn_input_accounts.iter_mut().find(|(_, account)| {
+                account.message_id == message_id
+                    && account.outcome
+                        == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission
+            }) {
+                account.outcome = swage_storage::turn_input_account::InputOutcome::Refused;
+                account.turn_id = refused.id;
+            }
+            match refusal {
+                swage_storage::QueuedMessageRefusal::Kept => {
+                    if let Some(row) = db.messages.iter_mut().find(|row| row.id == message_id) {
+                        row.turn_id = Some(refused.id);
+                        row.attachments.clear();
+                    }
+                }
+                swage_storage::QueuedMessageRefusal::Discarded => {
+                    db.messages.retain(|row| row.id != message_id);
+                }
+            }
+            let remaining = db
+                .messages
+                .iter()
+                .filter(|row| {
+                    row.turn_id == Some(draining.id)
+                        && row.role == Role::User
+                        && row.history == swage_storage::MessageHistory::TranscriptOnly
+                })
+                .map(|row| row.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if let Some(turn) = db.turns.get_mut(&draining.id) {
+                turn.user_input = Some(remaining);
+            }
+        }
+        Ok(Some(refused.id))
+    }
+
+    async fn append_message_with_history(
+        &self,
+        message: AppendMessage,
+        history: swage_storage::MessageHistory,
+    ) -> Result<Message, StorageError> {
+        let call = self.append_message_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_append_message_at.load(Ordering::SeqCst) == call {
+            return Err(StorageError::QueryFailed(
+                "injected append message failure".into(),
+            ));
+        }
+        let mut db = self.db.lock().await;
+        let position = db
+            .messages
+            .iter()
+            .filter(|existing| existing.thread_id == message.thread_id)
+            .map(|existing| existing.position)
+            .max()
+            .map_or(0, |max_position| max_position + 1);
+        let created = Message {
+            id: Uuid::new_v4(),
+            client_id: message.client_id,
+            thread_id: message.thread_id,
+            attachments: message.attachments,
+            turn_id: message.turn_id,
+            role: message.role,
+            origin: message.origin,
+            delivered: message.delivered,
+            history,
+            content: message.content,
+            position,
+            agent_id: message.agent_id,
+            tool_call_id: None,
+            tool_name: None,
+            created_at: chrono::Utc::now(),
+        };
+        db.messages.push(created.clone());
+        Ok(created)
+    }
+
+    async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError> {
+        if self.fail_message_lists.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected message list failure".into(),
+            ));
+        }
+        let db = self.db.lock().await;
+        let mut msgs: Vec<Message> = db
+            .messages
+            .iter()
+            .filter(|m| m.thread_id == thread_id)
+            .cloned()
+            .collect();
+        msgs.sort_by_key(|m| m.position);
+        Ok(msgs)
+    }
+
+    async fn get_latest_for_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<Message>, StorageError> {
+        let db = self.db.lock().await;
+        // Collect thread_ids belonging to this session.
+        let thread_ids: std::collections::HashSet<Uuid> = db
+            .threads
+            .values()
+            .filter(|t| t.session_id == session_id)
+            .map(|t| t.id)
+            .collect();
+        // Return the message with the highest position across all threads.
+        Ok(db
+            .messages
+            .iter()
+            .filter(|m| thread_ids.contains(&m.thread_id))
+            .max_by_key(|m| (m.created_at, m.position))
+            .cloned())
+    }
+
+    async fn get_message(&self, id: Uuid) -> Result<Option<Message>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .cloned())
+    }
+
+    async fn delete_by_thread(&self, thread_id: Uuid) -> Result<(), StorageError> {
+        self.db
+            .lock()
+            .await
+            .messages
+            .retain(|m| m.thread_id != thread_id);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ToolCallStore for MockStorage {
+    async fn create_tool_call(
+        &self,
+        tool_call: NewToolCall,
+    ) -> Result<ToolCallRecord, StorageError> {
+        if self.fail_tool_call_creates.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "tool-call creation refused by the test".into(),
+            ));
+        }
+        let record = ToolCallRecord {
+            admitted_as: None,
+            execution: tool_call.execution,
+            id: Uuid::new_v4(),
+            turn_id: tool_call.turn_id,
+            agent_id: tool_call.agent_id,
+            call_id: tool_call.call_id,
+            tool: tool_call.tool,
+            arguments: tool_call.arguments,
+            result: tool_call.result,
+            model_result: tool_call.model_result,
+            status: tool_call.status,
+            duration_ms: tool_call.duration_ms,
+            truncated: tool_call.truncated,
+            total_bytes: tool_call.total_bytes,
+            provider_round: tool_call.provider_round,
+            position: tool_call.position,
+            created_at: chrono::Utc::now(),
+            parent_call_id: tool_call.parent_call_id,
+            display_summary: None,
+        };
+        self.db.lock().await.tool_calls.push(record.clone());
+        Ok(record)
+    }
+
+    async fn get_tool_call(&self, id: Uuid) -> Result<Option<ToolCallRecord>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db.tool_calls.iter().find(|tc| tc.id == id).cloned())
+    }
+
+    async fn get_tool_call_by_turn_and_call_id(
+        &self,
+        turn_id: Uuid,
+        call_id: &str,
+    ) -> Result<Option<ToolCallRecord>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .tool_calls
+            .iter()
+            .find(|tc| tc.turn_id == turn_id && tc.call_id == call_id)
+            .cloned())
+    }
+
+    async fn update_tool_call_result(
+        &self,
+        id: Uuid,
+        result: &str,
+        model_result: &str,
+        status: &str,
+        duration_ms: i64,
+        truncated: bool,
+        total_bytes: Option<i64>,
+        execution: Option<swage_protocol::client::conversation::ToolExecution>,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
+    ) -> Result<(), StorageError> {
+        if self.fail_tool_call_settlement.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "tool-call settlement refused by the test".into(),
+            ));
+        }
+        let mut db = self.db.lock().await;
+        if let Some(tc) = db.tool_calls.iter_mut().find(|tc| tc.id == id) {
+            tc.result = Some(result.to_string());
+            tc.model_result = Some(model_result.to_string());
+            tc.status = Some(status.to_string());
+            tc.duration_ms = Some(duration_ms);
+            tc.truncated = truncated;
+            tc.total_bytes = total_bytes;
+            tc.execution = execution;
+            tc.admitted_as = admitted_as;
+        }
+        Ok(())
+    }
+
+    async fn list_tool_calls_by_turn(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Vec<ToolCallRecord>, StorageError> {
+        let db = self.db.lock().await;
+        let mut calls: Vec<ToolCallRecord> = db
+            .tool_calls
+            .iter()
+            .filter(|tc| tc.turn_id == turn_id)
+            .cloned()
+            .collect();
+        calls.sort_by_key(|tc| tc.position);
+        Ok(calls)
+    }
+}
+
+// Stub: no plugin is installed in gateway turn tests.
+#[async_trait]
+impl PluginStore for MockStorage {
+    async fn record_plugin_revision(
+        &self,
+        _revision: NewPluginRevision,
+    ) -> Result<PluginRevisionRecord, StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin installs are not exercised in turn tests".to_owned(),
+        ))
+    }
+    async fn list_plugin_revisions(&self) -> Result<Vec<PluginRevisionRecord>, StorageError> {
+        Ok(vec![])
+    }
+    async fn set_plugin_enablement(
+        &self,
+        _plugin_name: &str,
+        _topic_id: Option<Uuid>,
+        _enabled: bool,
+    ) -> Result<PluginEnablementRecord, StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin enablement is not exercised in turn tests".to_owned(),
+        ))
+    }
+    async fn list_plugin_secret_grants(
+        &self,
+    ) -> Result<Vec<swage_storage::model::PluginSecretGrant>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn set_plugin_secret_grant(
+        &self,
+        _: &swage_storage::model::PluginSecretDeclaration,
+        _: Option<Uuid>,
+    ) -> Result<swage_storage::model::PluginSecretGrantChange, StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin secret grants require SQLite".into(),
+        ))
+    }
+    async fn plugin_secret_reference(
+        &self,
+        _: &swage_storage::model::PluginSecretDeclaration,
+        _: Option<Uuid>,
+    ) -> Result<Option<String>, StorageError> {
+        Ok(None)
+    }
+    async fn record_plugin_secret_delivery(
+        &self,
+        _: &swage_storage::model::PluginSecretDeclaration,
+        _: &swage_storage::model::SecretRecord,
+        _: NewAuditEvent,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    async fn save_plugin_settings(
+        &self,
+        _plugin_name: &str,
+        _section: &str,
+        _revision: u32,
+        _values: serde_json::Value,
+    ) -> Result<PluginSettingsRecord, StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin settings are not exercised in turn tests".to_owned(),
+        ))
+    }
+    async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
+        Ok(vec![])
+    }
+    async fn list_plugin_enablement(&self) -> Result<Vec<PluginEnablementRecord>, StorageError> {
+        Ok(vec![])
+    }
+}
+
+#[async_trait]
+impl TurnGraphStore for MockStorage {
+    /// A revision is answered as recorded, so a turn test can run under
+    /// one; nothing is kept for a reload.
+    async fn record_turn_graph_revision(
+        &self,
+        revision: swage_storage::model::NewTurnGraphRevision,
+    ) -> Result<swage_storage::model::TurnGraphRevisionRecord, StorageError> {
+        Ok(swage_storage::model::TurnGraphRevisionRecord {
+            revision: revision.revision,
+            graph: revision.graph,
+            activation: revision.activation,
+            failure: revision.failure,
+            created_at: chrono::Utc::now(),
+        })
+    }
+    async fn list_turn_graph_revisions(
+        &self,
+    ) -> Result<Vec<swage_storage::model::TurnGraphRevisionRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn activate_turn_graph_revision(&self, _: u32) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+// Stub: skill activation is not exercised in gateway turn tests.
+#[async_trait]
+impl SkillActivationStore for MockStorage {
+    async fn activate_skill(
+        &self,
+        _session_id: Uuid,
+        _skill_name: &str,
+    ) -> Result<(), StorageError> {
+        if self.fail_skill_activations.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected skill activation failure".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+    async fn deactivate_skill(
+        &self,
+        _session_id: Uuid,
+        _skill_name: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+    async fn list_active_skills(
+        &self,
+        _session_id: Uuid,
+    ) -> Result<Vec<ActiveSkillRecord>, StorageError> {
+        Ok(vec![])
+    }
+    async fn clear_active_skills(&self, _session_id: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ApprovalStore for MockStorage {
+    async fn decide_session_question(
+        &self,
+        _session_id: Uuid,
+        _id: Uuid,
+        _decision: swage_storage::model::SessionQuestionDecision,
+    ) -> Result<swage_storage::model::SessionQuestionResult<()>, StorageError> {
+        unimplemented!("session decisions require SQLite in these tests")
+    }
+
+    async fn refresh_session_question(
+        &self,
+        session_id: Uuid,
+        id: Uuid,
+    ) -> Result<swage_storage::model::SessionQuestionResult<()>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        use swage_storage::model::SessionQuestionResult;
+
+        let mut db = self.db.lock().await;
+        let Some(question) = db.approvals.get_mut(&id).filter(|question| {
+            question.owner == QuestionOwner::Session(session_id)
+                && question.state == ApprovalState::Pending
+        }) else {
+            return Ok(SessionQuestionResult::Closed);
+        };
+        let now = chrono::Utc::now();
+        if question.timeout_at.is_some_and(|deadline| deadline <= now) {
+            question.state = ApprovalState::Expired;
+            question.decided_at = Some(now);
+            question.decision_reason = Some("question timed out".into());
+            return Ok(SessionQuestionResult::ExpiredNow);
+        }
+        Ok(SessionQuestionResult::InTime(()))
+    }
+
+    async fn create_approval(
+        &self,
+        approval: NewApprovalRequest,
+    ) -> Result<ApprovalRequest, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        let mut db = self.db.lock().await;
+        let session_id = match approval.owner {
+            QuestionOwner::Session(id) => Some(id),
+            QuestionOwner::Turn(id) => db
+                .turns
+                .get(&id)
+                .and_then(|turn| db.threads.get(&turn.thread_id))
+                .map(|thread| thread.session_id),
+            QuestionOwner::ReplyAction(action) => db
+                .messages
+                .iter()
+                .find(|m| m.id == action.message_id)
+                .and_then(|m| db.threads.get(&m.thread_id))
+                .map(|thread| thread.session_id),
+        };
+        let approval_req = ApprovalRequest {
+            id: Uuid::new_v4(),
+            owner: approval.owner,
+            session_id,
+            agent_id: approval.agent_id,
+            subject: approval.subject,
+            offered: approval.offered,
+            tool_name: approval.tool_name,
+            tool_arguments: approval.tool_arguments,
+            hook_name: approval.hook_name,
+            prompt: approval.prompt,
+            context: approval.context,
+            timeout_at: approval.timeout_at,
+            timeout_policy: approval.timeout_policy,
+            state: ApprovalState::Pending,
+            decision_reason: None,
+            decided_at: None,
+            created_at: chrono::Utc::now(),
+        };
+        db.approvals.insert(approval_req.id, approval_req.clone());
+        Ok(approval_req)
+    }
+
+    async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, StorageError> {
+        let approval = self.db.lock().await.approvals.get(&id).cloned();
+        let barrier = {
+            let mut hook = self.approval_read_barrier.lock().unwrap();
+            hook.as_mut().and_then(|(barrier, remaining)| {
+                if *remaining == 0 {
+                    return None;
+                }
+                *remaining -= 1;
+                Some(Arc::clone(barrier))
+            })
+        };
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+        Ok(approval)
+    }
+
+    async fn list_pending_by_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<ApprovalRequest>, StorageError> {
+        let db = self.db.lock().await;
+        let mut result: Vec<_> = db
+            .approvals
+            .values()
+            .filter(|a| a.agent_id == agent_id && a.state == ApprovalState::Pending)
+            .cloned()
+            .collect();
+        result.sort_by_key(|a| a.created_at);
+        Ok(result)
+    }
+
+    async fn list_pending_by_session(&self, _: Uuid) -> Result<Vec<ApprovalRequest>, StorageError> {
+        unimplemented!()
+    }
+
+    async fn list_all_pending(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        let db = self.db.lock().await;
+        let mut result: Vec<_> = db
+            .approvals
+            .values()
+            .filter(|a| a.state == ApprovalState::Pending)
+            .cloned()
+            .collect();
+        result.sort_by_key(|a| a.created_at);
+        Ok(result)
+    }
+
+    async fn list_approvals(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        let db = self.db.lock().await;
+        let mut result: Vec<_> = db.approvals.values().cloned().collect();
+        result.sort_by_key(|approval| std::cmp::Reverse(approval.created_at));
+        Ok(result)
+    }
+
+    async fn update_approval_state(
+        &self,
+        id: Uuid,
+        state: ApprovalState,
+        reason: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        if self.fail_next_approval_write.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "transient approval write failure".into(),
+            ));
+        }
+        if state == ApprovalState::Approved && self.pause_approved_writes.load(Ordering::SeqCst) {
+            self.approved_write_started.notify_one();
+            self.approved_write_release.notified().await;
+        }
+        let mut db = self.db.lock().await;
+        match db.approvals.get_mut(&id) {
+            None => Ok(false),
+            Some(approval) => {
+                if approval.state != ApprovalState::Pending {
+                    return Ok(false);
+                }
+                approval.state = state;
+                approval.decision_reason = reason.map(|s| s.to_string());
+                approval.decided_at = Some(chrono::Utc::now());
+                Ok(true)
+            }
+        }
+    }
+
+    async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError> {
+        let mut db = self.db.lock().await;
+        let expired_ids: Vec<_> = db
+            .approvals
+            .iter()
+            .filter(|(_, a)| matches!(a.owner, swage_protocol::client::question::QuestionOwner::Turn(id) if !db.turns.contains_key(&id)))
+            .map(|(id, _)| *id)
+            .collect();
+        let count = expired_ids.len() as u64;
+        for id in expired_ids {
+            if let Some(approval) = db.approvals.get_mut(&id)
+                && approval.state == ApprovalState::Pending
+            {
+                approval.state = ApprovalState::Expired;
+                approval.decided_at = Some(chrono::Utc::now());
+            }
+        }
+        Ok(count)
+    }
+
+    async fn remember_answer(
+        &self,
+        answer: swage_protocol::client::question::RememberedAnswer,
+        approval_id: Option<Uuid>,
+    ) -> Result<swage_storage::StoredRememberedAnswer, StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(kept) = db
+            .remembered_answers
+            .iter()
+            .find(|kept| kept.answer == answer)
+        {
+            return Ok(kept.clone());
+        }
+        let stored = swage_storage::StoredRememberedAnswer {
+            id: Uuid::new_v4(),
+            answer,
+            approval_id,
+            created_at: chrono::Utc::now(),
+        };
+        db.remembered_answers.push(stored.clone());
+        Ok(stored)
+    }
+
+    async fn remembered_answers(
+        &self,
+        place: swage_protocol::client::question::QuestionPlace,
+    ) -> Result<Vec<swage_storage::StoredRememberedAnswer>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .remembered_answers
+            .iter()
+            .filter(|kept| kept.answer.remembered_for.includes(&place))
+            .cloned()
+            .collect())
+    }
+
+    async fn every_remembered_answer(
+        &self,
+    ) -> Result<Vec<swage_storage::StoredRememberedAnswer>, StorageError> {
+        Ok(self.db.lock().await.remembered_answers.clone())
+    }
+
+    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
+        let mut db = self.db.lock().await;
+        let position = db
+            .remembered_answers
+            .iter()
+            .position(|answer| answer.id == id);
+        Ok(position.map(|index| db.remembered_answers.remove(index).answer))
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::DeliveryStore for MockStorage {
+    async fn create_delivery_record(
+        &self,
+        delivery: swage_storage::NewDeliveryRecord,
+    ) -> Result<swage_storage::DeliveryRecord, StorageError> {
+        Ok(swage_storage::DeliveryRecord {
+            id: Uuid::new_v4(),
+            session_id: delivery.session_id,
+            run_id: delivery.run_id,
+            turn_id: delivery.turn_id,
+            target: delivery.target,
+            content: delivery.content,
+            status: delivery.status,
+            error: delivery.error,
+            delivered_at: chrono::Utc::now(),
+        })
+    }
+
+    async fn list_delivery_records(
+        &self,
+    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_delivery_records_by_session(
+        &self,
+        _session_id: Uuid,
+    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::ChannelQueueStore for MockStorage {
+    async fn ingest_channel_inbound(
+        &self,
+        messages: Vec<swage_storage::NewChannelInboundMessage>,
+        _cursor_integration: &str,
+        _cursor_account: &str,
+        _cursor: &str,
+    ) -> Result<usize, StorageError> {
+        let mut db = self.db.lock().await;
+        let count = messages.len();
+        for message in messages {
+            db.channel_messages
+                .push(swage_storage::ChannelInboundMessage {
+                    id: Uuid::new_v4(),
+                    integration: message.integration,
+                    account: message.account,
+                    conversation: message.conversation,
+                    external_id: message.external_id,
+                    sender: message.sender,
+                    content: message.content,
+                    state: swage_storage::ChannelInboundMessageState::Pending,
+                    discard_reason: None,
+                    turn_id: None,
+                    received_at: chrono::Utc::now(),
+                    presented_at: None,
+                });
+        }
+        Ok(count)
+    }
+
+    async fn get_channel_cursor(
+        &self,
+        _integration: &str,
+        _account: &str,
+    ) -> Result<Option<String>, StorageError> {
+        Ok(None)
+    }
+
+    async fn list_pending_channel_messages(
+        &self,
+    ) -> Result<Vec<swage_storage::ChannelInboundMessage>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .channel_messages
+            .iter()
+            .filter(|row| row.state == swage_storage::ChannelInboundMessageState::Pending)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_pending_channel_origins(
+        &self,
+    ) -> Result<Vec<swage_storage::PendingChannelOrigin>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_pending_by_origin(
+        &self,
+        origin: swage_storage::PendingChannelOrigin,
+    ) -> Result<Vec<swage_storage::ChannelInboundMessage>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .channel_messages
+            .iter()
+            .filter(|row| {
+                row.state == swage_storage::ChannelInboundMessageState::Pending
+                    && row.integration == origin.integration
+                    && row.account == origin.account
+                    && row.conversation == origin.conversation
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn discard_channel_messages(
+        &self,
+        _message_ids: Vec<Uuid>,
+        _reason: &str,
+    ) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+
+    async fn list_channel_messages_by_turn(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Vec<swage_storage::ChannelInboundMessage>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .channel_messages
+            .iter()
+            .filter(|row| row.turn_id == Some(turn_id))
+            .cloned()
+            .collect())
+    }
+
+    async fn present_channel_messages_on(
+        &self,
+        turn_id: Uuid,
+        message_ids: &[Uuid],
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        for row in db.channel_messages.iter_mut().filter(|row| {
+            message_ids.contains(&row.id)
+                && row.state == swage_storage::ChannelInboundMessageState::Presented
+        }) {
+            row.turn_id = Some(turn_id);
+        }
+        Ok(())
+    }
+
+    async fn requeue_presented_for_inflight_turns(&self) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::AuditStore for MockStorage {
+    async fn create_audit_event(
+        &self,
+        event: swage_storage::NewAuditEvent,
+    ) -> Result<swage_storage::AuditEvent, StorageError> {
+        if self.fail_audit_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected audit write failure".into(),
+            ));
+        }
+        let event = swage_storage::AuditEvent {
+            id: event.id,
+            session_id: event.session_id,
+            entity_kind: event.entity_kind,
+            entity_id: event.entity_id,
+            event_kind: event.event_kind,
+            summary: event.summary,
+            metadata: event.metadata,
+            created_at: chrono::Utc::now(),
+        };
+        self.db.lock().await.audit_events.push(event.clone());
+        Ok(event)
+    }
+
+    async fn list_audit_events(&self) -> Result<Vec<swage_storage::AuditEvent>, StorageError> {
+        Ok(self.db.lock().await.audit_events.clone())
+    }
+
+    async fn list_audit_events_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<swage_storage::AuditEvent>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .audit_events
+            .iter()
+            .filter(|event| event.session_id == Some(session_id))
+            .cloned()
+            .collect())
+    }
+
+    async fn list_audit_events_filtered(
+        &self,
+        filter: swage_storage::AuditEventFilter,
+    ) -> Result<Vec<swage_storage::AuditEvent>, StorageError> {
+        if self.fail_audit_reads.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected audit read failure".into(),
+            ));
+        }
+        let mut events: Vec<_> = self
+            .db
+            .lock()
+            .await
+            .audit_events
+            .iter()
+            .filter(|event| {
+                filter
+                    .session_id
+                    .is_none_or(|id| event.session_id == Some(id))
+            })
+            .filter(|event| {
+                filter
+                    .entity_kind
+                    .as_deref()
+                    .is_none_or(|kind| event.entity_kind == kind)
+            })
+            .filter(|event| {
+                filter
+                    .entity_id
+                    .as_deref()
+                    .is_none_or(|id| event.entity_id == id)
+            })
+            .filter(|event| {
+                filter
+                    .event_kind
+                    .as_deref()
+                    .is_none_or(|kind| event.event_kind == kind)
+            })
+            .filter(|event| {
+                filter.before.as_ref().is_none_or(|before| {
+                    event.created_at < before.created_at
+                        || (event.created_at == before.created_at && event.id < before.id)
+                })
+            })
+            .cloned()
+            .collect();
+        events.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        events.truncate(filter.limit);
+        Ok(events)
+    }
+}
+
+fn enqueue_mock_turn_input(
+    db: &mut InMemoryDb,
+    input: swage_storage::NewQueuedTurnInput,
+) -> swage_storage::QueuedTurnInput {
+    let seq = db
+        .turn_queue
+        .iter()
+        .filter(|queued| queued.session_id == input.session_id)
+        .map(|queued| queued.seq)
+        .max()
+        .map_or(0, |seq| seq + 1);
+    let queued = swage_storage::QueuedTurnInput {
+        requested_model: input.requested_model,
+        turn_options: input.turn_options,
+        delivery_targets: input.delivery_targets,
+        attended: input.attended,
+        unattended_only: input.unattended_only,
+        client_id: input.client_id,
+        id: Uuid::new_v4(),
+        session_id: input.session_id,
+        thread_id: input.thread_id,
+        seq,
+        origin: input.origin,
+        content: input.content,
+        attachments: input.attachments,
+        schedule_run_id: input.schedule_run_id,
+        channel_message_ids: input.channel_message_ids,
+        created_at: chrono::Utc::now(),
+    };
+    db.turn_queue.push(queued.clone());
+    queued
+}
+
+#[async_trait]
+impl swage_storage::store::TurnQueueStore for MockStorage {
+    async fn enqueue_turn_inputs(
+        &self,
+        inputs: Vec<swage_storage::NewQueuedTurnInput>,
+    ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
+        let mut queued = Vec::new();
+        for input in inputs {
+            queued.push(self.enqueue_turn_input(input).await?);
+        }
+        Ok(queued)
+    }
+
+    async fn enqueue_turn_input(
+        &self,
+        input: swage_storage::NewQueuedTurnInput,
+    ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
+        let mut db = self.db.lock().await;
+        Ok(enqueue_mock_turn_input(&mut db, input))
+    }
+
+    async fn enqueue_delegation_continuation(
+        &self,
+        parent_turn_id: Uuid,
+        input: swage_storage::NewQueuedTurnInput,
+    ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
+        use swage_storage::ChannelInboundMessageState::{Pending, Presented};
+        let mut db = self.db.lock().await;
+        let parent_valid = db.turns.get(&parent_turn_id).is_some_and(|parent| {
+            (parent.state == TurnState::Delegating || parent.resume_delegation)
+                && parent.parent_turn_id.is_none()
+                && parent.thread_id == input.thread_id
+        }) && db
+            .threads
+            .get(&input.thread_id)
+            .is_some_and(|thread| thread.session_id == input.session_id);
+        let mut seen = std::collections::HashSet::new();
+        if !parent_valid
+            || input.channel_message_ids.iter().any(|id| {
+                !seen.insert(*id)
+                    || !db.channel_messages.iter().any(|row| {
+                        row.id == *id
+                            && row.state == Presented
+                            && row.turn_id == Some(parent_turn_id)
+                    })
+                    || db
+                        .turn_queue
+                        .iter()
+                        .any(|queued| queued.channel_message_ids.contains(id))
+            })
+        {
+            return Err(StorageError::QueryFailed(
+                "continuation could not claim parent or inbox rows".into(),
+            ));
+        }
+        for row in &mut db.channel_messages {
+            if seen.contains(&row.id) {
+                row.state = Pending;
+                row.turn_id = None;
+                row.presented_at = None;
+            }
+        }
+        let parent = db.turns.get_mut(&parent_turn_id).unwrap();
+        parent.state = TurnState::Interrupted;
+        parent.resume_delegation = false;
+        parent.completed_at = Some(chrono::Utc::now());
+        Ok(enqueue_mock_turn_input(&mut db, input))
+    }
+
+    async fn list_queued_turn_inputs(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
+        let db = self.db.lock().await;
+        let mut queued: Vec<_> = db
+            .turn_queue
+            .iter()
+            .filter(|queued| queued.session_id == session_id)
+            .cloned()
+            .collect();
+        queued.sort_by_key(|queued| queued.seq);
+        Ok(queued)
+    }
+
+    async fn turn_input_accounts(
+        &self,
+        batch_turn_id: Uuid,
+    ) -> Result<Vec<swage_storage::turn_input_account::TurnInputAccount>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .turn_input_accounts
+            .iter()
+            .filter(|(batch, _)| *batch == batch_turn_id)
+            .map(|(_, account)| account.clone())
+            .collect())
+    }
+    async fn drain_queued_turn_inputs(
+        &self,
+        session_id: Uuid,
+        agent_id: &str,
+    ) -> Result<Option<swage_storage::DrainedTurnQueue>, StorageError> {
+        let mut queued = self.list_queued_turn_inputs(session_id).await?;
+        let Some(first) = queued.first() else {
+            return Ok(None);
+        };
+        let thread_id = first.thread_id;
+        let group_len = queued
+            .iter()
+            .take_while(|item| item.shares_turn_with(first))
+            .count();
+        queued.truncate(group_len);
+        let user_input = queued
+            .iter()
+            .map(|item| item.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let attribution = swage_storage::model::TurnAttribution::from_queue(&queued);
+        let turn = self
+            .create_attributed_turn(
+                swage_storage::NewTurn {
+                    thread_id,
+                    agent_id: agent_id.to_string(),
+                    state: swage_storage::TurnState::Pending,
+                    user_input: Some(user_input),
+                    parent_turn_id: None,
+                },
+                attribution.clone(),
+            )
+            .await?;
+        let mut messages = Vec::new();
+        for item in &queued {
+            messages.push(
+                self.append_message_with_history(
+                    swage_storage::model::AppendMessage {
+                        client_id: item.client_id,
+                        thread_id,
+                        turn_id: Some(turn.id),
+                        role: Role::User,
+                        origin: item.origin,
+                        delivered: false,
+                        content: item.content.clone(),
+                        attachments: item.attachments.clone(),
+                        agent_id: agent_id.to_string(),
+                    },
+                    swage_storage::MessageHistory::TranscriptOnly,
+                )
+                .await?,
+            );
+        }
+        // The inbox rows the inputs name are presented by this turn, as the
+        // real drain presents them, and their chats are the turn's
+        // destinations.
+        let mut channel_origins: Vec<swage_storage::PendingChannelOrigin> = Vec::new();
+        {
+            let mut db = self.db.lock().await;
+            for item in &queued {
+                for message_id in &item.channel_message_ids {
+                    if let Some(row) = db
+                        .channel_messages
+                        .iter_mut()
+                        .find(|row| row.id == *message_id)
+                    {
+                        let origin = swage_storage::PendingChannelOrigin {
+                            integration: row.integration.clone(),
+                            account: row.account.clone(),
+                            conversation: row.conversation.clone(),
+                        };
+                        if !channel_origins.contains(&origin) {
+                            channel_origins.push(origin);
+                        }
+                        if row.state == swage_storage::ChannelInboundMessageState::Pending {
+                            row.state = swage_storage::ChannelInboundMessageState::Presented;
+                            row.turn_id = Some(turn.id);
+                            row.presented_at = Some(chrono::Utc::now());
+                        }
+                    }
+                }
+            }
+            db.turn_queue
+                .retain(|item| !queued.iter().any(|drained| drained.id == item.id));
+            for (item, message) in queued.iter().zip(&messages) {
+                db.turn_input_accounts.push((
+                    turn.id,
+                    swage_storage::turn_input_account::TurnInputAccount {
+                        message_id: message.id,
+                        source: item.into(),
+                        turn_id: turn.id,
+                        outcome: swage_storage::turn_input_account::InputOutcome::AwaitingAdmission,
+                    },
+                ));
+            }
+        }
+        Ok(Some(swage_storage::DrainedTurnQueue {
+            delivery_targets: attribution.delivery_targets,
+            attended: attribution.attended,
+            turn,
+            messages,
+            inputs: queued,
+            schedule_run_ids: Vec::new(),
+            channel_origins,
+        }))
+    }
+
+    async fn sessions_with_queued_turn_inputs(&self) -> Result<Vec<Uuid>, StorageError> {
+        let db = self.db.lock().await;
+        let mut sessions: Vec<Uuid> = db
+            .turn_queue
+            .iter()
+            .map(|queued| queued.session_id)
+            .collect();
+        sessions.sort();
+        sessions.dedup();
+        Ok(sessions)
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::AgentDefinitionStore for MockStorage {
+    async fn upsert_agent_definition(
+        &self,
+        _: swage_storage::NewAgentDefinition,
+    ) -> Result<swage_storage::AgentDefinition, StorageError> {
+        unimplemented!("turn tests do not author agent definitions")
+    }
+
+    async fn resolve_agent_definition(
+        &self,
+        _: &str,
+        _: uuid::Uuid,
+    ) -> Result<Option<swage_storage::AgentDefinition>, StorageError> {
+        // Sessions without definitions are the ordinary mock case.
+        Ok(None)
+    }
+
+    async fn list_agent_definitions(
+        &self,
+        _: Option<uuid::Uuid>,
+    ) -> Result<Vec<swage_storage::AgentDefinition>, StorageError> {
+        Ok(vec![])
+    }
+
+    async fn delete_agent_definition(
+        &self,
+        _: &str,
+        _: Option<uuid::Uuid>,
+    ) -> Result<bool, StorageError> {
+        unimplemented!("turn tests do not author agent definitions")
+    }
+}
+
+#[async_trait]
+impl swage_storage::TaskDefinitionStore for MockStorage {
+    async fn upsert_task_definition(
+        &self,
+        _: swage_storage::NewTaskDefinition,
+    ) -> Result<swage_storage::TaskDefinition, StorageError> {
+        unimplemented!("turn tests use SQLite for task definitions")
+    }
+    async fn get_task_definition(
+        &self,
+        _: &str,
+    ) -> Result<Option<swage_storage::TaskDefinition>, StorageError> {
+        Ok(None)
+    }
+    async fn list_task_definitions(
+        &self,
+    ) -> Result<Vec<swage_storage::TaskDefinition>, StorageError> {
+        Ok(vec![])
+    }
+    async fn delete_task_definition(&self, _: &str) -> Result<bool, StorageError> {
+        unimplemented!("turn tests use SQLite for task definitions")
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::ObservationStore for MockStorage {
+    async fn record_observation(
+        &self,
+        _: swage_storage::NewSourceObservation,
+    ) -> Result<swage_storage::SourceObservation, StorageError> {
+        unimplemented!("turn tests do not exercise the knowledge base")
+    }
+
+    async fn get_observation(
+        &self,
+        _: uuid::Uuid,
+    ) -> Result<Option<swage_storage::SourceObservation>, StorageError> {
+        unimplemented!("turn tests do not exercise the knowledge base")
+    }
+
+    async fn list_observations_by_topic(
+        &self,
+        _: uuid::Uuid,
+    ) -> Result<Vec<swage_storage::SourceObservation>, StorageError> {
+        unimplemented!("turn tests do not exercise the knowledge base")
+    }
+
+    async fn list_source_captures_by_scopes(
+        &self,
+        _: uuid::Uuid,
+        _: Vec<String>,
+    ) -> Result<Vec<swage_storage::SourceCapture>, StorageError> {
+        unimplemented!("turn tests do not exercise the knowledge base")
+    }
+
+    async fn add_extraction(
+        &self,
+        _: uuid::Uuid,
+        _: String,
+        _: String,
+    ) -> Result<swage_storage::ExtractionDerivation, StorageError> {
+        unimplemented!("turn tests do not exercise the knowledge base")
+    }
+
+    async fn get_extraction(
+        &self,
+        _: uuid::Uuid,
+        _: u32,
+    ) -> Result<Option<swage_storage::ExtractionDerivation>, StorageError> {
+        unimplemented!("turn tests do not exercise the knowledge base")
+    }
+
+    async fn latest_extraction(
+        &self,
+        _: uuid::Uuid,
+    ) -> Result<Option<swage_storage::ExtractionDerivation>, StorageError> {
+        unimplemented!("turn tests do not exercise the knowledge base")
+    }
+
+    async fn search_extractions(
+        &self,
+        _: uuid::Uuid,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<swage_storage::KnowledgeSearchHit>, StorageError> {
+        unimplemented!("turn tests do not exercise the knowledge base")
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::CurationAssertionStore for MockStorage {
+    async fn add_curation_assertion(
+        &self,
+        _: swage_storage::NewCurationAssertion,
+    ) -> Result<swage_storage::CurationAssertion, StorageError> {
+        unimplemented!("turn tests do not exercise knowledge curation")
+    }
+
+    async fn effective_curation_by_topic(
+        &self,
+        _: uuid::Uuid,
+    ) -> Result<Vec<swage_storage::CurationAssertion>, StorageError> {
+        unimplemented!("turn tests do not exercise knowledge curation")
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::CitationStore for MockStorage {
+    async fn add_citation(
+        &self,
+        _: swage_storage::NewKnowledgeCitation,
+    ) -> Result<swage_storage::KnowledgeCitation, StorageError> {
+        unimplemented!("turn tests do not exercise knowledge citations")
+    }
+
+    async fn get_citation(
+        &self,
+        _: uuid::Uuid,
+    ) -> Result<Option<swage_storage::KnowledgeCitation>, StorageError> {
+        unimplemented!("turn tests do not exercise knowledge citations")
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::OrientationCardStore for MockStorage {
+    async fn create_orientation_card(
+        &self,
+        _: swage_storage::NewOrientationCard,
+        _: Option<uuid::Uuid>,
+    ) -> Result<swage_storage::OrientationCard, StorageError> {
+        unimplemented!("turn tests do not exercise orientation cards")
+    }
+    async fn find_orientation_cards(
+        &self,
+        _: uuid::Uuid,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<Vec<swage_storage::OrientationCard>, StorageError> {
+        unimplemented!("turn tests do not exercise orientation cards")
+    }
+    async fn supersede_orientation_card(
+        &self,
+        _: uuid::Uuid,
+        _: uuid::Uuid,
+        _: uuid::Uuid,
+        _: String,
+        _: Option<uuid::Uuid>,
+    ) -> Result<swage_storage::OrientationCardLifecycle, StorageError> {
+        unimplemented!("turn tests do not exercise orientation cards")
+    }
+    async fn retire_orientation_card(
+        &self,
+        _: uuid::Uuid,
+        _: uuid::Uuid,
+        _: String,
+        _: Option<uuid::Uuid>,
+    ) -> Result<swage_storage::OrientationCardLifecycle, StorageError> {
+        unimplemented!("turn tests do not exercise orientation cards")
+    }
+}
+
+fn mock_secret_record(
+    secret: swage_storage::NewSecretRecord,
+) -> (swage_storage::SecretRecord, Option<String>) {
+    let record = swage_storage::SecretRecord {
+        id: secret.id,
+        name: secret.name,
+        material_kind: secret.material_kind,
+        owner_kind: secret.owner_kind,
+        backend_kind: secret.backend_kind.clone(),
+        scope_kind: secret.scope_kind,
+        scope_id: secret.scope_id,
+        reference: format!("secret://{}/{}", secret.backend_kind, secret.id),
+        external_reference: secret.external_reference,
+        metadata: secret.metadata,
+        status: "active".into(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        revoked_at: None,
+    };
+    (record, secret.value)
+}
+
+#[async_trait]
+impl swage_storage::store::SecretStore for MockStorage {
+    fn registered_secret_values(&self) -> swage_core::RegisteredSecretValues {
+        swage_core::RegisteredSecretValues::default()
+    }
+
+    async fn stored_keys_among(
+        &self,
+        _: Vec<String>,
+    ) -> Result<std::collections::HashSet<String>, StorageError> {
+        Ok(std::collections::HashSet::new())
+    }
+
+    async fn create_secret(
+        &self,
+        secret: swage_storage::NewSecretRecord,
+    ) -> Result<swage_storage::SecretRecord, StorageError> {
+        let (record, value) = mock_secret_record(secret);
+        let mut db = self.db.lock().await;
+        if let Some(value) = value {
+            db.managed_secret_values.insert(record.id, value);
+        }
+        db.secrets.insert(record.id, record.clone());
+        Ok(record)
+    }
+
+    async fn list_secrets(&self) -> Result<Vec<swage_storage::SecretRecord>, StorageError> {
+        if self.fail_secret_reads.load(Ordering::SeqCst) {
+            return Err(StorageError::ConnectionFailed(
+                "injected secret storage failure".into(),
+            ));
+        }
+        Ok(self.db.lock().await.secrets.values().cloned().collect())
+    }
+
+    async fn get_secret(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<swage_storage::SecretRecord>, StorageError> {
+        Ok(self.db.lock().await.secrets.get(&id).cloned())
+    }
+
+    async fn update_secret_value(
+        &self,
+        id: Uuid,
+        value: Option<String>,
+        external_reference: Option<String>,
+        metadata: serde_json::Value,
+    ) -> Result<swage_storage::SecretRecord, StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(value) = value {
+            db.managed_secret_values.insert(id, value);
+        }
+        let record = db
+            .secrets
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "secret".into(),
+                id: id.to_string(),
+            })?;
+        record.external_reference = external_reference;
+        record.metadata = metadata;
+        record.updated_at = chrono::Utc::now();
+        Ok(record.clone())
+    }
+
+    async fn revoke_secret(&self, id: Uuid) -> Result<swage_storage::SecretRecord, StorageError> {
+        let mut db = self.db.lock().await;
+        let record = db
+            .secrets
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "secret".into(),
+                id: id.to_string(),
+            })?;
+        record.status = "revoked".into();
+        record.updated_at = chrono::Utc::now();
+        record.revoked_at = Some(chrono::Utc::now());
+        Ok(record.clone())
+    }
+
+    async fn restore_secret(&self, id: Uuid) -> Result<swage_storage::SecretRecord, StorageError> {
+        let mut db = self.db.lock().await;
+        let record = db
+            .secrets
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "secret".into(),
+                id: id.to_string(),
+            })?;
+        record.status = "active".into();
+        record.updated_at = chrono::Utc::now();
+        record.revoked_at = None;
+        Ok(record.clone())
+    }
+
+    async fn get_managed_secret_value(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        if self.fail_secret_reads.load(Ordering::SeqCst) {
+            return Err(StorageError::ConnectionFailed(
+                "injected managed-secret storage failure".into(),
+            ));
+        }
+        Ok(self.db.lock().await.managed_secret_values.get(&id).cloned())
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::AgentMessageStore for MockStorage {
+    async fn create_agent_message(
+        &self,
+        msg: NewAgentMessage,
+    ) -> Result<AgentMessage, StorageError> {
+        msg.validate()?;
+
+        if self.require_result_working_directory.load(Ordering::SeqCst)
+            && msg.kind == swage_core::MessageKind::Result
+            && msg.payload.get("working_directory").is_none()
+        {
+            self.result_created_without_working_directory
+                .store(true, Ordering::SeqCst);
+        }
+
+        let now = chrono::Utc::now();
+        let expires_at_ms = Some(msg.expires_at_ms(now)?);
+        let record = AgentMessage {
+            topic_id: msg.topic_id,
+            expires_at_ms,
+            id: Uuid::new_v4(),
+            sender_agent_id: msg.sender_agent_id,
+            recipient_agent_id: msg.recipient_agent_id,
+            kind: msg.kind,
+            correlation_id: msg.correlation_id,
+            payload: msg.payload,
+            status: swage_core::MessageStatus::Pending,
+            failure_reason: None,
+            created_at: now,
+            delivered_at: None,
+        };
+        self.db
+            .lock()
+            .await
+            .agent_messages
+            .insert(record.id, record.clone());
+        Ok(record)
+    }
+    async fn get_agent_message(&self, id: Uuid) -> Result<Option<AgentMessage>, StorageError> {
+        Ok(self.db.lock().await.agent_messages.get(&id).cloned())
+    }
+    async fn list_pending_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<AgentMessage>, StorageError> {
+        let mut messages: Vec<_> = self
+            .db
+            .lock()
+            .await
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.recipient_agent_id == agent_id
+                    && message.status == swage_core::MessageStatus::Pending
+            })
+            .cloned()
+            .collect();
+        messages.sort_by_key(|message| message.created_at);
+        Ok(messages)
+    }
+    async fn update_agent_message_status(
+        &self,
+        id: Uuid,
+        status: swage_core::MessageStatus,
+        failure_reason: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let mut db = self.db.lock().await;
+        let Some(message) = db.agent_messages.get_mut(&id) else {
+            return Ok(false);
+        };
+        if message.status != swage_core::MessageStatus::Pending {
+            return Ok(false);
+        }
+
+        message.status = status.clone();
+        message.failure_reason = failure_reason.map(str::to_string);
+        message.delivered_at = if status == swage_core::MessageStatus::Delivered {
+            Some(chrono::Utc::now())
+        } else {
+            None
+        };
+        Ok(true)
+    }
+    async fn update_agent_message_payload(
+        &self,
+        id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        let message = db
+            .agent_messages
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "agent_message".into(),
+                id: id.to_string(),
+            })?;
+        message.payload = payload;
+        Ok(())
+    }
+    async fn find_delegate_for_thread(
+        &self,
+        thread_id: Uuid,
+        started_by: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<AgentMessage>, StorageError> {
+        let thread = thread_id.to_string();
+        let mut delegates: Vec<_> = self
+            .db
+            .lock()
+            .await
+            .agent_messages
+            .values()
+            .filter(|message| {
+                message.kind == swage_core::MessageKind::Delegate
+                    && message.payload.get("_thread_id").and_then(|v| v.as_str()) == Some(&thread)
+                    && message.created_at <= started_by
+            })
+            .cloned()
+            .collect();
+        delegates.sort_by_key(|message| message.created_at);
+        Ok(delegates.pop())
+    }
+
+    async fn list_by_correlation(
+        &self,
+        correlation_id: Uuid,
+    ) -> Result<Vec<AgentMessage>, StorageError> {
+        let mut messages: Vec<_> = self
+            .db
+            .lock()
+            .await
+            .agent_messages
+            .values()
+            .filter(|message| message.correlation_id == Some(correlation_id))
+            .cloned()
+            .collect();
+        messages.sort_by_key(|message| message.created_at);
+        Ok(messages)
+    }
+    async fn expire_due_messages(&self) -> Result<u64, StorageError> {
+        let now = chrono::Utc::now();
+        let mut db = self.db.lock().await;
+        let mut expired = 0;
+        for message in db.agent_messages.values_mut() {
+            if message.status != swage_core::MessageStatus::Pending {
+                continue;
+            }
+            if message
+                .expires_at_ms
+                .is_some_and(|deadline| deadline <= now.timestamp_millis())
+            {
+                message.status = swage_core::MessageStatus::Failed;
+                message.failure_reason = Some("delivery timeout".into());
+                message.delivered_at = None;
+                expired += 1;
+            }
+        }
+        Ok(expired)
+    }
+}

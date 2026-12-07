@@ -235,7 +235,7 @@ mod tests {
             .await
             .unwrap();
         let provider: Arc<dyn LlmProvider> =
-            Arc::new(crate::turn::tests::MockProvider::new(Vec::new()));
+            Arc::new(crate::test_support::MockProvider::new(Vec::new()));
         let state = AppState::new_with_config_root(
             storage.clone(),
             storage.clone(),

@@ -844,7 +844,7 @@ mod tests {
         let state = AppState::for_test(
             storage.clone(),
             storage.clone(),
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             Default::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -888,7 +888,7 @@ mod tests {
         let state = AppState::for_test(
             storage.clone(),
             storage,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             Default::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,

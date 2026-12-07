@@ -8,7 +8,7 @@ use swage_storage::store::TopicStore;
 use super::test_support::{
     make_router_with_provider_and_config, serve_test_router, wait_for_terminal_message_status,
 };
-use crate::turn::tests::{MockProvider, MockStorage};
+use crate::test_support::{MockProvider, MockStorage};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
