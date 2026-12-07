@@ -1,5 +1,5 @@
 ---
-description: End-to-end walkthrough of a first session — starting a session with or without a topic, optionally attaching and trusting a workspace, and choosing the agent it runs under
+description: End-to-end walkthrough of a first session — starting a session with or without a topic, optionally attaching a workspace, and choosing the agent it runs under
 ---
 
 # First session
@@ -7,9 +7,9 @@ description: End-to-end walkthrough of a first session — starting a session wi
 The [README](../README.md) covers building, starting, and configuring the
 gateway. Once it is running with at least one provider configured, the web
 UI is where the first session begins. A first session needs nothing else —
-a topic, a workspace attached to it, and trust in that workspace are
-optional steps that give agents their own memory, file access and project
-guidance, but a conversation can start without any of them.
+a topic and a workspace attached to it are optional steps that give agents
+their own memory, file access and project guidance, but a conversation can
+start without either.
 
 ## Start a conversation
 
@@ -49,9 +49,11 @@ active, or set as the topic's default, works in that workspace instead;
 otherwise it keeps its scratch directory.
 
 The top bar names the session's topic (or **General**). Clicking a topic's
-name opens its settings page, where its description, workspaces, default
-surfaces, tags and sessions are managed; every topic is also listed in the
-**Settings** sections.
+name opens its settings page, where its name, description, workspaces,
+default surfaces, tags and sessions are managed; every topic is also listed
+in the **Settings** sections. Renaming a topic changes only the name people
+see: its memory, files and configuration stay in the directory it was given
+when it was created.
 
 ## Attach a workspace
 
@@ -66,30 +68,21 @@ process's working directory; an absolute path is the safer choice.
 
 **Allow file changes** is selected by default. Leave it selected for coding,
 or clear it for a repository the agent should only read. An API attach also
-grants file changes when the request omits `permissions`. Select **Trust this
-workspace** if you want to grant that access immediately, then click
-**Attach workspace**. Once trusted, the first attachment becomes the working
+grants file changes when the request omits `permissions`. Click **Attach
+workspace**. The first folder you attach to a topic becomes the working
 folder for conversations without an explicit workspace selection.
 
-The attachment appears in the list, showing the directory path and a trust
-indicator and configured read/write access. Unless you selected trust
-during attachment, the workspace is untrusted; its configured permissions
-activate only when it is trusted. An untrusted attachment grants no file
-access or load its `AGENTS.md`. A read-only attachment still blocks
-writes unless a more specific trusted writable attachment governs the
-path. A remembered answer cannot override the read-only restriction.
+Attaching a folder trusts it. The attachment appears in the list, showing
+the directory path, a trust indicator and its configured read/write access.
+The agent's file tools can work in the folder from its next call, a turn
+already running included, and the folder's `AGENTS.md` is folded into agent
+context from the next turn. If the repository carries project-specific
+instructions or conventions in that file, agents read them alongside the
+global guidance in `~/.swage/AGENTS.md`.
 
-## Trust the workspace
-
-Workspaces start untrusted unless you choose trust during attachment.
-An untrusted workspace contributes no file access grants and no guidance. Its
-`AGENTS.md` is not read into agent context until the workspace is trusted.
-
-Click **Trust workspace** on an untrusted attachment row. Its configured
-file permissions become active: the workspace's `AGENTS.md` is folded into
-agent context for sessions in this topic. If the repository
-carries project-specific instructions or conventions in that file, agents
-will read them alongside the global guidance in `~/.swage/AGENTS.md`.
+A read-only attachment still blocks writes unless a more specific trusted
+writable attachment governs the path. A remembered answer cannot override
+the read-only restriction.
 
 [Agents and permissions](agents-and-permissions.md#operator-guidance-agentsmd)
 explains how workspace guidance layers into the full instruction chain and
@@ -97,14 +90,19 @@ what happens when multiple workspaces are attached.
 
 ## Revoke trust or detach
 
-Trust is reversible. **Revoke trust** marks the workspace untrusted — its
-file grants and guidance drop out of future turns
-without removing the attachment itself. **Detach** removes the workspace from the
-topic entirely, without touching the directory. You can detach the
-workspace sessions are working in: their next turns work in the topic's
-remaining default workspace, or in their scratch directory if there is
-none, and no other attachment becomes the default on its own. A turn
-already working in that directory has its next sandboxed command refused.
+Trust is reversible. **Revoke trust** marks the workspace untrusted without
+removing the attachment: from the next turn the topic's agents get no file
+access to it and its `AGENTS.md` is no longer read. A turn already running
+when you revoke keeps the folder for its file tools until it ends, but its
+sandboxed commands lose it at once. **Trust workspace** on an untrusted row
+restores the configured access.
+
+**Detach** removes the workspace from the topic entirely, without touching
+the directory. You can detach the workspace sessions are working in: their
+next turns work in the topic's remaining default workspace, or in their
+scratch directory if there is none, and no other attachment becomes the
+default on its own. A turn already working in a folder you detach, or whose
+trust you revoke, has its next sandboxed command refused.
 
 ## Choose an agent
 

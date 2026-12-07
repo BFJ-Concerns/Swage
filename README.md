@@ -141,8 +141,8 @@ visibly instead of silently using another configured provider.
 Choose **Close settings (×)**, then **Start** under **New session**, and ask
 for a small tool action, such as using the shell to print the working
 directory. Handle any sandbox or tool approval when it appears, after
-provider setup. [First session](docs/first-session.md) covers topics,
-workspaces and trust; none is required for a first conversation.
+provider setup. [First session](docs/first-session.md) covers topics
+and workspaces; neither is required for a first conversation.
 
 To try Swage without touching a real installation, point `SWAGE_HOME` at a
 throwaway directory: `SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway start`.
@@ -150,7 +150,7 @@ throwaway directory: `SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway sta
 ## Documentation
 
 - [First session](docs/first-session.md) — topics, attaching a repository as
-  a workspace, and trusting it.
+  a workspace, and revoking its trust.
 - [Agents and permissions](docs/agents-and-permissions.md) — agent
   definitions, `AGENTS.md` guidance, effort, tool permissions, approvals,
   sandboxing and experimentation controls.

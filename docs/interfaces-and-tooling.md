@@ -1181,6 +1181,11 @@ are cleared. See [Creating and editing
 definitions](agents-and-permissions.md#creating-and-editing-definitions) for
 the conversational route and its grant.
 
+**Configuration** — `model_provider`, `topic`, `security_settings`,
+`session_permission_preset` and `plugin_settings` read and change the
+install's settings from a conversation; see
+[Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
+
 **Session and memory** — `session_values`, `tool_result_read`,
 `material_read` and `memory_read`. `memory_read` reads a memory entry by
 its reference, from the general memory or the session's topic. Only the

@@ -1404,6 +1404,12 @@ turn's grants and installed capabilities.
 | `agent_definition` | Create, update, list or delete named agents selectable for future sessions; see [Creating and editing definitions](agents-and-permissions.md#creating-and-editing-definitions) for the grant, fields and limits |
 | `task_definition` | Create or replace (`upsert`), list or delete reusable delegated work contracts; these do not appear in the new-session picker. An upsert replaces the whole definition, so omitted fields are cleared. |
 
+### Configuration
+
+`model_provider`, `topic`, `security_settings`,
+`session_permission_preset` and `plugin_settings`: see
+[Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
+
 ### Session and memory
 
 | Tool | Use |

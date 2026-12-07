@@ -113,6 +113,36 @@ optional.
 A definition request whose `tool_permissions` contains `require_approval`
 is refused with HTTP 422, including when its value is an empty list.
 
+## Configuration in conversation
+
+Each configurable domain is one tool whose name is also its grant and the
+`entity_kind` of its `configuration_change` records
+(`swage-tool/src/configuration.rs`). The shipped `configuration` bundle is
+`agent_definition`, `model_provider`, `topic`, `security_settings` and
+`session_permission_preset`.
+
+| Tool | Actions | Changes |
+|---|---|---|
+| `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
+| `model_provider` | `list`; `update` with `provider`, `model` and `default_effort` (a level or `null` to clear) and/or `make_default: true` | The install's providers and models. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
+| `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
+| `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
+| `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section`; `save` with `plugin`, `section`, `revision`, `values` | One installed plugin's settings section, replaced whole; see [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
+
+Every applied change is one `configuration_change` event with `source` the
+tool's name and `session_id` the calling session (`config_change.rs`).
+Changes apply to turns that start after them; a session keeps a model or
+effort chosen when it started.
+
+`session_permission_preset` `switch` needs the session's running turn
+(`session_authority::Admission`); a call with none is refused with "A preset
+switch requires a running session turn." A switch to a stricter preset
+(to `read_only`, or away from `unrestricted`) takes effect at once: other
+work in the session is stopped and every further tool call in the turn is
+refused. A switch to a looser preset applies from the next turn. A
+`read_only` session's `switch` is refused like any other change.
+
 ## Effort
 
 Reasoning effort is a single provider-neutral vocabulary of seven levels,
@@ -327,7 +357,12 @@ plugin and nested Python dispatchers:
 - A tool's `CallEffect` is `Observe`, `Act` or `Run` (shell,
   `python_execute`). Read-only refuses anything but `Observe`.
 - Workspace asks per call for every `Act` and `Run` tool — anything that
-  can change state outside the conversation — when the turn is unsandboxed.
+  can change state outside the conversation — when the configuration enables
+  the sandbox and the call runs outside it (the sandbox could not start).
+  With the sandbox switched off in configuration (`sandbox_enabled = false`)
+  no such question is added: commands run unconfined under the grants'
+  ordinary review (`SessionPolicy::check_call`). Unattended turns and turns
+  that skip questions are not reviewed.
 - Unrestricted turns the sandbox off for the turn (recorded as
   `SandboxDisabled`) and allows unanswered location reach, writing a
   `reach_allowed_unanswered` audit event for each.
@@ -358,9 +393,10 @@ plugin and nested Python dispatchers:
   asked.
 - The Codex harness (`codex/mod.rs`) follows the preset within the grants:
   read-only runs its sandbox read-only and declines every command and file
-  change it asks to make; workspace writes within the workspace where a
-  write-capable tool is granted without asking; unrestricted runs it
-  without its sandbox (`danger-full-access`) under the same condition.
+  change it asks to make; workspace and unrestricted both run it
+  `workspace-write`, writing only within the workspace, where `shell`,
+  `file_write` or `file_edit` is granted without asking, and read-only
+  otherwise (`sandbox_mode`). No preset runs it without its sandbox.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 A switch to unrestricted without a remembered answer raises a question the
@@ -468,7 +504,9 @@ preventing a shared bundle label from smuggling a wider definition):
 registered tools whose calls the turn reviews, with their timers, and
 configured entries for unregistered tools whose calls would be reviewed.
 The list is empty when the preset asks nothing, questions are skipped or the
-turn is unattended. An unsandboxed workspace turn lists every acting tool.
+turn is unattended. A workspace turn whose configured sandbox is not running
+lists every acting tool; one whose sandbox is switched off in configuration
+does not.
 
 ```json
 { "allow": [...], "deny": [...], "require_approval": [...] }

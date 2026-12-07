@@ -140,7 +140,15 @@ tools can also be granted individually in **Settings → Automation**.
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model and set or clear a model's default reasoning effort. |
 | `topic` | The topics and their current settings. It can change a topic's name, description and tags. |
 | `security_settings` | The installation's or a topic's security checks and preset for new sessions. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
-| `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn. |
+| `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn; a switch to a looser one applies from the next turn. |
+
+`plugin_settings`, outside the bundle, lists, reads and saves the settings
+sections installed plugins declare (see
+[Reply controls and settings sections](interfaces-and-tooling.md#reply-controls-and-settings-sections)).
+
+An agent switches its session's preset from within one of that session's
+running turns. A call made outside a running session turn is refused with
+"A preset switch requires a running session turn."
 
 Applied changes appear in configuration history with the prior and new
 values and the session that made the change. Provider credentials are
