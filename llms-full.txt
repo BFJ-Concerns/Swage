@@ -114,6 +114,36 @@ optional.
 A definition request whose `tool_permissions` contains `require_approval`
 is refused with HTTP 422, including when its value is an empty list.
 
+## Configuration in conversation
+
+Each configurable domain is one tool whose name is also its grant and the
+`entity_kind` of its `configuration_change` records
+(`swage-tool/src/configuration.rs`). The shipped `configuration` bundle is
+`agent_definition`, `model_provider`, `topic`, `security_settings` and
+`session_permission_preset`.
+
+| Tool | Actions | Changes |
+|---|---|---|
+| `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
+| `model_provider` | `list`; `update` with `provider`, `model` and `default_effort` (a level or `null` to clear) and/or `make_default: true` | The install's providers and models. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
+| `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
+| `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
+| `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section`; `save` with `plugin`, `section`, `revision`, `values` | One installed plugin's settings section, replaced whole; see [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
+
+Every applied change is one `configuration_change` event with `source` the
+tool's name and `session_id` the calling session (`config_change.rs`).
+Changes apply to turns that start after them; a session keeps a model or
+effort chosen when it started.
+
+`session_permission_preset` `switch` needs the session's running turn
+(`session_authority::Admission`); a call with none is refused with "A preset
+switch requires a running session turn." A switch to a stricter preset
+(to `read_only`, or away from `unrestricted`) takes effect at once: other
+work in the session is stopped and every further tool call in the turn is
+refused. A switch to a looser preset applies from the next turn. A
+`read_only` session's `switch` is refused like any other change.
+
 ## Effort
 
 Reasoning effort is a single provider-neutral vocabulary of seven levels,
@@ -328,7 +358,12 @@ plugin and nested Python dispatchers:
 - A tool's `CallEffect` is `Observe`, `Act` or `Run` (shell,
   `python_execute`). Read-only refuses anything but `Observe`.
 - Workspace asks per call for every `Act` and `Run` tool — anything that
-  can change state outside the conversation — when the turn is unsandboxed.
+  can change state outside the conversation — when the configuration enables
+  the sandbox and the call runs outside it (the sandbox could not start).
+  With the sandbox switched off in configuration (`sandbox_enabled = false`)
+  no such question is added: commands run unconfined under the grants'
+  ordinary review (`SessionPolicy::check_call`). Unattended turns and turns
+  that skip questions are not reviewed.
 - Unrestricted turns the sandbox off for the turn (recorded as
   `SandboxDisabled`) and allows unanswered location reach, writing a
   `reach_allowed_unanswered` audit event for each.
@@ -342,7 +377,10 @@ plugin and nested Python dispatchers:
   interception) — unsent until its host is configured or decided. While a
   browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
   held request is decided by that call as above and then goes on unchanged,
-  a POST with its body included, or fails. With no call running, an
+  a POST with its body included, or fails. A site question cancelled by
+  stopping the turn aborts the held request: the page keeps the document
+  it had loaded, and the stop is reported with the browser's next
+  observation. With no call running, an
   undecided host is refused and reported with the next observation. A
   decided host is kept for the page only while later calls run under the
   same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset
@@ -359,9 +397,10 @@ plugin and nested Python dispatchers:
   asked.
 - The Codex harness (`codex/mod.rs`) follows the preset within the grants:
   read-only runs its sandbox read-only and declines every command and file
-  change it asks to make; workspace writes within the workspace where a
-  write-capable tool is granted without asking; unrestricted runs it
-  without its sandbox (`danger-full-access`) under the same condition.
+  change it asks to make; workspace and unrestricted both run it
+  `workspace-write`, writing only within the workspace, where `shell`,
+  `file_write` or `file_edit` is granted without asking, and read-only
+  otherwise (`sandbox_mode`). No preset runs it without its sandbox.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 A switch to unrestricted without a remembered answer raises a question the
@@ -469,7 +508,9 @@ preventing a shared bundle label from smuggling a wider definition):
 registered tools whose calls the turn reviews, with their timers, and
 configured entries for unregistered tools whose calls would be reviewed.
 The list is empty when the preset asks nothing, questions are skipped or the
-turn is unattended. An unsandboxed workspace turn lists every acting tool.
+turn is unattended. A workspace turn whose configured sandbox is not running
+lists every acting tool; one whose sandbox is switched off in configuration
+does not.
 
 ```json
 { "allow": [...], "deny": [...], "require_approval": [...] }
@@ -1190,6 +1231,9 @@ knowledge base, no inherited files or context from any topic, and no
 `topic_id` on the wire. `GET /api/topics` never lists the general scope,
 and it cannot be opened or deleted. Schedules can run in the general scope:
 a schedule created without a topic resolves to the general scope.
+A topic's `slug` is fixed when it is created and names the directory that
+holds its memory, files and configuration; renaming the topic keeps the
+`slug`, so take a topic's directory from `slug`, never from its `name`.
 
 A session without a topic sees a built-in orientation element at every
 turn. It identifies the general scope and the session's scratch directory
@@ -1223,10 +1267,11 @@ default.
 
 Attaching a folder trusts it: the file tools can work in it from the
 agent's next call, a running turn included, and its workspace guidance
-applies from the next turn. Revoking trust takes the folder away
-from the topic's agents — an untrusted attachment grants no file access
-and contributes no `AGENTS.md` — until it is trusted again. A read-only attachment still blocks writes where it governs
-the path. A deeper trusted writable attachment can grant writes inside
+applies from the next turn. An untrusted attachment grants no file access
+and contributes no `AGENTS.md`. Revoking trust applies from the next turn: a
+turn already running keeps the folder for its file tools until it ends,
+while its sandboxed commands lose it at once. A read-only attachment still
+blocks writes where it governs the path. A deeper trusted writable attachment can grant writes inside
 its own root. Revocation keeps the access mode and attachment. Detach
 clears active references to it. Later turns use the remaining default
 attachment if eligible, or session scratch
@@ -1489,11 +1534,18 @@ from `GET /api/threads/{id}` (`ConversationThreadDetail`).
 | Route | Method | Purpose |
 |---|---|---|
 | `/api/conversations/{id}/branches` | GET | List a conversation's branches (`ConversationBranchListResponse`) |
-| `/api/conversations/{id}/branches` | POST | Branch at a message (`CreateConversationBranchRequest`: `thread_id`, `from_message_id`) → `ConversationBranchResponse` (201) |
+| `/api/conversations/{id}/branches` | POST | Branch at a message (`CreateConversationBranchRequest`: `thread_id`, `from_message_id`, optional `before`: `true` ends the copied history immediately before that message) → `ConversationBranchResponse` (201) |
 | `/api/threads/{id}` | GET | Read one thread with its messages and, for a branch, its lineage |
 | `/api/threads/{id}/abandon` | POST | Abandon a branch: it keeps its history and lineage but takes no further turns |
 
 All four routes are in the client route manifest.
+
+To edit or repeat a request, branch with `before: true` at the request's
+message and submit the new text with `POST /api/turns`, `thread_id` set to
+the branch's thread. A person-authored
+`MessageView` whose recorded `content` was rewritten on admission carries
+the text as sent in `submitted_content`; resubmit that, not `content`, so an
+inbound hook rewrites it once.
 
 ### Branch listing
 
@@ -2288,8 +2340,13 @@ Keep reading the socket and send `POST /api/turns` with
 The HTTP response is `202 Accepted`. On an idle conversation its
 `turn_id` identifies the new turn. If the response says `"status":"queued"`,
 `turn_id` identifies the running turn the request found on its thread, or is
-null when the gateway could not identify one. Match `queued.id` against
-`queued_ids` in `queue_drained` to find the new turn's ID.
+null when the gateway could not identify one. When the queue drains,
+`queue_drained` lists `queued.id` in `queued_ids` with the turn ID of the
+whole batch. A request in the batch that an inbound hook or admission
+refuses takes a failed turn of its own instead, so the batch's turn is not
+always the request's. The request's own turn is the `turn_id` on its message
+in `GET /api/conversations/<id>` (`ConversationDetail.messages`); poll that
+turn for the request's record.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the
@@ -2304,9 +2361,7 @@ events sent while it is disconnected.
 ## Build and test commands
 
 See [Build and test commands](../docs/interfaces-and-tooling.md#build-and-test-commands)
-for test prerequisites, runner selection and scratch scope. `just verify`
-adds repository checks to the test suite. Its cleanup runs `cargo sweep`
-when `cargo-sweep` is installed.
+for test prerequisites, runner selection and scratch scope.
 
 ## Client-side route preservation
 
@@ -2444,8 +2499,11 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     and returns the call to make. The session's permission and approval
     checks apply to the returned call. A failed step refuses the call.
   - `tool_dispatch`, after: receives `ToolResult`
-    `{call_id, content, is_error}` for a tool that ran and returns the
-    content the model reads. `call_id` and `is_error` must not change. A
+    `{call_id, content, is_error}` for a tool that returned output
+    (`is_error` when its outcome was not success) and returns the
+    content the model reads. A call refused before execution, a tool whose
+    execution returned an error, and a `delegate` call skip it
+    (`ToolDispatcher::after_run` in `swage-tool/src/dispatch.rs`). `call_id` and `is_error` must not change. A
     failed step leaves the result unchanged.
   - `context_program`, before: receives `ContextProgramInput` and returns
     the elements the program composes. It may drop, reorder,
@@ -2488,13 +2546,30 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   serving turn's model, a delegated agent's included. Workers of a
   workflow run that a session starts, and of the workflows it composes,
   run under that session's permission preset. Stopping the turn cancels a
-  step's workflow run. That run's workers, and those of the workflows it
-  composes, run without the step, so a step never starts itself again.
-- A hook is `{point, plugin, mode}`. Points are `message_inbound`,
+  step's workflow run. That run records the step (`graph_step`), and its
+  workers' turns, and those of the workflows it composes, serve the active
+  graph without that step (`served_graph` in `turn.rs`). An agent a worker
+  delegates to serves the whole graph, the step included, as do the
+  workers of a workflow filling `succession`, which records no step.
+- A hook is `{point, plugin, mode, function?}`. Points are `message_inbound`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.
   Modes are `observe`, `rewrite` and `veto` in ascending order. The requested
-  mode must be at or below the declared mode.
+  mode must be at or below the declared mode. `function` (`[a-z][a-z0-9_]*`,
+  unique at the point) makes the position a shared function: candidates
+  are the serving packages whose `variant_of` lists
+  `hooks.<point>.<function>` and whose declared mode the attachment's
+  `mode` accepts; the session's recorded draw at that location picks one,
+  `plugin` is the default with experimentation off, and a position with no
+  eligible choice is skipped (`hooks.skipped`). A `tool_call` hook sees the
+  model's calls and the nested calls of the `python_execute` programs the
+  turn runs, a delegated child's included; a question about a rewritten
+  call shows it as the hook left it, and the approved call reruns as left,
+  past the hook. A plugin's `swage.callTool` calls, and Python run through
+  them, are not hooked. The settled `tool_call` audit event carries
+  `admitted_as` (tool and arguments) when the call ran as something other
+  than what was raised; its summary reads `tool <raised> ran as <admitted>
+  <status>` when the tool differs.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
@@ -2655,6 +2730,12 @@ turn's grants and installed capabilities.
 |---|---|
 | `agent_definition` | Create, update, list or delete named agents selectable for future sessions; see [Creating and editing definitions](agents-and-permissions.md#creating-and-editing-definitions) for the grant, fields and limits |
 | `task_definition` | Create or replace (`upsert`), list or delete reusable delegated work contracts; these do not appear in the new-session picker. An upsert replaces the whole definition, so omitted fields are cleared. |
+
+### Configuration
+
+`model_provider`, `topic`, `security_settings`,
+`session_permission_preset` and `plugin_settings`: see
+[Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Session and memory
 
