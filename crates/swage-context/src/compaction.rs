@@ -13,7 +13,10 @@
 //! 3. All other non-system messages are candidates for removal, oldest first.
 //!    A message that raised tool calls is removed together with the results
 //!    that follow it, so no result is left without its call.
-//! 4. Removal stops as soon as the total token count is within budget.
+//! 4. Removal stops as soon as the total token count is within budget and the
+//!    kept conversation opens, after its system messages, on a person's
+//!    message: a conversation just cut down is one a person is in the middle
+//!    of, and a provider may refuse one that opens on the model's own turn.
 
 use crate::report::CompactionRecord;
 use crate::tokeniser::Tokeniser;
@@ -99,7 +102,7 @@ impl TruncationCompactor {
         let mut running_total = tokens_before;
 
         for round in rounds {
-            if running_total <= budget {
+            if running_total <= budget && is_persons_message(&messages[round[0]]) {
                 break;
             }
             for index in round {
@@ -187,7 +190,20 @@ fn find_protected_start(messages: &[ChatMessage]) -> usize {
     while start > 0 && start < messages.len() && messages[start].carries_tool_result() {
         start -= 1;
     }
+    // The exchange began with the person's message its tool rounds answer,
+    // so the region reaches back to it and the kept conversation opens on it.
+    if start < messages.len()
+        && let Some(person) = messages[..=start].iter().rposition(is_persons_message)
+    {
+        start = person;
+    }
     start
+}
+
+/// A message a person sent, as against a tool result replayed in the user
+/// role or the model's own turn.
+fn is_persons_message(message: &ChatMessage) -> bool {
+    message.role() == Role::User && !message.carries_tool_result()
 }
 
 #[cfg(test)]
@@ -386,8 +402,44 @@ mod tests {
         let (result, record) = compactor.compact(msgs, budget, &t);
 
         assert_eq!(swage_core::incomplete_tool_round(&result), None);
-        assert_eq!(record.messages_removed, 3);
-        assert_eq!(result[0].text_content(), "There are three files.");
+        // The reply the round led to goes too, so the kept conversation
+        // opens on the person's next message.
+        assert_eq!(record.messages_removed, 4);
+        assert_eq!(result[0].text_content(), "Read the first.");
+    }
+
+    /// However tight the budget, what is kept opens after its system
+    /// messages on a person's message: the exchange in progress reaches back
+    /// past its tool rounds to the message that began it.
+    #[test]
+    fn a_cut_down_conversation_opens_on_a_persons_message() {
+        let compactor = TruncationCompactor::new();
+        let t = tokeniser();
+        let call = |id: &str| swage_core::ToolCall {
+            call_id: id.into(),
+            name: "file_list".into(),
+            arguments: serde_json::json!({}),
+        };
+        let msgs = vec![
+            make(Role::System, "You are helpful."),
+            make(Role::User, "List the files."),
+            ChatMessage::assistant_tool_calls("", vec![call("c1")]),
+            ChatMessage::tool_result("c1", "a.txt"),
+            make(Role::Assistant, "One file."),
+            make(Role::User, "Now list them again."),
+            ChatMessage::assistant_tool_calls("", vec![call("c2")]),
+            ChatMessage::tool_result("c2", "a.txt"),
+            make(Role::Assistant, "Still one."),
+        ];
+
+        let (result, record) = compactor.compact(msgs, 1, &t);
+
+        assert_eq!(swage_core::incomplete_tool_round(&result), None);
+        assert_eq!(record.messages_removed, 4);
+        assert_eq!(result[0].role(), Role::System);
+        assert_eq!(result[1].role(), Role::User);
+        assert_eq!(result[1].text_content(), "Now list them again.");
+        assert_eq!(result.len(), 5);
     }
 
     /// A tool round replayed in a user-role message is not taken for the
@@ -421,7 +473,10 @@ mod tests {
         let (result, record) = compactor.compact(msgs, 1, &t);
 
         assert_eq!(swage_core::incomplete_tool_round(&result), None);
-        assert_eq!(record.messages_removed, 1);
+        // The exchange in progress began with the person's question, so it
+        // is kept whole.
+        assert_eq!(record.messages_removed, 0);
+        assert_eq!(result[0].role(), Role::User);
     }
 
     // ── Budget already exceeded by protected content ──────────────────────────
