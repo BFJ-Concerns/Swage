@@ -213,7 +213,7 @@ impl super::Tool for ModelProviderTool {
                                 "no provider '{provider}'; list returns the configured provider ids"
                             ))
                         })?;
-                        if matches!(&reasoning_replay, Given::Value(_))
+                        if reasoning_replay != Given::Absent
                             && !supports_reasoning_replay(&endpoint.protocol)
                         {
                             return Err(ApiError::validation(format!(
@@ -469,45 +469,44 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn earlier_reasoning_updates_are_refused_for_plugin_and_codex_providers() {
         let (context, state, _session_id, _home) = configured_session().await;
-        for protocol in [ProviderProtocol::Plugin, ProviderProtocol::Codex] {
-            change_settings(
-                &state,
-                ConfigChangeCaller::OPERATOR_HTTP,
-                SettingsEntity::Document,
-                |document| {
-                    let endpoint = document.providers.get_mut("local").unwrap();
-                    endpoint.protocol = protocol;
-                    endpoint.adapter = Some("example/provider".into());
-                    document
-                        .models
-                        .get_mut("local:fast")
-                        .unwrap()
-                        .capabilities
-                        .reasoning_replay = Some(ReasoningReplay::EveryRequest);
-                    Ok(SettingsEdit {
-                        action: "save_settings",
-                        summary: "saved settings".into(),
-                    })
-                },
-            )
-            .await
-            .unwrap();
-
-            let error = ModelProviderTool
-                .execute(
-                    json!({
-                        "action": "update", "provider": "local", "model": "local:fast",
-                        "reasoning_replay": "tool_rounds", "default_effort": "high"
-                    }),
-                    &context,
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("does not support Earlier reasoning")
+        for protocol in [
+            swage_config::Protocol::Plugin,
+            swage_config::Protocol::Codex,
+        ] {
+            // Seed the serving configuration directly because the settings
+            // loader currently rejects enabling the built-in Codex runtime.
+            let mut config = state.active_config();
+            config.providers.entries.get_mut("local").unwrap().protocol = protocol;
+            config
+                .models
+                .entries
+                .get_mut("local:fast")
+                .unwrap()
+                .capabilities
+                .reasoning_replay = Some(ReasoningReplay::EveryRequest);
+            state.replace_runtime(
+                config,
+                state.active_provider(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
             );
+
+            for setting in [json!("tool_rounds"), Value::Null] {
+                let error = ModelProviderTool
+                    .execute(
+                        json!({
+                            "action": "update", "provider": "local", "model": "local:fast",
+                            "reasoning_replay": setting, "default_effort": "high"
+                        }),
+                        &context,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("does not support Earlier reasoning")
+                );
+            }
             let model = &state.active_config().models.entries["local:fast"];
             assert_eq!(
                 model.capabilities.reasoning_replay,
