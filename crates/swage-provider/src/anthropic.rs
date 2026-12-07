@@ -17,9 +17,13 @@ use swage_core::{
 
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
-    CallObservation, CallReport, LlmProvider, ProviderConfig, spawn_stream_forwarder,
-    stream_ended_early,
+    CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
+    spawn_stream_forwarder, stream_ended_early,
 };
+
+/// The name this adapter's reasoning is kept under when its configuration
+/// names no provider.
+const ADAPTER: &str = "anthropic";
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -615,17 +619,17 @@ impl AnthropicStreamWitness {
     }
 }
 
-/// `model` is the model the request named, which the stream's thinking is
-/// kept for.
+/// `origin` is the provider and model the request went to, for which the
+/// stream's thinking is kept.
 async fn forward_anthropic_stream(
     metadata: StreamResponseMetadata,
-    model: String,
+    origin: ReasoningOrigin,
     sse_stream: impl Stream<Item = Result<SseEvent, ProviderError>>,
     tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
 ) {
     tokio::pin!(sse_stream);
     let mut tool_acc = ToolUseAccumulator::new();
-    let mut thinking_acc = ThinkingAccumulator::new(model);
+    let mut thinking_acc = ThinkingAccumulator::new(origin);
     let mut witness = AnthropicStreamWitness::new(metadata.status, metadata.request_id);
     let mut usage = crate::provider::ReportedUsage::default();
     let mut stopped = false;
@@ -742,7 +746,7 @@ async fn forward_anthropic_stream(
 /// `signature_delta`; a redacted block arrives whole in its start. Each is
 /// emitted as `StreamChunk::NativeReasoning` when its block stops.
 struct ThinkingAccumulator {
-    model: String,
+    origin: ReasoningOrigin,
     pending: Option<PendingThinking>,
 }
 
@@ -752,9 +756,9 @@ enum PendingThinking {
 }
 
 impl ThinkingAccumulator {
-    fn new(model: String) -> Self {
+    fn new(origin: ReasoningOrigin) -> Self {
         Self {
-            model,
+            origin,
             pending: None,
         }
     }
@@ -814,11 +818,10 @@ impl ThinkingAccumulator {
                         "data": data,
                     }),
                 };
-                Some(StreamChunk::NativeReasoning(NativeReasoning {
-                    format: NativeReasoningFormat::AnthropicMessages,
-                    model: self.model.clone(),
-                    item,
-                }))
+                Some(StreamChunk::NativeReasoning(
+                    self.origin
+                        .keep(NativeReasoningFormat::AnthropicMessages, item),
+                ))
             }
             _ => None,
         }
@@ -987,7 +990,7 @@ impl AnthropicProvider {
 
     fn make_http_client(&self, stream: bool) -> HttpClient {
         HttpClient::new(
-            self.config.provider_id_or("anthropic"),
+            self.config.provider_id_or(ADAPTER),
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
@@ -1129,11 +1132,11 @@ impl AnthropicProvider {
     ///
     /// System-role messages are extracted and concatenated into a single
     /// system string (returned as `Option<String>`). Remaining messages
-    /// become `AnthropicMessage` entries in order. `model` is the model the
-    /// request goes to: reasoning it produced earlier is sent back to it.
+    /// become `AnthropicMessage` entries in order, each opened by the kept
+    /// thinking that `sends_back` accepts.
     fn to_anthropic_messages(
         messages: &[ChatMessage],
-        model: &str,
+        sends_back: &dyn Fn(&NativeReasoning) -> bool,
     ) -> (Option<String>, Vec<AnthropicMessage>) {
         let system_parts: Vec<String> = messages
             .iter()
@@ -1158,7 +1161,7 @@ impl AnthropicProvider {
             .iter()
             .filter(|m| m.role() != Role::System)
             .map(|m| {
-                let content = Self::message_content_for_anthropic(m, model);
+                let content = Self::message_content_for_anthropic(m, sends_back);
                 AnthropicMessage {
                     role: m.role().to_string(),
                     content,
@@ -1170,16 +1173,16 @@ impl AnthropicProvider {
     }
 
     /// A message's content, opened by the thinking that led to it where
-    /// that thinking is `model`'s own: it goes back as the API returned it,
-    /// signature and all. Thinking from another model or provider is left
-    /// out, as no signature of theirs is this model's to check.
-    fn message_content_for_anthropic(message: &ChatMessage, model: &str) -> MessageContent {
+    /// `sends_back` accepts it: it goes back as the API returned it,
+    /// signature and all.
+    fn message_content_for_anthropic(
+        message: &ChatMessage,
+        sends_back: &dyn Fn(&NativeReasoning) -> bool,
+    ) -> MessageContent {
         let mut blocks: Vec<serde_json::Value> = message
             .reasoning()
             .iter()
-            .filter(|kept| {
-                kept.format == NativeReasoningFormat::AnthropicMessages && kept.model == model
-            })
+            .filter(|kept| sends_back(kept))
             .map(|kept| kept.item.clone())
             .collect();
         let content = Self::message_body_for_anthropic(message);
@@ -1258,10 +1261,6 @@ impl AnthropicProvider {
                     "type": "text",
                     "text": text,
                 }),
-                ToolReplayPart::Reasoning { content, .. } => serde_json::json!({
-                    "type": "text",
-                    "text": content,
-                }),
                 ToolReplayPart::ToolCall {
                     call_id,
                     name,
@@ -1296,6 +1295,24 @@ impl AnthropicProvider {
     /// System messages are extracted to the top-level `system` field.
     /// The model from the request overrides the provider's configured model
     /// when present.
+    /// `messages` as the request to `model` sends them, carrying the thinking
+    /// this provider's `model` produced, unless the model is set to have none
+    /// sent back.
+    fn wire_messages(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+    ) -> (Option<String>, Vec<AnthropicMessage>) {
+        Self::to_anthropic_messages(messages, &|kept| {
+            self.config.sends_back(
+                kept,
+                NativeReasoningFormat::AnthropicMessages,
+                ADAPTER,
+                model,
+            )
+        })
+    }
+
     fn build_request_for_completion(
         &self,
         request: &CompletionRequest,
@@ -1305,7 +1322,7 @@ impl AnthropicProvider {
             .model
             .clone()
             .unwrap_or_else(|| self.config.model.clone());
-        let (system, messages) = Self::to_anthropic_messages(&request.messages, &model);
+        let (system, messages) = self.wire_messages(&request.messages, &model);
         let (output_config, thinking) = request
             .effort
             .as_ref()
@@ -1359,7 +1376,7 @@ impl AnthropicProvider {
             .model
             .clone()
             .unwrap_or_else(|| self.config.model.clone());
-        let (system, messages) = Self::to_anthropic_messages(&request.messages, &model);
+        let (system, messages) = self.wire_messages(&request.messages, &model);
 
         let tools = request
             .tool_definitions
@@ -1638,6 +1655,7 @@ impl LlmProvider for AnthropicProvider {
         let client = self.make_http_client(true);
         let caller = request.max_tokens;
         let stated_output_limits = self.stated_output_limits.clone();
+        let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
             let (metadata, sse_stream) = match client
@@ -1654,7 +1672,7 @@ impl LlmProvider for AnthropicProvider {
                 }
             };
 
-            forward_anthropic_stream(metadata, body.model.clone(), sse_stream, tx).await;
+            forward_anthropic_stream(metadata, origin, sse_stream, tx).await;
         })
     }
 }
@@ -1666,6 +1684,7 @@ impl LlmProvider for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swage_core::ReasoningReplay;
 
     #[tokio::test]
     async fn continuity_recorded_proxy_summary_decodes_through_complete() {
@@ -2001,7 +2020,8 @@ mod tests {
                 status: 200,
                 request_id: Some("req_fixture".to_owned()),
             },
-            "claude-test".to_owned(),
+            ProviderConfig::new("key", "claude-test", "http://localhost")
+                .reasoning_origin(ADAPTER, "claude-test"),
             futures::stream::iter(events),
             tx,
         )
@@ -2817,8 +2837,7 @@ mod tests {
             ],
         );
 
-        let (_system, messages) =
-            AnthropicProvider::to_anthropic_messages(&[message], "claude-test");
+        let (_system, messages) = AnthropicProvider::to_anthropic_messages(&[message], &|_| true);
         let body = serde_json::to_value(&messages[0]).unwrap();
         assert_eq!(
             body["content"],
@@ -2839,8 +2858,7 @@ mod tests {
             }],
         );
 
-        let (_system, messages) =
-            AnthropicProvider::to_anthropic_messages(&[message], "claude-test");
+        let (_system, messages) = AnthropicProvider::to_anthropic_messages(&[message], &|_| true);
         let body = serde_json::to_value(&messages[0]).unwrap();
         assert_eq!(
             body,
@@ -3045,7 +3063,7 @@ mod tests {
         );
 
         let (_system, wire_messages) =
-            AnthropicProvider::to_anthropic_messages(&messages, "claude-test");
+            AnthropicProvider::to_anthropic_messages(&messages, &|_| true);
         let assistant = serde_json::to_value(&wire_messages[0]).unwrap();
         let user = serde_json::to_value(&wire_messages[1]).unwrap();
         let assistant_blocks = assistant["content"].as_array().unwrap();
@@ -3061,9 +3079,10 @@ mod tests {
         assert_eq!(user_blocks[0]["content"], "/workspace");
     }
 
-    fn kept_thinking(model: &str, signature: &str) -> NativeReasoning {
+    fn kept_thinking(provider: &str, model: &str, signature: &str) -> NativeReasoning {
         NativeReasoning {
             format: NativeReasoningFormat::AnthropicMessages,
+            provider: provider.to_owned(),
             model: model.to_owned(),
             item: serde_json::json!({
                 "type": "thinking",
@@ -3073,9 +3092,19 @@ mod tests {
         }
     }
 
+    fn provider_for(provider: &str, replay: Option<ReasoningReplay>) -> AnthropicProvider {
+        AnthropicProvider::from_config(
+            ProviderConfig::new("key", "claude-test", "http://localhost")
+                .with_provider_id(provider)
+                .with_reasoning_replay(replay),
+        )
+    }
+
     /// A tool round's thinking goes back ahead of its call, as returned, to
-    /// the model that produced it; another model's thinking, or reasoning in
-    /// another provider's form, is left out.
+    /// the model on the provider that produced it; another model's thinking,
+    /// another provider's with the same model name, or reasoning in another
+    /// provider's form, is left out; and a model set to have none sent back
+    /// is sent none.
     #[test]
     fn own_thinking_opens_the_message_it_led_to_and_no_other_is_sent() {
         let mut messages = swage_core::build_tool_round_messages_with_reasoning(
@@ -3091,23 +3120,27 @@ mod tests {
             }],
             "",
             &[
-                kept_thinking("claude-test", "sig-own"),
-                kept_thinking("claude-other", "sig-other"),
+                kept_thinking("house", "claude-test", "sig-own"),
+                kept_thinking("house", "claude-other", "sig-other"),
+                kept_thinking("mirror", "claude-test", "sig-mirror"),
                 NativeReasoning {
                     format: NativeReasoningFormat::OpenaiResponses,
+                    provider: "house".into(),
                     model: "claude-test".into(),
                     item: serde_json::json!({"type": "reasoning", "summary": []}),
                 },
             ],
-            &[],
         );
         messages.push(
-            ChatMessage::new(Role::Assistant, "Done.")
-                .with_reasoning(vec![kept_thinking("claude-test", "sig-reply")]),
+            ChatMessage::new(Role::Assistant, "Done.").with_reasoning(vec![kept_thinking(
+                "house",
+                "claude-test",
+                "sig-reply",
+            )]),
         );
 
         let (_system, wire_messages) =
-            AnthropicProvider::to_anthropic_messages(&messages, "claude-test");
+            provider_for("house", None).wire_messages(&messages, "claude-test");
         let wire = serde_json::to_value(&wire_messages).unwrap();
 
         assert_eq!(
@@ -3125,11 +3158,20 @@ mod tests {
             ])
         );
 
-        let (_system, elsewhere) =
-            AnthropicProvider::to_anthropic_messages(&messages, "claude-third");
-        let elsewhere = serde_json::to_value(&elsewhere).unwrap();
-        assert_eq!(elsewhere[0]["content"][0]["type"], "tool_use");
-        assert_eq!(elsewhere[2]["content"], "Done.");
+        for (provider, replay, model) in [
+            ("house", None, "claude-third"),
+            ("mirror-two", None, "claude-test"),
+            ("house", Some(ReasoningReplay::Off), "claude-test"),
+        ] {
+            let (_system, elsewhere) =
+                provider_for(provider, replay).wire_messages(&messages, model);
+            let elsewhere = serde_json::to_value(&elsewhere).unwrap();
+            assert_eq!(
+                elsewhere[0]["content"][0]["type"], "tool_use",
+                "{provider} {model}"
+            );
+            assert_eq!(elsewhere[2]["content"], "Done.", "{provider} {model}");
+        }
     }
 
     /// Thinking streams in pieces and is kept whole, signature included, for
@@ -3201,6 +3243,7 @@ mod tests {
             [
                 &NativeReasoning {
                     format: NativeReasoningFormat::AnthropicMessages,
+                    provider: "anthropic".into(),
                     model: "claude-test".into(),
                     item: serde_json::json!({
                         "type": "thinking",
@@ -3210,6 +3253,7 @@ mod tests {
                 },
                 &NativeReasoning {
                     format: NativeReasoningFormat::AnthropicMessages,
+                    provider: "anthropic".into(),
                     model: "claude-test".into(),
                     item: serde_json::json!({"type": "redacted_thinking", "data": "ZW5j"}),
                 },

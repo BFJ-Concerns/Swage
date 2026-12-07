@@ -10,6 +10,10 @@ import type { NativeReasoningFormat } from "./NativeReasoningFormat";
  */
 export type NativeReasoning = { format: NativeReasoningFormat,
 /**
+ * The configured provider whose model produced it.
+ */
+provider: string,
+/**
  * The model id the request that produced it named.
  */
 model: string,

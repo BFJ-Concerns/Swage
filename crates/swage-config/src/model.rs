@@ -148,7 +148,35 @@ pub struct ModelEndpointConfig {
     pub capabilities: ModelCapabilitiesConfig,
 }
 
-pub use swage_protocol::client::settings::ModelCapabilitiesConfig;
+pub use swage_protocol::client::settings::{ModelCapabilitiesConfig, ReasoningReplay};
+
+impl ModelEndpointConfig {
+    /// How far this model's earlier reasoning is sent back to it when
+    /// `protocol` serves it: the model's own setting, or, where it sets none,
+    /// the protocol's default.
+    pub fn reasoning_replay(&self, protocol: &Protocol) -> ReasoningReplay {
+        self.capabilities
+            .reasoning_replay
+            .unwrap_or_else(|| protocol.default_reasoning_replay())
+    }
+}
+
+impl Protocol {
+    /// How far a model this protocol serves has its earlier reasoning sent
+    /// back when the model sets nothing: every request wherever Swage knows
+    /// the form the protocol takes reasoning in, and never where it does not,
+    /// as for Codex or a plugin's adapter.
+    pub fn default_reasoning_replay(&self) -> ReasoningReplay {
+        match self {
+            Self::OpenAi
+            | Self::OpenAiResponses
+            | Self::Anthropic
+            | Self::Google
+            | Self::OpenRouter => ReasoningReplay::EveryRequest,
+            Self::Codex | Self::Plugin => ReasoningReplay::Off,
+        }
+    }
+}
 
 /// Configured LLM models keyed by app-level model id.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -642,6 +670,50 @@ pub use swage_protocol::client::settings_section::HierarchyLevel;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unset, a model's reasoning is sent back on every request wherever
+    /// its protocol's form is known and never through a plugin's adapter; a
+    /// setting of its own stands on any protocol.
+    #[test]
+    fn reasoning_replay_defaults_by_protocol_and_a_setting_overrides_it() {
+        let unset = ModelEndpointConfig::default();
+        for protocol in [
+            Protocol::OpenAi,
+            Protocol::OpenAiResponses,
+            Protocol::Anthropic,
+            Protocol::Google,
+            Protocol::OpenRouter,
+        ] {
+            assert_eq!(
+                unset.reasoning_replay(&protocol),
+                ReasoningReplay::EveryRequest,
+                "{protocol:?}"
+            );
+        }
+        for protocol in [Protocol::Codex, Protocol::Plugin] {
+            assert_eq!(
+                unset.reasoning_replay(&protocol),
+                ReasoningReplay::Off,
+                "{protocol:?}"
+            );
+        }
+
+        let set = |replay| ModelEndpointConfig {
+            capabilities: ModelCapabilitiesConfig {
+                reasoning_replay: Some(replay),
+                ..ModelCapabilitiesConfig::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        assert_eq!(
+            set(ReasoningReplay::Off).reasoning_replay(&Protocol::Anthropic),
+            ReasoningReplay::Off
+        );
+        assert_eq!(
+            set(ReasoningReplay::ToolRounds).reasoning_replay(&Protocol::Plugin),
+            ReasoningReplay::ToolRounds
+        );
+    }
 
     fn route_catalogues() -> (ModelCatalogConfig, ProviderCatalogConfig) {
         let mut models = ModelCatalogConfig {

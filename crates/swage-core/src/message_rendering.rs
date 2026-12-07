@@ -7,9 +7,7 @@ pub fn render_message_for_model_context(message: &ChatMessage) -> String {
 
     if let Some(replay) = message.tool_replay() {
         for part in replay {
-            let Some(part) = render_tool_replay_part(part) else {
-                continue;
-            };
+            let part = render_tool_replay_part(part);
             if !rendered.is_empty() {
                 rendered.push(' ');
             }
@@ -78,16 +76,9 @@ fn text_content(message: &ChatMessage) -> String {
         .join(" ")
 }
 
-fn render_tool_replay_part(part: &ToolReplayPart) -> Option<String> {
-    Some(match part {
+fn render_tool_replay_part(part: &ToolReplayPart) -> String {
+    match part {
         ToolReplayPart::Text { text } => text.clone(),
-        ToolReplayPart::Reasoning { content, .. } if content.is_empty() => return None,
-        ToolReplayPart::Reasoning { content, .. } => {
-            format!(
-                "[reasoning content={}]",
-                compact_json(&serde_json::json!(content))
-            )
-        }
         ToolReplayPart::ToolCall {
             call_id,
             name,
@@ -112,7 +103,7 @@ fn render_tool_replay_part(part: &ToolReplayPart) -> Option<String> {
             );
             rendered
         }
-    })
+    }
 }
 
 fn compact_json(value: &serde_json::Value) -> String {
@@ -155,28 +146,6 @@ mod tests {
         assert!(tool_use.contains(r#""query":"weather""#));
         assert!(tool_result.contains("[tool_result tool_use_id=call_1 is_error=true"));
         assert!(tool_result.contains(r#""failed""#));
-    }
-
-    #[test]
-    fn transcript_keeps_reasoning_text_and_omits_provider_replay_details() {
-        let message = ChatMessage::with_tool_replay(
-            Role::Assistant,
-            vec![
-                ToolReplayPart::Reasoning {
-                    content: "Read the test output.".into(),
-                    details: Some(serde_json::json!({"signature": "opaque-signature"})),
-                },
-                ToolReplayPart::Reasoning {
-                    content: String::new(),
-                    details: Some(serde_json::json!({"encrypted_content": "opaque-ciphertext"})),
-                },
-            ],
-        );
-
-        let transcript = transcript_for_model_context(&[message]);
-        assert!(transcript.contains("Read the test output."));
-        assert!(!transcript.contains("opaque-signature"));
-        assert!(!transcript.contains("opaque-ciphertext"));
     }
 
     /// A tool round's results are stored under the user's role and read as

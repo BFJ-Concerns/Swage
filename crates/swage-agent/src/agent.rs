@@ -11,7 +11,7 @@ use uuid::Uuid;
 use serde_json::Value;
 use swage_core::secret_masking::{RegisteredSecretValues, StreamMasking};
 use swage_core::{
-    ChatMessage, CompletionRequest, Role, StreamChunk, ToolCall, ToolReplayReasoning, ToolResult,
+    ChatMessage, CompletionRequest, ReasoningReplay, Role, StreamChunk, ToolCall, ToolResult,
     build_tool_round_messages_with_reasoning, compact_tool_result_for_model_with_reference,
     extract_tool_result_metadata, tool_result_reference,
 };
@@ -1886,14 +1886,17 @@ impl Agent {
                     .expect("a validated JSON Schema value must serialise")
             )
         });
-        let mut assembled_context: Vec<ChatMessage> = if self.config.native_reasoning_replay {
-            assembled_context
-        } else {
-            assembled_context
-                .into_iter()
-                .map(|message| message.with_reasoning(Vec::new()))
-                .collect()
-        };
+        // Earlier turns' reasoning goes back only to a model set to have it
+        // sent on every request; this turn's own is added round by round.
+        let mut assembled_context: Vec<ChatMessage> =
+            if self.config.reasoning_replay == ReasoningReplay::EveryRequest {
+                assembled_context
+            } else {
+                assembled_context
+                    .into_iter()
+                    .map(|message| message.with_reasoning(Vec::new()))
+                    .collect()
+            };
         if let Some(requirements) = &output_requirements {
             assembled_context.push(ChatMessage::new(Role::System, requirements));
         }
@@ -1981,7 +1984,6 @@ impl Agent {
             provider_explanation = round_outcome.provider_explanation;
             let round_text = round_outcome.text;
             let round_tool_calls = round_outcome.tool_calls;
-            let round_reasoning = round_outcome.reasoning;
             let round_native_reasoning = round_outcome.native_reasoning;
             accumulated.push_str(&round_text);
 
@@ -2430,22 +2432,16 @@ impl Agent {
             };
 
             // Build tool round messages and extend context for the next LLM call.
-            let reasoning_replay = if self.config.replay_reasoning {
-                round_reasoning.as_slice()
-            } else {
+            let native_replay = if self.config.reasoning_replay == ReasoningReplay::Off {
                 &[]
-            };
-            let native_replay = if self.config.native_reasoning_replay {
+            } else {
                 round_native_reasoning.as_slice()
-            } else {
-                &[]
             };
             let tool_messages = build_tool_round_messages_with_reasoning(
                 &round_tool_calls,
                 &tool_results,
                 &round_text,
                 native_replay,
-                reasoning_replay,
             );
             let mut updated_messages = llm_request.messages.clone();
             updated_messages.extend(tool_messages);
@@ -2774,7 +2770,6 @@ impl Agent {
         let mut held = steps_after.map(|_| String::new());
         let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
-        let mut reasoning = Vec::new();
         let mut native_reasoning = Vec::new();
         let mut incomplete_reason = None;
         // The provider's own account of why it stopped, as its response witness reports it.
@@ -2843,7 +2838,6 @@ impl Agent {
                                 content: content.clone(),
                                 details: details.clone(),
                             });
-                            reasoning.push(ToolReplayReasoning { content, details });
                         }
                         Some(StreamChunk::NativeReasoning(kept)) => native_reasoning.push(kept),
                         Some(StreamChunk::Usage(usage)) => {
@@ -2968,18 +2962,6 @@ impl Agent {
                 tool_calls: tool_calls.len() as u32,
             },
         });
-        // Kept with the conversation, so a later turn's history sends the
-        // round's reasoning back as this turn's tool rounds do.
-        if !native_reasoning.is_empty() {
-            self.storage
-                .record_provider_round_reasoning(
-                    execution.turn_id,
-                    round as i64,
-                    native_reasoning.clone(),
-                )
-                .await?;
-        }
-
         // The round is settled as the provider answered it. The steps after
         // the model call now settle the reply the turn goes on with, and the
         // person is shown the text they return.
@@ -3014,6 +2996,21 @@ impl Agent {
             reply_events.push(&text);
         }
 
+        // Kept with the conversation: the round's reasoning, and the text it
+        // settled on wherever it kept reasoning or called tools, so a later
+        // turn's history sends each tool round back with its own text and
+        // reasoning, as this turn's tool rounds do.
+        if !native_reasoning.is_empty() || !tool_calls.is_empty() {
+            self.storage
+                .record_provider_round_reply(
+                    execution.turn_id,
+                    round as i64,
+                    text.clone(),
+                    native_reasoning.clone(),
+                )
+                .await?;
+        }
+
         let provider_explanation =
             provider_stop_reason.filter(|_| incomplete_reason.as_deref() == Some("content_filter"));
         Ok(StreamRoundOutcome {
@@ -3021,7 +3018,6 @@ impl Agent {
             provider_explanation,
             text,
             tool_calls,
-            reasoning,
             native_reasoning,
         })
     }
@@ -3102,10 +3098,10 @@ struct StreamRoundOutcome {
     provider_explanation: Option<String>,
     text: String,
     tool_calls: Vec<ToolCall>,
-    reasoning: Vec<ToolReplayReasoning>,
     /// The round's reasoning in its provider's own form, sent back with the
-    /// round whatever `replay_reasoning` says: the adapter that returned it
-    /// is the one that sends it, and only to the model that produced it.
+    /// round unless the model is set to have none sent back: the adapter
+    /// that returned it is the one that sends it, and only to the model on
+    /// the provider that produced it.
     native_reasoning: Vec<swage_core::NativeReasoning>,
 }
 

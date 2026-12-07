@@ -953,7 +953,7 @@ fn replay_omits_rejected_tool_calls_with_empty_names() {
         .filter_map(|part| match part {
             ToolReplayPart::ToolCall { call_id, .. }
             | ToolReplayPart::ToolResult { call_id, .. } => Some(call_id.as_str()),
-            ToolReplayPart::Text { .. } | ToolReplayPart::Reasoning { .. } => None,
+            ToolReplayPart::Text { .. } => None,
         })
         .collect();
 

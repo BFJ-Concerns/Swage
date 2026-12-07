@@ -213,7 +213,7 @@ async fn process_turn_resolves_effort_against_the_declared_capability_and_record
             provider_id: "local".into(),
             model_id: "local-reasoner".into(),
             capabilities: swage_config::ModelCapabilitiesConfig {
-                reasoning_replay: false,
+                reasoning_replay: None,
                 effort: Some(swage_core::EffortCapability::Levels {
                     levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
                     can_disable: false,

@@ -12,8 +12,9 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
-    EffortControl, FinishReason, ProviderAttemptDestination, ProviderError, Role, StreamChunk,
-    ToolCall, ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
+    EffortControl, FinishReason, NativeReasoning, NativeReasoningFormat,
+    ProviderAttemptDestination, ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest,
+    ToolCompletionResponse, ToolReplayPart,
 };
 
 use crate::http::{HttpClient, SseEvent, request_destination};
@@ -21,6 +22,10 @@ use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
 };
+
+/// The name this adapter's reasoning is kept under when its configuration
+/// names no provider.
+const ADAPTER: &str = "openai";
 
 const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 
@@ -122,6 +127,133 @@ struct OpenAiMessage {
     tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<OpenAiToolCall>>,
+    /// The reasoning that led to an assistant message, sent back.
+    #[serde(flatten)]
+    reasoning: ChatReasoning,
+}
+
+/// The reasoning fields of a Chat Completions assistant message, under the
+/// names a provider uses for them: `reasoning` (OpenRouter, Ollama, newer
+/// vLLM), `reasoning_content` (DeepSeek, llama.cpp, older vLLM) and
+/// `reasoning_details` (OpenRouter's structured blocks, which carry the
+/// signatures and encrypted reasoning other vendors check). A stream's
+/// reasoning is gathered into this shape, kept as it is, and sent back in it.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
+struct ChatReasoning {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    reasoning: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    reasoning_content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reasoning_details: Vec<serde_json::Value>,
+}
+
+impl ChatReasoning {
+    fn is_empty(&self) -> bool {
+        self.reasoning.is_empty()
+            && self.reasoning_content.is_empty()
+            && self.reasoning_details.is_empty()
+    }
+
+    /// Add one streamed delta's reasoning.
+    fn observe(&mut self, delta: &Delta) {
+        self.reasoning
+            .push_str(delta.reasoning.as_deref().unwrap_or_default());
+        self.reasoning_content
+            .push_str(delta.reasoning_content.as_deref().unwrap_or_default());
+        match &delta.reasoning_details {
+            Some(serde_json::Value::Array(details)) => {
+                for detail in details {
+                    self.add_detail(detail);
+                }
+            }
+            Some(serde_json::Value::Null) | None => {}
+            Some(detail) => self.add_detail(detail),
+        }
+    }
+
+    /// Streamed `reasoning.text` blocks arrive as fragments sharing an `id`
+    /// and `index`, whose texts make the block when joined in order; the
+    /// block's signature covers the whole of it, so the fragments are joined
+    /// back into one block, keeping the first `id`, `format` and `signature`
+    /// given. Any other block — summary, encrypted — arrives whole and is
+    /// kept as it came, once.
+    fn add_detail(&mut self, detail: &serde_json::Value) {
+        let Some(key) = text_fragment_key(detail) else {
+            if !self.reasoning_details.contains(detail) {
+                self.reasoning_details.push(detail.clone());
+            }
+            return;
+        };
+        let Some(block) = self
+            .reasoning_details
+            .iter_mut()
+            .find(|block| text_fragment_key(block).as_ref() == Some(&key))
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            self.reasoning_details.push(detail.clone());
+            return;
+        };
+        let addition = detail
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let joined = format!(
+            "{}{addition}",
+            block
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        );
+        block.insert("text".to_owned(), joined.into());
+        let unset = |value: Option<&serde_json::Value>| {
+            value.is_none_or(|value| value.is_null() || value == "")
+        };
+        for field in ["signature", "id", "format"] {
+            if unset(block.get(field))
+                && let Some(value) = detail.get(field).filter(|value| !unset(Some(value)))
+            {
+                block.insert(field.to_owned(), value.clone());
+            }
+        }
+    }
+
+    /// The reasoning `kept` holds in this form, joined in order, as one
+    /// message sends it back. Where structured blocks were returned they
+    /// alone go back: they carry the reasoning text as well, signed.
+    fn sent_back<'a>(kept: impl Iterator<Item = &'a NativeReasoning>) -> Self {
+        let mut sent = Self::default();
+        for kept in kept {
+            let Ok(item) = serde_json::from_value::<Self>(kept.item.clone()) else {
+                continue;
+            };
+            sent.reasoning.push_str(&item.reasoning);
+            sent.reasoning_content.push_str(&item.reasoning_content);
+            sent.reasoning_details.extend(item.reasoning_details);
+        }
+        if !sent.reasoning_details.is_empty() {
+            sent.reasoning.clear();
+            sent.reasoning_content.clear();
+        }
+        sent
+    }
+}
+
+/// The `(id, index)` that a streamed `reasoning.text` fragment shares with
+/// the rest of its block; `None` for any other block. An absent `id` or
+/// `index` counts as empty, so that a provider that sends neither still has
+/// its fragments joined.
+fn text_fragment_key(detail: &serde_json::Value) -> Option<(String, String)> {
+    let object = detail.as_object()?;
+    if object.get("type").and_then(serde_json::Value::as_str) != Some("reasoning.text") {
+        return None;
+    }
+    object.get("text")?;
+    let part = |name: &str| match object.get(name) {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(value) => value.to_string(),
+    };
+    Some((part("id"), part("index")))
 }
 
 /// A message's content on the Chat Completions wire: a bare string when the
@@ -364,14 +496,37 @@ impl OpenAiProvider {
         )
     }
 
-    /// Convert `ChatMessage` list to OpenAI wire format.
-    fn convert_messages(messages: &[ChatMessage]) -> Vec<OpenAiMessage> {
-        messages.iter().flat_map(Self::convert_message).collect()
+    /// `messages` as the request to `model` sends them, each assistant
+    /// message carrying the reasoning this provider's `model` returned for
+    /// it, unless the model is set to have none sent back.
+    fn wire_messages(&self, messages: &[ChatMessage], model: &str) -> Vec<OpenAiMessage> {
+        Self::convert_messages(messages, &|kept| {
+            self.config
+                .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
+        })
     }
 
-    fn convert_message(message: &ChatMessage) -> Vec<OpenAiMessage> {
+    /// Convert `ChatMessage` list to OpenAI wire format, each message
+    /// carrying the kept reasoning `sends_back` accepts.
+    fn convert_messages(
+        messages: &[ChatMessage],
+        sends_back: &dyn Fn(&NativeReasoning) -> bool,
+    ) -> Vec<OpenAiMessage> {
+        messages
+            .iter()
+            .flat_map(|message| {
+                let reasoning = ChatReasoning::sent_back(
+                    message.reasoning().iter().filter(|kept| sends_back(kept)),
+                );
+                Self::convert_message(message, reasoning)
+            })
+            .collect()
+    }
+
+    fn convert_message(message: &ChatMessage, reasoning: ChatReasoning) -> Vec<OpenAiMessage> {
         if let Some(replay) = message.tool_replay()
-            && let Some(messages) = Self::convert_tool_replay_message(message, replay)
+            && let Some(messages) =
+                Self::convert_tool_replay_message(message, replay, reasoning.clone())
         {
             return messages;
         }
@@ -405,6 +560,7 @@ impl OpenAiProvider {
             name: message.name().map(ToOwned::to_owned),
             tool_call_id: message.tool_call_id().map(ToOwned::to_owned),
             tool_calls,
+            reasoning,
         }]
     }
 
@@ -444,14 +600,14 @@ impl OpenAiProvider {
     fn convert_tool_replay_message(
         message: &ChatMessage,
         replay: &[ToolReplayPart],
+        reasoning: ChatReasoning,
     ) -> Option<Vec<OpenAiMessage>> {
         match message.role() {
             Role::Assistant => {
                 let text_content = replay
                     .iter()
                     .filter_map(|part| match part {
-                        ToolReplayPart::Text { text }
-                        | ToolReplayPart::Reasoning { content: text, .. } => Some(text.as_str()),
+                        ToolReplayPart::Text { text } => Some(text.as_str()),
                         ToolReplayPart::ToolCall { .. } | ToolReplayPart::ToolResult { .. } => None,
                     })
                     .collect::<Vec<_>>()
@@ -472,9 +628,7 @@ impl OpenAiProvider {
                                 arguments: serde_json::to_string(arguments).ok()?,
                             },
                         }),
-                        ToolReplayPart::Text { .. }
-                        | ToolReplayPart::Reasoning { .. }
-                        | ToolReplayPart::ToolResult { .. } => None,
+                        ToolReplayPart::Text { .. } | ToolReplayPart::ToolResult { .. } => None,
                     })
                     .collect();
 
@@ -489,6 +643,7 @@ impl OpenAiProvider {
                     } else {
                         Some(tool_calls)
                     },
+                    reasoning,
                 }])
             }
             Role::User => {
@@ -503,10 +658,9 @@ impl OpenAiProvider {
                             name: None,
                             tool_call_id: Some(call_id.clone()),
                             tool_calls: None,
+                            reasoning: ChatReasoning::default(),
                         }),
-                        ToolReplayPart::Text { .. }
-                        | ToolReplayPart::Reasoning { .. }
-                        | ToolReplayPart::ToolCall { .. } => None,
+                        ToolReplayPart::Text { .. } | ToolReplayPart::ToolCall { .. } => None,
                     })
                     .collect();
 
@@ -529,13 +683,14 @@ impl OpenAiProvider {
             .to_string();
         let tools = Self::convert_tool_definitions(&request.tool_definitions);
 
+        let messages = self.wire_messages(&request.messages, &model);
         ChatCompletionsRequest {
             model,
             reasoning_effort: request
                 .effort
                 .as_ref()
                 .and_then(|effort| openai_reasoning_effort(effort.control)),
-            messages: Self::convert_messages(&request.messages),
+            messages,
             max_tokens: request.max_tokens,
             temperature: request.temperature,
             stop: request.stop_sequences.clone(),
@@ -565,11 +720,12 @@ impl OpenAiProvider {
         // Convert JSON tool definitions to OpenAI wire format.
         let tools = Self::convert_tool_definitions(&request.tool_definitions);
 
+        let messages = self.wire_messages(&request.messages, &model);
         ChatCompletionsRequest {
             model,
             // ToolCompletionRequest has no per-call effort surface.
             reasoning_effort: None,
-            messages: Self::convert_messages(&request.messages),
+            messages,
             max_tokens: request.max_tokens,
             temperature: request.temperature,
             stop: request.stop_sequences.clone(),
@@ -663,17 +819,20 @@ impl OpenAiProvider {
         event: &SseEvent,
         tool_acc: &mut ToolCallAccumulator,
     ) -> Option<StreamChunk> {
-        Self::parse_stream_event_chunks(event, tool_acc, &mut false)
+        Self::parse_stream_event_chunks(event, tool_acc, &mut false, &mut ChatReasoning::default())
             .into_iter()
             .next()
     }
 
     /// `refused` carries across a stream's events: once a refusal's words
     /// have arrived, the stream ends as a refusal whatever its finish reason.
+    /// `reasoning` gathers the stream's reasoning in the form it is sent
+    /// back in.
     fn parse_stream_event_chunks(
         event: &SseEvent,
         tool_acc: &mut ToolCallAccumulator,
         refused: &mut bool,
+        reasoning: &mut ChatReasoning,
     ) -> Vec<StreamChunk> {
         let chunk: StreamingChunk = match serde_json::from_str(&event.data) {
             Ok(chunk) => chunk,
@@ -695,6 +854,7 @@ impl OpenAiProvider {
         });
 
         if let Some(choice) = chunk.choices.first() {
+            reasoning.observe(&choice.delta);
             // Accumulate streaming tool calls.
             if let Some(ref tool_calls) = choice.delta.tool_calls {
                 for tc in tool_calls {
@@ -1018,6 +1178,7 @@ impl LlmProvider for OpenAiProvider {
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         let body = self.build_request(&request, true);
         let client = self.make_http_client(true);
+        let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
             let (_metadata, sse_stream) = match client
@@ -1036,6 +1197,7 @@ impl LlmProvider for OpenAiProvider {
             tokio::pin!(sse_stream);
             let mut tool_acc = ToolCallAccumulator::new();
             let mut refused = false;
+            let mut reasoning = ChatReasoning::default();
             let mut output = ModelOutputWitness::default();
 
             let mut finish = None;
@@ -1056,9 +1218,12 @@ impl LlmProvider for OpenAiProvider {
                     }
                 };
 
-                for chunk in
-                    OpenAiProvider::parse_stream_event_chunks(&event, &mut tool_acc, &mut refused)
-                {
+                for chunk in OpenAiProvider::parse_stream_event_chunks(
+                    &event,
+                    &mut tool_acc,
+                    &mut refused,
+                    &mut reasoning,
+                ) {
                     match chunk {
                         StreamChunk::Done { .. } => finish = Some(chunk),
                         StreamChunk::Usage(reported) => {
@@ -1080,6 +1245,19 @@ impl LlmProvider for OpenAiProvider {
                 }
             };
 
+            // The round's reasoning, whole, ahead of the end of a stream that
+            // completed: one that failed has nothing to send back.
+            if matches!(terminal, StreamChunk::Done { .. })
+                && !reasoning.is_empty()
+                && let Ok(item) = serde_json::to_value(&reasoning)
+                && tx
+                    .send(StreamChunk::NativeReasoning(
+                        origin.keep(NativeReasoningFormat::ChatCompletions, item),
+                    ))
+                    .is_err()
+            {
+                return;
+            }
             let _ = tx.send(terminal);
         })
     }
@@ -1093,46 +1271,23 @@ impl LlmProvider for OpenAiProvider {
 mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
+    use swage_core::ReasoningReplay;
     use swage_core::{ChatMessage, Role, ToolCall};
 
     #[tokio::test]
     async fn captured_proxy_stream_preserves_usage_before_completion() {
-        use std::io::{BufRead, BufReader, Read, Write};
         let capture = concat!(
             include_str!("../tests/fixtures/proxy-stream-usage.sse"),
             "\n" // Terminate the final SSE frame.
         );
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(&mut socket);
-            let mut content_length = 0;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = length.trim().parse::<usize>().unwrap();
-                }
-            }
-            let mut body = vec![0; content_length];
-            reader.read_exact(&mut body).unwrap();
-            drop(reader);
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", capture.len(), capture).unwrap();
-        });
+        let server = crate::test_support::serve_sse_once(capture.to_owned());
         let provider = OpenAiProvider::from_config(ProviderConfig::new(
             "test-key",
             "proxy-stream-model",
-            format!("http://{address}/v1"),
+            server.base_url(),
         ));
         let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
-        server.join().unwrap();
+        drop(server);
         let usage_position = chunks.iter().position(|chunk| matches!(
             chunk, StreamChunk::Usage(usage) if usage.input_tokens == 9916 && usage.output_tokens == 6
         )).expect("captured provider counts must reach the caller");
@@ -1151,7 +1306,7 @@ mod tests {
     #[test]
     fn convert_system_message() {
         let messages = vec![ChatMessage::new(Role::System, "You are helpful")];
-        let converted = OpenAiProvider::convert_messages(&messages);
+        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
         assert_eq!(converted.len(), 1);
         assert_eq!(converted[0].role, "system");
         assert_eq!(
@@ -1169,7 +1324,7 @@ mod tests {
             ChatMessage::new(Role::User, "Hello"),
             ChatMessage::new(Role::Assistant, "Hi there"),
         ];
-        let converted = OpenAiProvider::convert_messages(&messages);
+        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
         assert_eq!(converted.len(), 2);
         assert_eq!(converted[0].role, "user");
         assert_eq!(converted[1].role, "assistant");
@@ -1178,7 +1333,7 @@ mod tests {
     #[test]
     fn text_only_content_stays_a_string_on_the_wire() {
         let messages = vec![ChatMessage::new(Role::User, "Hello")];
-        let converted = OpenAiProvider::convert_messages(&messages);
+        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
         let wire = serde_json::to_value(&converted[0]).expect("serialise message");
         assert_eq!(wire["content"], "Hello");
     }
@@ -1196,7 +1351,7 @@ mod tests {
                 },
             ],
         )];
-        let converted = OpenAiProvider::convert_messages(&messages);
+        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
         let wire = serde_json::to_value(&converted[0]).expect("serialise message");
         assert_eq!(
             wire["content"],
@@ -1245,7 +1400,7 @@ mod tests {
     #[test]
     fn convert_tool_message_preserves_tool_call_id() {
         let msg = ChatMessage::tool_result("call_abc", "result text");
-        let converted = OpenAiProvider::convert_messages(&[msg]);
+        let converted = OpenAiProvider::convert_messages(&[msg], &|_| true);
         assert_eq!(converted[0].role, "tool");
         assert_eq!(converted[0].tool_call_id, Some("call_abc".into()));
     }
@@ -1261,7 +1416,7 @@ mod tests {
             }],
         );
 
-        let converted = OpenAiProvider::convert_messages(&[msg]);
+        let converted = OpenAiProvider::convert_messages(&[msg], &|_| true);
         let tc = converted[0].tool_calls.as_ref().unwrap();
         assert_eq!(tc.len(), 1);
         assert_eq!(tc[0].id, "call_1");
@@ -1528,47 +1683,176 @@ mod tests {
         assert_eq!(snapshot["body"]["tool_choice"], "auto");
     }
 
+    fn kept_chat_reasoning(
+        provider: &str,
+        model: &str,
+        item: serde_json::Value,
+    ) -> NativeReasoning {
+        NativeReasoning {
+            format: NativeReasoningFormat::ChatCompletions,
+            provider: provider.into(),
+            model: model.into(),
+            item,
+        }
+    }
+
+    /// A tool round's reasoning goes back on its assistant message in the
+    /// fields the provider returned it in, never as the model's own words;
+    /// another provider's, another model's or another form's is left out,
+    /// and a model set to have none sent back is sent none.
     #[test]
-    fn provider_request_snapshot_includes_reasoning_replay_when_present() {
-        let provider =
-            OpenAiProvider::from_config(ProviderConfig::new("key", "gpt-4o", "http://localhost"));
-        let request = CompletionRequest {
-            effort: None,
-            messages: vec![
-                ChatMessage::new(Role::User, "Use a tool"),
-                ChatMessage::with_tool_replay(
-                    Role::Assistant,
-                    vec![
-                        ToolReplayPart::Reasoning {
-                            content: "Private provider reasoning".to_string(),
-                            details: Some(serde_json::json!({ "source": "test" })),
-                        },
-                        ToolReplayPart::ToolCall {
-                            call_id: "call_1".to_string(),
-                            name: "ping".to_string(),
-                            arguments: serde_json::json!({ "value": "hello" }),
-                        },
-                    ],
+    fn reasoning_goes_back_in_the_fields_it_came_in() {
+        let own = kept_chat_reasoning(
+            "local",
+            "gpt-4o",
+            serde_json::json!({"reasoning_content": "Check the tool first."}),
+        );
+        let messages = vec![
+            ChatMessage::new(Role::User, "Use a tool"),
+            ChatMessage::with_tool_replay(
+                Role::Assistant,
+                vec![ToolReplayPart::ToolCall {
+                    call_id: "call_1".to_string(),
+                    name: "ping".to_string(),
+                    arguments: serde_json::json!({ "value": "hello" }),
+                }],
+            )
+            .with_reasoning(vec![
+                own.clone(),
+                kept_chat_reasoning(
+                    "mirror",
+                    "gpt-4o",
+                    serde_json::json!({"reasoning": "mirror"}),
                 ),
-            ],
-            model: None,
-            max_tokens: None,
-            temperature: None,
-            stop_sequences: None,
-            metadata: None,
-            tool_definitions: vec![],
+                kept_chat_reasoning(
+                    "local",
+                    "gpt-other",
+                    serde_json::json!({"reasoning": "other"}),
+                ),
+                NativeReasoning {
+                    format: NativeReasoningFormat::AnthropicMessages,
+                    ..own.clone()
+                },
+            ]),
+        ];
+        let request = CompletionRequest {
+            messages,
+            model: Some("gpt-4o".into()),
+            ..empty_completion_request()
+        };
+        let provider = |replay| {
+            OpenAiProvider::from_config(
+                ProviderConfig::new("key", "gpt-4o", "http://localhost")
+                    .with_provider_id("local")
+                    .with_reasoning_replay(replay),
+            )
         };
 
-        let snapshot = provider.provider_request_snapshot(&request, true);
+        let body = serde_json::to_value(provider(None).build_request(&request, true)).unwrap();
+        let assistant = &body["messages"][1];
+        assert_eq!(assistant["reasoning_content"], "Check the tool first.");
+        assert!(assistant.get("reasoning").is_none());
+        assert!(assistant.get("content").is_none());
+        assert_eq!(assistant["tool_calls"][0]["function"]["name"], "ping");
 
+        let body = serde_json::to_value(
+            provider(Some(ReasoningReplay::Off)).build_request(&request, true),
+        )
+        .unwrap();
+        let assistant = body["messages"][1].as_object().unwrap();
+        assert!(!assistant.keys().any(|key| key.starts_with("reasoning")));
+    }
+
+    /// Structured reasoning blocks go back in place of the plain text that
+    /// repeats them, and several kept items on one message go back joined.
+    #[test]
+    fn structured_reasoning_goes_back_in_place_of_its_text() {
+        let message = ChatMessage::new(Role::Assistant, "Done.").with_reasoning(vec![
+            kept_chat_reasoning(
+                "local",
+                "m",
+                serde_json::json!({
+                    "reasoning": "Plan",
+                    "reasoning_details": [{"type": "reasoning.text", "text": "Plan", "signature": "sig"}],
+                }),
+            ),
+            kept_chat_reasoning(
+                "local",
+                "m",
+                serde_json::json!({
+                    "reasoning_details": [{"type": "reasoning.encrypted", "data": "gAAA"}],
+                }),
+            ),
+        ]);
+        let wire =
+            serde_json::to_value(OpenAiProvider::convert_messages(&[message], &|_| true)).unwrap();
         assert_eq!(
-            snapshot["body"]["messages"][1]["content"],
-            "Private provider reasoning"
+            wire[0]["reasoning_details"],
+            serde_json::json!([
+                {"type": "reasoning.text", "text": "Plan", "signature": "sig"},
+                {"type": "reasoning.encrypted", "data": "gAAA"},
+            ])
         );
+        assert!(wire[0].get("reasoning").is_none());
+        assert_eq!(wire[0]["content"], "Done.");
+    }
+
+    /// A stream's reasoning is gathered under the fields it came in, its
+    /// streamed text blocks joined back whole with their signature, and is
+    /// kept for the provider and model the request went to, ahead of the
+    /// stream's end.
+    #[tokio::test]
+    async fn streamed_reasoning_is_kept_whole_for_the_requested_model() {
+        let frames = [
+            r#"{"choices":[{"delta":{"reasoning":"Look ","reasoning_details":[{"type":"reasoning.text","text":"Look ","index":0,"format":"unknown"}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"first.","reasoning_details":[{"type":"reasoning.text","text":"first.","index":0,"signature":"sig"}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"gAAA","index":1}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"content":"Answer."},"finish_reason":"stop"}]}"#,
+        ];
+        let body: String = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .chain(std::iter::once("data: [DONE]\n\n".to_owned()))
+            .collect();
+        let server = crate::test_support::serve_sse_once(body);
+        let provider = OpenAiProvider::from_config(
+            ProviderConfig::keyless("house-model", server.base_url()).with_provider_id("house"),
+        );
+        let chunks: Vec<StreamChunk> = provider
+            .stream(CompletionRequest {
+                messages: vec![ChatMessage::new(Role::User, "Go")],
+                ..empty_completion_request()
+            })
+            .collect()
+            .await;
+
+        let kept: Vec<&NativeReasoning> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::NativeReasoning(kept) => Some(kept),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            snapshot["body"]["messages"][1]["tool_calls"][0]["function"]["name"],
-            "ping"
+            kept,
+            [&kept_chat_reasoning(
+                "house",
+                "house-model",
+                serde_json::json!({
+                    "reasoning": "Look first.",
+                    "reasoning_details": [
+                        {"type": "reasoning.text", "text": "Look first.", "index": 0, "format": "unknown", "signature": "sig"},
+                        {"type": "reasoning.encrypted", "data": "gAAA", "index": 1},
+                    ],
+                }),
+            )]
         );
+        let kept_at = chunks
+            .iter()
+            .position(|chunk| matches!(chunk, StreamChunk::NativeReasoning(_)))
+            .unwrap();
+        assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+        assert_eq!(kept_at, chunks.len() - 2);
     }
 
     #[test]
@@ -1646,7 +1930,7 @@ mod tests {
             messages[1].tool_replay().is_some(),
             "fixture should exercise canonical replay before compatibility blocks"
         );
-        let converted = OpenAiProvider::convert_messages(&messages);
+        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
         assert_eq!(converted.len(), 2);
 
         assert_eq!(converted[0].role, "assistant");
@@ -1915,7 +2199,12 @@ mod tests {
             data: r#"{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#.into(),
         };
         let mut acc = ToolCallAccumulator::new();
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&event, &mut acc, &mut false);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &event,
+            &mut acc,
+            &mut false,
+            &mut ChatReasoning::default(),
+        );
         assert!(
             matches!(
                 chunks.as_slice(),
@@ -1945,7 +2234,12 @@ mod tests {
                 r#"{"choices":[{"delta":{"refusal":"Provider policy: no."},"finish_reason":null}]}"#
                     .into(),
         };
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&words, &mut acc, &mut refused);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &words,
+            &mut acc,
+            &mut refused,
+            &mut ChatReasoning::default(),
+        );
         assert!(
             matches!(chunks.as_slice(), [StreamChunk::Delta { content }] if content == "Provider policy: no."),
             "{chunks:?}"
@@ -1954,7 +2248,12 @@ mod tests {
             event_type: None,
             data: r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#.into(),
         };
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&end, &mut acc, &mut refused);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &end,
+            &mut acc,
+            &mut refused,
+            &mut ChatReasoning::default(),
+        );
         assert!(
             matches!(
                 chunks.as_slice(),
@@ -2003,7 +2302,12 @@ mod tests {
             data: r#"{"choices":[{"delta":{"reasoning":"private","content":"visible"},"finish_reason":null}]}"#.into(),
         };
         let mut acc = ToolCallAccumulator::new();
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&event, &mut acc, &mut false);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &event,
+            &mut acc,
+            &mut false,
+            &mut ChatReasoning::default(),
+        );
         assert!(matches!(
             chunks.as_slice(),
             [
@@ -2039,13 +2343,26 @@ mod tests {
             event_type: None,
             data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"first","arguments":"{\"a\":"}},{"index":1,"id":"call-b","function":{"name":"second","arguments":"{\"b\":"}}]},"finish_reason":null}]}"#.into(),
         };
-        assert!(OpenAiProvider::parse_stream_event_chunks(&calls, &mut acc, &mut false).is_empty());
+        assert!(
+            OpenAiProvider::parse_stream_event_chunks(
+                &calls,
+                &mut acc,
+                &mut false,
+                &mut ChatReasoning::default()
+            )
+            .is_empty()
+        );
 
         let completed = SseEvent {
             event_type: None,
             data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}},{"index":1,"function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}"#.into(),
         };
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&completed, &mut acc, &mut false);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &completed,
+            &mut acc,
+            &mut false,
+            &mut ChatReasoning::default(),
+        );
 
         assert!(
             matches!(
@@ -2097,7 +2414,12 @@ mod tests {
             data: r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#.into(),
         };
         let mut acc = ToolCallAccumulator::new();
-        let chunks = OpenAiProvider::parse_stream_event_chunks(&event, &mut acc, &mut false);
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &event,
+            &mut acc,
+            &mut false,
+            &mut ChatReasoning::default(),
+        );
 
         assert!(matches!(
             chunks.as_slice(),

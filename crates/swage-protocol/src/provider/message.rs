@@ -117,12 +117,6 @@ pub enum ToolReplayPart {
     Text {
         text: String,
     },
-    Reasoning {
-        content: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "unknown")]
-        details: Option<serde_json::Value>,
-    },
     ToolCall {
         call_id: String,
         name: String,
@@ -146,6 +140,8 @@ pub enum ToolReplayPart {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct NativeReasoning {
     pub format: NativeReasoningFormat,
+    /// The configured provider whose model produced it.
+    pub provider: String,
     /// The model id the request that produced it named.
     pub model: String,
     /// The provider's own block or item, unchanged.
@@ -162,6 +158,15 @@ pub enum NativeReasoningFormat {
     AnthropicMessages,
     /// A `reasoning` output item of the OpenAI Responses API.
     OpenaiResponses,
+    /// The reasoning fields of a Chat Completions assistant message —
+    /// `reasoning_content`, `reasoning` and `reasoning_details` — under the
+    /// names the provider returned them in.
+    ChatCompletions,
+    /// A `thoughtSignature` of the Gemini API, with the function call it
+    /// came on (`call_id`), or, where it came on a text part, that part's
+    /// `text` and `text_from_end`, how many bytes from the part's start to
+    /// the end of the response's text.
+    GoogleGenerateContent,
 }
 
 #[allow(

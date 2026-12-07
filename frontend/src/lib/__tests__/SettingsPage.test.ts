@@ -285,6 +285,25 @@ describe("SettingsPage", () => {
     if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
   });
 
+  it("shows and saves whether a model's earlier reasoning is sent back", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds", effort: null };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="Earlier reasoning for proxy:MixedCase-Model"]')!;
+    expect(select.value).toBe("tool_rounds");
+    choose(select, "off");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities).toEqual({ reasoning_replay: "off", effort: null });
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    choose(select, "");
+    await waitForSaveCall();
+    const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(cleared.capabilities?.reasoning_replay).toBeUndefined();
+  });
+
   it.each(["env", "file"] as const)("renders governed %s credentials without offering pasted rotation", async (backend) => {
     const settings = configuredProvider("stored");
     const reference = "secret://" + backend + "/chosen";

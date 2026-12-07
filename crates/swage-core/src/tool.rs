@@ -318,25 +318,18 @@ pub fn build_tool_round_messages(
     tool_results: &[ToolResult],
     assistant_text: &str,
 ) -> Vec<ChatMessage> {
-    build_tool_round_messages_with_reasoning(tool_calls, tool_results, assistant_text, &[], &[])
+    build_tool_round_messages_with_reasoning(tool_calls, tool_results, assistant_text, &[])
 }
 
-/// [`build_tool_round_messages`] with the round's reasoning: the provider's
-/// own on the assistant message, and any side-channel reasoning the model is
-/// configured to be sent ahead of the round's text and calls.
+/// [`build_tool_round_messages`] with the reasoning that led to the round,
+/// in its provider's own form, on the assistant message.
 pub fn build_tool_round_messages_with_reasoning(
     tool_calls: &[ToolCall],
     tool_results: &[ToolResult],
     assistant_text: &str,
-    native_reasoning: &[crate::message::NativeReasoning],
-    reasoning: &[ToolReplayReasoning],
+    reasoning: &[crate::message::NativeReasoning],
 ) -> Vec<ChatMessage> {
     let mut assistant_replay: Vec<ToolReplayPart> = Vec::new();
-
-    assistant_replay.extend(reasoning.iter().map(|part| ToolReplayPart::Reasoning {
-        content: part.content.clone(),
-        details: part.details.clone(),
-    }));
 
     if !assistant_text.is_empty() {
         assistant_replay.push(ToolReplayPart::Text {
@@ -363,16 +356,9 @@ pub fn build_tool_round_messages_with_reasoning(
 
     vec![
         ChatMessage::with_tool_replay(Role::Assistant, assistant_replay)
-            .with_reasoning(native_reasoning.to_vec()),
+            .with_reasoning(reasoning.to_vec()),
         ChatMessage::with_tool_replay(Role::User, user_replay),
     ]
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolReplayReasoning {
-    pub content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub details: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -650,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn build_tool_round_messages_with_reasoning_keeps_reasoning_before_tool_call() {
+    fn build_tool_round_messages_with_reasoning_puts_it_on_the_assistant_message() {
         let calls = vec![ToolCall {
             call_id: "call_abc".into(),
             name: "bash".into(),
@@ -661,13 +647,9 @@ mod tests {
             content: "file.txt".into(),
             is_error: false,
         }];
-        let reasoning = vec![ToolReplayReasoning {
-            content: "Need to inspect the directory first.".into(),
-            details: Some(serde_json::json!({ "provider": "test" })),
-        }];
-
-        let native = vec![crate::message::NativeReasoning {
+        let reasoning = vec![crate::message::NativeReasoning {
             format: crate::message::NativeReasoningFormat::AnthropicMessages,
+            provider: "anthropic".into(),
             model: "claude-test".into(),
             item: serde_json::json!({ "type": "thinking", "thinking": "", "signature": "sig" }),
         }];
@@ -676,21 +658,17 @@ mod tests {
             &calls,
             &results,
             "Checking files.",
-            &native,
             &reasoning,
         );
         let replay = messages[0]
             .tool_replay()
             .expect("assistant should have canonical replay");
 
-        assert_eq!(messages[0].reasoning(), native.as_slice());
+        assert_eq!(messages[0].reasoning(), reasoning.as_slice());
+        assert!(messages[1].reasoning().is_empty());
         assert_eq!(
             replay,
             [
-                ToolReplayPart::Reasoning {
-                    content: "Need to inspect the directory first.".into(),
-                    details: Some(serde_json::json!({ "provider": "test" })),
-                },
                 ToolReplayPart::Text {
                     text: "Checking files.".into()
                 },
