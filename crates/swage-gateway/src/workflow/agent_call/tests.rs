@@ -37,7 +37,7 @@ use crate::workflow::start::{source_hash, start_inline_run};
 use crate::workflow::test_support::{
     ScriptedRecordingProvider, WorkflowTestApi, fallback_test_config, fallback_test_state,
     fallback_test_state_with_tools, grant_workspace, journalled_agent_call, only_agent_call,
-    scripted_text_output, scripted_text_output_with_usage, send_worker_call,
+    scripted_state, scripted_text_output, scripted_text_output_with_usage, send_worker_call,
     spawn_worker_call_host, stored_worker_liveness, wait_for_provider_requests, wait_for_run_state,
     wait_for_terminal, wait_for_worker_turn_cancelled, worker_call_record_fixture,
     worker_call_request, workflow_journey, workflow_test_state, workflow_worker_test_config,
@@ -56,6 +56,52 @@ fn schema_exhaustion_marker_is_decoded_only_for_replayed_failures() {
         replayed,
         WorkflowHostError::SchemaExhausted { .. }
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_exhaustion_masks_the_whole_final_reply_before_taking_its_suffix() {
+    let secret = "final-credential-0123456789";
+    let tail = format!("{} end", "é".repeat(1018));
+    let reply = format!("beginning {}{secret}{tail}", ".".repeat(80));
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (state, _provider) = scripted_state(&storage, vec![scripted_text_output(&reply)]);
+    state
+        .storage
+        .registered_secret_values()
+        .replace(vec!["final-credential".into(), secret.into()]);
+    let topic = storage.general_scope().await.unwrap();
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"return await agent("reply", {
+                schema: {type: "object"}, maxAttempts: 1, identity: true, label: "worker"
+            });"#
+                .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, started.id).await;
+    let result = storage
+        .get_workflow_run(started.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .final_output
+        .unwrap();
+    let diagnostic = result["failure"]["message"]
+        .as_str()
+        .unwrap()
+        .split_once("\nFinal reply:\n")
+        .unwrap()
+        .1;
+    assert!(diagnostic.starts_with("[…]"));
+    assert!(diagnostic.len() <= super::SCHEMA_REPLY_SUFFIX_BYTES + "[…]".len());
+    assert!(diagnostic.ends_with(&tail));
+    assert!(!diagnostic.contains("23456789"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1198,6 +1244,14 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             .and_then(|value| value["failure"]["message"].as_str())
             .is_some_and(|message| message.starts_with("SchemaExhaustedError: agent turn "))
     );
+    let message = completed.final_output.as_ref().unwrap()["failure"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        message.ends_with("\nFinal reply:\nstill not JSON"),
+        "{message}"
+    );
+    assert!(!message.contains("[…]"), "{message}");
     let journal = storage
         .list_workflow_journal(started.id)
         .await

@@ -55,7 +55,7 @@ pub(crate) async fn session_agent_display_name(
 struct WorkflowTurnAttempt {
     outcome: Result<(), GatewayError>,
     events: Vec<ServerEvent>,
-    provider_failure: Option<String>,
+    observations: crate::turn::WorkflowTurnObservations,
 }
 
 #[derive(Clone, Copy)]
@@ -203,7 +203,7 @@ async fn execute_workflow_agent_turn(
         .send(ServerEvent::WorkflowRunUpdated { run_id });
     let (event_tx, mut events_rx) = mpsc::unbounded_channel::<ServerEvent>();
     let mut events = Vec::new();
-    let provider_failure = Arc::new(std::sync::Mutex::new(None));
+    let observer = crate::turn::WorkflowTurnObserver::default();
     let call_cancellation = cancellation.child_token();
     let mut processing = Box::pin(crate::turn::process_turn_with_composition_and_model(
         state,
@@ -224,7 +224,7 @@ async fn execute_workflow_agent_turn(
         Some(journal_entry_id),
         requested_model,
         Some(Box::new(admitted_workflow_model)),
-        Some(provider_failure.clone()),
+        Some(observer.clone()),
         Some(run_id),
         reuse_persisted_input,
     ));
@@ -304,10 +304,9 @@ async fn execute_workflow_agent_turn(
     Ok(WorkflowTurnAttempt {
         outcome,
         events,
-        provider_failure: provider_failure
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone(),
+        observations: std::mem::take(
+            &mut *observer.lock().unwrap_or_else(|error| error.into_inner()),
+        ),
     })
 }
 
@@ -322,6 +321,45 @@ async fn latest_turn(
         .map_err(|error| error.to_string())
         .map(|turns| turns.into_iter().max_by_key(|turn| turn.created_at))
         .map_err(Into::into)
+}
+
+fn saw_schema_failure(events: &[ServerEvent], turn_id: Uuid) -> bool {
+    events.iter().any(|event| {
+        matches!(event, ServerEvent::OutputSchemaFailed { turn_id: failed, .. } if *failed == turn_id)
+    })
+}
+
+const SCHEMA_REPLY_SUFFIX_BYTES: usize = 2048;
+
+fn schema_exhausted(
+    state: &AppState,
+    turn: &swage_storage::Turn,
+    final_reply: Option<String>,
+) -> WorkflowHostError {
+    let reply = final_reply
+        .as_deref()
+        .or(turn.assistant_response.as_deref())
+        .unwrap_or_default();
+    let secrets = state.storage.registered_secret_values().current();
+    let reply = swage_agent::extraction::mask_reply_secrets(reply, &secrets);
+    let mut message = format!(
+        "SchemaExhaustedError: agent turn {} produced no schema-valid output",
+        turn.id
+    );
+    if !reply.is_empty() {
+        message.push_str("\nFinal reply:\n");
+        if reply.len() > SCHEMA_REPLY_SUFFIX_BYTES {
+            let start = reply.ceil_char_boundary(reply.len() - SCHEMA_REPLY_SUFFIX_BYTES);
+            message.push_str("[…]");
+            message.push_str(&reply[start..]);
+        } else {
+            message.push_str(&reply);
+        }
+    }
+    WorkflowHostError::SchemaExhausted {
+        host_reference: None,
+        message,
+    }
 }
 
 #[cfg(test)]
@@ -760,9 +798,9 @@ async fn run_ephemeral_agent_call_with_admission(
             ServerEvent::ToolStart { .. } | ServerEvent::ToolEnd { .. }
         )
     });
-    let primary_error = match primary.outcome {
+    let primary_error = match &primary.outcome {
         Err(error) => {
-            if let Some(failure) = fallback_failure(&error)
+            if let Some(failure) = fallback_failure(error)
                 && fallback_is_eligible(failure, emitted_output, dispatched_tool)
             {
                 Some((error.to_string(), failure))
@@ -775,24 +813,16 @@ async fn run_ephemeral_agent_call_with_admission(
             if let Some(turn) = turn
                 .as_ref()
                 .filter(|turn| turn.state != swage_storage::TurnState::Completed)
+                && (primary.observations.schema_exhaustion.is_some()
+                    || saw_schema_failure(&primary.events, turn.id))
             {
-                let schema_exhausted = primary.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        ServerEvent::OutputSchemaFailed { turn_id, .. } if *turn_id == turn.id
-                    )
-                });
-                if schema_exhausted {
-                    return Err(WorkflowHostError::SchemaExhausted {
-                        host_reference: None,
-                        message: format!(
-                            "SchemaExhaustedError: agent turn {} produced no schema-valid output",
-                            turn.id
-                        ),
-                    });
-                }
+                return Err(schema_exhausted(
+                    state,
+                    turn,
+                    primary.observations.schema_exhaustion,
+                ));
             }
-            if let Some(message) = primary.provider_failure
+            if let Some(message) = &primary.observations.provider_failure
                 && fallback_is_eligible(FallbackFailure::Provider, emitted_output, dispatched_tool)
             {
                 Some((
@@ -812,8 +842,8 @@ async fn run_ephemeral_agent_call_with_admission(
             }
         }
     };
-    let final_events = match primary_error {
-        None => primary.events,
+    let final_attempt = match primary_error {
+        None => primary,
         Some((error, failure)) => {
             let Some(fallback_model) = request
                 .session
@@ -866,7 +896,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 },
             )
             .await?;
-            fallback.outcome.map_err(|fallback_error| {
+            fallback.outcome.as_ref().map_err(|fallback_error| {
                 format!(
                     "AgentCallError: selected model failed before output ({error}); fallback model {fallback_model:?} failed: {fallback_error}"
                 )
@@ -878,31 +908,25 @@ async fn run_ephemeral_agent_call_with_admission(
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            fallback.events
+            fallback
         }
     };
     let turn = latest_turn(state, thread_id)
         .await?
         .ok_or_else(|| "agent call produced no turn".to_string())?;
-    let schema_exhausted = final_events.iter().any(|event| {
-        matches!(
-            event,
-            ServerEvent::OutputSchemaFailed { turn_id, .. } if *turn_id == turn.id
-        )
-    });
     // The turn's failure must surface as this call's error — the shared turn
     // path reports failures over its event channel, which nobody holds here.
     // Falling through would hand the script raw text (or an empty string)
     // where its schema promised an object, silently.
     if turn.state != swage_storage::TurnState::Completed {
-        if schema_exhausted {
-            return Err(WorkflowHostError::SchemaExhausted {
-                host_reference: None,
-                message: format!(
-                    "SchemaExhaustedError: agent turn {} produced no schema-valid output",
-                    turn.id
-                ),
-            });
+        if final_attempt.observations.schema_exhaustion.is_some()
+            || saw_schema_failure(&final_attempt.events, turn.id)
+        {
+            return Err(schema_exhausted(
+                state,
+                &turn,
+                final_attempt.observations.schema_exhaustion,
+            ));
         }
         return Err(format!(
             "AgentCallError: agent turn {} {}",
@@ -914,19 +938,16 @@ async fn run_ephemeral_agent_call_with_admission(
         )
         .into());
     }
+    if request_schema.is_some() && turn.structured_output.is_none() {
+        return Err(schema_exhausted(
+            state,
+            &turn,
+            final_attempt.observations.schema_exhaustion,
+        ));
+    }
     let output = match (&request_schema, turn.structured_output) {
         (Some(_), Some(structured)) => structured,
-        (Some(_), None) => {
-            // Schema demanded, none produced: the validated-object contract
-            // cannot be met, and unvalidated text must not impersonate it.
-            return Err(WorkflowHostError::SchemaExhausted {
-                host_reference: None,
-                message: format!(
-                    "SchemaExhaustedError: agent turn {} produced no schema-valid output",
-                    turn.id
-                ),
-            });
-        }
+        (Some(_), None) => unreachable!("schema exhaustion handled above"),
         (None, structured) => {
             structured.unwrap_or_else(|| Value::String(turn.assistant_response.unwrap_or_default()))
         }

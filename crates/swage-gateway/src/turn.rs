@@ -103,8 +103,13 @@ pub(crate) use workspace::*;
 
 pub(crate) use swage_core::DispatchContextComposition;
 
-/// Internal workflow-only witness that an agent reported a provider failure.
-pub(crate) type ProviderFailureObserver = Arc<StdMutex<Option<String>>>;
+#[derive(Default)]
+pub(crate) struct WorkflowTurnObservations {
+    pub(crate) provider_failure: Option<String>,
+    pub(crate) schema_exhaustion: Option<String>,
+}
+
+pub(crate) type WorkflowTurnObserver = Arc<StdMutex<WorkflowTurnObservations>>;
 
 // Gateway messaging spans three surfaces: REST endpoints for durable messages
 // and turn submission, session-scoped WebSocket events for live approval and
@@ -150,7 +155,7 @@ pub(crate) use swage_tool::session_policy::TurnAttendance;
 // Turn record exists.
 #[tracing::instrument(
     name = "turn",
-    skip(state, input, ws_tx, subscription, authority, composition, compaction_focus, admitted_workflow_model),
+    skip(state, input, ws_tx, subscription, authority, composition, compaction_focus, admitted_workflow_model, workflow_observer),
     fields(turn_id = tracing::field::Empty),
 )]
 #[allow(clippy::too_many_arguments)]
@@ -171,7 +176,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     compaction_focus: Option<String>,
     requested_model: Option<String>,
     admitted_workflow_model: Option<Box<crate::turn::WorkflowTurnModel>>,
-    provider_failure_observer: Option<ProviderFailureObserver>,
+    workflow_observer: Option<WorkflowTurnObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
 ) -> Result<(), GatewayError> {
@@ -207,7 +212,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         compaction_focus,
         requested_model,
         admitted_workflow_model,
-        provider_failure_observer,
+        workflow_observer,
         workflow_run_id,
         reuse_persisted_input,
         &mut prepared_turn_id,
@@ -290,7 +295,7 @@ async fn coordinate_turn(
     compaction_focus: Option<String>,
     requested_model: Option<String>,
     admitted_workflow_model: Option<Box<crate::turn::WorkflowTurnModel>>,
-    provider_failure_observer: Option<ProviderFailureObserver>,
+    workflow_observer: Option<WorkflowTurnObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
     prepared_turn_slot: &mut Option<Uuid>,
@@ -1326,7 +1331,7 @@ async fn coordinate_turn(
             pricing_config: &pricing_config,
             model_name: &model_name,
             provider_route: provider_route.as_deref(),
-            provider_failure_observer: provider_failure_observer.as_ref(),
+            workflow_observer: workflow_observer.as_ref(),
         },
         event_rx,
     )
@@ -1403,7 +1408,13 @@ async fn coordinate_turn(
                 message,
             });
         }
-        Ok(Err(AgentError::OutputSchemaFailed { .. })) => {
+        Ok(Err(AgentError::OutputSchemaFailed { final_reply, .. })) => {
+            if let Some(observer) = workflow_observer {
+                observer
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .schema_exhaustion = Some(final_reply);
+            }
             // The agent already emitted AgentEvent::OutputSchemaFailed through
             // the event channel (forwarded above). Log for server visibility but
             // do not send an additional error to the client.
