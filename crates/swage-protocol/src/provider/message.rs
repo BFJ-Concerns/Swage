@@ -163,7 +163,9 @@ pub enum NativeReasoningFormat {
     /// names the provider returned them in.
     ChatCompletions,
     /// A `thoughtSignature` of the Gemini API, with the function call it
-    /// came on (`call_id`), or none where it came on the reply's text.
+    /// came on (`call_id`), or, where it came on a text part, that part's
+    /// `text` and `text_from_end`, how many bytes from the part's start to
+    /// the end of the response's text.
     GoogleGenerateContent,
 }
 

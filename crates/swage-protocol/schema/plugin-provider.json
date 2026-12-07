@@ -231,7 +231,7 @@
         },
         {
           "const": "google_generate_content",
-          "description": "A `thoughtSignature` of the Gemini API, with the function call it\ncame on (`call_id`), or none where it came on the reply's text.",
+          "description": "A `thoughtSignature` of the Gemini API, with the function call it\ncame on (`call_id`), or, where it came on a text part, that part's\n`text` and `text_from_end`, how many bytes from the part's start to\nthe end of the response's text.",
           "type": "string"
         }
       ]
