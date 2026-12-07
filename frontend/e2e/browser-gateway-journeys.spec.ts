@@ -1,6 +1,6 @@
 // The provider is controlled; Chromium, the rendered Svelte app, HTTP/WebSocket
 // transport, gateway turn loop, storage, cancellation and approvals are live.
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
@@ -590,6 +590,33 @@ swage.provide.hook("message_inbound", (event) =>
   expect(await recordedPrompt(failed)).toEqual([`${failed} [rewritten]`, `${failed} [rewritten]`]);
 });
 
+test("opens a memory citation at its source message", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 650 });
+  await send(page, "render code and links");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await sendNewConversation(page, "A later question");
+  await sendNewConversation(page, "One more question");
+  const source = page.locator("#message-0");
+  await expect(source).not.toBeInViewport();
+  const conversation = page.url().split("/").at(-1)!;
+  const reference = `source-link-${randomUUID()}`;
+  const directory = join(process.env.SWAGE_E2E_INVOCATION_DIR!, "state", "general", "memory");
+  await mkdir(directory, { recursive: true });
+  const file = join(directory, `${reference}.md`);
+  const citation = `(conversation ${conversation}, message 0)`;
+  await writeFile(file, `Fixture fact ${citation}.\n`);
+  try {
+    await page.goto(`/settings/memory?reference=general%2F${reference}`);
+    await page.getByRole("link", { name: citation, exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(`/${conversation}#message-0$`));
+    await expect(source).toContainText("render code and links");
+    await expect(source).toBeInViewport();
+    await expect(source).toHaveCSS("outline-style", "solid");
+  } finally {
+    await rm(file);
+  }
+});
+
 test("cancels an active turn from the rendered conversation", async ({ page }) => {
   await send(page, "cancel this turn");
   await expect(page.getByLabel("Assistant message")).toContainText(
@@ -608,6 +635,28 @@ test("cancels an active turn from the rendered conversation", async ({ page }) =
   await expect(page.locator("body")).not.toContainText(
     "This tail must never render.",
   );
+});
+
+test("recovers a stopped turn when the conversation socket misses its ending", async ({ page }) => {
+  await page.routeWebSocket(isConversationSocket, (socket) => {
+    const gateway = socket.connectToServer();
+    gateway.onMessage((frame) => {
+      const event = JSON.parse(String(frame));
+      if (event.type === "cancelled" ||
+          ((event.type === "request_recorded" || event.type === "message_appended") &&
+            event.message.turn_state === "cancelled")) return;
+      socket.send(frame);
+    });
+  });
+  await send(page, "cancel this turn");
+  const reply = page.getByLabel("Assistant message");
+  await expect(reply).toContainText("Partial response before cancellation.");
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(reply).toContainText("Response cancelled");
+  await expect(page.getByText("Stopping response", { exact: true })).toHaveCount(0);
+  await page.reload();
+  await expect(reply).toContainText("Response cancelled");
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
 });
 
 test("keeps concurrent browser-suite stacks isolated during teardown", async ({ browser }) => {

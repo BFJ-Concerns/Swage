@@ -151,11 +151,12 @@ export type ToolCallView = Omit<
 
 export type MessageView = Omit<
   WireMessageView,
-  "id" | "client_id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
+  "id" | "position" | "client_id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
 > & {
   // Absent on a message appended locally before the gateway has recorded
   // it; only a recorded message can be branched from.
   id?: string;
+  position?: number;
   /** Identifies a submission on its originating client. */
   client_id?: string;
   thread_id?: string;

@@ -125,7 +125,8 @@ impl Tool for ModelListTool {
          gives a `model`, an `agent` or a `task`. The listing is read from configuration: it \
          uses no provider credential, calls no provider and changes nothing, so a listed \
          model can still be unavailable when a call is made. The providers behind these \
-         models, and each model's default effort, are read and changed with `model_provider`."
+         models, each model's default effort and whether its earlier reasoning is sent back \
+         to it are read and changed with `model_provider`."
     }
 
     fn parameters(&self) -> Value {

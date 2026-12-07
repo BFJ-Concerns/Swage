@@ -385,6 +385,7 @@ export function createConversationStore(): ConversationStore & {
     message: {
       attachments?: MessageView["attachments"];
       id?: string;
+      position?: number;
       client_id?: string;
       role: MessageView["role"];
       origin?: MessageView["origin"];
@@ -427,6 +428,7 @@ export function createConversationStore(): ConversationStore & {
       timestamp: message.timestamp,
       turn_state: message.turn_state,
       ...(message.id === undefined ? {} : { id: message.id }),
+      ...(message.position === undefined ? {} : { position: message.position }),
       ...(message.client_id === undefined ? {} : { client_id: message.client_id }),
       ...(message.origin === undefined ? {} : { origin: message.origin }),
       ...(threadId === undefined ? {} : { thread_id: threadId }),
@@ -480,6 +482,7 @@ export function createConversationStore(): ConversationStore & {
     appendMessage({
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       id: message.id,
+      position: message.position,
       ...(message.client_id == null ? {} : { client_id: message.client_id }),
       role: message.role === "assistant" ? "assistant" : "user",
       origin: message.origin,
@@ -742,6 +745,7 @@ export function createConversationStore(): ConversationStore & {
       messages[index] = {
         ...pending,
         id: message.id,
+        position: message.position,
         content: message.content,
         submitted_content: message.submitted_content,
         thread_id: message.thread_id,

@@ -83,6 +83,26 @@ describe("MemoryPanel", () => {
     vi.restoreAllMocks();
   });
 
+  it("links a recorded citation and preserves the rest of the memory page as text", async () => {
+    const citation = "(conversation 594632a2-1afb-4e1f-a7ab-5d7975ea1677, message 12)";
+    const text = `<b>Fact</b> ${citation}
+(settings instruction, 2026-12-07)
+(conversation invalid, message 0)`;
+    gateway({
+      general: [{ reference: "general/profile", summary: null }],
+      topic: [],
+      bodies: { "general:general/profile": text },
+    });
+    component = mount(MemoryPanel, {
+      target: document.body, props: { topics, page: { scope: "general", reference: "general/profile" } },
+    });
+    await vi.waitFor(() => expect(document.querySelector("pre")?.textContent).toBe(text));
+    const links = document.querySelectorAll("pre a");
+    expect(links).toHaveLength(1);
+    expect(links[0]?.textContent).toBe(citation);
+    expect(links[0]?.getAttribute("href")).toBe("/conversations/594632a2-1afb-4e1f-a7ab-5d7975ea1677#message-12");
+  });
+
   it("lists every page of the general scope and of each topic, and opens one to read", async () => {
     gateway({
       general: [

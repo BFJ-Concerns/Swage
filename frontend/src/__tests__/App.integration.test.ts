@@ -2268,7 +2268,7 @@ describe("App", () => {
     const initial = reconnectDetail({ queued: [queuedInput("Vetoed request")] });
     await openForReconnect(initial);
     const drained = {
-      id: "drained-request", thread_id: rootThread, turn_id: "vetoed-turn",
+      id: "drained-request", position: 0, thread_id: rootThread, turn_id: "vetoed-turn",
       role: "user" as const, origin: "user", content: "Vetoed request", timestamp: "2026-04-07T12:00:05Z",
       turn_state: "pending", tool_calls: [],
     } satisfies import("../lib/protocol/MessageView").MessageView;
@@ -2286,7 +2286,7 @@ describe("App", () => {
     reconnectConversation();
 
     const later = {
-      ...refusal, id: "later-notice", turn_id: "later-turn", timestamp: "2026-04-07T12:00:06Z",
+      ...refusal, id: "later-notice", position: 1, turn_id: "later-turn", timestamp: "2026-04-07T12:00:06Z",
       content: "A new notice arrived during the read.",
     };
     websocketHarness.fireEvent({ type: "message_appended", session_id: reconnectId, message: later });

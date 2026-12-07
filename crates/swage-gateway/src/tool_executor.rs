@@ -869,6 +869,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_arguments_are_rejected_before_dispatch_reaches_the_executor() {
+        use crate::tool::file_write::FileWriteTool;
+        use crate::tool::shell::{ShellEnvironment, ShellTool};
+        use crate::tool::url_fetch::UrlFetchTool;
+        use swage_protocol::client::conversation::ToolExecution;
+        use swage_tool::dispatch::ToolDispatcher;
+
+        let sandbox = Arc::new(MockSandbox::new(MockResponse::Success(json!({}))));
+        let shell: Arc<dyn Tool> = Arc::new(ShellTool {
+            timeout: std::time::Duration::from_secs(5),
+            max_output_bytes: 1024,
+            environment: ShellEnvironment::Inherited,
+        });
+        let dispatcher = ToolDispatcher::allow_all([
+            shell,
+            Arc::new(FileWriteTool),
+            Arc::new(UrlFetchTool::default()),
+        ])
+        .with_execution_strategy(Arc::new(SandboxedExecutor::new(sandbox.clone())));
+
+        for (tool, params, detail) in [
+            (
+                "shell",
+                json!({"command": ""}),
+                "Missing or empty 'command' argument",
+            ),
+            (
+                "file_write",
+                json!({"path": "notes.md", "content": "text", "append": "yes"}),
+                "append",
+            ),
+            ("url_fetch", json!({"url": "ftp://example.test"}), "ftp"),
+        ] {
+            let error = dispatcher
+                .dispatch(tool, params, &ctx(), "agent-test")
+                .await
+                .unwrap_err();
+            assert_eq!(error.execution(), ToolExecution::refused());
+            let rendered = swage_agent::agent::format_tool_error_for_model(&error);
+            assert!(
+                rendered.starts_with(&format!("Tool error: invalid parameters for `{tool}`")),
+                "{rendered}"
+            );
+            assert!(rendered.contains(detail), "{rendered}");
+        }
+        assert!(sandbox.last_call.lock().await.is_none());
+    }
+
+    #[tokio::test]
     async fn tool_error_maps_to_execution_failed() {
         let sandbox = Arc::new(MockSandbox::new(MockResponse::ToolError(
             "division by zero".to_string(),

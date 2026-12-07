@@ -3,6 +3,23 @@ import type { ApiErrorBody } from "../src/lib/protocol/ApiErrorBody";
 import type { SaveSettingsRequest } from "../src/lib/protocol/SaveSettingsRequest";
 import type { SettingsResponse } from "../src/lib/protocol/SettingsResponse";
 
+test("describes the Anthropic Base URL from its field", async ({ page }) => {
+  await page.goto("/settings/providers");
+  await expect(page.getByRole("textbox", { name: /^Base URL for / })).toHaveAccessibleDescription(
+    /Leave off \/v1 because Swage adds \/v1\/messages/,
+  );
+});
+
+test("shows the pairing dialog when the gateway is waiting for a code", async ({ page }) => {
+  const error: ApiErrorBody = { code: "unauthorised", message: "Pair this device." };
+  await page.route((url) => url.pathname === "/api/topics", (route) =>
+    route.fulfill({ status: 401, json: error }),
+  );
+  await page.goto("/");
+  await expect(page.getByRole("dialog", { name: "Pair this device" })).toBeVisible();
+  await expect(page.getByText("Could not reach the gateway", { exact: false })).toHaveCount(0);
+});
+
 test("keeps Settings headings, sections and save feedback clear of navigation", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto("/settings/providers");

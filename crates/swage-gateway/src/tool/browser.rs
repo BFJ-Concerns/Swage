@@ -30,12 +30,13 @@ pub fn browser_tools(browser: Option<Arc<BrowserTurn>>) -> Vec<Arc<dyn Tool>> {
 }
 
 fn bound_browser(browser: &Option<Arc<BrowserTurn>>) -> Result<&BrowserTurn, ToolError> {
-    browser
-        .as_deref()
-        .ok_or_else(|| ToolError::ExecutionFailed {
+    browser.as_deref().ok_or_else(|| {
+        ToolError::ExecutionFailed {
             name: "browser".into(),
             message: "the turn has no browser session".into(),
-        })
+        }
+        .before_execution()
+    })
 }
 
 struct BrowserNavigateTool {
@@ -715,6 +716,46 @@ mod tests {
 
     use super::*;
     use crate::tool_executor::GatewayToolContext;
+
+    #[tokio::test]
+    async fn scroll_with_an_empty_ref_is_refused_before_browser_work() {
+        let context = MockToolContext::new("agent", "session");
+        let error = super::BrowserScrollTool::new(None)
+            .execute(
+                serde_json::json!({"direction": "down", "ref": ""}),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ref must be a non-empty string"));
+        assert_eq!(
+            error.execution_uncertain().execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_a_browser_refuses_the_call_before_work() {
+        let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all(browser_tools(None));
+        let context = MockToolContext::new("agent", "session");
+        let error = dispatcher
+            .dispatch(
+                "browser_scroll",
+                json!({"direction": "down"}),
+                &context,
+                "agent",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
+        let rendered = swage_agent::agent::format_tool_error_for_model(&error);
+        assert!(
+            rendered.starts_with("Tool error: `browser` failed: the turn has no browser session")
+        );
+    }
 
     /// Answers every question with `answer`, keeping what it was asked.
     struct Person {
