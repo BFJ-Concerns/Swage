@@ -2,32 +2,50 @@ use serde_json::{Value, json};
 use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "List the model providers this installation is configured with and the models each \
-     serves, or change a model's default reasoning effort and which model is the default. \
-     `list` returns every provider under its id with its display name, protocol, endpoint \
-     and whether a credential is stored for it, and under each provider its models: each \
+     serves, or change one model's settings: its default reasoning effort, how far its \
+     earlier reasoning is sent back to it, and whether it is the default model. `list` \
+     returns every provider under its id with its display name, protocol, endpoint and \
+     whether a credential is stored for it, and under each provider its models: each \
      model's id in the catalogue, the provider's own name for it, its aliases, context \
-     window and default reasoning effort. It also names the default model, which a session \
-     uses when neither the person nor its agent definition picks another. That is the one \
-     default there is: such a session is served by the provider the default model belongs \
-     to, and no provider is a default apart from it. `update` changes one model's default \
-     effort, makes one model the default, or both.\n\n\
+     window and default reasoning effort. Each model also carries `reasoning_replay`, how \
+     far its earlier reasoning is sent back as things stand, in the values the argument of \
+     that name takes, and `reasoning_replay_source`, which is `model` where that value was \
+     set for the model and `provider_default` where the model sets none and its provider's \
+     default applies. `list` also names the default model, which a session uses when \
+     neither the person nor its agent definition picks another. That is the one default \
+     model there is: such a session is served by the provider the default model belongs to, \
+     and no provider is a default apart from it. `update` changes one model's default \
+     effort, changes how far its earlier reasoning is sent back, makes it the default \
+     model, or does any of these in one call, and returns the model's default effort, its \
+     `reasoning_replay` with its source, and the default model, as they then stand.\n\n\
      It applies when the person asks which providers or models are configured, or asks for \
-     one of these defaults to be changed. A request to make a provider the default is a \
+     one of these settings to be changed. A request to make a provider the default is a \
      request for one of its models to become the default model; where the provider serves \
-     more than one and the person has not said which, ask them. For the model ids an agent \
-     definition or a workflow call may name, and the effort levels each model is served at, \
-     use `model_list`; to give one agent its own model, use `agent_definition`.\n\n\
+     more than one and the person has not said which, ask them. Whether a model reasons, \
+     and how hard, is `default_effort`. `reasoning_replay` governs only what is done with \
+     reasoning the model has already produced, and is the one to change when a provider \
+     refuses or mishandles requests that carry that reasoning, or when a model that reasons \
+     is not getting its reasoning back. For the model ids an agent definition or a workflow \
+     call may name, and the effort levels each model is served at, use `model_list`; to \
+     give one agent its own model, use `agent_definition`.\n\n\
      An `update` changes Settings for the whole installation, not only this session. It \
-     is in force for turns that start after it, though a session whose model or effort was \
-     chosen when it started keeps that choice, and it is written to the audit trail against \
-     the calling session and the provider, naming each setting it changed with the value \
+     is in force for turns that start after it: a session whose model or effort was chosen \
+     when it started keeps that choice, while a change to `reasoning_replay` reaches every \
+     session on the model from its next turn. It is written to the audit trail against the \
+     calling session and the provider, naming each setting it changed with the value \
      before and after. The person sees the new value in Settings. Adding or removing a \
      provider or a model, changing an endpoint and storing a credential are done by the \
      person in Settings: this tool neither returns nor accepts a credential.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
     action: "list",
-    arguments: &["provider", "model", "default_effort", "make_default"],
+    arguments: &[
+        "provider",
+        "model",
+        "default_effort",
+        "reasoning_replay",
+        "make_default",
+    ],
 }];
 
 pub(super) fn parameters() -> Value {
@@ -37,7 +55,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider with its models and the default model. Use update to change one model's defaults; it needs `provider`, `model` and at least one of `default_effort` and `make_default`."
+                "description": "Use list alone to read every provider with its models and the default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay` and `make_default`."
             },
             "provider": {
                 "type": "string",
@@ -52,6 +70,11 @@ pub(super) fn parameters() -> Value {
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
                 "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. A level the model does not offer is served at the nearest lower one it does; `model_list` shows the levels each model is served at as asked. Null clears the default, and requests to the model then carry no effort setting."
             },
+            "reasoning_replay": {
+                "type": ["string", "null"],
+                "enum": ["off", "tool_rounds", "every_request", null],
+                "description": "For update: how far the model's earlier reasoning is sent back to it on later requests of the same conversation, which many current models that reason before they answer rely on. `every_request` sends it back on the requests that follow a tool result and on every later turn. `tool_rounds` sends it back only within the turn that produced it, on the requests that follow that turn's tool results, and suits a provider that wants earlier turns' reasoning left out. `off` never sends it back, and suits a provider that rejects it. Null clears the model's own setting, so that its provider's default applies: `every_request` where the gateway knows the form the provider takes reasoning in, and `off` where it does not, as for a provider a plugin serves; the result names the value then in force. Reasoning goes back only to the model and provider that produced it, in the form that provider returned it, so this sets how far back it reaches and not its form, and what is sent back takes up room in each request that carries it. A provider whose protocol is `openai-responses` returns reasoning for sending back only when a request asks for it: under the default the gateway asks only for a model it recognises as one that reasons or one with an effort set, while `tool_rounds` or `every_request` set here asks for any model, and `off` for none."
+            },
             "make_default": {
                 "const": true,
                 "description": "For update: makes the model the default model, so a session that picks no model runs on it, served by its provider. The model that was the default stops being it. To move the default, call update on the model that should become it."
@@ -64,7 +87,11 @@ pub(super) fn parameters() -> Value {
             {
                 "properties": { "action": { "const": "update" } },
                 "required": ["provider", "model"],
-                "anyOf": [{ "required": ["default_effort"] }, { "required": ["make_default"] }]
+                "anyOf": [
+                    { "required": ["default_effort"] },
+                    { "required": ["reasoning_replay"] },
+                    { "required": ["make_default"] }
+                ]
             }
         ]
     })
