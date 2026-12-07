@@ -3,17 +3,23 @@ use serde_json::{Value, json};
 pub(super) const DESCRIPTION: &str = "List this installation's topics with their settings, or change one topic's name, \
      description or tags. A topic is shared context a session can be started in: its \
      memory, its attached workspaces and its own configuration. `list` returns every topic \
-     with its id, name, description, tags and the model its sessions use by default, and, \
-     where a topic's configuration does not load, the reason. `update` changes the fields \
-     it is given on one topic; a field left out keeps its value.\n\n\
+     with its id, name, description, tags, the model its sessions use by default and, as \
+     `slug`, the name of the directory that holds its memory, files and configuration; \
+     where a topic's configuration does not load, it gives the reason. `update` changes the \
+     fields it is given on one topic; a field left out keeps its value.\n\n\
      It applies when the person asks which topics exist or how one is set up, or asks for \
      a topic to be renamed, described or tagged. A topic's security checks, and the preset \
      its new sessions start under, are read and changed with `security_settings`; the \
      agents a topic can choose from with `agent_definition`.\n\n\
+     Renaming a topic changes the name people see and nothing else. Its memory, files and \
+     configuration stay in the directory the topic was given when it was created, its \
+     workspaces stay attached, and its sessions go on finding them. `slug` therefore stays \
+     as it was and can stop resembling the name: take a topic's directory from `slug`, \
+     never from its name.\n\n\
      An `update` shows at once wherever the topic is listed, and is written to the audit \
-     trail against the calling session with the topic's state before and after. This tool \
-     does not create or delete a topic, attach a workspace to one, or move a session \
-     between topics; the person does those in the web UI.";
+     trail against the calling session, naming each field it changed with the value before \
+     and after. This tool does not create or delete a topic, attach a workspace to one, or \
+     move a session between topics; the person does those in the web UI.";
 
 pub(super) fn parameters() -> Value {
     json!({
@@ -32,7 +38,7 @@ pub(super) fn parameters() -> Value {
             "name": {
                 "type": "string",
                 "minLength": 1,
-                "description": "For update, the topic's new name, as people will see it wherever topics are listed. It must contain a letter or a digit, and no other topic may already have it."
+                "description": "For update, the topic's new name, as people will see it wherever topics are listed. It must contain a letter or a digit, and no other topic may already have it. The topic keeps its directory and everything in it; only the name changes."
             },
             "description": {
                 "type": "string",
