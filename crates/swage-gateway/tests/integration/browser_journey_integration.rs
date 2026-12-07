@@ -108,6 +108,132 @@ async fn browser_follows_contents_links_on_an_over_budget_page() {
     host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_records_the_snapshot_policy_once_per_session() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("temporary gateway root");
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser = browser_config(&binary, temp.path(), fixture.host());
+    config.runtime.tools.browser.max_snapshot_bytes = 1_200;
+    let location = "browser.snapshot_priority";
+    config.experimentation.locations.insert(
+        location.into(),
+        swage_config::model::ExperimentLocationConfig {
+            forced_variant: Some("interactive".into()),
+            ..Default::default()
+        },
+    );
+    let (navigate_tx, navigate_rx) = tokio::sync::mpsc::channel(2);
+    let (snapshot_tx, snapshot_rx) = tokio::sync::mpsc::channel(2);
+    let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(2);
+    for (tool, arguments, tx) in [
+        (
+            "browser_navigate",
+            json!({"url": fixture.url("/article-contents")}),
+            navigate_tx,
+        ),
+        ("browser_snapshot", json!({}), snapshot_tx),
+    ] {
+        tx.try_send(StreamChunk::ToolUse {
+            call_id: tool.into(),
+            name: tool.into(),
+            arguments,
+        })
+        .unwrap();
+        tx.try_send(StreamChunk::Done {
+            finish_reason: None,
+        })
+        .unwrap();
+    }
+    reply_tx
+        .try_send(StreamChunk::Delta {
+            content: "Done".into(),
+        })
+        .unwrap();
+    reply_tx
+        .try_send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .unwrap();
+    drop(reply_tx);
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(ChannelProvider::new(
+            "browser-channel-model",
+            vec![navigate_rx, snapshot_rx, reply_rx],
+        )),
+        config,
+        swage_gateway::tool::ToolDispatcher::allow_all(
+            swage_gateway::tool::browser::browser_tools(None),
+        ),
+        None,
+        temp.path().to_path_buf(),
+    );
+    let host = state.browser_host_for_tests().await.unwrap();
+    let router = build_router(state.clone());
+    let (status, session) = http(&router, "POST", "/api/conversations").await;
+    assert!(status.is_success(), "{session}");
+    let session_id = session["id"].as_str().unwrap().parse().unwrap();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    swage_gateway::turn::process_turn(
+        &state,
+        session_id,
+        None,
+        "Open the article and read it",
+        tx,
+        Arc::new(tokio::sync::Mutex::new(
+            swage_gateway::subscription::SubscriptionState::new(true),
+        )),
+        None,
+    )
+    .await
+    .expect("browser turn");
+
+    use swage_protocol::client::websocket::ServerEvent;
+    let mut browser_results = 0;
+    let mut completed_turn = None;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ServerEvent::ToolEnd { result, tool, .. }
+                if matches!(tool.as_str(), "browser_navigate" | "browser_snapshot") =>
+            {
+                assert!(result["full_snapshot"].is_string(), "{result}");
+                let output = result["output"].as_str().unwrap();
+                assert!(output.contains("Local wildlife"), "{result}");
+                assert!(!result.to_string().contains("interactive"), "{result}");
+                browser_results += 1;
+            }
+            ServerEvent::TurnComplete { turn_id, .. } => completed_turn = Some(turn_id),
+            _ => {}
+        }
+    }
+    assert_eq!(browser_results, 2);
+    let selections = storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            session_id: Some(session_id),
+            entity_kind: Some("experiment_location".into()),
+            entity_id: Some(location.into()),
+            event_kind: Some("variant_selected".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(selections.len(), 1);
+    assert_eq!(selections[0].metadata["variant"], "interactive");
+    assert_eq!(selections[0].metadata["reason"], "forced");
+    assert_eq!(
+        selections[0].metadata["turn_id"],
+        json!(completed_turn.unwrap())
+    );
+    host.shutdown().await;
+}
+
 /// A server on 127.0.0.1 whose pages send the browser on to `localhost`:
 /// `/away` redirects there, and `/form` posts a field there. `/landing`
 /// counts the requests that reach it and shows what was posted.

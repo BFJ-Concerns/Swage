@@ -1199,7 +1199,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             let browser = self
                 .state
                 .browser_runtime
-                .for_turn(String::new(), &target_resolved.runtime.tools.browser)
+                .for_turn(String::new(), &target_resolved)
                 .await
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
             (target_resolved, browser)

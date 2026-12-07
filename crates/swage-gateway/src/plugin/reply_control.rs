@@ -515,7 +515,7 @@ async fn session_config_with_browser(
     let (topic, config) = session_config(state, session).await?;
     let browser = state
         .browser_runtime
-        .for_turn(session.id.to_string(), &config.runtime.tools.browser)
+        .for_turn(session.id.to_string(), &config)
         .await
         .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
     Ok((topic, config, Arc::new(browser)))

@@ -22,7 +22,6 @@ pub struct RenderedSnapshot {
     pub output: String,
     pub full_output: Option<String>,
     pub refs: RefTable,
-    pub(crate) has_page_content: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +41,13 @@ struct RenderLineMeta {
     has_page_outline: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SnapshotPriority {
+    #[default]
+    PageOutline,
+    Interactive,
+}
+
 pub fn render_snapshot(
     nodes: &[AxNode],
     url: &str,
@@ -50,6 +56,53 @@ pub fn render_snapshot(
     max_bytes: usize,
     masked_backend_nodes: &HashSet<BackendNodeId>,
 ) -> RenderedSnapshot {
+    prepare_snapshot(nodes, url, title, snapshot_seq, masked_backend_nodes)
+        .finish(max_bytes, SnapshotPriority::default())
+}
+
+pub(super) struct PreparedSnapshot {
+    renderer: Renderer,
+    full_output: String,
+}
+
+impl PreparedSnapshot {
+    pub(super) fn has_page_content(&self) -> bool {
+        self.renderer.has_page_content
+    }
+
+    pub(super) fn exceeds(&self, max_bytes: usize) -> bool {
+        self.full_output.len() > max_bytes
+    }
+
+    pub(super) fn finish(self, max_bytes: usize, priority: SnapshotPriority) -> RenderedSnapshot {
+        let (output, full_output) = if self.exceeds(max_bytes) {
+            (
+                truncate_snapshot(
+                    &self.renderer.lines,
+                    self.full_output.len(),
+                    max_bytes,
+                    priority,
+                ),
+                Some(self.full_output),
+            )
+        } else {
+            (self.full_output, None)
+        };
+        RenderedSnapshot {
+            output,
+            full_output,
+            refs: self.renderer.refs,
+        }
+    }
+}
+
+pub(super) fn prepare_snapshot(
+    nodes: &[AxNode],
+    url: &str,
+    title: &str,
+    snapshot_seq: u64,
+    masked_backend_nodes: &HashSet<BackendNodeId>,
+) -> PreparedSnapshot {
     let header = snapshot_header(url, title, snapshot_seq);
     let mut renderer = Renderer::new(header, snapshot_seq, masked_backend_nodes);
     let tree = AxTree::new(nodes);
@@ -67,19 +120,9 @@ pub fn render_snapshot(
         }
     }
     let full_output = join_render_lines(&renderer.lines);
-    let (output, full_output) = if full_output.len() <= max_bytes {
-        (full_output, None)
-    } else {
-        (
-            truncate_snapshot(&renderer.lines, full_output.len(), max_bytes),
-            Some(full_output),
-        )
-    };
-    RenderedSnapshot {
-        output,
+    PreparedSnapshot {
+        renderer,
         full_output,
-        refs: renderer.refs,
-        has_page_content: renderer.has_page_content,
     }
 }
 
@@ -461,7 +504,12 @@ fn join_render_lines(lines: &[RenderLine]) -> String {
         .join("\n")
 }
 
-fn truncate_snapshot(lines: &[RenderLine], full_bytes: usize, max_bytes: usize) -> String {
+fn truncate_snapshot(
+    lines: &[RenderLine],
+    full_bytes: usize,
+    max_bytes: usize,
+    priority: SnapshotPriority,
+) -> String {
     let mut rendered = lines
         .iter()
         .map(|line| Some(Cow::Borrowed(line.text.as_str())))
@@ -484,14 +532,15 @@ fn truncate_snapshot(lines: &[RenderLine], full_bytes: usize, max_bytes: usize) 
         })
         .collect::<Vec<_>>();
 
-    // The lead stays readable. Prune prose and ordinary article links before
-    // the page's headings and navigation, which help find the next action.
-    candidates.sort_by(|left, right| {
-        left.has_page_outline
-            .cmp(&right.has_page_outline)
-            .then_with(|| left.has_interactive.cmp(&right.has_interactive))
-            .then_with(|| right.depth.cmp(&left.depth))
-            .then_with(|| right.subtree_weight.cmp(&left.subtree_weight))
+    // The lead stays readable. Outline priority preserves headings and
+    // navigation before ordinary article links.
+    candidates.sort_by_key(|candidate| {
+        (
+            priority == SnapshotPriority::PageOutline && candidate.has_page_outline,
+            candidate.has_interactive,
+            std::cmp::Reverse(candidate.depth),
+            std::cmp::Reverse(candidate.subtree_weight),
+        )
     });
 
     for candidate in candidates {
@@ -646,6 +695,70 @@ mod tests {
             rendered.full_output.is_some(),
             "full snapshot should still spill"
         );
+    }
+
+    #[test]
+    fn snapshot_priority_changes_which_group_survives_elision() {
+        let navigation_children = (4..13).map(|id| id.to_string()).collect::<Vec<_>>();
+        let related_children = (13..23).map(|id| id.to_string()).collect::<Vec<_>>();
+        let mut nodes = vec![
+            node("1", None, "RootWebArea", "Example", None, &["2", "3"]),
+            node(
+                "2",
+                Some("1"),
+                "navigation",
+                "Contents",
+                None,
+                &navigation_children
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            ),
+            node(
+                "3",
+                Some("1"),
+                "section",
+                "Related articles",
+                None,
+                &related_children
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            ),
+            node("4", Some("2"), "button", "Show contents", Some(4), &[]),
+        ];
+        for id in &navigation_children[1..] {
+            nodes.push(node(
+                id,
+                Some("2"),
+                "StaticText",
+                &"Details. ".repeat(9),
+                None,
+                &[],
+            ));
+        }
+        for (i, id) in (13..23).zip(&related_children) {
+            nodes.push(node(
+                id,
+                Some("3"),
+                "link",
+                &format!("Related article {i}"),
+                Some(i),
+                &[],
+            ));
+        }
+
+        let render = |priority| {
+            prepare_snapshot(&nodes, "https://fixture/", "Example", 1, &HashSet::new())
+                .finish(1_000, priority)
+        };
+        let outline = render(SnapshotPriority::PageOutline);
+        let interactive = render(SnapshotPriority::Interactive);
+        assert!(outline.output.contains("Show contents"));
+        assert!(!interactive.output.contains("Show contents"));
+        assert!(interactive.output.contains("Related article 22"));
+        assert_eq!(outline.full_output, interactive.full_output);
+        assert_eq!(outline.refs, interactive.refs);
     }
 
     #[test]

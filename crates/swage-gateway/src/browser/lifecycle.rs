@@ -5,12 +5,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig};
+use swage_config::model::ExperimentationConfig;
+use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig, ResolvedConfig};
 use swage_core::ToolError;
 use swage_protocol::plugin::PluginProcessStopReason;
 use tokio::sync::Mutex;
 
-use super::BrowserHost;
+use super::{BrowserHost, render::SnapshotPriority};
+
+const SNAPSHOT_PRIORITY_LOCATION: &str = "browser.snapshot_priority";
+const SNAPSHOT_PRIORITIES: &[(&str, SnapshotPriority)] = &[
+    ("page-outline", SnapshotPriority::PageOutline),
+    ("interactive", SnapshotPriority::Interactive),
+];
 
 /// Install settings that determine which process and keeper own the profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,12 +41,14 @@ impl BrowserConfig {
 /// this slot. Rebuilding a tool dispatcher does not replace it.
 pub(crate) struct BrowserRuntime {
     current: Mutex<Option<Arc<BrowserHost>>>,
+    storage: Arc<dyn swage_storage::Storage>,
 }
 
 impl BrowserRuntime {
-    pub fn new(launch: BrowserConfig) -> Self {
+    pub fn new(launch: BrowserConfig, storage: Arc<dyn swage_storage::Storage>) -> Self {
         Self {
             current: Mutex::new(Some(BrowserHost::new(launch))),
+            storage,
         }
     }
 
@@ -71,7 +80,7 @@ impl BrowserRuntime {
     pub async fn for_turn(
         &self,
         session_id: String,
-        resolved: &BrowserToolConfig,
+        resolved: &ResolvedConfig,
     ) -> Result<BrowserTurn, ToolError> {
         let host = self
             .current
@@ -82,7 +91,12 @@ impl BrowserRuntime {
                 name: "browser".into(),
                 message: "the gateway is stopping".into(),
             })?;
-        Ok(BrowserTurn::new(host, session_id, resolved))
+        let mut turn = BrowserTurn::new(host, session_id, &resolved.runtime.tools.browser);
+        turn.snapshot_experiment = Some(Arc::new(SnapshotExperiment {
+            storage: Arc::clone(&self.storage),
+            config: resolved.experimentation.clone(),
+        }));
+        Ok(turn)
     }
 
     pub async fn host(&self) -> Option<Arc<BrowserHost>> {
@@ -116,6 +130,8 @@ pub struct BrowserTurn {
     pub(super) max_snapshot_bytes: usize,
     screenshots: BrowserScreenshotPolicy,
     pub(super) allow_hosts: Vec<String>,
+    snapshot_experiment: Option<Arc<SnapshotExperiment>>,
+    turn_id: Option<uuid::Uuid>,
 }
 
 impl BrowserTurn {
@@ -127,17 +143,34 @@ impl BrowserTurn {
             max_snapshot_bytes: resolved.max_snapshot_bytes,
             screenshots: resolved.screenshots.clone(),
             allow_hosts: resolved.allow_hosts.clone(),
+            snapshot_experiment: None,
+            turn_id: None,
         }
     }
 
-    pub(crate) fn for_session(&self, session_id: &str) -> std::borrow::Cow<'_, Self> {
-        if self.session_id.is_empty() {
-            let mut turn = self.clone();
-            turn.session_id = session_id.to_owned();
-            std::borrow::Cow::Owned(turn)
-        } else {
-            std::borrow::Cow::Borrowed(self)
+    pub(crate) fn for_call(
+        &self,
+        session_id: &str,
+        turn_id: Option<uuid::Uuid>,
+    ) -> std::borrow::Cow<'_, Self> {
+        if !self.session_id.is_empty() && self.turn_id == turn_id {
+            return std::borrow::Cow::Borrowed(self);
         }
+        let mut turn = self.clone();
+        if turn.session_id.is_empty() {
+            turn.session_id = session_id.to_owned();
+        }
+        turn.turn_id = turn_id;
+        std::borrow::Cow::Owned(turn)
+    }
+
+    pub(super) async fn snapshot_priority(&self) -> Result<SnapshotPriority, ToolError> {
+        let (Some(experiment), Ok(session_id)) =
+            (&self.snapshot_experiment, self.session_id.parse())
+        else {
+            return Ok(SnapshotPriority::default());
+        };
+        experiment.select(session_id, self.turn_id).await
     }
 
     pub async fn screenshot_after_action(
@@ -148,5 +181,52 @@ impl BrowserTurn {
             return Ok(None);
         }
         self.capture_screenshot(tool_name).await
+    }
+}
+
+struct SnapshotExperiment {
+    storage: Arc<dyn swage_storage::Storage>,
+    config: ExperimentationConfig,
+}
+
+impl SnapshotExperiment {
+    async fn select(
+        &self,
+        session_id: uuid::Uuid,
+        turn_id: Option<uuid::Uuid>,
+    ) -> Result<SnapshotPriority, ToolError> {
+        let (default_id, default) = SNAPSHOT_PRIORITIES[0];
+        // Include the comparison policy only when the operator configures this
+        // location. Ordinary browsing serves the page outline.
+        let registered = if self
+            .config
+            .locations
+            .contains_key(SNAPSHOT_PRIORITY_LOCATION)
+        {
+            SNAPSHOT_PRIORITIES.iter().map(|(id, _)| *id).collect()
+        } else {
+            vec![default_id]
+        };
+        let decision = crate::experimentation::select_stored_session_variant(
+            self.storage.as_ref(),
+            &self.config,
+            SNAPSHOT_PRIORITY_LOCATION,
+            &registered,
+            default_id,
+            session_id,
+            turn_id,
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "invalid browser snapshot experiment");
+            ToolError::ExecutionFailed {
+                name: "browser_snapshot".into(),
+                message: "the browser snapshot settings are invalid".into(),
+            }
+        })?;
+        Ok(SNAPSHOT_PRIORITIES
+            .iter()
+            .find(|(id, _)| *id == decision.variant)
+            .map_or(default, |(_, priority)| *priority))
     }
 }
