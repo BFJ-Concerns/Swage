@@ -513,7 +513,6 @@ mod tests {
                     set_as_default: true,
                     active_session_id: None,
                     permissions: permissions.iter().map(|&name| name.to_owned()).collect(),
-                    is_trusted: true,
                 },
             )
             .await
@@ -570,6 +569,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                admission: None,
                 tool_surface: None,
                 browser: None,
                 config: &config,

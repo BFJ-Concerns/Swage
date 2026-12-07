@@ -40,6 +40,7 @@ async fn branch_from(
             CreateConversationBranchRequest {
                 thread_id: thread,
                 from_message_id: message,
+                before: None,
             },
         )
         .await

@@ -437,8 +437,8 @@ async fn run_ephemeral_agent_call_with_admission(
         // created. The token must name one of the run's own journalled
         // workers — an id from anywhere else (another run, an interactive
         // session) is refused, so a script can never walk into a session
-        // its run does not own. The session's dispatch bound rides its
-        // metadata and is re-read by the turn path, so grants are
+        // its run does not own. Turn admission reads the session's dispatch
+        // bounds again, so grants are
         // re-derived at this start like any other.
         Some(session_ref) => {
             if let Some(task) = request.task.as_deref() {
@@ -447,13 +447,7 @@ async fn run_ephemeral_agent_call_with_admission(
                     .get_session(session_ref.session_id)
                     .await
                     .map_err(|error| error.to_string())?
-                    .and_then(|session| session.metadata)
-                    .and_then(|metadata| {
-                        metadata
-                            .get("task_definition")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    });
+                    .and_then(|session| session.dispatch_bounds.task_definition_id);
                 if request.worker.is_none() || persisted_task.as_deref() != Some(task) {
                     return Err(format!(
                         "AgentCallError: task {task:?} cannot be selected on a continued session; select it when creating the worker"
@@ -551,26 +545,11 @@ async fn run_ephemeral_agent_call_with_admission(
                 )
                 .map_err(|error| format!("AgentCallError: {error}"))?;
             }
-            if request.tools.is_some() {
-                let persisted_tools = session
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| {
-                        metadata.get(crate::turn::WORKFLOW_CALL_TOOLS_METADATA_KEY)
-                    })
-                    .map(|tools| serde_json::from_value::<Vec<String>>(tools.clone()))
-                    .transpose()
-                    .map_err(|error| {
-                        format!(
-                            "AgentCallError: continued session has invalid call-scoped tools: {error}"
-                        )
-                    })?;
-                if persisted_tools != effective_call_tools {
-                    return Err(
-                        "AgentCallError: tools cannot be changed on a continued session; select them when creating the worker"
-                            .into(),
-                    );
-                }
+            if request.tools.is_some() && session.dispatch_bounds.tools != effective_call_tools {
+                return Err(
+                    "AgentCallError: tools cannot be changed on a continued session; select them when creating the worker"
+                        .into(),
+                );
             }
             let thread = ThreadStore::get(state.storage.as_ref(), session_ref.thread_id)
                 .await
@@ -589,12 +568,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 .agent
                 .clone()
                 .unwrap_or_else(|| BARE_WORKFLOW_AGENT_ID.to_string());
-            let mut metadata = crate::turn::dispatch_bound_metadata(dispatch_bound_agent_ids)
-                .unwrap_or_else(|| serde_json::json!({}));
-            crate::turn::add_dispatch_bound_task_definition_ids(
-                &mut metadata,
-                dispatch_bound_task_definition_ids,
-            );
+            let mut metadata = serde_json::json!({});
             // The journal entry id survives an interrupted call's re-run
             // (replay reuses the started entry), so the worker's idempotent
             // writes — knowledge captures — dedup against the first attempt.
@@ -617,13 +591,9 @@ async fn run_ephemeral_agent_call_with_admission(
                 crate::service::resolve_task_definition(state.storage.as_ref(), task)
                     .await
                     .map_err(|error| error.to_string())?;
-                metadata["task_definition"] = Value::String(task.clone());
             }
             if let Some(effort) = request.effort {
                 metadata["effort"] = serde_json::json!(effort);
-            }
-            if let Some(tools) = effective_call_tools.as_ref() {
-                metadata[crate::turn::WORKFLOW_CALL_TOOLS_METADATA_KEY] = serde_json::json!(tools);
             }
             if let Some(skills) = request.skills.as_ref() {
                 let topic = state
@@ -643,13 +613,21 @@ async fn run_ephemeral_agent_call_with_admission(
             }
             let session = state
                 .storage
-                .create_session(NewSession {
-                    topic_id,
-                    agent_id: agent_id.clone(),
-                    origin: swage_storage::SessionOrigin::WorkflowWorker { run_id },
-                    metadata: Some(metadata),
-                    active_workspace_attachment_id: None,
-                })
+                .create_session_with_dispatch_bounds(
+                    NewSession {
+                        topic_id,
+                        agent_id: agent_id.clone(),
+                        origin: swage_storage::SessionOrigin::WorkflowWorker { run_id },
+                        metadata: Some(metadata),
+                        active_workspace_attachment_id: None,
+                    },
+                    swage_storage::SessionDispatchBounds {
+                        agent_ids: dispatch_bound_agent_ids.to_vec(),
+                        task_definition_ids: dispatch_bound_task_definition_ids.to_vec(),
+                        task_definition_id: request.task.clone(),
+                        tools: effective_call_tools.clone(),
+                    },
+                )
                 .await
                 .map_err(|error| error.to_string())?;
             // A worker of a run a session dispatched, directly or through
@@ -1138,13 +1116,11 @@ async fn resolve_agent_call_config(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("session {} no longer exists", session_ref.session_id))?;
-            let task_id = session
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("task_definition"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            (session.agent_id, session.selected_model_id, task_id)
+            (
+                session.agent_id,
+                session.selected_model_id,
+                session.dispatch_bounds.task_definition_id,
+            )
         }
         None => (
             admitted_call_agent(state, topic_id, request.agent.as_deref()).await?,

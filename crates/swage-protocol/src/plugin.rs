@@ -46,23 +46,52 @@ pub struct ContextCompactionOutput {
     pub record: crate::client::context::CompactionRecord,
 }
 
-/// One context element, with its original and session-rendered messages.
+/// One element of a turn's context: what the context program composes from,
+/// and what a step before it keeps, changes, leaves out or writes.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ContextProgramElement {
+    /// No two elements share a name. An element a step writes takes a name
+    /// of lowercase letters, digits and hyphens that no built-in element
+    /// has.
     pub name: String,
+    /// Where the built-in assembly places the element: higher first. A step
+    /// may change it.
     pub priority: i32,
-    #[ts(type = "unknown[]")]
+    /// The element before its session values were filled in, for reading. A
+    /// step returns it as given or leaves it out, and what it changes is
+    /// `rendered_messages`.
+    #[serde(default)]
+    #[ts(optional, type = "unknown[]")]
     pub messages: Vec<Value>,
+    /// The element's messages as the model would be shown them. A step
+    /// returns each in the shape it was given, changed or not, or as text
+    /// it wrote under `system`, `user` or `assistant`
+    /// (`{ role, content }`). A tool call returns with its result and a
+    /// result with its call.
     #[ts(type = "unknown[]")]
     pub rendered_messages: Vec<Value>,
+    /// The host's account of the element as given. It is not read back from
+    /// a step: the report of the assembly describes what the step returned.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
     pub report: crate::client::context::ElementReport,
 }
 
-/// The input of a plugin's context-program slot.
+/// The input of the context program, and the value a step before it
+/// receives and returns.
+///
+/// A step returns the elements the context program is to compose: it may
+/// leave an element out, change one's messages or priority, reorder them
+/// and write new ones. The session values, the assembly name and the budget
+/// are settled before the step and return as given. The step is visited on
+/// every assembly a turn makes, a successor's included, each time with that
+/// assembly's own elements. A step that fails, or returns a value that
+/// breaks these rules, leaves the elements as it received them.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ContextProgramInput {
+    /// At least one element holds a message.
     pub elements: Vec<ContextProgramElement>,
     pub variables: std::collections::BTreeMap<String, String>,
     pub assembly_name: String,

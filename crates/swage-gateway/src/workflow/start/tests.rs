@@ -624,13 +624,18 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
     .await
     .expect("topic");
     // The serving conversation is in a topic; the scripts are general.
-    let mut new_session = swage_storage::fixtures::new_session(survey.id);
-    new_session.metadata = Some(json!({
-        "dispatch_bound_agent_ids": ["dispatcher"],
-        "dispatch_bound_task_definition_ids": ["review"],
-        "workflow_call_tools": ["memory_read"],
-    }));
-    let session = storage.create_session(new_session).await.expect("session");
+    let session = storage
+        .create_session_with_dispatch_bounds(
+            swage_storage::fixtures::new_session(survey.id),
+            swage_storage::SessionDispatchBounds {
+                agent_ids: vec!["dispatcher".into()],
+                task_definition_ids: vec!["review".into()],
+                tools: Some(vec!["memory_read".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("session");
     for (name, source) in [
         ("notes", "return {summary: 'noted'};"),
         (

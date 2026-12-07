@@ -1,16 +1,14 @@
 <script lang="ts">
   interface Props {
     canWrite: boolean;
-    isTrusted: boolean;
     disabled?: boolean;
   }
 
-  let { canWrite = $bindable(), isTrusted = $bindable(), disabled = false }: Props = $props();
+  let { canWrite = $bindable(), disabled = false }: Props = $props();
 </script>
 
 <div class="workspace-options">
   <label><input type="checkbox" bind:checked={canWrite} {disabled} /> Allow file changes</label>
-  <label><input type="checkbox" bind:checked={isTrusted} {disabled} /> Trust this workspace</label>
 </div>
 
 <style>

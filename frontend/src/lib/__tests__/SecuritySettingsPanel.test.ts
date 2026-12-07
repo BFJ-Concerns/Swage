@@ -88,6 +88,22 @@ it("sends explicit null only for controls changed to inherit", async () => {
   });
 });
 
+it("shows the confinement and questions new unrestricted sessions use", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue({
+    available_tools: ["shell"], scope: { kind: "install" },
+    effective: {
+      permission_preset: "unrestricted", questions_skipped: false, sandbox_enabled: true,
+      sandbox_network: "open", access_gate: "token", require_approval: ["shell"],
+    },
+    overrides: { permission_preset: "unrestricted" }, relaxed: [],
+  });
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const readout = document.querySelector('[aria-label="Effective security checks"]')!;
+  expect(readout.textContent).toContain("Sandbox: Off");
+  expect(readout.textContent).toContain("Approval prompts for new sessions: none");
+});
+
 it("confines the sandbox network for the install", async () => {
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue({
     available_tools: [], scope: { kind: "install" },

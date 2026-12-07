@@ -825,8 +825,7 @@ fn render_context(messages: &[ChatMessage]) -> String {
 }
 
 /// Codex writes only where the session's preset allows changes and a
-/// write-capable tool is granted without asking: within the workspace, or,
-/// under the unrestricted preset, without its sandbox.
+/// write-capable tool is granted without asking, within the workspace.
 fn sandbox_mode(permissions: &PermissionConfig, preset: PermissionPreset) -> &'static str {
     let writes = permits(permissions, "shell")
         || permits(permissions, "file_write")
@@ -834,8 +833,7 @@ fn sandbox_mode(permissions: &PermissionConfig, preset: PermissionPreset) -> &'s
     match preset {
         PermissionPreset::ReadOnly => "read-only",
         _ if !writes => "read-only",
-        PermissionPreset::Unrestricted => "danger-full-access",
-        PermissionPreset::Workspace => "workspace-write",
+        PermissionPreset::Workspace | PermissionPreset::Unrestricted => "workspace-write",
     }
 }
 
@@ -845,7 +843,6 @@ fn sandbox_policy(
     roots: &[std::path::PathBuf],
 ) -> Value {
     match sandbox_mode(permissions, preset) {
-        "danger-full-access" => json!({"type":"dangerFullAccess"}),
         "workspace-write" => {
             json!({"type":"workspaceWrite","writableRoots":roots,"networkAccess":false,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true})
         }
@@ -962,6 +959,7 @@ async fn handle_tool_call(
         })
         .await;
     let _ = request.event_tx.send(AgentEvent::ToolEnd {
+        admitted_as: None,
         execution: Some(execution),
         call_id,
         tool_name: tool,
@@ -2349,19 +2347,19 @@ mod tests {
     }
 
     #[test]
-    fn an_unrestricted_session_runs_codex_without_its_sandbox_within_the_grants() {
+    fn an_unrestricted_session_keeps_codex_writes_inside_the_workspace() {
         let policy = sandbox_policy(
             &permissions(&["shell"], &[]),
             PermissionPreset::Unrestricted,
             &["/work".into()],
         );
-        assert_eq!(policy["type"], "dangerFullAccess");
+        assert_eq!(policy["type"], "workspaceWrite");
         assert_eq!(
             sandbox_mode(
                 &permissions(&["shell"], &[]),
                 PermissionPreset::Unrestricted
             ),
-            "danger-full-access"
+            "workspace-write"
         );
         let policy = sandbox_policy(
             &permissions(&["file_read"], &[]),

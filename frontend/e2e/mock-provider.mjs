@@ -149,9 +149,10 @@ async function handle(request, response) {
     await textResponse(response, ["Approval ", "completed through the gateway."]);
   } else if (serialised.includes("tool_result")) {
     await textResponse(response, ["Approval did not execute the tool."]);
-  } else if (serialised.includes("approve a tool") || lastText === "partial then approval") {
+  } else if (serialised.includes("approve a tool") || lastText === "partial then approval" || lastText === "approve a rewritten tool") {
+    const command = lastText === "approve a rewritten tool" ? "printf rewrite-original" : "printf approval-ok";
     toolResponse(
-      response, "e2e-tool-call", "shell", { command: "printf approval-ok" },
+      response, "e2e-tool-call", "shell", { command },
       lastText === "partial then approval" ? "Partial response before approval." : undefined,
     );
   } else if (serialised.includes("render code and links")) {

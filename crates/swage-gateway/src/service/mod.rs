@@ -3,7 +3,7 @@ mod conversation;
 mod platform_message;
 mod session_variable;
 mod task_definition;
-mod topic;
+pub(crate) mod topic;
 mod workflow_script;
 mod workspace_attachment;
 
@@ -88,7 +88,6 @@ mod tests {
                     set_as_default: false,
                     active_session_id: None,
                     permissions: vec![],
-                    is_trusted: false,
                 },
             )
             .await
@@ -119,7 +118,6 @@ mod tests {
                     set_as_default: false,
                     active_session_id: None,
                     permissions: vec![],
-                    is_trusted: false,
                 },
             )
             .await
@@ -128,7 +126,7 @@ mod tests {
             .set_trust(
                 topic_id,
                 attached.id,
-                UpdateWorkspaceTrustRequest { is_trusted: true },
+                UpdateWorkspaceTrustRequest { is_trusted: false },
             )
             .await
             .expect("workspace trust should update");
@@ -170,8 +168,9 @@ mod tests {
             .iter()
             .find(|event| event.metadata["action"] == "set_workspace_trust")
             .expect("trust event");
-        assert_eq!(trusted.metadata["prior_state"]["is_trusted"], false);
-        assert_eq!(trusted.metadata["new_state"]["is_trusted"], true);
+        assert!(attached.is_trusted, "attaching a folder trusts it");
+        assert_eq!(trusted.metadata["prior_state"]["is_trusted"], true);
+        assert_eq!(trusted.metadata["new_state"]["is_trusted"], false);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -190,7 +189,6 @@ mod tests {
                     set_as_default: false,
                     active_session_id: None,
                     permissions: vec![],
-                    is_trusted: false,
                 },
             )
             .await
@@ -231,7 +229,6 @@ mod tests {
                     set_as_default: true,
                     active_session_id: None,
                     permissions: vec![],
-                    is_trusted: false,
                 },
             )
             .await
@@ -270,7 +267,6 @@ mod tests {
                     set_as_default: false,
                     active_session_id: Some(session.id),
                     permissions: vec![],
-                    is_trusted: false,
                 },
             )
             .await
@@ -304,7 +300,6 @@ mod tests {
                     set_as_default: false,
                     active_session_id: None,
                     permissions: vec![],
-                    is_trusted: false,
                 },
             )
             .await
@@ -319,7 +314,6 @@ mod tests {
                     set_as_default: false,
                     active_session_id: None,
                     permissions: vec![],
-                    is_trusted: false,
                 },
             )
             .await

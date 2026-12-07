@@ -1098,7 +1098,10 @@ mod tests {
     #[tokio::test]
     async fn captured_proxy_stream_preserves_usage_before_completion() {
         use std::io::{BufRead, BufReader, Read, Write};
-        let capture = include_str!("../tests/fixtures/gpt-6.1-sol-usage.sse");
+        let capture = concat!(
+            include_str!("../tests/fixtures/proxy-stream-usage.sse"),
+            "\n" // Terminate the final SSE frame.
+        );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -1125,7 +1128,7 @@ mod tests {
         });
         let provider = OpenAiProvider::from_config(ProviderConfig::new(
             "test-key",
-            "gpt-6.1-sol",
+            "proxy-stream-model",
             format!("http://{address}/v1"),
         ));
         let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;

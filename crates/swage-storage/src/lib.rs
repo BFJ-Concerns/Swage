@@ -2,10 +2,14 @@
 
 mod context_report;
 pub use context_report::mask_context_report;
+mod message_attachments;
+pub use message_attachments::mask_message_attachments;
 
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod model;
+mod session_selection;
+pub use session_selection::{DelegatedSelection, SelectionReason, VariantDecision};
 pub mod sqlite;
 pub mod store;
 pub mod turn_input_account;
@@ -35,13 +39,14 @@ pub use model::{
     PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord,
     ProviderRoundRecord, QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule,
     Schedule, ScheduleCreator, ScheduleKind, ScheduleRun, ScheduleRunState, ScheduleRunTrigger,
-    ScheduleRunUpdate, ScheduleStatus, SecretRecord, Session, SessionActivity, SessionListing,
-    SessionOrigin, SessionPolicy, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
-    SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
-    TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
-    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowCatalogueScope,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
+    ScheduleRunUpdate, ScheduleStatus, SecretRecord, Session, SessionActivity,
+    SessionDispatchBounds, SessionListing, SessionOrigin, SessionPolicy, SessionRuntime,
+    SessionTurnActivity, SessionVariable, SkipReason, SourceCapture, SourceObservation,
+    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
+    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnGraphRevisionRecord,
+    TurnIsolation, TurnState, UpdateSchedule, WorkflowCatalogueScope, WorkflowHoldSettlement,
+    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
     WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 pub use sqlite::SqliteStorage;

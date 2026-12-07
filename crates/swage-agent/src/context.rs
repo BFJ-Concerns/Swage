@@ -27,6 +27,10 @@ pub struct AgentToolContext {
     /// Exact durable row for this invocation, independent of provider call IDs.
     pub tool_call_record_id: Option<Uuid>,
     pub execution_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the dispatcher handed to execution for this context's call.
+    /// Clones of the context share it, so the dispatch that follows an
+    /// approval reports into the admission the call is settled from.
+    pub admission: swage_tool::admission::Admission,
     pub agent_id: String,
     pub session_id: String,
     pub thread_id: Option<Uuid>,
@@ -55,6 +59,7 @@ impl AgentToolContext {
             questions: None,
             tool_call_record_id: None,
             execution_started: Default::default(),
+            admission: Default::default(),
             agent_id: agent_id.into(),
             session_id: session_id.into(),
             thread_id: None,
@@ -89,6 +94,10 @@ impl AgentToolContext {
 impl ToolContext for AgentToolContext {
     fn questions(&self) -> Option<std::sync::Arc<dyn swage_tool::question::AskQuestion>> {
         self.questions.clone()
+    }
+
+    fn admitted_to_execution(&self, tool: &str, arguments: &serde_json::Value) {
+        self.admission.admit(tool, arguments);
     }
 
     fn mark_execution_started(&self) {

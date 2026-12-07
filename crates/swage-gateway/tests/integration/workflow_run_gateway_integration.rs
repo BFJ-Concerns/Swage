@@ -464,8 +464,12 @@ async fn shipped_research_sweep_runs_valid_arguments_through_each_staged_role() 
                 .unwrap();
             let session = storage.get_session(session_id).await.unwrap().unwrap();
             assert_eq!(
-                session.metadata.as_ref().unwrap()["workflow_call_tools"],
-                json!(expected_tools),
+                session
+                    .dispatch_bounds
+                    .tools
+                    .as_ref()
+                    .expect("stored tool grant"),
+                &expected_tools,
                 "{marker} must retain its exact dispatched tool grant; journal: {entry:?}; session: {session:?}"
             );
             assert_eq!(

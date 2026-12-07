@@ -204,3 +204,82 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
         "run: {run:?}; journal: {journal:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shipped_blind_rederivation_resolves_only_the_roles_for_its_stages() {
+    use crate::workflow::staffing::capture_models;
+    use serde_json::json;
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let source = crate::shipped_skills::workflow_files("commission")
+        .find(|file| file.path.ends_with("/blind-rederivation.js"))
+        .expect("shipped blind rederivation")
+        .contents;
+    let mut config = state.active_config();
+    let designer_role = "workflow.blind-rederivation.designer.claude";
+    let comparison_models = [
+        (
+            "workflow.blind-rederivation.comparison.claude",
+            "anthropic:claude-opus-5-5",
+        ),
+        (
+            "workflow.blind-rederivation.comparison.gpt",
+            "openai:gpt-6.1-sol",
+        ),
+    ];
+    let model_entry = |key: &str| ModelEndpointConfig {
+        provider_id: config.providers.default.clone(),
+        model_id: key.into(),
+        ..Default::default()
+    };
+    config.models.entries.insert(
+        "anthropic:claude-fable-5-1".into(),
+        model_entry("anthropic:claude-fable-5-1"),
+    );
+    let install = |config| {
+        state.replace_runtime(
+            crate::test_support::with_mock_provider_entries(config),
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+    };
+    install(config.clone());
+
+    for args in [
+        json!({}),
+        json!({"existing": null}),
+        json!({"existing": ""}),
+        json!({"existing": " \t\r\n"}),
+        json!({"existing": "\u{a0}\u{1680}\u{2009}\u{2028}\u{202f}\u{3000}\u{feff}"}),
+    ] {
+        let bindings = capture_models(&state, topic.id, source, &args, Default::default())
+            .await
+            .expect("derivation needs only the designer");
+        assert_eq!(bindings.roles.len(), 1, "{args}");
+        assert_eq!(bindings.roles[designer_role], "anthropic:claude-fable-5-1");
+    }
+
+    // U+0085 is Unicode whitespace but JavaScript trim() leaves it in the text.
+    let args = json!({"existing": " \u{85}\n "});
+    for (role, model) in comparison_models {
+        let error = capture_models(&state, topic.id, source, &args, Default::default())
+            .await
+            .expect_err("comparison requires each comparator at admission");
+        assert!(error.message().contains(role), "{error}");
+        assert!(error.message().contains(model), "{error}");
+        config
+            .models
+            .entries
+            .insert(model.into(), model_entry(model));
+        install(config.clone());
+    }
+    let bindings = capture_models(&state, topic.id, source, &args, Default::default())
+        .await
+        .expect("comparison can run with both comparators and the designer");
+    assert_eq!(bindings.roles.len(), 3);
+    assert_eq!(bindings.roles[designer_role], "anthropic:claude-fable-5-1");
+    for (role, model) in comparison_models {
+        assert_eq!(bindings.roles[role], model);
+    }
+}

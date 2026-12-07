@@ -72,9 +72,6 @@ pub struct CreateWorkspaceAttachmentRequest {
     #[serde(default = "default_workspace_permissions")]
     #[ts(optional, as = "Option<_>")]
     pub permissions: Vec<String>,
-    #[serde(default)]
-    #[ts(optional, as = "Option<_>")]
-    pub is_trusted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

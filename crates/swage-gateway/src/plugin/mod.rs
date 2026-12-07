@@ -43,13 +43,14 @@ use swage_protocol::client::plugin::{
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_storage::model::{NewAuditEvent, NewPluginRevision, PluginRevisionRecord};
 use swage_storage::store::Storage;
-use swage_tool::registry::PLUGIN_SETTINGS;
 use uuid::Uuid;
 
 use crate::config_change::ConfigChangeCaller;
 use crate::state::AppState;
 #[cfg(test)]
 use crate::tool::Tool;
+
+const PLUGIN_SETTINGS: &str = swage_tool::configuration::PLUGIN_SETTINGS.kind();
 
 /// The directory under the data root that holds installed packages, one
 /// subdirectory per plugin and one per revision beneath it.

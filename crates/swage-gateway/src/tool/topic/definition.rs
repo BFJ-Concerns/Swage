@@ -1,0 +1,58 @@
+use serde_json::{Value, json};
+
+pub(super) const DESCRIPTION: &str = "List this installation's topics with their settings, or change one topic's name, \
+     description or tags. A topic is shared context a session can be started in: its \
+     memory, its attached workspaces and its own configuration. `list` returns every topic \
+     with its id, name, description, tags and the model its sessions use by default, and, \
+     where a topic's configuration does not load, the reason. `update` changes the fields \
+     it is given on one topic; a field left out keeps its value.\n\n\
+     It applies when the person asks which topics exist or how one is set up, or asks for \
+     a topic to be renamed, described or tagged. A topic's security checks, and the preset \
+     its new sessions start under, are read and changed with `security_settings`; the \
+     agents a topic can choose from with `agent_definition`.\n\n\
+     An `update` shows at once wherever the topic is listed, and is written to the audit \
+     trail against the calling session with the topic's state before and after. This tool \
+     does not create or delete a topic, attach a workspace to one, or move a session \
+     between topics; the person does those in the web UI.";
+
+pub(super) fn parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["list", "update"],
+                "description": "Use list alone to read every topic and its settings. Use update to change one topic; it needs `topic_id` and at least one of `name`, `description` and `tags`."
+            },
+            "topic_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "For update, the id of the topic as list returns it. People know a topic by its name; list shows each id beside its name."
+            },
+            "name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "For update, the topic's new name, as people will see it wherever topics are listed. It must contain a letter or a digit, and no other topic may already have it."
+            },
+            "description": {
+                "type": "string",
+                "description": "For update, text saying what the topic is for, shown beside its name. It replaces the whole stored description; an empty string clears it."
+            },
+            "tags": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "For update, the topic's labels, which narrow the surface library's catalogue for its sessions. The list replaces the stored one, so include every tag that should remain; an empty list clears them. Tags are stored trimmed and in lower case."
+            }
+        },
+        "required": ["action"],
+        "additionalProperties": false,
+        "oneOf": [
+            { "properties": { "action": { "const": "list" } }, "maxProperties": 1 },
+            {
+                "properties": { "action": { "const": "update" } },
+                "required": ["topic_id"],
+                "minProperties": 3
+            }
+        ]
+    })
+}

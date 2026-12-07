@@ -4,13 +4,11 @@ use super::{
     DispatchContextComposition, GatewayDispatcherRequest, NewAgentMessage, ResolvedToolRoot,
     ToolDispatcher, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
     WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
-    WORKER_PLACEMENT_CWD_METADATA_KEY, WORKFLOW_CALL_TOOLS_METADATA_KEY,
-    add_dispatch_bound_task_definition_ids, apply_dispatch_bounds, apply_dispatch_task_bounds,
+    WORKER_PLACEMENT_CWD_METADATA_KEY, apply_dispatch_bounds, apply_dispatch_task_bounds,
     apply_workflow_call_tools, available_skills_for_agent, build_agent_config_for_topic_workspace,
     build_approval_registrar, build_assembly_elements,
     build_gateway_dispatcher_for_unattended_execution, build_session_environment,
-    configuration_hierarchy, dispatch_bound_agent_ids_for_turn, dispatch_bound_metadata,
-    dispatch_bound_task_definition_ids_for_turn, effective_tool_permissions_record,
+    configuration_hierarchy, dispatch_bounds_for_turn, effective_tool_permissions_record,
     load_active_skills_for_agent, load_agent_config, load_session_config,
     load_trusted_workspace_policy, mpsc, operator_guidance_rules,
     resolve_authorised_worker_directory, resolve_requested_skills_for_agent, resolve_swage_root,
@@ -26,6 +24,7 @@ use swage_context::tokeniser::TiktokenTokeniser;
 use swage_core::DelegateCompletionMode;
 use swage_protocol::client::turn_graph::{HookPoint, TurnGraphAccount, TurnHookAccount};
 use swage_provider::attribution::CompletionAttribution;
+use swage_storage::{DelegatedSelection, SessionRuntime};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
@@ -33,18 +32,6 @@ pub(super) const DELEGATED_CHILD_SKILLS_METADATA_KEY: &str = "delegated_child_sk
 pub(super) const DELEGATED_CHILD_COMPOSITION_METADATA_KEY: &str = "delegated_child_composition";
 pub(super) const DELEGATED_CHILD_REQUESTED_CWD_METADATA_KEY: &str = "delegated_child_requested_cwd";
 const DELEGATED_CHILD_ISOLATION_METADATA_KEY: &str = "delegated_child_isolation";
-const DELEGATED_CHILD_SELECTION_METADATA_KEY: &str = "delegated_child_selection";
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct DelegatedSelection {
-    model_key: String,
-    model_id: String,
-    model: Option<swage_config::ModelEndpointConfig>,
-    preset: Option<swage_config::GenerationPresetConfig>,
-    effort: Option<swage_core::ResolvedEffort>,
-    prompt: Option<crate::experimentation::VariantDecision>,
-}
-
 struct ResolvedNamedChild {
     thread_id: Uuid,
     metadata: serde_json::Value,
@@ -262,7 +249,15 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         turn_id: Uuid,
         delegated_history: Vec<swage_core::ChatMessage>,
         cancel_token: &CancellationToken,
+        admission: Option<swage_agent::delegation::DelegationAdmission>,
     ) -> Result<DelegatedAssembly, AgentError> {
+        let admission = admission
+            .map(|admission| {
+                admission
+                    .downcast::<crate::session_authority::Admission>()
+                    .map_err(|_| AgentError::InvalidConfig("invalid gateway turn admission".into()))
+            })
+            .transpose()?;
         let active_graph = self.state.turn_graph.active();
         let slot_context = crate::plugin::slot::slot_context(
             Some(session.id),
@@ -271,15 +266,11 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         );
         // This seam runs only after the executor has created a real child
         // turn. Selection records must never make its parent look active here.
-        if let Some(value) = session
-            .metadata
+        if let Some(prompt) = session
+            .delegated_selection
             .as_ref()
-            .and_then(|metadata| metadata.get(DELEGATED_CHILD_SELECTION_METADATA_KEY))
+            .and_then(|selection| selection.prompt.as_ref())
         {
-            let selection: DelegatedSelection =
-                serde_json::from_value(value.clone()).map_err(|error| {
-                    AgentError::InvalidConfig(format!("invalid child selection: {error}"))
-                })?;
             let events = self
                 .state
                 .storage
@@ -293,11 +284,10 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 })
                 .await?;
             if events.is_empty()
-                && let Some(prompt) = selection.prompt
                 && let Err(error) = crate::experimentation::record_selection(
                     &self.state,
                     crate::experimentation::LOCATION_TASK_PROMPT,
-                    &prompt,
+                    prompt,
                     Some(session.id),
                     Some(turn_id),
                 )
@@ -353,7 +343,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 );
                 Some(
                     tools
-                        .bind(session, turn_id, call_hook)
+                        .bind(session, turn_id, call_hook, admission)
                         .await
                         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
                 )
@@ -539,12 +529,9 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             tracing::warn!(%error, "failed to serialise delegated assembly report");
             serde_json::json!({ "error": "serialisation failed" })
         });
-        if let Some(selection) = session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(DELEGATED_CHILD_SELECTION_METADATA_KEY))
-        {
-            report["selection"] = selection.clone();
+        if let Some(selection) = &session.delegated_selection {
+            report["selection"] = serde_json::to_value(selection)
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         }
         let _ = self
             .context_event_tx
@@ -1029,27 +1016,6 @@ impl GatewayDelegationHandler {
     }
 }
 
-pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
-    Arc::new(move |session_id, preset, stop| {
-        let state = state.clone();
-        Box::pin(async move {
-            let admission = state.session_authority.admit(session_id, stop).await;
-            let session = state
-                .storage
-                .get_session(session_id)
-                .await?
-                .ok_or(AgentError::SessionNotFound(session_id))?;
-            if session.permission_preset != Some(preset) {
-                return Err(AgentError::InvalidConfig(
-                    "the delegated session's permission preset changed while starting its turn"
-                        .into(),
-                ));
-            }
-            Ok(Box::new(admission) as Box<dyn Send + Sync>)
-        })
-    })
-}
-
 /// The effort a new delegated child starts at: the default effort of the
 /// model its configuration selects, resolved against what the provider that
 /// serves that model supports. Every entry point that starts a delegated
@@ -1066,6 +1032,27 @@ pub(crate) fn default_delegated_effort(
         Some(provider),
     );
     Some(swage_core::resolve_effort(requested, &capability))
+}
+
+pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
+    Arc::new(move |session_id, preset, stop| {
+        let state = state.clone();
+        Box::pin(async move {
+            let admission = state.session_authority.admit(session_id, stop).await;
+            let session = state
+                .storage
+                .get_session(session_id)
+                .await?
+                .ok_or(AgentError::SessionNotFound(session_id))?;
+            if session.permission_preset != Some(preset) {
+                return Err(AgentError::InvalidConfig(
+                    "the delegated session's permission preset changed while starting its turn"
+                        .into(),
+                ));
+            }
+            Ok(admission as swage_agent::delegation::DelegationAdmission)
+        })
+    })
 }
 
 fn delegate_message_payload(
@@ -1145,17 +1132,11 @@ impl DelegationHandler for GatewayDelegationHandler {
             sender_session_id,
         )
         .await?;
-        let fixed_selection: Option<DelegatedSelection> = existing_named_child
+        let fixed_selection = existing_named_child
             .as_ref()
             .map(|child| {
-                let value = child
-                    .metadata
-                    .get(DELEGATED_CHILD_SELECTION_METADATA_KEY)
-                    .ok_or_else(|| {
-                        AgentError::InvalidConfig("named child has no creation selection".into())
-                    })?;
-                serde_json::from_value(value.clone()).map_err(|error| {
-                    AgentError::InvalidConfig(format!("invalid child selection: {error}"))
+                child.session.delegated_selection.clone().ok_or_else(|| {
+                    AgentError::InvalidConfig("named child has no creation selection".into())
                 })
             })
             .transpose()?;
@@ -1172,11 +1153,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 .transpose()
         };
         let task_definition = match existing_named_child.as_ref() {
-            Some(child) => child
-                .metadata
-                .get("task_definition")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
+            Some(child) => child.session.dispatch_bounds.task_definition_id.clone(),
             None => task_definition.map(str::to_owned),
         };
         let cwd = match read_child_option(DELEGATED_CHILD_REQUESTED_CWD_METADATA_KEY)? {
@@ -1318,24 +1295,12 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .map_err(AgentError::InvalidConfig)?;
 
-        let mut bound_agent_ids = dispatch_bound_agent_ids_for_turn(&self.state, sender_turn_id)
+        let mut bounds = dispatch_bounds_for_turn(&self.state, sender_turn_id)
             .await
-            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-        bound_agent_ids.push(sender_agent_id.to_string());
-        let bound_task_definition_ids =
-            dispatch_bound_task_definition_ids_for_turn(&self.state, sender_turn_id)
-                .await
-                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-        let mut session_metadata = dispatch_bound_metadata(&bound_agent_ids)
-            .expect("a delegated session always has at least its sender bound");
-        add_dispatch_bound_task_definition_ids(&mut session_metadata, &bound_task_definition_ids);
-        if let Some(workflow_call_tools) = &sender_filesystem_authority.workflow_call_tools {
-            session_metadata[WORKFLOW_CALL_TOOLS_METADATA_KEY] = workflow_call_tools.clone();
-        }
-        if let Some(task_definition) = task_definition.as_deref() {
-            session_metadata["task_definition"] =
-                serde_json::Value::String(task_definition.to_string());
-        }
+            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
+            .for_child(sender_agent_id);
+        bounds.task_definition_id = task_definition.clone();
+        let mut session_metadata = serde_json::json!({});
         session_metadata[DELEGATED_CHILD_REQUESTED_CWD_METADATA_KEY] = serde_json::json!(cwd);
         session_metadata[DELEGATED_CHILD_ISOLATION_METADATA_KEY] = serde_json::json!(isolation);
         session_metadata[DELEGATED_CHILD_SKILLS_METADATA_KEY] = serde_json::json!(skills);
@@ -1345,15 +1310,13 @@ impl DelegationHandler for GatewayDelegationHandler {
                     "failed to record named child context composition: {error}"
                 ))
             })?;
-        session_metadata[DELEGATED_CHILD_SELECTION_METADATA_KEY] = serde_json::to_value(&selection)
-            .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-        let child_effort = selection.effort;
+        let child_effort = selection.effort.clone();
         let effective_target_resolved = apply_dispatch_bounds(
             &self.state,
             &topic.location(),
             topic_id,
             target_resolved.clone(),
-            &bound_agent_ids,
+            &bounds.agent_ids,
             &format!("delegated agent {target_agent_id:?}"),
         )
         .await
@@ -1361,14 +1324,13 @@ impl DelegationHandler for GatewayDelegationHandler {
         let effective_target_resolved = apply_dispatch_task_bounds(
             &self.state,
             effective_target_resolved,
-            &bound_task_definition_ids,
+            &bounds.task_definition_ids,
             &format!("delegated agent {target_agent_id:?}"),
         )
         .await
         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         let effective_target_resolved =
-            apply_workflow_call_tools(effective_target_resolved, Some(&session_metadata))
-                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+            apply_workflow_call_tools(effective_target_resolved, bounds.tools.as_deref());
 
         if let Some(existing) = existing_named_child.as_ref() {
             session_metadata = existing.metadata.clone();
@@ -1383,7 +1345,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             active_workspace_attachment_id,
         )
         .await;
-        target_agent_config.model_id = Some(selection.model_id);
+        target_agent_config.model_id = Some(selection.model_id.clone());
         let mut worktree_owner_id = None;
         let placement = if existing_named_child.is_some() {
             reauthorise_named_child_placement(
@@ -1487,6 +1449,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let target_dispatcher_build = build_gateway_dispatcher_for_unattended_execution(
             &self.state,
             GatewayDispatcherRequest {
+                admission: None,
                 tool_surface: None,
                 browser: Some(Arc::new(browser)),
                 config: &effective_target_resolved,
@@ -1628,6 +1591,10 @@ impl DelegationHandler for GatewayDelegationHandler {
             return Err(error);
         }
 
+        let session_runtime = SessionRuntime {
+            dispatch_bounds: bounds,
+            delegated_selection: Some(selection),
+        };
         match completion_mode {
             DelegateCompletionMode::Wait => {
                 let child_cancel_token = cancel_token.child_token();
@@ -1650,6 +1617,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                                 target_context_transfer_config,
                                 None,
                                 session_metadata,
+                                session_runtime,
                                 child_cancel_token.clone(),
                                 Some(started_tx),
                                 existing_child,
@@ -1762,6 +1730,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                             target_context_transfer_config,
                             None,
                             session_metadata,
+                            session_runtime,
                             child_cancel_token.clone(),
                             Some(started_tx),
                             existing_child,
@@ -1939,11 +1908,6 @@ impl GatewayDelegationHandler {
             session_id: session.id,
             active_workspace_attachment_id: session.active_workspace_attachment_id,
             placement,
-            workflow_call_tools: session
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get(WORKFLOW_CALL_TOOLS_METADATA_KEY))
-                .cloned(),
         })
     }
 }
@@ -1953,7 +1917,6 @@ struct DispatchFilesystemAuthority {
     session_id: Uuid,
     active_workspace_attachment_id: Option<Uuid>,
     placement: Option<ResolvedWorkerDirectory>,
-    workflow_call_tools: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

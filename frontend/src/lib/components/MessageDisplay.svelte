@@ -106,6 +106,7 @@
 </script>
 
 <script lang="ts">
+  import { tick } from "svelte";
   import { on } from "svelte/events";
 
   import type { ConversationStore } from "../stores/conversations";
@@ -115,7 +116,7 @@
     DEFAULT_DISPLAY_PREFERENCES,
     type DisplayPreferences,
   } from "../display-preferences";
-  import type { ToolCallView } from "../types";
+  import type { MessageView, ToolCallView } from "../types";
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
   import ReplyControls from "./ReplyControls.svelte";
   import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
@@ -281,7 +282,10 @@
   const isStreaming = $derived(streamInView && (stream?.isStreaming ?? streamingStore?.isStreaming ?? false));
   const streamedContent = $derived(streamInView ? (stream?.streamedContent ?? streamingStore?.streamedContent ?? "") : "");
   const turnError = $derived(streamInView ? (stream?.turnError ?? streamingStore?.turnError ?? null) : null);
-  const providerRetry = $derived(streamInView ? (stream?.providerRetry ?? streamingStore?.providerRetry ?? null) : null);
+  const stopping = $derived(streamInView && (stream?.stopRequested ?? false));
+  const providerRetry = $derived(
+    streamInView && !stopping ? (stream?.providerRetry ?? streamingStore?.providerRetry ?? null) : null,
+  );
   const recordedFailure = $derived(
     messages.at(-1)?.failure_message === turnError?.message ||
     (turnError?.code === "provider_refused" &&
@@ -337,7 +341,7 @@
   const awaitingApproval = $derived(
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
-  const isGenerating = $derived(isStreaming && !awaitingApproval);
+  const isGenerating = $derived(isStreaming && !awaitingApproval && !stopping);
   // Live tool calls for the current in-progress turn.
   const activeToolCalls = $derived(streamInView ? (stream?.activeToolCalls ?? streamingStore?.activeToolCalls ?? []) : []);
 
@@ -392,6 +396,61 @@
     return previous && isPersonsMessage(previous) && !previous.id && !previous.turn_id ? previous : null;
   }
 
+  let edit = $state<{ id: string; content: string } | null>(null);
+  let editField: HTMLTextAreaElement | undefined = $state();
+  let branching = $state(false);
+  const canContinueOnBranch = $derived(!branching && !(stream?.isStreaming ?? isStreaming));
+  let branchError = $state<{ messageId: string; detail: string } | null>(null);
+
+  $effect(() => {
+    void conversationInView;
+    void threadInView;
+    edit = null;
+    branchError = null;
+  });
+
+  async function openEdit(id: string, content: string) {
+    edit = { id, content };
+    branchError = null;
+    await tick();
+    editField?.focus();
+  }
+
+  function requestForReply(reply: MessageView): MessageView[] {
+    if (!reply.turn_id) return [];
+    return messages.filter((message) =>
+      message.id && message.turn_id === reply.turn_id && isPersonsMessage(message),
+    );
+  }
+
+  async function branchAt(
+    messageId: string,
+    request?: Pick<MessageView, "content" | "attachments">,
+    actionMessageId = messageId,
+  ) {
+    if (branching || (request && !canContinueOnBranch) || !store?.branchFrom) return;
+    const conversation = conversationInView;
+    branching = true;
+    branchError = null;
+    try {
+      const child = request
+        ? await store.branchFrom(messageId, true)
+        : await store.branchFrom(messageId);
+      if (request && child && conversation === conversationInView && store.activeThreadId === child) {
+        retry(request);
+      }
+    } catch (error) {
+      if (conversation === conversationInView) {
+        branchError = {
+          messageId: actionMessageId,
+          detail: error instanceof Error ? error.message : "The branch could not be opened.",
+        };
+      }
+    } finally {
+      branching = false;
+    }
+  }
+
   // What Retry resends for a failed turn, shown on the message holding the
   // turn's account: the request itself when no reply came, or — under a
   // partial reply — the request that partial reply answered.
@@ -426,17 +485,19 @@
   // coarse flags. These flags only change on turn boundaries, so the dedicated
   // live region below updates a handful of times per turn, not per token.
   const streamingStatus = $derived(
-    awaitingApproval
-      ? "Waiting for your approval"
-      : turnError
-        ? errorSummary(turnError.message, undefined, liveInterruption)
-        : providerRetry
-          ? `Retrying provider: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
-          : isStreaming
-            ? "Generating response"
-            : streamedContent
-              ? "Response complete"
-              : "",
+    stopping
+      ? "Stopping response"
+      : awaitingApproval
+        ? "Waiting for your approval"
+        : turnError
+          ? errorSummary(turnError.message, undefined, liveInterruption)
+          : providerRetry
+            ? `Retrying provider: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
+            : isStreaming
+              ? "Generating response"
+              : streamedContent
+                ? "Response complete"
+                : "",
   );
 </script>
 
@@ -507,11 +568,27 @@
           </div>
         {/if}
         {#if isPersonsMessage(message)}
-          <!-- The person's own messages render as plain text (no markdown injection). -->
-          <div class="message-content user-content">
-            {message.content}
-            {@render attachedImages(message.attachments)}
-          </div>
+          {#if edit && edit.id === message.id}
+            <form class="edit-message" onsubmit={(event) => {
+              event.preventDefault();
+              if (!edit || !(edit.content.trim() || message.attachments?.length)) return;
+              void branchAt(edit.id, { content: edit.content.trim(), attachments: message.attachments });
+            }}>
+              <textarea aria-label="Edit message" rows="3" bind:this={editField} bind:value={edit.content}></textarea>
+              {@render attachedImages(message.attachments)}
+              <div class="message-actions">
+                <button type="button" class="branch-link" onclick={() => { edit = null; }}>Cancel</button>
+                <button type="submit" class="branch-link"
+                  disabled={!canContinueOnBranch || !(edit.content.trim() || message.attachments?.length)}
+                >Send edited message</button>
+              </div>
+            </form>
+          {:else}
+            <div class="message-content user-content">
+              {message.content}
+              {@render attachedImages(message.attachments)}
+            </div>
+          {/if}
         {:else}
           <!-- Assistant messages render as markdown. -->
           <div
@@ -594,15 +671,32 @@
             />
           {/key}
         {/if}
-        {#if message.id !== undefined && store?.branchFrom}
-          <!-- Any recorded message is a point to branch from: the branch
-               carries the history up to here and diverges after it, so
-               exploring an alternative never overwrites this thread. -->
-          <button
-            class="branch-link"
-            aria-label="Branch from this message"
-            onclick={() => store?.branchFrom?.(message.id!)}
-          >Branch from here</button>
+        {#if store?.branchFrom && (!edit || edit.id !== message.id)}
+          {@const id = message.id}
+          {@const requests = isReply && streamingStore ? requestForReply(message) : []}
+          {#if id || requests[0]?.id}
+            <div class="message-actions">
+              {#if id && streamingStore && isPersonsMessage(message)}
+                <button class="branch-link" disabled={!canContinueOnBranch}
+                  onclick={() => openEdit(id, message.content)}>Edit message</button>
+              {/if}
+              {#if requests[0]?.id}
+                {@const anchor = requests[0].id}
+                <button class="branch-link" disabled={!canContinueOnBranch}
+                  onclick={() => branchAt(anchor, {
+                    content: requests.map((request) => request.content).join("\n\n"),
+                    attachments: requests.flatMap((request) => request.attachments ?? []),
+                  }, id ?? message.timestamp)}>Ask again</button>
+              {/if}
+              {#if id}
+                <button class="branch-link" disabled={branching} aria-label="Branch from this message"
+                  onclick={() => branchAt(id)}>Branch from here</button>
+              {/if}
+            </div>
+          {/if}
+        {/if}
+        {#if branchError && branchError.messageId === (message.id ?? message.timestamp)}
+          <p class="thread-action-error" role="alert">{branchError.detail}</p>
         {/if}
       </div>
     {/each}
@@ -738,7 +832,39 @@
     text-decoration: underline dotted;
   }
   .branch-link:hover { color: var(--ink); }
-  .message.user .branch-link { align-self: flex-end; }
+  .message-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+
+  .message.user .message-actions { justify-content: flex-end; }
+
+  .branch-link:disabled {
+    cursor: default;
+    opacity: 0.55;
+  }
+
+  .edit-message {
+    width: min(32rem, 100%);
+  }
+
+  .edit-message textarea {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 8px;
+    resize: vertical;
+    font: inherit;
+    color: var(--ink);
+    background: var(--paper);
+    border: 1px solid var(--rule-soft);
+  }
+
+  .thread-action-error {
+    margin: 4px 0 0;
+    color: var(--error);
+    font-size: 0.75rem;
+  }
 
   /*
     Riso conversation surface. Messages are not bubbles in the design — they

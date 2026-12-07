@@ -13,6 +13,7 @@
   import type { EffortControl } from "../protocol/EffortControl";
   import type { RequireApprovalEntry } from "../protocol/RequireApprovalEntry";
   import type { ProviderAttemptOutcome } from "../protocol/ProviderAttemptOutcome";
+  import type { TurnIsolationView } from "../protocol/TurnIsolationView";
   import {
     fetchTurnContext,
     type TurnContextReport,
@@ -31,6 +32,7 @@
 
   let report = $state<TurnContextReport | null>(null);
   let running = $state(false);
+  let isolation = $state<TurnIsolationView | null>(null);
   let loadState = $state<"loading" | "loaded" | "absent" | "error">("loading");
   let errorMessage = $state("");
 
@@ -53,6 +55,7 @@
           if (!current) return;
           report = loaded?.report ?? null;
           running = loaded?.running ?? false;
+          isolation = loaded?.isolation ?? null;
           loadState = loaded === null ? "absent" : "loaded";
           if (running || sawRunning) refresh = setTimeout(load, RUNNING_REFRESH_MS);
           sawRunning = running;
@@ -69,6 +72,19 @@
       clearTimeout(refresh);
     };
   });
+
+  // Whether the turn's commands ran sandboxed, said plainly.
+  function sandboxStatement(isolation: TurnIsolationView | null): string {
+    if (isolation === null) return "Sandbox: not yet recorded for this turn";
+    switch (isolation.kind) {
+      case "isolated":
+        return "Sandbox: commands ran sandboxed";
+      case "sandbox_disabled":
+        return "Sandbox: off — commands ran without the sandbox, as configured";
+      case "degraded":
+        return `Sandbox: commands ran without the sandbox — ${isolation.reason}`;
+    }
+  }
 
   function object(value: unknown): Record<string, unknown> {
     return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -258,17 +274,16 @@
       </section>
     {/if}
 
-    {#if toolPermissions || toolRoot}
-      <section aria-label="Tool settings">
-        <h3>Tool settings</h3>
-        {#if toolPermissions}
-          <p>Allowed: {names(toolPermissions.allow)}</p>
-          <p>Denied: {names(toolPermissions.deny)}</p>
-          <p>Need approval: {names(toolPermissions.require_approval)}</p>
-        {/if}
-        {#if toolRoot}<p>Workspace root: {toolRoot}</p>{/if}
-      </section>
-    {/if}
+    <section aria-label="Tool settings">
+      <h3>Tool settings</h3>
+      <p>{sandboxStatement(isolation)}</p>
+      {#if toolPermissions}
+        <p>Allowed: {names(toolPermissions.allow)}</p>
+        <p>Denied: {names(toolPermissions.deny)}</p>
+        <p>Need approval: {names(toolPermissions.require_approval)}</p>
+      {/if}
+      {#if toolRoot}<p>Workspace root: {toolRoot}</p>{/if}
+    </section>
 
     <table class="elements">
       <thead>

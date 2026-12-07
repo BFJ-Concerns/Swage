@@ -105,6 +105,50 @@ pub(crate) async fn load_trusted_workspace_policy(
     TrustedWorkspacePolicy::from_attachments(attachments, active_workspace_attachment_id)
 }
 
+/// Add to the roots a file tool resolves paths within every folder the
+/// session's topic has attached and trusted by now, so a folder attached or
+/// trusted while a turn runs is the turn's to work in at its next call.
+/// Nothing is removed: a root can equal an attachment's path and still be
+/// the person's own location answer, which revoking the attachment's trust
+/// does not withdraw. A placed worker's directory is its whole authority,
+/// so its roots are left alone, as they are where the attachments cannot be
+/// read.
+pub(crate) async fn refresh_attachment_roots(
+    storage: &Arc<dyn swage_storage::store::Storage>,
+    session_id: &str,
+    allowed_paths: &mut Vec<PathBuf>,
+) {
+    let Ok(session_id) = session_id.parse::<Uuid>() else {
+        return;
+    };
+    let session = match storage.get_session(session_id).await {
+        Ok(Some(session))
+            if !super::worker_placement_metadata_present(session.metadata.as_ref()) =>
+        {
+            session
+        }
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "cannot read the session to refresh its workspace roots");
+            return;
+        }
+    };
+    let attachments = match load_workspace_attachment_access(storage, session.topic_id).await {
+        Ok(attachments) => attachments,
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "cannot read workspace attachments to refresh the turn's roots");
+            return;
+        }
+    };
+    let granted =
+        |grant: &TrustedWorkspacePath| grant.is_trusted && (grant.can_read || grant.can_write);
+    for access in attachments.iter().filter(|access| granted(&access.grant)) {
+        if !allowed_paths.contains(&access.grant.path) {
+            allowed_paths.push(access.grant.path.clone());
+        }
+    }
+}
+
 impl TrustedWorkspacePolicy {
     pub(super) fn from_attachments(
         attachments: Vec<WorkspaceAttachmentAccess>,

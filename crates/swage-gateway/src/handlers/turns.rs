@@ -5,13 +5,14 @@
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use uuid::Uuid;
 
 use swage_core::GatewayError;
 
 use crate::{
+    answer_masking::{mask_turn_list, mask_turn_poll, mask_turn_submission, typed_response},
     error::{ApiError, Json, Path},
     state::AppState,
 };
@@ -53,12 +54,15 @@ pub async fn get_turn_context(
     // The turn's state is read before its record, so a record read as ended
     // was read after the turn ended: never an earlier record paired with a
     // later state.
-    let running = state
+    let turn = state
         .storage
         .get_turn(turn_id)
         .await
-        .map_err(|e| ApiError::from(GatewayError::Storage(e)))?
-        .is_some_and(|turn| !turn.state.is_terminal());
+        .map_err(|e| ApiError::from(GatewayError::Storage(e)))?;
+    let running = turn.as_ref().is_some_and(|turn| !turn.state.is_terminal());
+    let execution_isolation = turn
+        .and_then(|turn| turn.execution_isolation)
+        .map(isolation_view);
     let snapshot = state
         .storage
         .get_snapshot(turn_id)
@@ -71,12 +75,16 @@ pub async fn get_turn_context(
             let report: swage_protocol::client::context::AssemblyReport =
                 serde_json::from_str(&report_json)
                     .map_err(|e| ApiError::from(GatewayError::ConfigError(e.to_string())))?;
-            Ok(crate::answer_masking::context_response(
+            Ok(typed_response(
                 state.storage.as_ref(),
                 swage_protocol::client::context::TurnContextResponse {
                     turn_id,
                     report,
                     running,
+                    execution_isolation,
+                },
+                |response, secrets| {
+                    swage_storage::mask_context_report(&mut response.report, secrets)
                 },
             ))
         }
@@ -193,11 +201,15 @@ pub async fn submit_turn(
                 .map(|turn| turn.id);
             return Ok((
                 StatusCode::ACCEPTED,
-                Json(SubmitTurnResponse {
-                    turn_id: running_turn,
-                    status: "queued".into(),
-                    queued: Some(queued),
-                }),
+                typed_response(
+                    state.storage.as_ref(),
+                    SubmitTurnResponse {
+                        turn_id: running_turn,
+                        status: "queued".into(),
+                        queued: Some(queued),
+                    },
+                    mask_turn_submission,
+                ),
             ));
         }
         Err(other) => return Err(ApiError::internal(other.to_string())),
@@ -252,11 +264,15 @@ pub async fn submit_turn(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(SubmitTurnResponse {
-            turn_id: Some(turn_id),
-            status: "pending".into(),
-            queued: None,
-        }),
+        typed_response(
+            state.storage.as_ref(),
+            SubmitTurnResponse {
+                turn_id: Some(turn_id),
+                status: "pending".into(),
+                queued: None,
+            },
+            mask_turn_submission,
+        ),
     ))
 }
 
@@ -267,7 +283,7 @@ pub async fn submit_turn(
 pub async fn get_turn(
     State(state): State<AppState>,
     Path(turn_id): Path<Uuid>,
-) -> Result<Json<TurnPollResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let turn = state
         .storage
         .get_turn(turn_id)
@@ -275,7 +291,15 @@ pub async fn get_turn(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("turn", turn_id))?;
 
-    Ok(Json(TurnPollResponse {
+    Ok(typed_response(
+        state.storage.as_ref(),
+        turn_poll_response(turn),
+        mask_turn_poll,
+    ))
+}
+
+fn turn_poll_response(turn: swage_storage::Turn) -> TurnPollResponse {
+    TurnPollResponse {
         turn_id: turn.id,
         failure_message: turn.failure_message,
         state: turn.state.to_string(),
@@ -287,7 +311,7 @@ pub async fn get_turn(
         delegated_output_tokens: turn.delegated_output_tokens,
         parent_turn_id: turn.parent_turn_id,
         execution_isolation: turn.execution_isolation.map(isolation_view),
-    }))
+    }
 }
 
 /// The wire form of a turn's recorded execution boundary.
@@ -306,7 +330,7 @@ pub async fn list_turns(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
     Query(query): Query<TurnListQuery>,
-) -> Result<Json<TurnListResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     // Verify session exists.
     state
         .storage
@@ -338,24 +362,12 @@ pub async fn list_turns(
         turns.retain(|t| t.agent_id == *agent_filter);
     }
 
-    let responses = turns
-        .into_iter()
-        .map(|t| TurnPollResponse {
-            turn_id: t.id,
-            failure_message: t.failure_message,
-            state: t.state.to_string(),
-            assistant_response: t.assistant_response,
-            structured_output: t.structured_output,
-            input_tokens: t.input_tokens,
-            output_tokens: t.output_tokens,
-            delegated_input_tokens: t.delegated_input_tokens,
-            delegated_output_tokens: t.delegated_output_tokens,
-            parent_turn_id: t.parent_turn_id,
-            execution_isolation: t.execution_isolation.map(isolation_view),
-        })
-        .collect();
-
-    Ok(Json(TurnListResponse { turns: responses }))
+    let turns = turns.into_iter().map(turn_poll_response).collect();
+    Ok(typed_response(
+        state.storage.as_ref(),
+        TurnListResponse { turns },
+        mask_turn_list,
+    ))
 }
 
 #[cfg(test)]

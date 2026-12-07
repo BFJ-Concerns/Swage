@@ -10,6 +10,7 @@ export function setBaseUrl(url: string): void {
 }
 
 import type { AssemblyReport } from "../protocol/AssemblyReport";
+import type { TurnIsolationView } from "../protocol/TurnIsolationView";
 import * as generated from "../protocol/client";
 import { ApiError } from "./error";
 
@@ -20,6 +21,8 @@ export interface TurnContextRecord {
   report: TurnContextReport;
   // The turn has not ended, so its record is still being written.
   running: boolean;
+  // Whether its commands ran sandboxed; null until its tools were set up.
+  isolation: TurnIsolationView | null;
 }
 
 /**
@@ -33,8 +36,8 @@ export async function fetchTurnContext(
   turnId: string,
 ): Promise<TurnContextRecord | null> {
   try {
-    const { report, running } = await generated.getTurnContext(turnId);
-    return { report, running };
+    const { report, running, execution_isolation } = await generated.getTurnContext(turnId);
+    return { report, running, isolation: execution_isolation ?? null };
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
       return null;

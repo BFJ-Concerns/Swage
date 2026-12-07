@@ -143,10 +143,13 @@ async fn workflow_launches_carry_task_bounds_and_fail_closed_when_the_task_disap
         .await
         .expect("store workflow");
     let session = storage
-        .create_session(NewSession {
-            metadata: Some(serde_json::json!({"task_definition": "restricted"})),
-            ..swage_storage::fixtures::new_session(topic.id)
-        })
+        .create_session_with_dispatch_bounds(
+            swage_storage::fixtures::new_session(topic.id),
+            swage_storage::SessionDispatchBounds {
+                task_definition_id: Some("restricted".into()),
+                ..Default::default()
+            },
+        )
         .await
         .expect("session");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(session.id);
@@ -207,9 +210,8 @@ async fn workflow_launches_carry_task_bounds_and_fail_closed_when_the_task_disap
         .expect("worker session query")
         .expect("worker session");
     assert_eq!(
-        crate::turn::dispatch_bound_task_definition_ids(worker_session.metadata.as_ref())
-            .expect("worker task bounds"),
-        vec!["restricted"]
+        worker_session.dispatch_bounds.task_definition_ids,
+        ["restricted"]
     );
     assert!(
         provider.requests.lock().expect("requests")[0]
@@ -279,12 +281,13 @@ async fn workflow_launches_preserve_call_scoped_tools_through_nested_runs() {
         .await
         .expect("store outer workflow");
     let session = storage
-        .create_session(NewSession {
-            metadata: Some(serde_json::json!({
-                crate::turn::WORKFLOW_CALL_TOOLS_METADATA_KEY: ["workflow_run"]
-            })),
-            ..swage_storage::fixtures::new_session(topic.id)
-        })
+        .create_session_with_dispatch_bounds(
+            swage_storage::fixtures::new_session(topic.id),
+            swage_storage::SessionDispatchBounds {
+                tools: Some(vec!["workflow_run".into()]),
+                ..Default::default()
+            },
+        )
         .await
         .expect("call-scoped worker session");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(session.id);

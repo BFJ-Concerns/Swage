@@ -512,22 +512,22 @@ async fn workspace_attachment_mutations_record_whole_state_audit_events() {
             "path": workspace_root.path().to_string_lossy(),
             "set_as_default": false,
             "permissions": ["read"],
-            "is_trusted": false,
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(attached["is_trusted"], true, "attaching a folder trusts it");
     let workspace_id = attached["id"].as_str().expect("workspace id");
 
-    let (status, trusted) = http_json(
+    let (status, revoked) = http_json(
         &router,
         "PUT",
         &format!("/api/topics/{topic_id}/workspaces/{workspace_id}/trust"),
-        Some(json!({ "is_trusted": true })),
+        Some(json!({ "is_trusted": false })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(trusted["is_trusted"], true);
+    assert_eq!(revoked["is_trusted"], false);
 
     let (status, _) = http_json(
         &router,
@@ -568,18 +568,18 @@ async fn workspace_attachment_mutations_record_whole_state_audit_events() {
         .find(|event| event.metadata["action"] == "attach_workspace")
         .expect("attach audit event");
     assert!(attached_event.metadata["prior_state"].is_null());
-    assert_eq!(attached_event.metadata["new_state"]["is_trusted"], false);
+    assert_eq!(attached_event.metadata["new_state"]["is_trusted"], true);
     let trust_event = events
         .iter()
         .find(|event| event.metadata["action"] == "set_workspace_trust")
         .expect("trust audit event");
-    assert_eq!(trust_event.metadata["prior_state"]["is_trusted"], false);
-    assert_eq!(trust_event.metadata["new_state"]["is_trusted"], true);
+    assert_eq!(trust_event.metadata["prior_state"]["is_trusted"], true);
+    assert_eq!(trust_event.metadata["new_state"]["is_trusted"], false);
     let detached_event = events
         .iter()
         .find(|event| event.metadata["action"] == "detach_workspace")
         .expect("detach audit event");
-    assert_eq!(detached_event.metadata["prior_state"]["is_trusted"], true);
+    assert_eq!(detached_event.metadata["prior_state"]["is_trusted"], false);
     assert!(detached_event.metadata["new_state"].is_null());
 }
 
