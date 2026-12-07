@@ -126,6 +126,10 @@ pub enum StreamChunk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<serde_json::Value>,
     },
+    /// Reasoning as the provider returned it, to be sent back to the same
+    /// model on later requests. It is never shown as response text; the
+    /// adapter that produced it is the one that sends it back.
+    NativeReasoning(crate::message::NativeReasoning),
     /// Tokens the provider has reported for the request. A stream may send
     /// several; each adds to the ones before, so their sum is the request's
     /// total. They come before the terminal chunk (`Done`, `Error` or

@@ -46,7 +46,9 @@ pub struct AgentConfig {
     pub stop_sequences: Option<Vec<String>>,
     pub generation_metadata: Option<Value>,
     /// Whether this model requires reasoning side-channel replay around tool
-    /// follow-ups. Defaults off: captured reasoning is diagnostic only.
+    /// follow-ups. Defaults off: captured reasoning text is diagnostic only.
+    /// Reasoning a provider returns in its own form for sending back is sent
+    /// back whatever this says.
     #[serde(default)]
     pub replay_reasoning: bool,
     /// Configured model key or provider model identifier for this turn.

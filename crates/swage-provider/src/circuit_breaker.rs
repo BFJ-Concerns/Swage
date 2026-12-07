@@ -404,6 +404,7 @@ impl LlmProvider for CircuitBreakerProvider {
                                 }
                                 StreamChunk::Delta { .. }
                                 | StreamChunk::Reasoning { .. }
+                                | StreamChunk::NativeReasoning(_)
                                 | StreamChunk::Usage(_)
                                 | StreamChunk::ProviderResponseWitness(_)
                                 | StreamChunk::ProviderRetryStarted { .. }

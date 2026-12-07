@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use swage_protocol::provider::message::ProviderMessage;
-pub use swage_protocol::provider::message::{ContentPart, Role, RoleParseError, ToolReplayPart};
+pub use swage_protocol::provider::message::{
+    ContentPart, NativeReasoning, NativeReasoningFormat, Role, RoleParseError, ToolReplayPart,
+};
 
 /// A conversation message, with constructors for valid content and tool replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +83,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: None,
             tool_replay: None,
+            reasoning: Vec::new(),
         })
     }
 
@@ -99,6 +102,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: None,
             tool_replay: Some(replay),
+            reasoning: Vec::new(),
         })
     }
 
@@ -120,6 +124,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: None,
             tool_replay: None,
+            reasoning: Vec::new(),
         })
     }
 
@@ -142,6 +147,7 @@ impl ChatMessage {
             tool_call_id: None,
             tool_calls: Some(tool_calls),
             tool_replay: None,
+            reasoning: Vec::new(),
         })
     }
 
@@ -158,6 +164,7 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
             tool_replay: None,
+            reasoning: Vec::new(),
         })
     }
 
@@ -196,6 +203,19 @@ impl ChatMessage {
 
     pub fn tool_replay(&self) -> Option<&[ToolReplayPart]> {
         self.0.tool_replay.as_deref()
+    }
+
+    /// The reasoning that led to this message, as its provider returned it.
+    pub fn reasoning(&self) -> &[NativeReasoning] {
+        &self.0.reasoning
+    }
+
+    /// This message with the reasoning that led to it, kept to be sent back
+    /// to the model that produced it.
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: Vec<NativeReasoning>) -> Self {
+        self.0.reasoning = reasoning;
+        self
     }
 
     /// Whether this message carries a tool's result, in either stored shape:

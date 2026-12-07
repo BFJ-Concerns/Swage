@@ -18,7 +18,9 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     match chunk {
         StreamChunk::Delta { content } => !content.is_empty(),
         StreamChunk::Reasoning { .. } | StreamChunk::ToolUse { .. } => true,
-        StreamChunk::Usage(_)
+        // Kept for sending back, never shown, so it commits nothing.
+        StreamChunk::NativeReasoning(_)
+        | StreamChunk::Usage(_)
         | StreamChunk::ProviderResponseWitness(_)
         | StreamChunk::Done { .. }
         | StreamChunk::ProviderRetryStarted { .. }
@@ -47,7 +49,11 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderResponseWitness(_) => true,
-        StreamChunk::Usage(_)
+        // Held with the attempt's accounting: an attempt that is discarded
+        // takes its reasoning with it, so none is sent back for output the
+        // caller never received.
+        StreamChunk::NativeReasoning(_)
+        | StreamChunk::Usage(_)
         | StreamChunk::Done { .. }
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. } => false,

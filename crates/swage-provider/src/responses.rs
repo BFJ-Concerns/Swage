@@ -17,11 +17,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
-    FinishReason, ProviderAttemptDestination, ProviderError, Role, StreamChunk, ToolCall,
-    ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
+    FinishReason, NativeReasoning, NativeReasoningFormat, ProviderAttemptDestination,
+    ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest, ToolCompletionResponse,
+    ToolReplayPart,
 };
 
-use crate::openai::{model_effort_capability, openai_reasoning_effort};
+use crate::openai::{is_openai_reasoning_model, model_effort_capability, openai_reasoning_effort};
 
 use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::provider::{
@@ -51,8 +52,8 @@ const RESPONSES_REQUEST_DIVERGENCES: &[(&str, &str)] = &[
     ),
     (
         "vendor_dynamic_context",
-        "include: [reasoning.encrypted_content] and reasoning.context serve the native \
-         harness's encrypted reasoning replay, which Swage has no counterpart to consume",
+        "reasoning.context pairs with the native harness's own handling of earlier \
+         reasoning; Swage sends its earlier reasoning items back in the input instead",
     ),
     (
         "vendor_tool_material",
@@ -82,6 +83,11 @@ struct ResponsesRequest {
     parallel_tool_calls: bool,
     /// Never persist responses vendor-side — the local record is the record.
     store: bool,
+    /// `reasoning.encrypted_content` for a reasoning model: with nothing
+    /// stored vendor-side, the encrypted reasoning is what a later request
+    /// sends back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    include: Vec<&'static str>,
     /// The native harness requests low-verbosity output text.
     text: ResponsesTextOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,8 +106,8 @@ struct ResponsesTextOptions {
 }
 
 /// Reasoning controls. Only `effort` is sent: `context` pairs with the
-/// native harness's encrypted reasoning replay, which Swage does not
-/// consume, so sending it would be a guess (see the divergence register).
+/// native harness's own handling of earlier reasoning, which Swage does not
+/// share, so sending it would be a guess (see the divergence register).
 #[derive(Serialize)]
 struct ResponsesReasoning {
     effort: String,
@@ -135,6 +141,14 @@ enum ResponseItem {
     FunctionCallOutput {
         call_id: String,
         output: String,
+    },
+    /// A reasoning item the model returned earlier, sent back without its
+    /// id: with nothing stored vendor-side the id names nothing, and the
+    /// encrypted content carries the reasoning.
+    Reasoning {
+        summary: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<Value>,
     },
 }
 
@@ -228,12 +242,39 @@ impl ResponsesProvider {
         )
     }
 
-    /// Convert `ChatMessage` list to Responses input items.
-    fn convert_messages(messages: &[ChatMessage]) -> Vec<ResponseItem> {
-        messages.iter().flat_map(Self::convert_message).collect()
+    /// Convert `ChatMessage` list to Responses input items. `model` is the
+    /// model the request goes to: reasoning it produced earlier is sent back
+    /// to it.
+    fn convert_messages(messages: &[ChatMessage], model: &str) -> Vec<ResponseItem> {
+        messages
+            .iter()
+            .flat_map(|message| Self::convert_message(message, model))
+            .collect()
     }
 
-    fn convert_message(message: &ChatMessage) -> Vec<ResponseItem> {
+    /// A message's items, opened by the reasoning items that led to it where
+    /// they are `model`'s own; another model's or provider's are left out.
+    fn convert_message(message: &ChatMessage, model: &str) -> Vec<ResponseItem> {
+        let mut items: Vec<ResponseItem> = message
+            .reasoning()
+            .iter()
+            .filter(|kept| {
+                kept.format == NativeReasoningFormat::OpenaiResponses && kept.model == model
+            })
+            .map(|kept| ResponseItem::Reasoning {
+                summary: kept
+                    .item
+                    .get("summary")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new())),
+                encrypted_content: kept.item.get("encrypted_content").cloned(),
+            })
+            .collect();
+        items.extend(Self::convert_message_body(message));
+        items
+    }
+
+    fn convert_message_body(message: &ChatMessage) -> Vec<ResponseItem> {
         if let Some(replay) = message.tool_replay()
             && let Some(items) = Self::convert_tool_replay_message(message, replay)
         {
@@ -397,6 +438,35 @@ impl ResponsesProvider {
             .collect()
     }
 
+    /// What to ask the response to include: the encrypted content of its
+    /// reasoning items, for a model that reasons — one OpenAI names as a
+    /// reasoning model, or one the request sets a reasoning effort for. A
+    /// model that does not reason may refuse the ask.
+    fn reasoning_include(model: &str, sets_reasoning: bool) -> Vec<&'static str> {
+        if sets_reasoning || is_openai_reasoning_model(model) {
+            vec!["reasoning.encrypted_content"]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The reasoning item a finished output item carries, kept for sending
+    /// back to `model`; `None` for any other event or item.
+    fn native_reasoning_chunk(event: &SseEvent, model: &str) -> Option<StreamChunk> {
+        if event.event_type.as_deref() != Some("response.output_item.done") {
+            return None;
+        }
+        let payload = serde_json::from_str::<Value>(&event.data).ok()?;
+        let item = payload.get("item")?;
+        (item.get("type").and_then(Value::as_str) == Some("reasoning")).then(|| {
+            StreamChunk::NativeReasoning(NativeReasoning {
+                format: NativeReasoningFormat::OpenaiResponses,
+                model: model.to_owned(),
+                item: item.clone(),
+            })
+        })
+    }
+
     /// Build the request body for a completion.
     ///
     /// `stop_sequences` has no Responses API mapping and is omitted.
@@ -407,10 +477,14 @@ impl ResponsesProvider {
             .unwrap_or(&self.config.model)
             .to_string();
         let tools = Self::convert_tool_definitions(&request.tool_definitions);
+        let reasoning = request
+            .effort
+            .as_ref()
+            .and_then(|effort| openai_reasoning_effort(effort.control))
+            .map(|effort| ResponsesReasoning { effort });
 
         ResponsesRequest {
-            model,
-            input: Self::convert_messages(&request.messages),
+            input: Self::convert_messages(&request.messages, &model),
             tool_choice: if tools.is_empty() {
                 None
             } else {
@@ -419,12 +493,10 @@ impl ResponsesProvider {
             tools,
             parallel_tool_calls: false,
             store: false,
+            include: Self::reasoning_include(&model, reasoning.is_some()),
+            model,
             text: ResponsesTextOptions { verbosity: "low" },
-            reasoning: request
-                .effort
-                .as_ref()
-                .and_then(|effort| openai_reasoning_effort(effort.control))
-                .map(|effort| ResponsesReasoning { effort }),
+            reasoning,
             max_output_tokens: request.max_tokens,
             temperature: request.temperature,
             stream: if stream { Some(true) } else { None },
@@ -445,8 +517,7 @@ impl ResponsesProvider {
         let tools = Self::convert_tool_definitions(&request.tool_definitions);
 
         ResponsesRequest {
-            model,
-            input: Self::convert_messages(&request.messages),
+            input: Self::convert_messages(&request.messages, &model),
             tool_choice: if tools.is_empty() {
                 None
             } else {
@@ -455,6 +526,8 @@ impl ResponsesProvider {
             tools,
             parallel_tool_calls: false,
             store: false,
+            include: Self::reasoning_include(&model, false),
+            model,
             text: ResponsesTextOptions { verbosity: "low" },
             // ToolCompletionRequest has no per-call effort surface.
             reasoning: None,
@@ -900,6 +973,10 @@ impl LlmProvider for ResponsesProvider {
                     Ok(ev) => ev,
                 };
 
+                if let Some(chunk) = ResponsesProvider::native_reasoning_chunk(&event, &body.model)
+                {
+                    let _ = tx.send(chunk);
+                }
                 for chunk in
                     ResponsesProvider::parse_stream_event_chunks(&event, &mut saw_tool_call)
                 {
@@ -937,7 +1014,7 @@ mod tests {
     #[test]
     fn convert_system_message_lands_as_developer_input_text() {
         let messages = vec![ChatMessage::new(Role::System, "You are helpful")];
-        let items = ResponsesProvider::convert_messages(&messages);
+        let items = ResponsesProvider::convert_messages(&messages, "gpt-test");
         let json = serde_json::to_value(&items).unwrap();
         assert_eq!(json[0]["type"], "message");
         assert_eq!(json[0]["role"], "developer");
@@ -959,7 +1036,9 @@ mod tests {
             ],
         );
 
-        let json = serde_json::to_value(ResponsesProvider::convert_messages(&[message])).unwrap();
+        let json =
+            serde_json::to_value(ResponsesProvider::convert_messages(&[message], "gpt-test"))
+                .unwrap();
         assert_eq!(
             json[0]["content"],
             serde_json::json!([
@@ -978,7 +1057,9 @@ mod tests {
             }],
         );
 
-        let json = serde_json::to_value(ResponsesProvider::convert_messages(&[message])).unwrap();
+        let json =
+            serde_json::to_value(ResponsesProvider::convert_messages(&[message], "gpt-test"))
+                .unwrap();
         assert_eq!(
             json,
             serde_json::json!([{
@@ -992,7 +1073,8 @@ mod tests {
     #[test]
     fn convert_assistant_message_uses_output_text() {
         let messages = vec![ChatMessage::new(Role::Assistant, "Hi there")];
-        let json = serde_json::to_value(ResponsesProvider::convert_messages(&messages)).unwrap();
+        let json = serde_json::to_value(ResponsesProvider::convert_messages(&messages, "gpt-test"))
+            .unwrap();
         assert_eq!(json[0]["role"], "assistant");
         assert_eq!(json[0]["content"][0]["type"], "output_text");
     }
@@ -1000,7 +1082,8 @@ mod tests {
     #[test]
     fn convert_tool_result_becomes_function_call_output() {
         let msg = ChatMessage::tool_result("call_abc", "result text");
-        let json = serde_json::to_value(ResponsesProvider::convert_messages(&[msg])).unwrap();
+        let json =
+            serde_json::to_value(ResponsesProvider::convert_messages(&[msg], "gpt-test")).unwrap();
         assert_eq!(json[0]["type"], "function_call_output");
         assert_eq!(json[0]["call_id"], "call_abc");
         assert_eq!(json[0]["output"], "result text");
@@ -1016,7 +1099,8 @@ mod tests {
                 arguments: serde_json::json!({"query": "rust"}),
             }],
         );
-        let json = serde_json::to_value(ResponsesProvider::convert_messages(&[msg])).unwrap();
+        let json =
+            serde_json::to_value(ResponsesProvider::convert_messages(&[msg], "gpt-test")).unwrap();
         assert_eq!(json[0]["type"], "function_call");
         assert_eq!(json[0]["call_id"], "call_1");
         assert_eq!(json[0]["name"], "search");
@@ -1038,7 +1122,8 @@ mod tests {
             }],
             "",
         );
-        let json = serde_json::to_value(ResponsesProvider::convert_messages(&messages)).unwrap();
+        let json = serde_json::to_value(ResponsesProvider::convert_messages(&messages, "gpt-test"))
+            .unwrap();
         assert_eq!(json[0]["type"], "function_call");
         assert_eq!(json[0]["name"], "shell");
         assert_eq!(json[0]["arguments"], "{\"command\":\"pwd\"}");
@@ -1179,7 +1264,6 @@ mod tests {
         for cited in [
             "client_metadata",
             "prompt_cache_key",
-            "reasoning.encrypted_content",
             "reasoning.context",
             "additional_tools",
         ] {
@@ -1188,6 +1272,108 @@ mod tests {
         for category in ["vendor_dynamic_context", "vendor_tool_material"] {
             assert!(register.contains(category), "register omits {category}");
         }
+    }
+
+    /// A reasoning model is asked for its reasoning's encrypted content, the
+    /// one form a later request can send back with nothing stored
+    /// vendor-side; a model that does not reason is not.
+    #[test]
+    fn a_reasoning_model_is_asked_for_encrypted_reasoning() {
+        let provider = ResponsesProvider::from_config(local_provider_config());
+        let reasoning_model = CompletionRequest {
+            model: Some("gpt-5.6-sol".into()),
+            ..empty_completion_request()
+        };
+        let body = serde_json::to_value(provider.build_request(&reasoning_model, true)).unwrap();
+        assert_eq!(
+            body["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+        assert_eq!(body["store"], false);
+
+        let with_effort = CompletionRequest {
+            effort: Some(swage_core::resolve_effort(
+                swage_core::Effort::Low,
+                &openai_effort_capability(),
+            )),
+            ..empty_completion_request()
+        };
+        let body = serde_json::to_value(provider.build_request(&with_effort, true)).unwrap();
+        assert_eq!(
+            body["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+
+        let body = serde_json::to_value(provider.build_request(&empty_completion_request(), true))
+            .unwrap();
+        assert!(body.get("include").is_none());
+    }
+
+    /// The model's own reasoning items go back ahead of the output they led
+    /// to, without the id that names nothing stored; another model's, or
+    /// another provider's, are left out.
+    #[test]
+    fn own_reasoning_items_open_the_output_they_led_to() {
+        let own = NativeReasoning {
+            format: NativeReasoningFormat::OpenaiResponses,
+            model: "gpt-test".into(),
+            item: serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "Plan"}],
+                "content": [],
+                "encrypted_content": "gAAA",
+            }),
+        };
+        let other_model = NativeReasoning {
+            model: "gpt-other".into(),
+            ..own.clone()
+        };
+        let other_provider = NativeReasoning {
+            format: NativeReasoningFormat::AnthropicMessages,
+            ..own.clone()
+        };
+        let mut messages = swage_core::build_tool_round_messages_with_reasoning(
+            &[ToolCall {
+                call_id: "call_1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "a"}),
+            }],
+            &[swage_core::ToolResult {
+                call_id: "call_1".into(),
+                content: "text".into(),
+                is_error: false,
+            }],
+            "",
+            &[own.clone(), other_model, other_provider],
+            &[],
+        );
+        messages.push(ChatMessage::new(Role::Assistant, "Done.").with_reasoning(vec![own]));
+
+        let json = serde_json::to_value(ResponsesProvider::convert_messages(&messages, "gpt-test"))
+            .unwrap();
+        let reasoning = serde_json::json!({
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "Plan"}],
+            "encrypted_content": "gAAA",
+        });
+        assert_eq!(json[0], reasoning);
+        assert_eq!(json[1]["type"], "function_call");
+        assert_eq!(json[2]["type"], "function_call_output");
+        assert_eq!(json[3], reasoning);
+        assert_eq!(json[4]["type"], "message");
+        assert_eq!(json.as_array().unwrap().len(), 5);
+
+        let elsewhere =
+            serde_json::to_value(ResponsesProvider::convert_messages(&messages, "gpt-third"))
+                .unwrap();
+        assert!(
+            elsewhere
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["type"] != "reasoning")
+        );
     }
 
     // --- Output extraction ---
@@ -1330,6 +1516,39 @@ mod tests {
             event_type: Some(kind.to_string()),
             data: data.to_string(),
         }
+    }
+
+    /// A finished reasoning item is kept whole for the model the request
+    /// named; other finished items are not reasoning to keep.
+    #[test]
+    fn a_finished_reasoning_item_is_kept_for_the_requested_model() {
+        let item = serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [],
+            "encrypted_content": "gAAA",
+        });
+        let done = event(
+            "response.output_item.done",
+            &serde_json::json!({"type": "response.output_item.done", "item": item}).to_string(),
+        );
+        assert_eq!(
+            ResponsesProvider::native_reasoning_chunk(&done, "gpt-test"),
+            Some(StreamChunk::NativeReasoning(NativeReasoning {
+                format: NativeReasoningFormat::OpenaiResponses,
+                model: "gpt-test".into(),
+                item,
+            }))
+        );
+
+        let message = event(
+            "response.output_item.done",
+            r#"{"item":{"type":"message","role":"assistant","content":[]}}"#,
+        );
+        assert_eq!(
+            ResponsesProvider::native_reasoning_chunk(&message, "gpt-test"),
+            None
+        );
     }
 
     #[test]

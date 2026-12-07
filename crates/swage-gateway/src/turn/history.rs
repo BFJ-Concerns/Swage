@@ -1,12 +1,14 @@
 use super::{
     AppState, BTreeMap, ChatMessage, GatewayError, HashMap, HashSet, Role, ToolCall,
-    ToolCallRecord, ToolResult, Uuid, build_tool_round_messages,
-    provider_record::known_secret_values,
+    ToolCallRecord, ToolResult, Uuid, provider_record::known_secret_values,
 };
 use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text};
+use swage_core::{NativeReasoning, build_tool_round_messages_with_reasoning};
 
 #[cfg(test)]
 mod branch_tests;
+#[cfg(test)]
+mod reasoning_tests;
 
 #[cfg(test)]
 pub(super) async fn rebuild_thread_history_messages(
@@ -99,6 +101,9 @@ async fn rebuild_thread_history(
         }
     }
 
+    // The reasoning a turn's rounds returned, read once for the turn: its
+    // tool rounds take theirs, and the reply takes its final round's.
+    let mut turn_reasoning: HashMap<Uuid, TurnReasoning> = HashMap::new();
     for (index, message) in stored_history.into_iter().enumerate() {
         let replay_turn = message.turn_id.filter(|turn_id| {
             !replay_inserted_for_turn.contains(turn_id)
@@ -112,11 +117,13 @@ async fn rebuild_thread_history(
         if let Some(turn_id) = replay_before {
             replay_inserted_for_turn.insert(turn_id);
             let tool_calls = storage.list_tool_calls_by_turn(turn_id).await?;
+            let reasoning = turn_reasoning_for(storage, &mut turn_reasoning, turn_id).await?;
             rebuilt.extend(compact_tool_replay_messages_with_retrieval(
                 &tool_calls,
                 retrieval,
                 secret_values,
                 frame,
+                &reasoning.rounds,
             )?);
         }
 
@@ -138,21 +145,33 @@ async fn rebuild_thread_history(
                 } else {
                     message.content
                 };
-                rebuilt.push(ChatMessage::new_parts(
-                    role,
-                    super::content_parts(text, &attachments),
-                ));
+                let reasoning = match (role, message.turn_id) {
+                    // Taken, not copied: a turn's reply reasoning opens one
+                    // message, its first assistant message.
+                    (Role::Assistant, Some(turn_id)) => std::mem::take(
+                        &mut turn_reasoning_for(storage, &mut turn_reasoning, turn_id)
+                            .await?
+                            .reply,
+                    ),
+                    _ => Vec::new(),
+                };
+                rebuilt.push(
+                    ChatMessage::new_parts(role, super::content_parts(text, &attachments))
+                        .with_reasoning(reasoning),
+                );
             }
         }
 
         if let Some(turn_id) = replay_after {
             replay_inserted_for_turn.insert(turn_id);
             let tool_calls = storage.list_tool_calls_by_turn(turn_id).await?;
+            let reasoning = turn_reasoning_for(storage, &mut turn_reasoning, turn_id).await?;
             rebuilt.extend(compact_tool_replay_messages_with_retrieval(
                 &tool_calls,
                 retrieval,
                 secret_values,
                 frame,
+                &reasoning.rounds,
             )?);
         }
     }
@@ -169,7 +188,63 @@ pub(super) fn compact_tool_replay_messages(
         None,
         Some(&[]),
         &swage_core::DeliveredMaterialFrame::authored(),
+        &BTreeMap::new(),
     )
+}
+
+/// What a turn's provider rounds returned of their reasoning, as history
+/// sends it back: by tool round, and for the reply the turn ended on.
+#[derive(Default)]
+struct TurnReasoning {
+    rounds: BTreeMap<i32, Vec<NativeReasoning>>,
+    reply: Vec<NativeReasoning>,
+}
+
+async fn turn_reasoning_for<'a>(
+    storage: &dyn swage_storage::store::Storage,
+    cache: &'a mut HashMap<Uuid, TurnReasoning>,
+    turn_id: Uuid,
+) -> Result<&'a mut TurnReasoning, GatewayError> {
+    use std::collections::hash_map::Entry;
+    Ok(match cache.entry(turn_id) {
+        Entry::Occupied(kept) => kept.into_mut(),
+        Entry::Vacant(slot) => slot.insert(load_turn_reasoning(storage, turn_id).await?),
+    })
+}
+
+async fn load_turn_reasoning(
+    storage: &dyn swage_storage::store::Storage,
+    turn_id: Uuid,
+) -> Result<TurnReasoning, GatewayError> {
+    let kept = storage.list_provider_round_reasoning(turn_id).await?;
+    let mut reasoning = TurnReasoning::default();
+    if kept.is_empty() {
+        return Ok(reasoning);
+    }
+    let tool_rounds: HashSet<i32> = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await?
+        .iter()
+        .map(|record| record.provider_round)
+        .collect();
+    for kept in kept {
+        let Ok(round) = i32::try_from(kept.round) else {
+            continue;
+        };
+        reasoning
+            .rounds
+            .entry(round)
+            .or_default()
+            .push(kept.reasoning);
+    }
+    // The reply is the turn's last round when that round called no tools; a
+    // turn that ended on a tool round has no reply reasoning.
+    if let Some((&last, _)) = reasoning.rounds.last_key_value()
+        && !tool_rounds.contains(&last)
+    {
+        reasoning.reply = reasoning.rounds.remove(&last).unwrap_or_default();
+    }
+    Ok(reasoning)
 }
 
 fn compact_tool_replay_messages_with_retrieval(
@@ -177,6 +252,7 @@ fn compact_tool_replay_messages_with_retrieval(
     retrieval: Option<swage_core::ReplayRetrieval>,
     secret_values: Option<&[String]>,
     frame: &swage_core::DeliveredMaterialFrame,
+    round_reasoning: &BTreeMap<i32, Vec<NativeReasoning>>,
 ) -> Result<Vec<ChatMessage>, swage_core::StorageError> {
     let parent_rounds: HashMap<&str, i32> = records
         .iter()
@@ -209,7 +285,7 @@ fn compact_tool_replay_messages_with_retrieval(
     }
 
     let mut replay_messages = Vec::new();
-    for mut round_records in records_by_round.into_values() {
+    for (round, mut round_records) in records_by_round {
         round_records.sort_by_key(|record| record.position);
         let mut tool_calls = Vec::new();
         let mut tool_results = Vec::new();
@@ -233,7 +309,13 @@ fn compact_tool_replay_messages_with_retrieval(
         }
 
         if !tool_calls.is_empty() {
-            replay_messages.extend(build_tool_round_messages(&tool_calls, &tool_results, ""));
+            replay_messages.extend(build_tool_round_messages_with_reasoning(
+                &tool_calls,
+                &tool_results,
+                "",
+                round_reasoning.get(&round).map_or(&[], Vec::as_slice),
+                &[],
+            ));
         }
     }
 

@@ -1974,6 +1974,7 @@ impl Agent {
             let round_text = round_outcome.text;
             let round_tool_calls = round_outcome.tool_calls;
             let round_reasoning = round_outcome.reasoning;
+            let round_native_reasoning = round_outcome.native_reasoning;
             accumulated.push_str(&round_text);
 
             // An output limit settles partial work; otherwise no tool calls
@@ -2430,6 +2431,7 @@ impl Agent {
                 &round_tool_calls,
                 &tool_results,
                 &round_text,
+                &round_native_reasoning,
                 reasoning_replay,
             );
             let mut updated_messages = llm_request.messages.clone();
@@ -2760,6 +2762,7 @@ impl Agent {
         let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
         let mut reasoning = Vec::new();
+        let mut native_reasoning = Vec::new();
         let mut incomplete_reason = None;
         // The provider's own account of why it stopped, as its response witness reports it.
         let mut provider_stop_reason = None;
@@ -2829,6 +2832,7 @@ impl Agent {
                             });
                             reasoning.push(ToolReplayReasoning { content, details });
                         }
+                        Some(StreamChunk::NativeReasoning(kept)) => native_reasoning.push(kept),
                         Some(StreamChunk::Usage(usage)) => {
                             *usage_reported = true;
                             *total_input_tokens += usage.input_tokens;
@@ -2951,6 +2955,17 @@ impl Agent {
                 tool_calls: tool_calls.len() as u32,
             },
         });
+        // Kept with the conversation, so a later turn's history sends the
+        // round's reasoning back as this turn's tool rounds do.
+        if !native_reasoning.is_empty() {
+            self.storage
+                .record_provider_round_reasoning(
+                    execution.turn_id,
+                    round as i64,
+                    native_reasoning.clone(),
+                )
+                .await?;
+        }
 
         // The round is settled as the provider answered it. The steps after
         // the model call now settle the reply the turn goes on with, and the
@@ -2994,6 +3009,7 @@ impl Agent {
             text,
             tool_calls,
             reasoning,
+            native_reasoning,
         })
     }
 }
@@ -3074,6 +3090,10 @@ struct StreamRoundOutcome {
     text: String,
     tool_calls: Vec<ToolCall>,
     reasoning: Vec<ToolReplayReasoning>,
+    /// The round's reasoning in its provider's own form, sent back with the
+    /// round whatever `replay_reasoning` says: the adapter that returned it
+    /// is the one that sends it, and only to the model that produced it.
+    native_reasoning: Vec<swage_core::NativeReasoning>,
 }
 
 // ---------------------------------------------------------------------------
