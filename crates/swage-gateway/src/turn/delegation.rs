@@ -1933,7 +1933,7 @@ mod settlement_tests {
         Uuid,
         mpsc::UnboundedReceiver<crate::websocket::ServerEvent>,
     ) {
-        let (state, session_id) = super::super::tests::make_state_with_session(vec![
+        let (state, session_id) = crate::test_support::make_state_with_session(vec![
             swage_core::StreamChunk::Delta {
                 content: "Queued answer".into(),
             },
@@ -2131,7 +2131,7 @@ mod settlement_tests {
     }
 
     async fn assert_recorded_reply_before_terminal(ending: TurnState) {
-        let (state, session_id) = super::super::tests::make_state_with_session(vec![]).await;
+        let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
         let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
         let turn = state
             .storage
@@ -2221,7 +2221,7 @@ mod settlement_tests {
 
     #[tokio::test]
     async fn a_delegated_approval_signals_its_session_when_it_waits_and_when_it_ends() {
-        let (state, session_id) = super::super::tests::make_state_with_session(vec![]).await;
+        let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
         let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
         let turn = state
             .storage
@@ -2282,7 +2282,7 @@ mod settlement_tests {
 
     #[tokio::test]
     async fn a_child_dropped_with_its_stopped_parent_is_released_and_recorded_cancelled() {
-        let (state, session_id) = super::super::tests::make_state_with_session(vec![]).await;
+        let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
         let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
         let turn = state
             .storage

@@ -159,7 +159,7 @@ async fn workflow_agent_call_executes_granted_approval_gated_tool_without_parkin
             },
         ],
     ];
-    let (state, _) = crate::turn::tests::make_state_with_approval_gated_echo(rounds).await;
+    let (state, _) = crate::test_support::make_state_with_approval_gated_echo(rounds).await;
     let topic = state
         .topic_store
         .general_scope()
@@ -217,11 +217,11 @@ async fn workflow_agent_call_records_requested_skills_in_its_child_report() {
 
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
-    crate::turn::tests::register_test_agent(storage.as_ref(), "workflow-worker").await;
+    crate::test_support::register_test_agent(storage.as_ref(), "workflow-worker").await;
     let state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![
+        Arc::new(crate::test_support::MockProvider::new(vec![
             swage_core::StreamChunk::Delta {
                 content: "specialist result".into(),
             },
@@ -694,7 +694,7 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
     )
     .expect("write workflow skill");
     for (agent, allow) in [("lead", "shell"), ("worker", "shell")] {
-        crate::turn::tests::register_test_agent(storage.as_ref(), agent).await;
+        crate::test_support::register_test_agent(storage.as_ref(), agent).await;
         let agent_dir = swage_home.path().join("general/agents").join(agent);
         std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
         std::fs::write(
@@ -1698,7 +1698,7 @@ async fn a_continuation_token_the_run_does_not_own_is_refused() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::PendingProvider),
+        Arc::new(crate::test_support::PendingProvider),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -2426,7 +2426,7 @@ async fn declared_fallback_does_not_retry_a_call_rejected_before_dispatch() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn declared_fallback_does_not_retry_after_a_tool_only_turn_fails() {
-    let (state, _, requests) = crate::turn::tests::make_state_with_capturing_tools(vec![
+    let (state, _, requests) = crate::test_support::make_state_with_capturing_tools(vec![
         vec![
             swage_core::StreamChunk::ToolUse {
                 call_id: "echo-1".into(),

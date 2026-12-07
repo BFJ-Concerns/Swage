@@ -164,7 +164,7 @@ async fn started_effect_entry() -> (AppState, Arc<SqliteStorage>, Uuid, Uuid) {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -466,7 +466,7 @@ async fn resume_substitutes_completed_delivery_without_posting_again() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -540,7 +540,7 @@ async fn a_delivery_after_a_resume_takes_the_next_sequence() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,

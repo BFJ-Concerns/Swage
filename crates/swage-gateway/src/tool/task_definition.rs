@@ -235,7 +235,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::turn::tests::MockProvider;
+    use crate::test_support::MockProvider;
 
     fn context() -> (GatewayToolContext, Arc<SqliteStorage>) {
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));

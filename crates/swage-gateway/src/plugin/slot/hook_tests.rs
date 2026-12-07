@@ -1,5 +1,5 @@
 use super::*;
-use crate::turn::tests::MockProvider;
+use crate::test_support::MockProvider;
 use async_trait::async_trait;
 use std::{path::Path, pin::Pin, time::Duration};
 use swage_core::{

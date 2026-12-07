@@ -406,11 +406,11 @@ async fn workflow_read_only_attachment_placement_stays_read_only() {
             outputs: std::sync::Mutex::new(outputs),
             requests: std::sync::Mutex::new(vec![]),
         }),
-        crate::turn::tests::sandboxed_turn_config(),
+        crate::test_support::sandboxed_turn_config(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(crate::turn::tests::SandboxedFileTool::new("file_read"))
+            Arc::new(crate::test_support::SandboxedFileTool::new("file_read"))
                 as Arc<dyn crate::tool::Tool>,
-            Arc::new(crate::turn::tests::SandboxedFileTool::new("file_write"))
+            Arc::new(crate::test_support::SandboxedFileTool::new("file_write"))
                 as Arc<dyn crate::tool::Tool>,
         ]),
         None,

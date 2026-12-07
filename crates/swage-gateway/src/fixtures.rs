@@ -142,7 +142,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_turn_fixture_owns_memory_until_last_clone() {
-        let (state, _) = crate::turn::tests::make_state_with_session(vec![]).await;
+        let (state, _) = crate::test_support::make_state_with_session(vec![]).await;
         exercise_owned_root(state).await;
     }
 }

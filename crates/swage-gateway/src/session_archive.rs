@@ -117,7 +117,7 @@ mod tests {
         let state = AppState::for_test(
             Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,

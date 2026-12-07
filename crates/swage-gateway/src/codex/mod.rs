@@ -1180,7 +1180,7 @@ mod tests {
     ) -> (
         Result<OutboundMessage, AgentError>,
         Vec<Value>,
-        Arc<crate::turn::tests::MockStorage>,
+        Arc<crate::test_support::MockStorage>,
         Vec<AgentEvent>,
     ) {
         run_scripted_turn_with_effort(scenario, dispatcher, permissions, None).await
@@ -1194,7 +1194,7 @@ mod tests {
     ) -> (
         Result<OutboundMessage, AgentError>,
         Vec<Value>,
-        Arc<crate::turn::tests::MockStorage>,
+        Arc<crate::test_support::MockStorage>,
         Vec<AgentEvent>,
     ) {
         run_scripted_turn_inner(
@@ -1218,7 +1218,7 @@ mod tests {
     ) -> (
         Result<OutboundMessage, AgentError>,
         Vec<Value>,
-        Arc<crate::turn::tests::MockStorage>,
+        Arc<crate::test_support::MockStorage>,
         Vec<AgentEvent>,
     ) {
         run_scripted_turn_with_config(
@@ -1240,7 +1240,7 @@ mod tests {
     ) -> (
         Result<OutboundMessage, AgentError>,
         Vec<Value>,
-        Arc<crate::turn::tests::MockStorage>,
+        Arc<crate::test_support::MockStorage>,
         Vec<AgentEvent>,
     ) {
         run_scripted_turn_inner(
@@ -1285,12 +1285,12 @@ mod tests {
     ) -> (
         Result<OutboundMessage, AgentError>,
         Vec<Value>,
-        Arc<crate::turn::tests::MockStorage>,
+        Arc<crate::test_support::MockStorage>,
         Vec<AgentEvent>,
     ) {
-        let storage = Arc::new(crate::turn::tests::MockStorage::new());
+        let storage = Arc::new(crate::test_support::MockStorage::new());
         let (mut state, session_id) =
-            crate::turn::tests::make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
+            crate::test_support::make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
         let thread = state
             .storage
             .list_by_session(session_id)

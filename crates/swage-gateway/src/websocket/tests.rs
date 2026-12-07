@@ -4,7 +4,7 @@ use swage_provider::LlmProvider;
 use swage_storage::model::Session;
 
 use super::*;
-use crate::turn::tests::{MockProvider, MockStorage};
+use crate::test_support::{MockProvider, MockStorage};
 
 // -----------------------------------------------------------------------
 // Event serialisation / deserialisation round-trips
@@ -1334,7 +1334,7 @@ async fn connecting_to_an_archived_conversation_returns_it_to_the_recent_list() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_send_to_an_idle_session_runs_behind_input_a_stop_left_queued() {
-    let (state, session_id) = crate::turn::tests::make_state_with_session(vec![
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![
         swage_core::StreamChunk::Delta {
             content: "Both answered.".into(),
         },
@@ -1410,7 +1410,7 @@ async fn a_send_to_an_idle_session_runs_behind_input_a_stop_left_queued() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_websocket_send_preserves_its_client_id() {
-    let (state, session_id) = crate::turn::tests::make_state_with_session(vec![]).await;
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
     crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "busy")
         .await
         .unwrap();

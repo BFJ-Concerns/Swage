@@ -2238,8 +2238,8 @@ mod tests {
         use swage_protocol::client::settings::SearchBackend;
 
         let root = tempfile::tempdir().unwrap();
-        let storage = Arc::new(crate::turn::tests::MockStorage::new());
-        let (mut state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let (mut state, session_id) = crate::test_support::make_state_with_storage_and_root(
             Vec::new(),
             storage.clone(),
             Some(root.path().to_owned()),
@@ -2446,7 +2446,7 @@ mod tests {
         assert!(reply.tool_calls.is_empty());
         assert_eq!(reply.model.as_deref(), Some("plain-served"));
     }
-    use crate::turn::tests::{MockStorage, make_state_with_session};
+    use crate::test_support::{MockStorage, make_state_with_session};
 
     #[test]
     fn a_remote_devices_calls_are_never_counted_as_sandboxed() {
@@ -2544,7 +2544,7 @@ mod tests {
 
     async fn environment_case_dispatcher(config: swage_config::ResolvedConfig, python: bool) {
         let root = tempfile::tempdir().unwrap();
-        let (state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+        let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
             Vec::new(),
             Arc::new(MockStorage::new()),
             Some(root.path().to_owned()),
@@ -2740,7 +2740,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let workspace = root.path().join("workspace");
             std::fs::create_dir(&workspace).unwrap();
-            let (state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+            let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
                 Vec::new(),
                 Arc::new(MockStorage::new()),
                 Some(root.path().join("config")),
@@ -3084,7 +3084,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let agent_config = AgentConfig::new("delegate")
             .with_workspace(workspace.path(), vec![workspace.path().to_path_buf()]);
-        let config = crate::turn::tests::sandboxed_turn_config();
+        let config = crate::test_support::sandboxed_turn_config();
         let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
         let sender_turn = Uuid::new_v4();
         state.fail_next_dispatcher_builds(1);

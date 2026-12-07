@@ -2798,7 +2798,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_gate_declaring_files_it_cannot_observe_is_refused_when_declared() {
-        use crate::turn::tests::make_state_with_session;
+        use crate::test_support::make_state_with_session;
         use swage_storage::GateObservation;
 
         let (state, session_id) = make_state_with_session(Vec::new()).await;

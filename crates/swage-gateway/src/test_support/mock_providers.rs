@@ -1,0 +1,448 @@
+//! Providers that answer from a script: fixed chunks, one script for each
+//! round, a stream that never finishes, and variants that keep the requests
+//! they were sent for the test to read. Beside them, a local endpoint that
+//! records what a real provider adapter sends it.
+
+use std::pin::Pin;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures::{StreamExt, stream};
+use swage_core::{
+    CompletionRequest, CompletionResponse, FinishReason, ProviderError, StreamChunk,
+    ToolCompletionRequest, ToolCompletionResponse,
+};
+use swage_provider::LlmProvider;
+use tokio::sync::Notify;
+
+pub(crate) fn provider_witness_chunks() -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
+            http_status: 200,
+            request_id: Some("req-123".into()),
+            terminal_event: Some("message_stop".into()),
+            stop_reason: Some("end_turn".into()),
+            usage: Some(swage_core::TokenUsage {
+                input_tokens: 9,
+                output_tokens: 2,
+            }),
+            content_blocks: vec![swage_core::ProviderContentBlockWitness {
+                block_type: "text".into(),
+                count: 1,
+                bytes: 6,
+            }],
+        }),
+        StreamChunk::Delta {
+            content: "answer".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ]
+}
+
+/// A mock provider that streams a fixed sequence of chunks.
+pub(crate) struct MockProvider {
+    chunks: std::sync::Mutex<Vec<StreamChunk>>,
+    /// When set, plain completions (the summarising calls compaction and
+    /// succession make) fail; streaming turns are unaffected.
+    completion_fails: bool,
+}
+
+impl MockProvider {
+    pub(crate) fn new(chunks: Vec<StreamChunk>) -> Self {
+        Self {
+            chunks: std::sync::Mutex::new(chunks),
+            completion_fails: false,
+        }
+    }
+
+    pub(crate) fn with_failing_completions(chunks: Vec<StreamChunk>) -> Self {
+        Self {
+            chunks: std::sync::Mutex::new(chunks),
+            completion_fails: true,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for MockProvider {
+    fn model_id(&self) -> &str {
+        "mock-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if self.completion_fails {
+            return Err(ProviderError::Network {
+                provider: "mock".to_string(),
+                message: "completions are down".to_string(),
+            });
+        }
+        Ok(CompletionResponse {
+            content: "Compacted history".to_string(),
+            input_tokens: 1,
+            output_tokens: 1,
+            usage_reported: true,
+            finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+            model: None,
+        })
+    }
+
+    async fn complete_reporting(
+        &self,
+        request: CompletionRequest,
+        report: &swage_provider::CallReport<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        report(swage_provider::CallObservation::RequestSent {
+            model: self.model_id().to_owned(),
+            request: self.provider_request_snapshot(&request, false),
+        });
+        self.complete(request).await
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("not used in streaming tests")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let chunks = {
+            let mut lock = self.chunks.lock().expect("mock lock poisoned");
+            std::mem::take(&mut *lock)
+        };
+        Box::pin(stream::iter(chunks))
+    }
+}
+
+/// A mock provider supporting multiple streaming rounds.
+pub(crate) struct MultiRoundMockProvider {
+    rounds: std::sync::Mutex<std::collections::VecDeque<Vec<StreamChunk>>>,
+}
+
+impl MultiRoundMockProvider {
+    pub(crate) fn new(rounds: Vec<Vec<StreamChunk>>) -> Self {
+        Self {
+            rounds: std::sync::Mutex::new(rounds.into_iter().collect()),
+        }
+    }
+}
+
+/// A multi-round provider whose final configured round remains open after its chunks.
+pub(crate) struct PendingFinalRoundProvider {
+    rounds: std::sync::Mutex<std::collections::VecDeque<Vec<StreamChunk>>>,
+}
+
+impl PendingFinalRoundProvider {
+    pub(crate) fn new(rounds: Vec<Vec<StreamChunk>>) -> Self {
+        Self {
+            rounds: std::sync::Mutex::new(rounds.into_iter().collect()),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for PendingFinalRoundProvider {
+    fn model_id(&self) -> &str {
+        "mock-pending-final-round"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!("not used in multi-round cancellation tests")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("not used in multi-round cancellation tests")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let (chunks, is_final_round) = {
+            let mut rounds = self.rounds.lock().expect("mock lock poisoned");
+            let chunks = rounds.pop_front().unwrap_or_default();
+            (chunks, rounds.is_empty())
+        };
+        let chunks = stream::iter(chunks);
+        if is_final_round {
+            Box::pin(chunks.chain(stream::pending()))
+        } else {
+            Box::pin(chunks)
+        }
+    }
+}
+
+/// A multi-round provider that records every incoming request.
+pub(crate) struct CapturingMultiRoundProvider {
+    rounds: std::sync::Mutex<std::collections::VecDeque<Vec<StreamChunk>>>,
+    captured: Arc<std::sync::Mutex<Vec<CompletionRequest>>>,
+}
+
+impl CapturingMultiRoundProvider {
+    pub(crate) fn new(
+        rounds: Vec<Vec<StreamChunk>>,
+    ) -> (Self, Arc<std::sync::Mutex<Vec<CompletionRequest>>>) {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                rounds: std::sync::Mutex::new(rounds.into_iter().collect()),
+                captured: Arc::clone(&captured),
+            },
+            captured,
+        )
+    }
+}
+
+#[async_trait]
+impl LlmProvider for CapturingMultiRoundProvider {
+    fn model_id(&self) -> &str {
+        "mock-capturing-multi-round"
+    }
+
+    fn provider_request_snapshot(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "provider": "capturing-multi-round",
+            "stream": stream,
+            "message_count": request.messages.len(),
+        })
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!("not used in multi-round tests")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("not used in multi-round tests")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        self.captured.lock().unwrap().push(request);
+        let chunks = self
+            .rounds
+            .lock()
+            .expect("mock lock poisoned")
+            .pop_front()
+            .unwrap_or_default();
+        Box::pin(stream::iter(chunks))
+    }
+}
+
+#[async_trait]
+impl LlmProvider for MultiRoundMockProvider {
+    fn model_id(&self) -> &str {
+        "mock-multi-round"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!("not used in multi-round tests")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("not used in multi-round tests")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let chunks = self
+            .rounds
+            .lock()
+            .expect("mock lock poisoned")
+            .pop_front()
+            .unwrap_or_default();
+        Box::pin(stream::iter(chunks))
+    }
+}
+
+pub(crate) const INTERRUPTED_PARTIAL: &str = "The response shown before cancellation.";
+
+/// A mock provider whose stream emits a known partial response, then blocks forever.
+pub(crate) struct PendingProvider;
+
+#[async_trait]
+impl LlmProvider for PendingProvider {
+    fn model_id(&self) -> &str {
+        "pending-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!("not used in cancellation tests")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("not used in cancellation tests")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        Box::pin(
+            futures::stream::once(async {
+                StreamChunk::Delta {
+                    content: INTERRUPTED_PARTIAL.to_string(),
+                }
+            })
+            .chain(futures::stream::pending()),
+        )
+    }
+}
+
+/// A mock provider whose stream reports its first poll, then remains open without emitting.
+pub(crate) struct EmptyPendingProvider {
+    pub(crate) stream_polled: Arc<Notify>,
+}
+
+#[async_trait]
+impl LlmProvider for EmptyPendingProvider {
+    fn model_id(&self) -> &str {
+        "empty-pending-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!("not used in cancellation tests")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("not used in cancellation tests")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let stream_polled = Arc::clone(&self.stream_polled);
+        Box::pin(futures::stream::poll_fn(move |_cx| {
+            stream_polled.notify_one();
+            std::task::Poll::Pending
+        }))
+    }
+}
+
+pub(crate) struct CapturingProvider {
+    captured: Arc<std::sync::Mutex<Option<CompletionRequest>>>,
+    chunks: Vec<StreamChunk>,
+}
+
+impl CapturingProvider {
+    pub(crate) fn new(
+        chunks: Vec<StreamChunk>,
+    ) -> (Self, Arc<std::sync::Mutex<Option<CompletionRequest>>>) {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        (
+            Self {
+                captured: Arc::clone(&captured),
+                chunks,
+            },
+            captured,
+        )
+    }
+}
+
+#[async_trait]
+impl LlmProvider for CapturingProvider {
+    fn model_id(&self) -> &str {
+        "capturing-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!()
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!()
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        *self.captured.lock().unwrap() = Some(request);
+        Box::pin(stream::iter(self.chunks.clone()))
+    }
+}
+
+/// Serves `{route}` on a fresh local port, recording each request body and
+/// answering with a non-retriable rejection so the turn settles at once.
+pub(crate) async fn spawn_rejecting_capture_endpoint(
+    route: &'static str,
+) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&bodies);
+    let app = Router::new().route(
+        route,
+        post(move |Json(body): Json<serde_json::Value>| {
+            let captured = Arc::clone(&captured);
+            async move {
+                captured.lock().unwrap().push(body);
+                (StatusCode::BAD_REQUEST, "endpoint rejected the model")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind capture endpoint");
+    let addr = listener.local_addr().expect("capture endpoint address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve capture endpoint");
+    });
+    (format!("http://{addr}/v1"), bodies)
+}

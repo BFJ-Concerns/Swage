@@ -549,8 +549,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::test_support::make_state_with_session;
     use crate::thread_selection::resolve_thread_for_session;
-    use crate::turn::tests::make_state_with_session;
     use swage_protocol::client::conversation::TurnState as TurnStateView;
 
     fn reply(text: &str) -> Vec<StreamChunk> {
@@ -565,7 +565,7 @@ mod tests {
     }
 
     async fn queued_tool_call_prompts(schedule: bool, person: bool) {
-        use crate::turn::tests::make_state_with_approval_gated_echo;
+        use crate::test_support::make_state_with_approval_gated_echo;
         use swage_storage::model::NewChannelInboundMessage;
 
         let (mut state, _) = make_state_with_approval_gated_echo(vec![
@@ -779,9 +779,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn messages_arriving_mid_turn_queue_in_order_and_run_as_the_next_turn() {
         let root = tempfile::tempdir().unwrap();
-        let (state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+        let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
             reply("Both answered."),
-            Arc::new(crate::turn::tests::MockStorage::new()),
+            Arc::new(crate::test_support::MockStorage::new()),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -914,9 +914,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_consecutive_drain_waits_for_the_previous_turns_session_delivery() {
         let root = tempfile::tempdir().unwrap();
-        let (state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+        let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
             Vec::new(),
-            Arc::new(crate::turn::tests::MockStorage::new()),
+            Arc::new(crate::test_support::MockStorage::new()),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -1126,9 +1126,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_setup_failure_waits_for_delivery_before_the_next_drain() {
         let root = tempfile::tempdir().unwrap();
-        let (mut state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+        let (mut state, session_id) = crate::test_support::make_state_with_storage_and_root(
             reply("after failure"),
-            Arc::new(crate::turn::tests::MockStorage::new()),
+            Arc::new(crate::test_support::MockStorage::new()),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -1504,10 +1504,10 @@ mod tests {
     async fn a_refused_queued_message_does_not_take_its_neighbours_with_it() {
         let root = tempfile::tempdir().unwrap();
         let (provider, captured) =
-            crate::turn::tests::CapturingMultiRoundProvider::new(vec![reply("answered")]);
-        let (mut state, session_id) = crate::turn::tests::make_state_with_provider_and_root(
+            crate::test_support::CapturingMultiRoundProvider::new(vec![reply("answered")]);
+        let (mut state, session_id) = crate::test_support::make_state_with_provider_and_root(
             Arc::new(provider),
-            Arc::new(crate::turn::tests::MockStorage::new()),
+            Arc::new(crate::test_support::MockStorage::new()),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -1641,11 +1641,11 @@ mod tests {
     async fn a_queued_turn_that_loses_attendance_requires_a_deliberate_root() {
         let root = tempfile::tempdir().unwrap();
         let (provider, captured) =
-            crate::turn::tests::CapturingMultiRoundProvider::new(vec![reply("answered")]);
-        let (mut state, session_id) = crate::turn::tests::make_state_with_provider_and_root(
+            crate::test_support::CapturingMultiRoundProvider::new(vec![reply("answered")]);
+        let (mut state, session_id) = crate::test_support::make_state_with_provider_and_root(
             Arc::new(provider),
-            Arc::new(crate::turn::tests::MockStorage::new()),
-            Some(crate::turn::tests::relative_path_to(root.path())),
+            Arc::new(crate::test_support::MockStorage::new()),
+            Some(crate::test_support::relative_path_to(root.path())),
         )
         .await;
         let mut hooks = swage_hook::HookRegistry::new();
@@ -1709,13 +1709,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn queued_input_is_admitted_as_a_direct_message_is() {
         let root = tempfile::tempdir().unwrap();
-        let (provider, captured) = crate::turn::tests::CapturingMultiRoundProvider::new(vec![
+        let (provider, captured) = crate::test_support::CapturingMultiRoundProvider::new(vec![
             reply("first answer"),
             reply("second answer"),
         ]);
-        let (mut state, session_id) = crate::turn::tests::make_state_with_provider_and_root(
+        let (mut state, session_id) = crate::test_support::make_state_with_provider_and_root(
             Arc::new(provider),
-            Arc::new(crate::turn::tests::MockStorage::new()),
+            Arc::new(crate::test_support::MockStorage::new()),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -1859,9 +1859,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_queued_turn_ends_before_the_next_group_starts() {
         let root = tempfile::tempdir().unwrap();
-        let (state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+        let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
             reply("second answered"),
-            Arc::new(crate::turn::tests::MockStorage::new()),
+            Arc::new(crate::test_support::MockStorage::new()),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -1921,9 +1921,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_person_turn_ends_before_the_queue_behind_it_starts() {
         let root = tempfile::tempdir().unwrap();
-        let (mut state, session_id) = crate::turn::tests::make_state_with_storage_and_root(
+        let (mut state, session_id) = crate::test_support::make_state_with_storage_and_root(
             reply("queued answered"),
-            Arc::new(crate::turn::tests::MockStorage::new()),
+            Arc::new(crate::test_support::MockStorage::new()),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -1976,9 +1976,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stopping_a_queued_turn_leaves_the_next_group_queued() {
         let root = tempfile::tempdir().unwrap();
-        let (state, session_id) = crate::turn::tests::make_state_with_provider_and_root(
-            Arc::new(crate::turn::tests::PendingProvider),
-            Arc::new(crate::turn::tests::MockStorage::new()),
+        let (state, session_id) = crate::test_support::make_state_with_provider_and_root(
+            Arc::new(crate::test_support::PendingProvider),
+            Arc::new(crate::test_support::MockStorage::new()),
             Some(root.path().to_path_buf()),
         )
         .await;

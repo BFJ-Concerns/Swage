@@ -60,7 +60,7 @@ async fn inline_run_returns_detached_and_completes_from_recorded_args() {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -135,7 +135,7 @@ async fn saved_workflow_model_bindings_are_recorded_and_reused_on_resume() {
         AppState::for_test(
             storage.clone(),
             storage.clone(),
-            Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
             config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
@@ -449,7 +449,7 @@ provider_id = "scoped"
     let state = AppState::new_with_config_root(
         storage.clone(),
         storage.clone(),
-        Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
         crate::test_support::with_mock_provider_entries(config),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
@@ -999,7 +999,7 @@ async fn stopping_the_turn_cancels_a_workflow_step_s_run() {
     .unwrap();
     let config = state.active_config();
     let provider: Arc<dyn swage_provider::LlmProvider> =
-        Arc::new(crate::turn::tests::MockProvider::new(vec![]));
+        Arc::new(crate::test_support::MockProvider::new(vec![]));
     let stop = tokio_util::sync::CancellationToken::new();
     let runner = crate::turn_graph::steps::StepRunner::for_turn(
         &state,

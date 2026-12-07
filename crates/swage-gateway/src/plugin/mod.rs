@@ -1821,7 +1821,7 @@ for line in stream:
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(Vec::new())),
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
             swage_config::ResolvedConfig::default(),
             ToolDispatcher::allow_all(Vec::new()),
             None,
@@ -1958,7 +1958,7 @@ for line in stream:
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(Vec::new())),
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
             swage_config::ResolvedConfig::default(),
             ToolDispatcher::allow_all(Vec::new()),
             None,

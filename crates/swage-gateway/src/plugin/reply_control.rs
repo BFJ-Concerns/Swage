@@ -892,7 +892,7 @@ mod tests {
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
-            Arc::new(crate::turn::tests::MockProvider::new(Vec::new())),
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
             config,
             ToolDispatcher::allow_all(package.tools),
             None,

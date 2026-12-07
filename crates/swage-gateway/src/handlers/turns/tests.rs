@@ -16,7 +16,7 @@ use crate::{
     },
     server::build_router,
     state::AppState,
-    turn::tests::{CapturingMultiRoundProvider, MockProvider, MockStorage},
+    test_support::{CapturingMultiRoundProvider, MockProvider, MockStorage},
 };
 
 #[tokio::test(flavor = "multi_thread")]

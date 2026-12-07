@@ -1586,7 +1586,9 @@ pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), Gatew
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod test_support;
+#[cfg(test)]
+mod tests;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -1831,7 +1833,7 @@ mod output_scratch_regressions {
         if delegated {
             rounds.push(reply());
         }
-        let provider = Arc::new(tests::MultiRoundMockProvider::new(rounds));
+        let provider = Arc::new(crate::test_support::MultiRoundMockProvider::new(rounds));
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.enabled = false;
         config.sandbox.allow_degraded_execution = true;

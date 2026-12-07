@@ -163,8 +163,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::test_support::MockProvider;
     use crate::tool_executor::GatewayToolContext;
-    use crate::turn::tests::MockProvider;
 
     fn new_material(
         scope_kind: AttachmentScopeKind,

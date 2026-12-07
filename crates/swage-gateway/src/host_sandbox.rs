@@ -192,7 +192,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_finding_is_recorded_once_and_a_change_again() {
-        let state = crate::turn::tests::make_state_with_session(Vec::new())
+        let state = crate::test_support::make_state_with_session(Vec::new())
             .await
             .0;
         let missing = HostSandbox::Unavailable {
