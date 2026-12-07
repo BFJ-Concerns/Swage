@@ -995,10 +995,13 @@ The shipped locations are `context.assembly`, `context.working_norms`,
 instruction a conversation summary is written under, selected when a
 session first needs a summary), `prompts.request_judge` (the judge's
 instruction), `turn.closing_account_request` (the request for a final
-account when the model's last round after tool rounds returns none) and
-`prompts.delivered_material_frame` (the frame around material another
-conversation wrote, such as a delegated agent's result, when it reaches the
-model).
+account when the model's last round after tool rounds returns none),
+`turn.reasoning_replay_default` (how far earlier reasoning is sent back to
+a model that has no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)
+setting of its own), `browser.snapshot_priority` (what a browser snapshot
+too large for its limit keeps) and `prompts.delivered_material_frame` (the
+frame around material another conversation wrote, such as a delegated
+agent's result, when it reaches the model).
 
 The request judge is configured at install scope. Set
 `prompts.request_judge` in the install's experimentation settings. Topic
@@ -1072,7 +1075,16 @@ For shipped locations outside `context.assembly`, the gateway determines
 which variants are available. `context.working_norms` offers `authored-v1`
 (the default) and `family-fallback`. `task.prompt` and
 `prompts.memory_curator` each have a single choice, `definition` and
-`default` respectively.
+`default` respectively. `turn.reasoning_replay_default` has a single choice,
+`provider_default`, and a model's own setting always wins over it.
+
+`browser.snapshot_priority` offers `page-outline` (the default), which keeps
+a page's headings and navigation longest when a snapshot is cut down, and
+`interactive`, which treats them like any other links and controls. Both
+are drawn only once the location has an entry of its own under
+`[experimentation.locations]`; without one, every session uses
+`page-outline`. A session's choice is made the first time one of its
+snapshots is too large for its limit.
 
 ### Operator history
 
@@ -1097,6 +1109,13 @@ part is kept verbatim, and every other context element (orientation, norms,
 prompts, briefings, skills) is rendered afresh from its sources. The summary
 is written against the carried elements, so it records what the conversation
 established rather than restating what the context already says.
+
+Wherever Swage cuts a conversation down to fit — the split between summary
+and kept history, or a context `budget` too small for the whole history —
+the history it keeps opens on a user message, never on the model's own turn
+or a tool result. The split moves forward to the next user message, or back
+to the nearest earlier one where there is none after it, and a tool-using
+exchange is kept from the request that began it.
 
 ### Wall-triggered succession
 
