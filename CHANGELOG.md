@@ -554,3 +554,115 @@ All notable changes to Swage are documented in this file.
 - Conversation and topic-session creation now rejects undeclared request fields instead of silently ignoring them, preventing accidental creation in the wrong topic.
 - Delegated and dispatched workers now remain limited to the tools and approvals granted by every agent in their dispatch chain, including after nested delegation and after permissions change while a run is paused.
 - Workflow runs now replay consistently across gateway restarts and parked waits, without resurrecting runs cancelled concurrently.
+
+## 0.0.1
+
+### Breaking changes
+
+- **Existing data roots must be rebuilt.** Swage refuses to open a database whose schema differs from its own, including one it upgraded in place before, and names the data root to rebuild. The schema changed again in this release (tool-call arguments and the text kept with each tool round), and there is no migration during the private alpha. Start from a fresh `~/.swage`, or point `SWAGE_HOME` at an empty directory.
+- **Projects are now topics and shared work views are now surfaces** everywhere: storage, API routes, tools, events, config directories (`~/.swage/topics/`), the UI and the docs. No aliases are kept, so recreate your topic configuration under the new names.
+- **Surfaces belong to sessions.** Topic-local surface templates are replaced by a shared surface library. Surfaces are listed and created per session (`/api/sessions/{id}/surfaces`). A schedule can deliver to a surface only when it continues the session that owns it.
+- **The default topic is gone.** A conversation can start without a topic, in the general scope (`~/.swage/general/`). Move anything you kept in the default topic into a real topic or the general scope.
+- **bubblewrap is now required.** Per-turn sandboxing is on by default. Install bubblewrap, or set `[sandbox] enabled = false`, in which case turns run without the sandbox and record a degraded execution boundary.
+- **Remote clients must pair.** A gateway bound beyond loopback serves another machine only after that machine pairs. Run `swage gateway pair` on the gateway's machine and enter the one-time code in the web UI, the desktop app or `swage run --pairing-code`. Loopback stays tokenless. `[server] access = "warn"` or `"off"` relaxes the gate for the whole install.
+- **The built-in Codex app-server provider (`protocol = "codex"`) is disabled.** Configuration that names it does not load. Reach Codex models through an OpenAI-protocol provider instead.
+- **Stricter configuration loading.** Unknown keys in `[tools.search]`, `[generation.presets.*]` and `[models.entries.*.capabilities]` are refused, as are unsupported search `provider_type` values and the unused search `api_key`. Asynchronous turn submissions reject unrecognised fields. Remove such keys and fields before upgrading.
+- **`workspace.path` is removed.** Attach workspaces to a topic instead. Workspace attachments and managed scratch roots now define where tools work.
+- **Plugins are installed packages.** The executable-per-call plugin tool and `tools.plugin_directory` are gone. Repackage a plugin as a directory with a `plugin.toml` manifest and a script, then install it from Settings → Plugins or `POST /api/plugins`.
+- **Workflow scripts and context assemblies run on V8.** The QuickJS engine is gone. `eval`, `Date`, `Intl`, WebAssembly, shared memory and `Math.random` are absent or fail, so remove them from your scripts. On a JavaScript assembly, `render()` exists only on template-backed elements.
+- **Device presence uses device names.** The presence APIs and protocol types identify attached devices, and the routes and fields named after machines are removed.
+- **Gateway lifecycle commands are renamed.** Defaults use `set-defaults` and `clear-defaults`, and shell completions come from `generate-completion`.
+- **Global configuration edits need a restart.** A hand edit to the global `config.toml` applies at the next gateway start, while Settings saves apply at once. A topic's or agent's `config.toml` and `instructions/` are still read at each turn.
+
+### Removed
+
+- The terminal client (`swage chat`) is removed. Use the web UI or the desktop shell.
+- The conversation socket's `cancel` frame is removed. Stop a turn with `POST /api/conversations/{id}/cancel`, which works whichever client holds the socket.
+
+### Added
+
+**Conversations and sessions**
+
+- The web UI opens on a list of recent sessions across every topic and the general scope. It has a topic filter, an archived view and a **New session** control at the top. Sessions started by automation (schedule runs, workflow workers, delegated children) are grouped under the conversation or schedule that started them.
+- Choose the topic, or none, and the agent when you start a session. Nothing is created until the first message is sent.
+- Sessions with no messages for `[sessions] archive_after_days` (default 7) are archived. Sending a new message returns them to the list.
+- Attach files, folders and PNG or JPEG images in the composer. Images reach every provider that supports vision.
+- Choose a reasoning effort for a new conversation from the composer, or keep the model's default.
+- Messages sent while a turn is running are queued and shown once, in order.
+- An approval prompt stays pinned at the foot of the conversation while it waits. Allow and Deny are reported plainly to the model.
+- A provider refusal stays visible in the conversation, with a way to retry or change the request.
+- Sessions read the standard `AGENTS.md` guidance from the Swage config root and from each trusted attached workspace.
+
+**Agents and delegation**
+
+- Durable agent definitions can be created and edited from Settings or in conversation, with every change kept in configuration history.
+- Delegation chains stop at a configurable depth (`sessions.max_delegation_depth`, default four levels).
+- A delegating agent can come back to a named child session later.
+- Named task definitions bundle instructions, an output contract, a model preference and narrowed permissions for a dispatch.
+- Unattended turns stop after repeated identical failing tool calls (`[tools] max_identical_failures`, default 3).
+
+**Models and providers**
+
+- Configure providers in Settings → Providers. Any OpenAI-compatible endpoint works, and credentials are labelled by where they are stored.
+- A turn goes only to its selected model's own provider. When that provider fails, the turn fails with an error naming it instead of being answered by another model.
+- Each model can send its earlier reasoning back on later turns ("Earlier reasoning" in Settings → Providers, `capabilities.reasoning_replay`), for Claude, GPT and Gemini. The replayed reasoning counts towards the context budget.
+- A `model_list` tool lets an agent see the models it can use, with their families and effort levels.
+- Anthropic turns default to each model's documented output limit.
+- A provider credential that would be sent over plain `http://` to another machine is recorded in the audit trail. `plaintext_credentials` can refuse such requests or allow them without the record.
+
+**Context and memory**
+
+- The compaction threshold is configurable (`[context] compaction_threshold`).
+- A session that keeps hitting the same failures continues on a successor built from a diagnosis of what went wrong.
+- Settings → Memory lists every memory page and lets you change memory by instructing the curator.
+- The turn context inspector shows each turn's full provider requests, its effective model and effort, and the permissions it ran with.
+
+**Tools, sandbox and security**
+
+- Each sandboxed command can read everything the host can see except private paths such as keys, credentials and the gateway's data root. It can write only to the workspace, temporary space, build caches and attachments granted write.
+- Sandboxed git uses your own configuration, SSH agent and credential helpers. Commits are signed on the host with your key, and no key enters the sandbox.
+- `sandbox.network` can cut a turn off from the network or put it behind a recording proxy with an allow-list of hosts.
+- Python runs under the turn's sandbox and permissions.
+- Settings → Security shows and edits the sandbox, approval prompts and the access gate for the install and for each topic. Changes apply on the next turn.
+- An unattended session's request for access beyond its grants is refused unless an optional judge model allows it (`[judge] model`).
+- `file_write` can append. Browser clicks, typing and scrolling no longer ask for approval. Large browser pages are cut down so that their main content survives, and the full snapshot is saved.
+- Stopping a turn ends a shell command running inside the sandbox.
+
+**Surfaces**
+
+- Save surfaces to a shared library (`/library`) with a name, description and tags, and add them to any session. A topic can open chosen library entries in each new session.
+- Each open surface has its own address, carries the live conversation beside it, and takes notes on its modules that either party can leave or resolve.
+- Agents can edit part of a module without resubmitting the whole module.
+
+**Plugins**
+
+- Install plugins from Settings → Plugins, and enable them for the whole install or for one topic. Each plugin runs in its own V8 isolate, or as a brokered process, under the grants it declares.
+- Plugins can fill or hook steps of the turn pipeline. Settings → Turn graph shows that pipeline, and `/api/turn-graph` serves it.
+
+**Workflows and automation**
+
+- Agents can write, save, revise and run workflow scripts that fan out agent calls. A workflow written in a conversation can never send anything off the machine.
+- Workflow scripts can:
+  - keep a worker open across turns;
+  - set a fallback model, a minimum effort and a timeout for each call;
+  - place workers in a chosen directory or an isolated git worktree;
+  - wait on external events or raise a decision for an agent to answer;
+  - park during long waits and resume after a gateway restart;
+  - enforce token budgets for each provider.
+- A finished run accounts for every worker it dispatched. A run that never returned still shows its completed workers' output as partial results. The run's view is at `/workflow-runs/{id}`.
+- Scheduled sessions can run without a topic. Agents can route schedule output to channels, local storage, webhooks or a surface, and a schedule records why it delivered nothing when it skips.
+- The Operator view updates live. It shows running sessions and runs with their agents, marks sessions waiting on your approval, and stops or cancels work, delegated children included.
+- Settings has a read-only Channels tab and a read-only history of configuration changes, assembly decisions and variant selections.
+
+**Running the gateway**
+
+- On Linux, `gateway restart` restarts a gateway running as a systemd service through that service.
+- Detached gateway starts accept `--log-file`.
+
+### Fixed
+
+- File search, read and edit recognise binary files from their first 8 KiB instead of reading them whole, so searching near large model weights no longer exhausts memory.
+- Provider errors that retrying cannot fix, such as an unknown model or failed authentication, end the turn at once.
+- PEM private keys are redacted whole.
+- The sandbox starts when its runtime directory is under `/tmp` or has a long path.
+- An interrupted timer wait resumes with the time it had left.
