@@ -2782,7 +2782,7 @@ async fn failed_worker_persists_liveness_after_live_overlay_is_evicted() {
         !state
             .active_workflow_workers
             .lock()
-            .await
+            .expect("workflow worker liveness")
             .contains_key(&failed.id),
         "failed call evicts its live overlay"
     );
@@ -2905,7 +2905,7 @@ async fn cancelled_worker_persists_liveness_after_live_overlay_is_evicted() {
             !state
                 .active_workflow_workers
                 .lock()
-                .await
+                .expect("workflow worker liveness")
                 .contains_key(&cancelled.id),
             "cancelled call evicts its live overlay"
         );

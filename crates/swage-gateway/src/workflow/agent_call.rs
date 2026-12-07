@@ -89,7 +89,7 @@ fn fallback_is_eligible(
     )
 }
 
-async fn record_workflow_worker_evidence(
+fn record_workflow_worker_evidence(
     state: &AppState,
     run_id: Uuid,
     entry_id: Uuid,
@@ -106,7 +106,7 @@ async fn record_workflow_worker_evidence(
     ) && let Some(liveness) = state
         .active_workflow_workers
         .lock()
-        .await
+        .expect("workflow worker liveness")
         .get_mut(&entry_id)
         && liveness.first_evidence_at.is_none()
     {
@@ -124,7 +124,7 @@ async fn persist_workflow_worker_liveness(
     let liveness = state
         .active_workflow_workers
         .lock()
-        .await
+        .expect("workflow worker liveness")
         .get(&entry_id)
         .cloned();
     if let Some(liveness) = liveness {
@@ -240,15 +240,21 @@ async fn execute_workflow_agent_turn(
             biased;
             result = &mut processing => {
                 if cancellation.is_cancelled() {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "cancelled agent turn failed while settling cancellation");
+                    let completed = result.is_ok()
+                        && latest_turn(state, thread_id).await?.is_some_and(|turn| {
+                            turn.state == swage_storage::TurnState::Completed
+                        });
+                    if !completed {
+                        if let Err(error) = result {
+                            tracing::warn!(%error, "cancelled agent turn failed while settling cancellation");
+                        }
+                        return Err("WorkflowCancelledError".into());
                     }
-                    return Err("WorkflowCancelledError".into());
                 }
                 break result;
             }
             Some(event) = events_rx.recv() => {
-                record_workflow_worker_evidence(state, run_id, journal_entry_id, &event).await;
+                record_workflow_worker_evidence(state, run_id, journal_entry_id, &event);
                 events.push(event);
             }
             () = cancellation.cancelled() => {
@@ -294,11 +300,11 @@ async fn execute_workflow_agent_turn(
     while let Ok(Some(event)) =
         tokio::time::timeout(std::time::Duration::from_millis(50), events_rx.recv()).await
     {
-        record_workflow_worker_evidence(state, run_id, journal_entry_id, &event).await;
+        record_workflow_worker_evidence(state, run_id, journal_entry_id, &event);
         events.push(event);
     }
     while let Ok(event) = events_rx.try_recv() {
-        record_workflow_worker_evidence(state, run_id, journal_entry_id, &event).await;
+        record_workflow_worker_evidence(state, run_id, journal_entry_id, &event);
         events.push(event);
     }
     Ok(WorkflowTurnAttempt {
@@ -1209,13 +1215,32 @@ fn declared_fallback_model(request: &AgentCallRequest) -> Option<&str> {
         .flatten()
 }
 
+struct LiveWorker<'a> {
+    state: &'a AppState,
+    run_id: Uuid,
+    entry_id: Uuid,
+}
+
+impl Drop for LiveWorker<'_> {
+    fn drop(&mut self) {
+        self.state
+            .active_workflow_workers
+            .lock()
+            .expect("workflow worker liveness")
+            .remove(&self.entry_id);
+        let _ = self.state.broadcast.send(ServerEvent::WorkflowRunUpdated {
+            run_id: self.run_id,
+        });
+    }
+}
+
 pub(super) async fn complete_agent_entry(
     state: &AppState,
     run_id: Uuid,
     topic_id: Uuid,
     dispatch_bound_agent_ids: &[String],
     dispatch_bound_task_definition_ids: &[String],
-    entry_id: Uuid,
+    entry: &swage_storage::WorkflowJournalRecord,
     request: AgentCallRequest,
     resolved_working_directory: Option<ResolvedWorkerPlacement>,
     cancellation: CancellationToken,
@@ -1223,13 +1248,23 @@ pub(super) async fn complete_agent_entry(
     admission: Option<AgentCallAdmission>,
     captured_model: Option<&str>,
 ) -> Result<AgentCallResult, WorkflowHostError> {
-    state.active_workflow_workers.lock().await.insert(
+    let entry_id = entry.id;
+    state
+        .active_workflow_workers
+        .lock()
+        .expect("workflow worker liveness")
+        .insert(
+            entry_id,
+            swage_workflow::WorkerLiveness {
+                started_at: entry.started_at.to_rfc3339(),
+                first_evidence_at: None,
+            },
+        );
+    let _live = LiveWorker {
+        state,
+        run_id,
         entry_id,
-        swage_workflow::WorkerLiveness {
-            started_at: chrono::Utc::now().to_rfc3339(),
-            first_evidence_at: None,
-        },
-    );
+    };
     let _ = state
         .broadcast
         .send(ServerEvent::WorkflowRunUpdated { run_id });
@@ -1254,17 +1289,10 @@ pub(super) async fn complete_agent_entry(
     {
         Ok(mut result) => {
             if let Err(error) = persist_workflow_worker_liveness(state, entry_id).await {
-                state.active_workflow_workers.lock().await.remove(&entry_id);
-                return Err(WorkflowHostError::Message(error.to_string()));
+                tracing::warn!(journal_entry_id = %entry_id, %error, "could not persist workflow worker liveness");
             }
             if let Some(worktree_seq) = worktree_seq {
-                let completion = match state.worktree_host.finish(run_id, worktree_seq).await {
-                    Ok(completion) => completion,
-                    Err(error) => {
-                        state.active_workflow_workers.lock().await.remove(&entry_id);
-                        return Err(WorkflowHostError::Message(error));
-                    }
-                };
+                let completion = state.worktree_host.finish(run_id, worktree_seq).await?;
                 result.worktree = Some(swage_workflow::WorktreeCompletion {
                     base_commit: completion.base_commit,
                     tip_commit: completion.tip_commit,
@@ -1278,7 +1306,6 @@ pub(super) async fn complete_agent_entry(
                     serde_json::to_value(&result).expect("agent result serialises"),
                 )
                 .await;
-            state.active_workflow_workers.lock().await.remove(&entry_id);
             completion.map_err(|error| error.to_string())?;
             Ok(result)
         }
@@ -1306,7 +1333,6 @@ pub(super) async fn complete_agent_entry(
                     .fail_workflow_journal_entry(entry_id, &error_message)
                     .await;
             }
-            state.active_workflow_workers.lock().await.remove(&entry_id);
             Err(error)
         }
     }

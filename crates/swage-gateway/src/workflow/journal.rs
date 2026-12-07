@@ -789,7 +789,11 @@ pub(crate) async fn journal_with_live_workers(
     mut entries: Vec<WorkflowJournalRecord>,
     include_provider_rounds: bool,
 ) -> Result<Vec<swage_protocol::client::workflow::WorkflowJournalEntry>, String> {
-    let live_workers = state.active_workflow_workers.lock().await.clone();
+    let live_workers = state
+        .active_workflow_workers
+        .lock()
+        .expect("workflow worker liveness")
+        .clone();
     reconcile_workflow_worker_liveness(state, run_id, &mut entries, &live_workers)
         .await
         .map_err(|error| error.to_string())?;
