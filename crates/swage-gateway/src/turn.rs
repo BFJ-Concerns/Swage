@@ -367,6 +367,26 @@ async fn coordinate_turn(
             .await?;
     }
 
+    // Every workflow call takes the dispatching conversation's current
+    // preset, including calls that continue a worker it already created.
+    if let Some(run_id) = workflow_run_id
+        && let Some(run) = state.storage.get_workflow_run(run_id).await?
+        && let Some(dispatching_id) = crate::workflow::dispatching_session(state, &run).await?
+    {
+        let dispatching = state
+            .storage
+            .get_session(dispatching_id)
+            .await?
+            .ok_or(GatewayError::ConversationNotFound { id: dispatching_id })?;
+        let preset = crate::permission_preset::session_preset(state, &dispatching).await?;
+        if session.permission_preset != Some(preset) {
+            session = state
+                .storage
+                .set_session_permission_preset(session_id, preset)
+                .await?;
+        }
+    }
+
     // Step 3: Resolve the topic for this session so we can load per-topic config
     // and build the ToolContext passed to each tool invocation.
     let topic_id = session.topic_id;

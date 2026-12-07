@@ -59,6 +59,82 @@ fn schema_exhaustion_marker_is_decoded_only_for_replayed_failures() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.unwrap();
+    let (state, _) = scripted_state(
+        &storage,
+        vec![
+            scripted_text_output("first"),
+            scripted_text_output("second"),
+        ],
+    );
+    let parent = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    storage
+        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted)
+        .await
+        .unwrap();
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            dispatching_session_id: Some(parent.id),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .unwrap();
+    let (tx, task) = spawn_worker_call_host(state, &run);
+
+    let first = send_worker_call(&tx, worker_call_request("first"), None)
+        .await
+        .unwrap();
+    let session_id = first.session_id.unwrap();
+    let thread_id = first.thread_id.unwrap();
+    assert_eq!(
+        storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .permission_preset,
+        Some(PermissionPreset::Unrestricted),
+    );
+
+    storage
+        .set_session_permission_preset(parent.id, PermissionPreset::ReadOnly)
+        .await
+        .unwrap();
+    let second = send_worker_call(
+        &tx,
+        AgentCallRequest {
+            session: Some(AgentSessionRef {
+                session_id,
+                thread_id,
+            }),
+            ..swage_workflow::fixtures::agent_call_request("second".into())
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.session_id, Some(session_id));
+    assert_eq!(
+        storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .permission_preset,
+        Some(PermissionPreset::ReadOnly),
+    );
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn schema_exhaustion_masks_the_whole_final_reply_before_taking_its_suffix() {
     let secret = "final-credential-0123456789";
     let tail = format!("{} end", "é".repeat(1018));
