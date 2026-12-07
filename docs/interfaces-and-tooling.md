@@ -257,6 +257,19 @@ abandoned — a terminal state that keeps its history and lineage but takes no
 further turns. Both branching and abandoning are recorded in the session's
 audit trail.
 
+Two actions branch and send in one step, while no reply is streaming:
+
+- **Edit message** on one of your requests opens it for editing, with the
+  text you originally typed where a hook rewrote it. **Send edited message**
+  (or Enter) opens a branch whose history ends just before that request
+  and sends the edited text there. **Cancel** (or Escape) keeps you on the
+  current thread.
+- **Ask again** on a turn's last reply opens a branch the same way and
+  sends the turn's request again, so you get a fresh reply beside the old one.
+
+Both send with the composer's current model choice. The original thread
+stays as it was and remains in the thread switcher.
+
 Each branch listing entry shows which message the branch was taken from, a
 preview of that message's opening (so a person can tell branches apart), and
 the thread's state: `idle`, `processing`, `interrupted`, `completed`, or
@@ -1648,9 +1661,12 @@ workflow:
   to make, after any `tool_call` hooks. The dispatcher's permission,
   approval and argument checks then apply to the returned call as if the
   model had raised it. A before step that fails refuses the call, and the
-  model reads why. An after step receives the result of a tool that ran
+  model reads why. An after step receives the output a tool returned
   as a `ToolResult` (`{ call_id, content, is_error }`) and returns the
-  content the model reads. A step may not change `call_id` or `is_error`.
+  content the model reads. `is_error` is true when the tool returned an
+  unsuccessful outcome. A call refused before it ran, a tool that ended in
+  an error instead of returning output, and a `delegate` call never reach
+  an after step. A step may not change `call_id` or `is_error`.
   An after step that fails leaves the result as the tool returned it.
 - **Before and after `context_program`.** A before step receives the
   assembly's elements as a `ContextProgramInput` and returns the elements
@@ -1715,7 +1731,9 @@ A saved workflow's workers, in a step or in any run a conversation starts,
 and in every workflow such a run composes, run under that conversation's
 permission preset. A workflow serving a step is cancelled when its turn is
 stopped. Its workers' turns, and those of every workflow it composes, run
-without that step, so a step never starts itself again. A plugin's step reads, with `swage.readSecret`, a
+without that step, so their own turns do not start it again. An agent such
+a worker delegates to runs the whole graph, that step included, and so do
+the workers of a workflow filling `succession`. A plugin's step reads, with `swage.readSecret`, a
 secret its serving revision is granted, as a slot body does, and each
 delivery is recorded. A secret it holds no grant for is refused. A step
 that has read a secret cannot change which tool calls run: before
@@ -1756,8 +1774,14 @@ it carried and what it declared left out, and adds its warnings. A hook at
 `tool_call` sees the model's call before the dispatcher's gates, and a
 rewritten call meets them as if the model had raised it — an approval
 asked for is of the rewritten call, and the rewrite is recorded as
-`tool_call_rewritten` against the call the model raised. A plugin's own
-calls through `swage.callTool` are not hooked. Each turn captures the active
+`tool_call_rewritten` against the call the model raised. The same hook
+sees each call a `python_execute` program makes through the `swage` module,
+in a delegated child's turn as well; an approval or location answer then
+runs that call as the hook left it. The audit trail's settled `tool_call`
+event names what ran in place of a rewritten call under `admitted_as`, and
+its summary reads `tool <raised> ran as <admitted>` when the tool changed.
+A plugin's own calls through `swage.callTool`, and Python a plugin runs that
+way, are not hooked. Each turn captures the active
 revision when it starts. Under **Turn graph**, the context inspector shows
 that revision and the configured and serving implementations for context
 programme and succession, with any fallback reason. It shows whether

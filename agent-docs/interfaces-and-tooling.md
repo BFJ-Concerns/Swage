@@ -237,11 +237,18 @@ from `GET /api/threads/{id}` (`ConversationThreadDetail`).
 | Route | Method | Purpose |
 |---|---|---|
 | `/api/conversations/{id}/branches` | GET | List a conversation's branches (`ConversationBranchListResponse`) |
-| `/api/conversations/{id}/branches` | POST | Branch at a message (`CreateConversationBranchRequest`: `thread_id`, `from_message_id`) → `ConversationBranchResponse` (201) |
+| `/api/conversations/{id}/branches` | POST | Branch at a message (`CreateConversationBranchRequest`: `thread_id`, `from_message_id`, optional `before`: `true` ends the copied history immediately before that message) → `ConversationBranchResponse` (201) |
 | `/api/threads/{id}` | GET | Read one thread with its messages and, for a branch, its lineage |
 | `/api/threads/{id}/abandon` | POST | Abandon a branch: it keeps its history and lineage but takes no further turns |
 
 All four routes are in the client route manifest.
+
+To edit or repeat a request, branch with `before: true` at the request's
+message and submit the new text with `POST /api/turns`, `thread_id` set to
+the branch's thread. A person-authored
+`MessageView` whose recorded `content` was rewritten on admission carries
+the text as sent in `submitted_content`; resubmit that, not `content`, so an
+inbound hook rewrites it once.
 
 ### Branch listing
 
@@ -1036,8 +1043,13 @@ Keep reading the socket and send `POST /api/turns` with
 The HTTP response is `202 Accepted`. On an idle conversation its
 `turn_id` identifies the new turn. If the response says `"status":"queued"`,
 `turn_id` identifies the running turn the request found on its thread, or is
-null when the gateway could not identify one. Match `queued.id` against
-`queued_ids` in `queue_drained` to find the new turn's ID.
+null when the gateway could not identify one. When the queue drains,
+`queue_drained` lists `queued.id` in `queued_ids` with the turn ID of the
+whole batch. A request in the batch that an inbound hook or admission
+refuses takes a failed turn of its own instead, so the batch's turn is not
+always the request's. The request's own turn is the `turn_id` on its message
+in `GET /api/conversations/<id>` (`ConversationDetail.messages`); poll that
+turn for the request's record.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the
@@ -1192,8 +1204,11 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     and returns the call to make. The session's permission and approval
     checks apply to the returned call. A failed step refuses the call.
   - `tool_dispatch`, after: receives `ToolResult`
-    `{call_id, content, is_error}` for a tool that ran and returns the
-    content the model reads. `call_id` and `is_error` must not change. A
+    `{call_id, content, is_error}` for a tool that returned output
+    (`is_error` when its outcome was not success) and returns the
+    content the model reads. A call refused before execution, a tool whose
+    execution returned an error, and a `delegate` call skip it
+    (`ToolDispatcher::after_run` in `swage-tool/src/dispatch.rs`). `call_id` and `is_error` must not change. A
     failed step leaves the result unchanged.
   - `context_program`, before: receives `ContextProgramInput` and returns
     the elements the program composes. It may drop, reorder,
@@ -1236,13 +1251,24 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   serving turn's model, a delegated agent's included. Workers of a
   workflow run that a session starts, and of the workflows it composes,
   run under that session's permission preset. Stopping the turn cancels a
-  step's workflow run. That run's workers, and those of the workflows it
-  composes, run without the step, so a step never starts itself again.
+  step's workflow run. That run records the step (`graph_step`), and its
+  workers' turns, and those of the workflows it composes, serve the active
+  graph without that step (`served_graph` in `turn.rs`). An agent a worker
+  delegates to serves the whole graph, the step included, as do the
+  workers of a workflow filling `succession`, which records no step.
 - A hook is `{point, plugin, mode}`. Points are `message_inbound`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.
   Modes are `observe`, `rewrite` and `veto` in ascending order. The requested
-  mode must be at or below the declared mode.
+  mode must be at or below the declared mode. A `tool_call` hook sees the
+  model's calls and the nested calls of the `python_execute` programs the
+  turn runs, a delegated child's included; a question about a rewritten
+  call shows it as the hook left it, and the approved call reruns as left,
+  past the hook. A plugin's `swage.callTool` calls, and Python run through
+  them, are not hooked. The settled `tool_call` audit event carries
+  `admitted_as` (tool and arguments) when the call ran as something other
+  than what was raised; its summary reads `tool <raised> ran as <admitted>
+  <status>` when the tool differs.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
