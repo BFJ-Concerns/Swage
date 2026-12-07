@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSectionValues};
-use swage_tool::{configuration, context::ToolContext};
+use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::plugin::{PluginService, PluginServiceError};
@@ -48,6 +48,13 @@ impl super::Tool for PluginSettingsTool {
 
     fn requires_device_execution(&self) -> bool {
         true
+    }
+
+    fn effect(&self, params: &Value) -> CallEffect {
+        match params["action"].as_str() {
+            Some("list" | "read") => CallEffect::Observe,
+            _ => CallEffect::Act,
+        }
     }
 
     async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {
