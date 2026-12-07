@@ -319,6 +319,47 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_site_question_preserves_the_current_document() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let turn = host.turn("cancelled-site");
+    let form_url = fixture.url("/form");
+    let form = turn
+        .navigate(&form_url)
+        .await
+        .expect("open the original form");
+    let send = extract_ref_for_name(&form.output, "Send").expect("send button ref");
+
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let hold = host.hold_sites("cancelled-site", asker, true, unrestricted());
+    let submit = turn.click(&send);
+    tokio::pin!(submit);
+    let question = tokio::select! {
+        result = &mut submit => panic!("submission finished without a question: {result:?}"),
+        request = requests.recv() => request.expect("site question"),
+    };
+    assert_eq!(question.host, "localhost");
+    // Stopping the turn drops its unanswered request.
+    drop(question);
+    let error = submit
+        .await
+        .expect_err("the interrupted submission must fail");
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    drop(hold);
+
+    let page = turn.snapshot().await.expect("read the original page");
+    assert_eq!(page.url, form_url);
+    assert!(extract_ref_for_name(&page.output, "Send").is_some());
+    assert_eq!(fixture.landed(), 0, "the form was never submitted");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_site_question_leaves_another_conversation_free_to_browse() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
