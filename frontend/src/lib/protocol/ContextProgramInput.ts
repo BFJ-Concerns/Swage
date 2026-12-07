@@ -2,6 +2,19 @@
 import type { ContextProgramElement } from "./ContextProgramElement";
 
 /**
- * The input of a plugin's context-program slot.
+ * The input of the context program, and the value a step before it
+ * receives and returns.
+ *
+ * A step returns the elements the context program is to compose: it may
+ * leave an element out, change one's messages or priority, reorder them
+ * and write new ones. The session values, the assembly name and the budget
+ * are settled before the step and return as given. The step is visited on
+ * every assembly a turn makes, a successor's included, each time with that
+ * assembly's own elements. A step that fails, or returns a value that
+ * breaks these rules, leaves the elements as it received them.
  */
-export type ContextProgramInput = { elements: Array<ContextProgramElement>, variables: { [key in string]: string }, assembly_name: string, budget?: number | null, };
+export type ContextProgramInput = {
+/**
+ * At least one element holds a message.
+ */
+elements: Array<ContextProgramElement>, variables: { [key in string]: string }, assembly_name: string, budget?: number | null, };

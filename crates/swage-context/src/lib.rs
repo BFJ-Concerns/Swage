@@ -7,6 +7,7 @@
 pub mod assembly;
 pub mod briefing;
 pub mod compaction;
+pub mod context_program;
 pub mod current_time;
 pub mod element;
 pub mod history;

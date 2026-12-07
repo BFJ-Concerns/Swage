@@ -76,16 +76,16 @@ impl SubscriptionState {
         }
     }
 
-    /// Add the named channels to the subscription set.
-    ///
-    /// Unknown channel names are silently ignored so forward-compatible
-    /// clients do not break when connected to older servers.
-    pub fn subscribe(&mut self, channels: &[String]) {
-        for name in channels {
-            if let Ok(channel) = name.parse::<ObservabilityChannel>() {
+    /// Add the named channels and return the recognised names for the acknowledgement.
+    pub fn subscribe(&mut self, channels: &[String]) -> Vec<String> {
+        channels
+            .iter()
+            .filter_map(|name| {
+                let channel = name.parse::<ObservabilityChannel>().ok()?;
                 self.subscribed.insert(channel);
-            }
-        }
+                Some(name.clone())
+            })
+            .collect()
     }
 
     /// Remove the named channels from the subscription set.
@@ -209,7 +209,8 @@ impl SubscriptionState {
             | ServerEvent::WorkflowRunCompleted { .. } => true,
 
             // Baseline events are always delivered — subscription cannot suppress them.
-            ServerEvent::Token { .. }
+            ServerEvent::Subscribed { .. }
+            | ServerEvent::Token { .. }
             | ServerEvent::Error { .. }
             | ServerEvent::TurnFailed { .. }
             | ServerEvent::TurnStarted { .. }

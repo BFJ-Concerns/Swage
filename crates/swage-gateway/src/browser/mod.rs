@@ -159,21 +159,28 @@ struct SiteGate {
 struct StoppedNavigation {
     url: String,
     host: String,
-    /// Why it was refused, where a decision or the address checks gave a
-    /// reason; `None` where nothing running could decide it.
-    refusal: Option<String>,
+    refusal: SiteRefusal,
+}
+
+#[derive(Debug, Clone)]
+enum SiteRefusal {
+    NoDecision,
+    Cancelled,
+    Rejected(String),
 }
 
 impl StoppedNavigation {
     fn into_error(self, tool: &str) -> ToolError {
         ToolError::ExecutionFailed {
             name: tool.to_string(),
-            message: self.refusal.unwrap_or_else(|| {
-                format!(
+            message: match self.refusal {
+                SiteRefusal::Rejected(reason) => reason,
+                SiteRefusal::Cancelled => format!("the navigation to {} was cancelled", self.host),
+                SiteRefusal::NoDecision => format!(
                     "the page went on to {}, which this session has not allowed",
                     self.host
-                )
-            }),
+                ),
+            },
         }
     }
 }
@@ -1051,8 +1058,13 @@ impl BrowserTurn {
             .stopped
             .take()
             .map(|stopped| match stopped.refusal {
-                Some(refusal) => format!("The page tried to go on to {}: {refusal}\n\n", stopped.host),
-                None => format!(
+                SiteRefusal::Rejected(reason) => {
+                    format!("The page tried to go on to {}: {reason}\n\n", stopped.host)
+                }
+                SiteRefusal::Cancelled => {
+                    format!("The navigation to {} was cancelled.\n\n", stopped.host)
+                }
+                SiteRefusal::NoDecision => format!(
                     "The page tried to go on to {} after the last action had finished, and stayed here; open {} with browser_navigate to ask.\n\n",
                     stopped.host, stopped.url
                 ),
@@ -1239,19 +1251,22 @@ async fn watch_sites(
                         .await
                         .map(drop),
                     Some(stopped) => {
-                        // Kept before the request fails, so the navigation
-                        // that fails finds it.
+                        // A cancellation keeps the loaded document. For a
+                        // refusal, Chromium commits an error document and
+                        // completes the browser command with the refusal.
+                        let reason = match stopped.refusal {
+                            SiteRefusal::Cancelled => ErrorReason::Aborted,
+                            _ => ErrorReason::BlockedByClient,
+                        };
+                        // Record the refusal before the browser reports it.
                         hop.gate
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .stopped
                             .get_or_insert(stopped);
-                        page.execute(FailRequestParams::new(
-                            event.request_id.clone(),
-                            ErrorReason::BlockedByClient,
-                        ))
-                        .await
-                        .map(drop)
+                        page.execute(FailRequestParams::new(event.request_id.clone(), reason))
+                            .await
+                            .map(drop)
                     }
                 };
                 if let Err(error) = answered {
@@ -1326,7 +1341,7 @@ impl Hop {
         };
         match authority {
             HopAuthority::Check => {}
-            HopAuthority::Refuse => return stopped(None),
+            HopAuthority::Refuse => return stopped(SiteRefusal::NoDecision),
             HopAuthority::Ask { asker, generation } => {
                 let (reply, answer) = tokio::sync::oneshot::channel();
                 self.gate.lock().unwrap_or_else(|e| e.into_inner()).held += 1;
@@ -1358,14 +1373,14 @@ impl Hop {
                             hosts.insert(host.clone());
                         }
                     }
-                    Some(Err(reason)) => return stopped(Some(reason)),
-                    None => return stopped(None),
+                    Some(Err(reason)) => return stopped(SiteRefusal::Rejected(reason)),
+                    None => return stopped(SiteRefusal::Cancelled),
                 }
             }
         }
         match crate::tool::url_fetch::ensure_url_target_is_safe(&parsed, "browser_navigate").await {
             Ok(()) => None,
-            Err(error) => stopped(Some(error.to_string())),
+            Err(error) => stopped(SiteRefusal::Rejected(error.to_string())),
         }
     }
 }

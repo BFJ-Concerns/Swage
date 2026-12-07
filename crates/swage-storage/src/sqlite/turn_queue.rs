@@ -16,7 +16,7 @@ use crate::sqlite::message::encode_attachments;
 use crate::store::TurnQueueStore;
 use swage_core::Role;
 
-const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, unattended_only";
+const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, unattended_only, turn_options";
 
 fn parse_uuid(value: &str) -> rusqlite::Result<Uuid> {
     value.parse::<Uuid>().map_err(|error| {
@@ -81,6 +81,18 @@ fn row_to_queued(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedTurnInput> {
         channel_message_ids: Vec::new(),
         requested_model: row.get(12)?,
         unattended_only: row.get(13)?,
+        turn_options: row
+            .get::<_, Option<String>>(14)?
+            .map(|json| {
+                serde_json::from_str(&json).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        14,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -106,6 +118,12 @@ fn enqueue_inputs(
         let created_at = Utc::now();
         let attachments = serde_json::to_string(&input.attachments)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let turn_options = input
+            .turn_options
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq) + 1, 0) FROM turn_queue WHERE session_id = ?1",
             params![input.session_id.to_string()],
@@ -113,7 +131,7 @@ fn enqueue_inputs(
         )?;
         tx.execute(
                 &format!(
-                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
                 ),
                 params![
                     id.to_string(),
@@ -130,6 +148,7 @@ fn enqueue_inputs(
                     serde_json::to_string(&input.delivery_targets).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
                     &input.requested_model,
                     input.unattended_only,
+                    turn_options,
                 ],
             )?;
         for message_id in &input.channel_message_ids {
@@ -144,6 +163,7 @@ fn enqueue_inputs(
         }
         queued.push(QueuedTurnInput {
             requested_model: input.requested_model,
+            turn_options: input.turn_options,
             delivery_targets: input.delivery_targets,
             attended: input.attended,
             unattended_only: input.unattended_only,
@@ -531,6 +551,7 @@ mod tests {
         NewQueuedTurnInput {
             unattended_only: false,
             requested_model: None,
+            turn_options: None,
             delivery_targets: Vec::new(),
             attended: true,
             client_id: None,
@@ -910,6 +931,52 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_request_with_turn_options_runs_in_its_own_batch() {
+        use crate::{model::QueuedTurnOptions, store::TurnStore};
+
+        let (storage, session, thread) = session_and_thread().await;
+        let options = QueuedTurnOptions {
+            output_schema: Some(serde_json::json!({ "type": "object" })),
+            compaction_focus: Some("Keep decision dates".into()),
+        };
+        for (text, turn_options) in [
+            ("plain", None),
+            ("first configured", Some(options.clone())),
+            ("second configured", Some(options.clone())),
+            ("plain again", None),
+        ] {
+            storage
+                .enqueue_turn_input(NewQueuedTurnInput {
+                    turn_options,
+                    ..queued(session, thread, text)
+                })
+                .await
+                .unwrap();
+        }
+        for (text, expected) in [
+            ("plain", None),
+            ("first configured", Some(&options)),
+            ("second configured", Some(&options)),
+            ("plain again", None),
+        ] {
+            let drained = storage
+                .drain_queued_turn_inputs(session, "gateway")
+                .await
+                .unwrap()
+                .unwrap();
+            let [input] = drained.inputs.as_slice() else {
+                panic!("expected one input in the batch");
+            };
+            assert_eq!(input.content, text);
+            assert_eq!(input.turn_options.as_ref(), expected);
+            storage
+                .update_turn_state(drained.turn.id, TurnState::Completed)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

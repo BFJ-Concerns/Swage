@@ -206,6 +206,8 @@ pub struct DelegatedAssembly {
     /// What writes the summary when the child's context is compacted, when
     /// the embedder serves summaries through its own step.
     pub compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
+    /// The steps the embedder serves after each of the child's model calls.
+    pub model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
 }
 
 impl DelegationExecutor {
@@ -502,6 +504,9 @@ impl DelegationExecutor {
             }
             if let Some(summariser) = assembled.compaction_summariser {
                 builder = builder.compaction_summariser(summariser);
+            }
+            if let Some(steps) = assembled.model_call_steps {
+                builder = builder.model_call_steps(steps);
             }
             if let Some(ref registry) = self.hook_registry {
                 builder = builder.hook_registry(registry.clone());
@@ -928,6 +933,7 @@ mod tests {
                 report: serde_json::json!({}),
                 observe_end: None,
                 compaction_summariser: None,
+                model_call_steps: None,
             })
         }
     }

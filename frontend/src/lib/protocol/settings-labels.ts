@@ -17,6 +17,7 @@ export const settingsLabels = {
   "hitl.timeout": "Approval timeout",
   "hitl.timeout_policy": "Timeout policy",
   "judge.model": "Judge model",
+  "memory.curator": "Memory curator",
   "memory.curator_idle_minutes": "Memory curation",
   "models.*.default_effort": "Default effort",
   "models.*.generation_preset": "Model compatibility",

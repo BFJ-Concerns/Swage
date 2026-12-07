@@ -2,6 +2,37 @@
 import type { ElementReport } from "./ElementReport";
 
 /**
- * One context element, with its original and session-rendered messages.
+ * One element of a turn's context: what the context program composes from,
+ * and what a step before it keeps, changes, leaves out or writes.
  */
-export type ContextProgramElement = { name: string, priority: number, messages: unknown[], rendered_messages: unknown[], report: ElementReport, };
+export type ContextProgramElement = {
+/**
+ * No two elements share a name. An element a step writes takes a name
+ * of lowercase letters, digits and hyphens that no built-in element
+ * has.
+ */
+name: string,
+/**
+ * Where the built-in assembly places the element: higher first. A step
+ * may change it.
+ */
+priority: number,
+/**
+ * The element before its session values were filled in, for reading. A
+ * step returns it as given or leaves it out, and what it changes is
+ * `rendered_messages`.
+ */
+messages?: unknown[],
+/**
+ * The element's messages as the model would be shown them. A step
+ * returns each in the shape it was given, changed or not, or as text
+ * it wrote under `system`, `user` or `assistant`
+ * (`{ role, content }`). A tool call returns with its result and a
+ * result with its call.
+ */
+rendered_messages: unknown[],
+/**
+ * The host's account of the element as given. It is not read back from
+ * a step: the report of the assembly describes what the step returned.
+ */
+report?: ElementReport, };

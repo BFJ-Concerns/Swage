@@ -144,6 +144,12 @@ since a reference alone does not identify a page across scopes.
 Memory is the only way the operator reads and edits pages from Settings; there
 is no direct page-editing interface — every change runs through the curator.
 
+**Settings → Automation → Memory curator** switches the curator off. Off, it
+runs no pass over a quiet conversation; an instruction given in the Memory
+tab still runs, because the operator asked for it. Beside the switch,
+**Memory curation** sets how many minutes a conversation must be quiet
+before a pass.
+
 ## Operator history
 
 The operator history pane shows the local **Audit record** first, with
@@ -985,6 +991,10 @@ describes a subset of the client API, including `GET /api/secrets`. See the
 hosting, device and channel contracts. HTTP failures follow the
 [API error contract](#api-error-contract).
 
+See [Stream a conversation's events](../agent-docs/interfaces-and-tooling.md#stream-a-conversations-events)
+for the WebSocket upgrade and subscription used by scripts. The gateway
+serves that reference at `GET /api/docs/interfaces-and-tooling`.
+
 ## Build and test commands
 
 From the repository root, run `just test` to check the Rust workspace, web
@@ -1564,8 +1574,8 @@ failure.
 
 The turn graph is a versioned declaration of which implementation fills each
 slot in the turn pipeline. The gateway looks up `context_program`,
-`succession`, `tool_dispatch`, `curator` and `judge` at fixed points in the
-pipeline. Changing the order of the declared slots has no effect on when
+`succession`, `model_call`, `tool_dispatch`, `curator` and `judge` at fixed
+points in the pipeline. Changing the order of the declared slots has no effect on when
 they run. A slot's filler is `builtin` (the kernel's own implementation), `plugin` (an installed plugin
 that provides the slot with `swage.provide.slot(name, handler)`), or
 `workflow` (a saved workflow in the general scope, run with the step's
@@ -1586,10 +1596,15 @@ The live path must use unique step IDs and include each required slot once.
 |---|---|---|
 | `context_program` | Yes | Built-in or plugin |
 | `succession` | No | Built-in, plugin or saved workflow |
-| `tool_dispatch`, `curator`, `judge` | Yes | Built-in |
+| `model_call`, `tool_dispatch`, `judge` | Yes | Built-in |
+| `curator` | No | Built-in |
 
 A named plugin must be serving and provide the slot. A named workflow must
 be saved in the general scope. Omitting `succession` removes that graph step.
+Omitting `curator` stops every curation pass nobody asked for, as switching
+the curator off in Settings does. A sweep already under way finishes the
+pass it is running and starts no other. An instruction from the Memory tab
+still runs.
 
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its
@@ -1618,10 +1633,94 @@ Before steps receive a `PluginCompletionRequest` and return that shape with
 updated messages. The selected model and generation limits must match the
 request. After steps receive and return `SuccessionSummary` (`{ summary }`).
 An invalid or failed transform stops the pass and leaves the ordinary
-runtime compaction fallback available. The `turn_graph_step` audit events
-identify the captured graph revision, turn, step, implementation and
-outcome and result. Ordinary and delegated turns use this contract when their
-history is eligible for succession.
+runtime compaction fallback available.
+
+Every other slot but `judge` takes added steps, each a plugin or a saved
+workflow:
+
+- **Before and after `tool_dispatch`.** A before step receives the model's
+  call as a `ToolCall` (`{ call_id, name, arguments }`) and returns the call
+  to make, after any `tool_call` hooks. The dispatcher's permission,
+  approval and argument checks then apply to the returned call as if the
+  model had raised it. A before step that fails refuses the call, and the
+  model reads why. An after step receives the result of a tool that ran
+  as a `ToolResult` (`{ call_id, content, is_error }`) and returns the
+  content the model reads. A step may not change `call_id` or `is_error`.
+  An after step that fails leaves the result as the tool returned it.
+- **Before and after `context_program`.** A before step receives the
+  assembly's elements as a `ContextProgramInput` and returns the elements
+  the context program composes, whichever body serves. It may drop,
+  reorder, re-prioritise and edit elements, and write new ones. An edit
+  goes in an element's `rendered_messages`; `messages` returns as given or
+  is left out. A written element needs only `name` (lowercase letters,
+  digits and hyphens, not a built-in name), `priority` and
+  `rendered_messages`. The session values, assembly name and budget must
+  return unchanged, names must be unique, and every tool round inside an
+  element must be whole. An element returned as given keeps its own
+  accounting. A dropped element appears in the assembly report's declared
+  omissions as the step's choice. The step runs on every assembly, a
+  successor's included. A step that fails, or returns something these
+  rules refuse, leaves the elements as it received them.
+
+  An after step receives the assembled messages as a
+  `ContextProgramOutput` (`{ messages }`) and returns the messages the
+  model call is sent. The returned messages follow the context-program
+  slot's message rules. A step that fails, or returns messages a provider
+  would refuse, leaves the assembled messages in place.
+- **Before and after `model_call`.** A before step receives the messages
+  each round is about to send as a `ModelRequest` (`{ messages }`) and
+  returns the messages the round sends. A message comes back in the shape
+  it was given, edited or not, or as text the step wrote
+  (`{ role, content }`, never a tool result). The returned messages need
+  at least one message and every tool round whole. The turn goes on from
+  them, so an edit made on one round stays made on the next, which also
+  carries that round's reply and tool results. The model, its limits and
+  the tools offered stay the turn's, and the stored calls, results and
+  reply are unchanged. A before step runs on every round, the first
+  included, after the steps after `context_program`. On the Codex runtime
+  it runs once a turn, over the context the thread is handed, because
+  Codex makes its own rounds inside the thread. A before step that fails,
+  or returns messages that break these rules, leaves the messages as it
+  received them.
+
+  An after step receives each round's reply as a
+  `ModelReply` (`{ text, tool_calls, finish_reason }`) and returns the reply
+  the turn goes on with: the text the person sees and the record keeps, and
+  the calls that run, each under the session's grants and approvals as if
+  the model had raised it. A step may drop, rewrite or add a call. Every
+  call needs a tool name and an ID unique in the reply, and
+  `finish_reason` may not change. While steps are served, a round's text is
+  held back until they return. On the Codex runtime the calls run inside
+  the round, so the reply arrives and returns with none, and Codex's own
+  thread keeps the model's words. A step that fails, or returns a reply
+  that breaks these rules, leaves the reply as it received it. A round's
+  text is held back only when a step is served after the model call.
+- **Before and after `curator`.** A before step receives a pass's brief
+  as `CuratorInput` (`{ brief }`) and returns the brief the curator reads.
+  If it fails, the pass fails and the conversation stays unread for the
+  next pass. An after step receives the pass as `CuratorOutput`
+  (`{ curator_session_id, turn_id, reply, entries_written }`) and returns
+  the reply. A step may change only `reply`. If an after step fails, the
+  curator's reply stands. The pass itself is always the curator
+  definition's own turn, because that definition alone writes memory.
+
+A slot's filler completes on the serving turn's own provider and model,
+including a delegated agent's, when its `swage.complete` names no model.
+A saved workflow's workers, in a step or in any run a conversation starts,
+and in every workflow such a run composes, run under that conversation's
+permission preset. A workflow serving a step is cancelled when its turn is
+stopped. Its workers' turns, and those of every workflow it composes, run
+without that step, so a step never starts itself again. A plugin's step reads, with `swage.readSecret`, a
+secret its serving revision is granted, as a slot body does, and each
+delivery is recorded. A secret it holds no grant for is refused. A step
+that has read a secret cannot change which tool calls run: before
+`tool_dispatch` it must hand on the call as given, and after
+`model_call` it must keep the reply's calls. The value it returns is
+masked like any plugin result. The `turn_graph_step` audit events
+identify the captured graph revision, turn, site, step, implementation,
+outcome, the input the step received and its result for every site.
+Ordinary and delegated turns use these steps; succession steps run only
+when the turn's history is eligible.
 
 A plugin filling a slot runs in its isolate with the `model` grant's
 `swage.complete({ messages, model?, max_tokens?, temperature? })` answered

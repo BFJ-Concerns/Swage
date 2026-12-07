@@ -67,6 +67,7 @@ async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
                 unattended_only: false,
                 delivery_targets: Vec::new(),
                 requested_model: None,
+                turn_options: None,
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids: Vec::new(),

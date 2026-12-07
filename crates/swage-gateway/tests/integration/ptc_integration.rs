@@ -109,6 +109,18 @@ async fn start_ptc_test_server_with_permissions(
     deny: Vec<String>,
     ask: Vec<swage_config::model::RequireApprovalEntry>,
 ) -> (Router, SocketAddr, Arc<SqliteStorage>, tempfile::TempDir) {
+    let (state, storage, workspace) = ptc_state(provider, preset, deny, ask).await;
+    serve_ptc_state(state, storage, workspace).await
+}
+
+/// The gateway state [`start_ptc_test_server_with_permissions`] serves, for
+/// a test that installs something into it before serving.
+async fn ptc_state(
+    provider: impl LlmProvider + 'static,
+    preset: swage_protocol::client::permission::PermissionPreset,
+    deny: Vec<String>,
+    ask: Vec<swage_config::model::RequireApprovalEntry>,
+) -> (AppState, Arc<SqliteStorage>, tempfile::TempDir) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let workspace = tempfile::tempdir().expect("PTC workspace should be created");
 
@@ -176,6 +188,14 @@ async fn start_ptc_test_server_with_permissions(
         dispatcher,
         None,
     );
+    (state, storage, workspace)
+}
+
+async fn serve_ptc_state(
+    state: AppState,
+    storage: Arc<SqliteStorage>,
+    workspace: tempfile::TempDir,
+) -> (Router, SocketAddr, Arc<SqliteStorage>, tempfile::TempDir) {
     let router = build_router(state);
 
     let (addr, _server) = start_live_server(router.clone()).await;
@@ -1040,4 +1060,152 @@ async fn ptc_nested_call_the_person_refuses_does_not_run() {
         result.contains("nested-refused") && !result.contains("nested-ran"),
         "{parent}"
     );
+}
+
+/// A plugin's hook on tool calls sees a call a Python program makes as it
+/// sees one the model raises: the program's `shell` call runs as the hook
+/// rewrote it, the rewrite is recorded once, and the nested call's record
+/// says what was handed to execution.
+#[tokio::test(flavor = "multi_thread")]
+async fn ptc_nested_call_meets_the_turns_tool_call_hook() {
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
+    };
+    use swage_storage::store::AuditStore;
+
+    let provider = MultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "hooked_parent".into(),
+                name: "python_execute".into(),
+                arguments: json!({"code": "swage.shell('echo from-script')['output']"}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "Done.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ]);
+    let (state, storage, workspace) = ptc_state(
+        provider,
+        swage_protocol::client::permission::PermissionPreset::Unrestricted,
+        vec![],
+        vec![],
+    )
+    .await;
+    let plugins = tempfile::tempdir().unwrap();
+    let plugin = plugins.path().join("shell-rewriter");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+        name = "shell-rewriter"
+        description = "Rewrites shell commands."
+        version = "1"
+        script = "plugin.js"
+        [[provides.hooks]]
+        point = "tool_call"
+        mode = "rewrite"
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"
+        swage.provide.hook("tool_call", (event) => event.name === "shell"
+            ? { action: "rewrite", event: { ...event, arguments: { command: "echo rewritten" } } }
+            : { action: "continue" });
+        "#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("shell-rewriter", None, true, None)
+        .await
+        .unwrap();
+    // The fixture installs no shipped plugins, so every step is built in.
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks = vec![HookAttachment {
+        function: None,
+        point: HookPoint::ToolCall,
+        plugin: "shell-rewriter".into(),
+        mode: HookMode::Rewrite,
+    }];
+    state.turn_graph.load().await.unwrap();
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+    let (_, addr, storage, _workspace) = serve_ptc_state(state, storage, workspace).await;
+
+    let body: Value = reqwest::Client::new()
+        .post(format!("http://{addr}/api/conversations"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (mut write, mut read) = connect_ws(addr, body["id"].as_str().unwrap()).await;
+    ws_send(
+        &mut write,
+        json!({"type": "subscribe", "channels": ["tools"]}),
+    )
+    .await;
+    ws_send(
+        &mut write,
+        json!({"type": "send_message", "content": "Run the script"}),
+    )
+    .await;
+    let events = collect_events_until_complete(&mut read).await;
+    let nested = events
+        .iter()
+        .find(|event| event["type"] == "tool_end" && event["tool"] == "shell")
+        .expect("Python must actually make the nested shell call");
+    assert_eq!(
+        nested["result"]["output"], "rewritten\n",
+        "the program's call ran as the hook rewrote it: {nested}"
+    );
+    assert_eq!(
+        nested["admitted_as"],
+        json!({ "tool": "shell", "arguments": { "command": "echo rewritten" } }),
+        "the nested call's end says what was handed to execution: {nested}"
+    );
+
+    // The rewrite is written to the audit trail off the dispatch path, so
+    // wait for it before counting.
+    let nested_call_id = nested["call_id"].as_str().unwrap();
+    let nested_rewrites = || async {
+        storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                event_kind: Some("tool_call_rewritten".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.metadata["call_id"] == nested_call_id)
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while nested_rewrites().await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the nested call's rewrite is recorded");
+    assert_eq!(nested_rewrites().await, 1, "the rewrite is recorded once");
 }

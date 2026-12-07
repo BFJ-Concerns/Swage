@@ -163,8 +163,8 @@ pub(crate) async fn dispatch_client_message(
 
     match event {
         ClientEvent::Subscribe { channels } => {
-            // Update subscription state — unknown channel names are silently ignored.
-            subscription.lock().await.subscribe(&channels);
+            let channels = subscription.lock().await.subscribe(&channels);
+            let _ = tx.send(ServerEvent::Subscribed { channels });
         }
         ClientEvent::Unsubscribe { channels } => {
             subscription.lock().await.unsubscribe(&channels);

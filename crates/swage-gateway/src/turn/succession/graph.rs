@@ -20,7 +20,6 @@ use swage_provider::{
     LlmProvider,
     attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution},
 };
-use swage_storage::NewAuditEvent;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -71,7 +70,7 @@ pub(in crate::turn) async fn apply_succession(
     turn: SuccessionTurn<'_>,
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
-    assemble: impl FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput,
+    assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
 ) -> SuccessionOutcome {
     let Some(step) = turn.graph.graph.live_step(TurnSlot::Succession) else {
         return SuccessionOutcome {
@@ -189,7 +188,7 @@ pub(in crate::turn) async fn apply_succession(
             session_id: turn.session_id,
             turn_id: Some(turn.turn_id),
         },
-        succeed_over_threshold(site, elements, output, assemble),
+        succeed_over_threshold(site, elements, output, assembler),
     ))
     .await;
     let served = crate::turn::succession_ran(&output.report.compaction_applied)
@@ -291,48 +290,20 @@ impl SummaryVisit {
         fallback: Option<&str>,
         result: Result<Value, &SuccessionError>,
     ) {
-        let outcome = if result.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        };
-        let mut metadata = json!({
-            "turn_id": self.turn_id,
-            "site": self.site.as_str(),
-            "revision": call.graph_revision,
-            "step": call.step,
-            "implementation": implementation,
-            "fallback": fallback,
-            "outcome": outcome,
-            "failure": result.as_ref().err().map(ToString::to_string),
-            "result": result.ok(),
-        });
-        match crate::turn::registered_secret_values(&self.state.secret_manager).await {
-            Ok(values) => {
-                swage_core::secret_masking::mask_json_strings(&mut metadata, &values);
-            }
-            Err(_) => {
-                metadata["fallback"] = Value::Null;
-                metadata["failure"] = Value::Null;
-                metadata["result"] = Value::Null;
-            }
-        }
-        if let Err(error) = self
-            .state
-            .storage
-            .create_audit_event(NewAuditEvent {
-                id: Uuid::new_v4().to_string(),
-                session_id: Some(self.session_id),
-                entity_kind: "turn_graph".into(),
-                entity_id: call.step.id.clone(),
-                event_kind: "turn_graph_step".into(),
-                summary: format!("Turn graph step {outcome}"),
-                metadata,
-            })
-            .await
-        {
-            tracing::warn!(%error, "could not record turn graph step");
-        }
+        crate::turn_graph::steps::record_step(
+            &self.state,
+            call,
+            crate::turn_graph::steps::StepRecord {
+                session_id: self.session_id,
+                turn_id: self.turn_id,
+                site: self.site.as_str(),
+                implementation,
+                fallback,
+                input: None,
+            },
+            result.map_err(ToString::to_string),
+        )
+        .await;
     }
 }
 

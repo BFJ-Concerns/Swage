@@ -374,11 +374,18 @@ impl TurnStore for SqliteStorage {
         id: Uuid,
         inbound_audit: &InboundAudit,
     ) -> Result<(), StorageError> {
-        let mut inbound_audit_json =
-            serde_json::to_string(inbound_audit).map_err(|error| StorageError::Serialisation {
+        let mut inbound_audit = inbound_audit.clone();
+        self.mask(&mut inbound_audit.canonical_input);
+        for hook in &mut inbound_audit.modified_by_hooks {
+            self.mask(hook);
+        }
+        for text in &mut inbound_audit.submitted_inputs {
+            self.mask_option(text);
+        }
+        let inbound_audit_json =
+            serde_json::to_string(&inbound_audit).map_err(|error| StorageError::Serialisation {
                 message: format!("failed to serialise inbound_audit: {error}"),
             })?;
-        self.mask(&mut inbound_audit_json);
         self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE turns SET inbound_audit = ?1 WHERE id = ?2",

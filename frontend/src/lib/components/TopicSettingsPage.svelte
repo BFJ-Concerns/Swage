@@ -428,41 +428,45 @@
             <input bind:value={workspacePath} required placeholder="/path/to/repository" disabled={isMutating} />
           </label>
           <label>
-            Label <span>(optional)</span>
+            <span>Label <span class="optional">(optional)</span></span>
             <input bind:value={workspaceLabel} placeholder="Repository name" disabled={isMutating} />
           </label>
-          <WorkspaceAccessOptions bind:canWrite={workspaceCanWrite} disabled={isMutating} />
-          <button type="submit" disabled={isMutating || !worktopicsLoaded || !workspacePath.trim()}>
-            {isMutating ? "Saving…" : "Attach workspace"}
-          </button>
+          <div class="workspace-form-actions">
+            <WorkspaceAccessOptions bind:canWrite={workspaceCanWrite} disabled={isMutating} />
+            <button type="submit" disabled={isMutating || !worktopicsLoaded || !workspacePath.trim()}>
+              {isMutating ? "Saving…" : "Attach workspace"}
+            </button>
+          </div>
         </form>
         <div class="record-list">
           {#each workspaces as workspace (workspace.id)}
-            <article class="record-row">
-              <strong>{workspace.label}</strong>
-              <span>{workspace.path}</span>
-              <span>{workspace.is_trusted ? "trusted" : "untrusted"} · {workspace.permissions.join(", ")}{workspace.is_default ? " · working folder" : ""}</span>
-              {#if workspace.is_missing}
-                <div class="missing-workspace">
-                  <span class="missing-label">Missing folder</span>
-                  <div class="relink-row">
-                    <input
-                      type="text"
-                      value={relinkDrafts[workspace.id] ?? ""}
-                      placeholder="/new/path/to/folder"
-                      aria-label={`Replacement path for ${workspace.label}`}
-                      oninput={(event) => setRelinkDraft(workspace.id, event.currentTarget.value)}
-                    />
-                    <button
-                      type="button"
-                      onclick={() => void relinkWorkspace(workspace)}
-                      disabled={relinkingWorkspaceId === workspace.id || !(relinkDrafts[workspace.id] ?? "").trim()}
-                    >
-                      {relinkingWorkspaceId === workspace.id ? "Relinking…" : "Relink"}
-                    </button>
+            <article class="record-row workspace-record">
+              <div class="workspace-details">
+                <strong>{workspace.label}</strong>
+                <span>{workspace.path}</span>
+                <span>{workspace.is_trusted ? "trusted" : "untrusted"} · {workspace.permissions.join(", ")}{workspace.is_default ? " · working folder" : ""}</span>
+                {#if workspace.is_missing}
+                  <div class="missing-workspace">
+                    <span class="missing-label">Missing folder</span>
+                    <div class="relink-row">
+                      <input
+                        type="text"
+                        value={relinkDrafts[workspace.id] ?? ""}
+                        placeholder="/new/path/to/folder"
+                        aria-label={`Replacement path for ${workspace.label}`}
+                        oninput={(event) => setRelinkDraft(workspace.id, event.currentTarget.value)}
+                      />
+                      <button
+                        type="button"
+                        onclick={() => void relinkWorkspace(workspace)}
+                        disabled={relinkingWorkspaceId === workspace.id || !(relinkDrafts[workspace.id] ?? "").trim()}
+                      >
+                        {relinkingWorkspaceId === workspace.id ? "Relinking…" : "Relink"}
+                      </button>
+                    </div>
                   </div>
-                </div>
-              {/if}
+                {/if}
+              </div>
               <div class="workspace-actions">
                 {#if workspace.is_trusted}
                   <button type="button" onclick={() => void setWorkspaceTrust(workspace, false)} disabled={isMutating}>Revoke trust</button>
@@ -709,7 +713,10 @@
 
   .workspace-form { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(10rem, .6fr) auto; gap: 10px; align-items: end; padding: 12px 0; border-bottom: 1px dotted var(--rule-soft); }
   .workspace-form label { display: grid; gap: 5px; font-family: var(--font-mono); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
-  .workspace-form label span { color: var(--ink-soft); }
+  .workspace-form .optional { color: var(--ink-soft); }
+  .workspace-form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+  .workspace-record { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 16px; }
+  .workspace-details { display: grid; gap: 4px; overflow-wrap: anywhere; }
   input { min-width: 0; padding: 9px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); font: inherit; letter-spacing: normal; text-transform: none; }
   button { padding: 9px 11px; border: 1px solid var(--ink); background: var(--ink); color: var(--paper); font: inherit; cursor: pointer; }
   button:disabled { cursor: wait; opacity: .6; }
@@ -717,7 +724,9 @@
   .workspace-actions button { background: var(--paper); color: var(--ink); }
   button.danger { background: var(--paper); border-color: var(--error); color: var(--error); }
   button.danger:hover:not(:disabled) { background: var(--error); color: var(--paper); }
-  @media (max-width: 760px) { .workspace-form { grid-template-columns: 1fr; } }
+  @media (max-width: 760px) {
+    .workspace-form, .workspace-record { grid-template-columns: minmax(0, 1fr); }
+  }
 
   .notice {
     margin-bottom: 14px;

@@ -564,6 +564,16 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "curator": {
+        "default": true,
+        "description": "Whether the curator reads conversations you are in into your memory once they go quiet. Off stops every pass it would run unasked; an instruction you give it in Settings still runs.",
+        "title": "Memory curator",
+        "type": "boolean",
+        "x-input-label": "Curate memory from idle conversations",
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
       "curator_idle_minutes": {
         "default": 10,
         "description": "Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.",

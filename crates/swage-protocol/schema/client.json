@@ -711,7 +711,7 @@
           "type": "object"
         },
         {
-          "description": "Subscribe to one or more observability channels by name.\n\nValid channel names: `\"context\"`, `\"tools\"`. Unknown names are silently\nignored so forward-compatible clients do not break on older servers.",
+          "description": "Subscribe to one or more observability channels by name.\n\nRecognised names are `\"context\"`, `\"tools\"` and `\"retry\"`. The gateway\nignores unknown names and acknowledges each request with `Subscribed`.",
           "properties": {
             "channels": {
               "items": {
@@ -3387,6 +3387,16 @@
       "additionalProperties": false,
       "description": "Memory curation for attended conversations.",
       "properties": {
+        "curator": {
+          "default": true,
+          "description": "Whether the curator reads conversations you are in into your memory once they go quiet. Off stops every pass it would run unasked; an instruction you give it in Settings still runs.",
+          "title": "Memory curator",
+          "type": "boolean",
+          "x-input-label": "Curate memory from idle conversations",
+          "x-settings-levels": [
+            "Global"
+          ]
+        },
         "curator_idle_minutes": {
           "default": 10,
           "description": "Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.",
@@ -3403,6 +3413,7 @@
         }
       },
       "required": [
+        "curator",
         "curator_idle_minutes"
       ],
       "type": "object",
@@ -3699,6 +3710,13 @@
         },
         "role": {
           "type": "string"
+        },
+        "submitted_content": {
+          "description": "Text to resubmit when repeating a person-authored input whose\nrecorded content was rewritten on admission.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "thread_id": {
           "format": "uuid",
@@ -7278,6 +7296,27 @@
       "description": "Events sent by the server to the client over the WebSocket connection.",
       "oneOf": [
         {
+          "description": "A subscription request took effect on this connection.",
+          "properties": {
+            "channels": {
+              "description": "Recognised channels from this request, in the order requested.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "subscribed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "channels"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A token streamed from the provider.",
           "properties": {
             "content": {
@@ -7652,8 +7691,12 @@
           "description": "The gateway assigned a turn to this submitted request.",
           "properties": {
             "client_id": {
+              "description": "Correlates a WebSocket submission with its local request.",
               "format": "uuid",
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "thread_id": {
               "format": "uuid",
@@ -7671,8 +7714,7 @@
           "required": [
             "type",
             "turn_id",
-            "thread_id",
-            "client_id"
+            "thread_id"
           ],
           "type": "object"
         },
@@ -7735,7 +7777,7 @@
           "type": "object"
         },
         {
-          "description": "The provider has finished and the turn has been committed.\n\nThe base event always includes `turn_id`. Usage fields are populated\nonly for connections subscribed to the `\"context\"` channel — unsubscribed\nclients receive `turn_id` alone (the `skip_serializing_if` annotation\nkeeps the JSON shape backward-compatible).",
+          "description": "The provider has finished and the turn has been committed.\n\nAlways includes `turn_id` and carries any incomplete reason or validated\nstructured output. Available usage fields require the `\"context\"`\nsubscription.",
           "properties": {
             "cost_microcents": {
               "format": "int64",
@@ -9178,7 +9220,7 @@
           "type": "string"
         },
         "turn_id": {
-          "description": "The turn the submission opened — or, when the message was queued\nbehind a running turn, that running turn; absent when the message was\nqueued and the turn it waits on could not be named (it ended in the\nsame instant, and the queue is running the message as the next turn).",
+          "description": "The turn the submission opened. When queued, this identifies the\nrunning turn found on the requested thread, if any. To find the\neventual turn, match the queued message ID in `queue_drained`.",
           "format": "uuid",
           "type": [
             "string",
@@ -9914,7 +9956,7 @@
       "type": "string"
     },
     "ToolInvocation": {
-      "description": "A tool call by its content: the tool named and the arguments given.\n\nIt carries no call ID. A call is identified by the ID the model raised it\nunder, which stays the call's own through every rewrite and approval, so\nan invocation is always read beside the record or event holding that ID.\n\nA carrier of a call — its stored record, its view, the event that ends it\n— holds one in a field named `admitted_as`: the invocation the dispatcher\nhanded to execution in place of the raised call, where a hook replaced\nthe call's tool or arguments and the replacement passed every gate. The\nfield is absent where the call was handed over as raised and where\nnothing was handed over; [`ToolExecution`] says which, and how far the\nwork got. The arguments are the ones the gates checked, before any secret\nthey refer to is resolved, and a carrier masks and bounds them as it does\nthe raised call's arguments.",
+      "description": "A tool call by its content: the tool named and the arguments given.\n\nIt carries no call ID. A call is identified by the ID the model raised it\nunder, which stays the call's own through every rewrite and approval, so\nan invocation is always read beside the record or event holding that ID.\n\nA carrier of a call — its stored record, its view, the event that ends it\n— holds one in a field named `admitted_as`: the invocation the dispatcher\nhanded to execution in place of the raised call, where a hook replaced\nthe call's tool or arguments and the replacement passed every gate. The\nfield is absent where the call was handed over as raised, where nothing\nwas handed over, and where the call was refused after it was handed over\n(a location it then asked for was refused, so it ran nothing);\n[`ToolExecution`] says which, and how far the work got. The arguments are the ones the gates checked, before any secret\nthey refer to is resolved, and a carrier masks them as it masks the\nraised call's arguments; nothing bounds the size of either.",
       "properties": {
         "arguments": true,
         "tool": {
@@ -10540,6 +10582,11 @@
         {
           "const": "succession",
           "description": "Summarises history into a successor when the context is over the\nthreshold. The successor a thread takes after running into a wall is\ndiagnosed by the provider's readers, not summarised, and stays the\nkernel's.",
+          "type": "string"
+        },
+        {
+          "const": "model_call",
+          "description": "Sends the assembled context to the model and takes its reply for one\nround of the turn.",
           "type": "string"
         },
         {

@@ -371,6 +371,7 @@ mod tests {
                 content: "leave queued".into(),
                 client_id: None,
                 requested_model: None,
+                turn_options: None,
                 attachments: vec![],
                 attended: true,
                 delivery_targets: vec![],

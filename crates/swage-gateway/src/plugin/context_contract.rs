@@ -73,6 +73,7 @@ pub(crate) fn assemble(
                 },
             );
             slot.context_program(elements, variables, tokeniser, name, config, named)
+                .await
                 .expect("the shipped context program serves")
         })
 }

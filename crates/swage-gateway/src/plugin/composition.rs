@@ -122,7 +122,7 @@ pub(super) async fn compose(
                     // The messages an operation takes are the shapes the
                     // slot's own answer may carry.
                     let messages = |values: Vec<Value>| -> Result<Vec<ChatMessage>, HostCallFailure> {
-                        values.iter().enumerate().map(|(index, value)| super::slot::composed_message(value)
+                        values.iter().enumerate().map(|(index, value)| swage_core::step_message_value(value)
                             .map_err(|reason| refusal(format!("message {index} {reason}")))).collect()
                     };
                     match operation {

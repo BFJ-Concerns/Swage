@@ -53,8 +53,8 @@ pub enum ClientEvent {
     },
     /// Subscribe to one or more observability channels by name.
     ///
-    /// Valid channel names: `"context"`, `"tools"`. Unknown names are silently
-    /// ignored so forward-compatible clients do not break on older servers.
+    /// Recognised names are `"context"`, `"tools"` and `"retry"`. The gateway
+    /// ignores unknown names and acknowledges each request with `Subscribed`.
     Subscribe { channels: Vec<String> },
     /// Unsubscribe from one or more observability channels by name.
     Unsubscribe { channels: Vec<String> },
@@ -84,6 +84,11 @@ pub struct SchemaValidationError {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(optional_fields = nullable)]
 pub enum ServerEvent {
+    /// A subscription request took effect on this connection.
+    Subscribed {
+        /// Recognised channels from this request, in the order requested.
+        channels: Vec<String>,
+    },
     /// A token streamed from the provider.
     Token { content: String },
     /// A tool call has begun execution. Correlates with a later ToolEnd via call_id.
@@ -196,7 +201,9 @@ pub enum ServerEvent {
     TurnStarted {
         turn_id: Uuid,
         thread_id: Uuid,
-        client_id: Uuid,
+        /// Correlates a WebSocket submission with its local request.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<Uuid>,
     },
     /// A batch of queued messages became a turn. A view joining while
     /// that turn is active receives this event before its live output.
@@ -218,10 +225,9 @@ pub enum ServerEvent {
     },
     /// The provider has finished and the turn has been committed.
     ///
-    /// The base event always includes `turn_id`. Usage fields are populated
-    /// only for connections subscribed to the `"context"` channel — unsubscribed
-    /// clients receive `turn_id` alone (the `skip_serializing_if` annotation
-    /// keeps the JSON shape backward-compatible).
+    /// Always includes `turn_id` and carries any incomplete reason or validated
+    /// structured output. Available usage fields require the `"context"`
+    /// subscription.
     TurnComplete {
         turn_id: Uuid,
         /// Output-limit cause when the reply is incomplete.

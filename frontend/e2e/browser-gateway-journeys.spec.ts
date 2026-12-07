@@ -382,12 +382,18 @@ test("edits an earlier request and asks again on separate branches", async ({ pa
   await expect(originalReplies).toHaveCount(2);
 
   const originalMessage = page.getByLabel("Your message").filter({ hasText: original });
-  await originalMessage.getByRole("button", { name: "Edit message", exact: true }).click();
+  const edit = originalMessage.getByRole("button", { name: "Edit message", exact: true });
+  await edit.click();
   const editor = page.getByRole("textbox", { name: "Edit message", exact: true });
   await expect(editor).toBeFocused();
   await expect(editor).toHaveValue(original);
+  await editor.press("Escape");
+  await expect(editor).toBeHidden();
+  const model = page.getByRole("combobox", { name: "Model", exact: true });
+  await model.selectOption("preferred-model");
+  await edit.click();
   await editor.fill(revised);
-  await page.getByRole("button", { name: "Send edited message" }).click();
+  await editor.press("Enter");
 
   const threads = page.getByRole("combobox", { name: "Active thread" });
   await expect(threads).not.toHaveValue("");
@@ -395,20 +401,193 @@ test("edits an earlier request and asks again on separate branches", async ({ pa
   await expect(page.getByLabel("Your message")).toHaveCount(1);
   await expect(page.getByLabel("Your message")).toContainText(revised);
   await expect(originalReplies).toContainText("Streamed response reached the browser.");
+  await expect.poll(async () => (await providerRequests()).find(({ prompt }) => prompt === revised)?.model)
+    .toBe("preferred-model");
 
   await threads.selectOption({ label: "Main thread" });
   await expect(originalMessage).toBeVisible();
   await expect(originalReplies).toHaveCount(2);
+  await model.selectOption("preferred-model");
   await originalReplies.first().getByRole("button", { name: "Ask again", exact: true }).click();
   await expect(threads).not.toHaveValue("");
   await expect(threads).not.toHaveValue(edited);
   await expect(page.getByLabel("Your message")).toHaveCount(1);
   await expect(page.getByLabel("Your message")).toContainText(original);
   await expect(originalReplies).toContainText("Streamed response reached the browser.");
+  await expect.poll(async () => (await providerRequests()).filter(({ prompt }) => prompt === original).map(({ model }) => model))
+    .toEqual(["claude-opus-4-6", "preferred-model"]);
 
   await threads.selectOption({ label: "Main thread" });
   await expect(page.getByLabel("Your message").getByText(later, { exact: true })).toBeVisible();
   await expect(originalReplies).toHaveCount(2);
+});
+
+test("cancels an edited send while its branch is opening", async ({ page }) => {
+  await send(page, "Keep the original request");
+  await expect(page.getByRole("button", { name: "Ask again" })).toBeEnabled();
+  const opening = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const branches = /\/api\/conversations\/[^/]+\/branches$/;
+  await page.route(branches, async (route) => {
+    if (route.request().method() === "POST") {
+      held.resolve();
+      await opening.promise;
+    }
+    await route.continue();
+  });
+  try {
+    await page.getByRole("button", { name: "Edit message", exact: true }).click();
+    await page.getByRole("textbox", { name: "Edit message" }).fill("Leave this edit unsent");
+    await page.getByRole("button", { name: "Send edited message" }).click();
+    await held.promise;
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  } finally {
+    opening.resolve();
+  }
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  await expect(threads).toHaveValue("");
+  const branch = threads.getByRole("option", { name: /Branch from/ });
+  await expect(branch).toHaveCount(1);
+  await threads.selectOption(await branch.getAttribute("value") ?? "");
+  await expect(page.getByText("No messages", { exact: true })).toBeVisible();
+});
+
+test("shows a failed branched send beside its request", async ({ page }) => {
+  const edited = "Send this edited request";
+  await page.routeWebSocket(isConversationSocket, (socket) => {
+    const gateway = socket.connectToServer();
+    socket.onMessage((data) => {
+      const frame = JSON.parse(data.toString());
+      if (frame.type === "send_message" && frame.content === edited) {
+        socket.send(JSON.stringify({ type: "error", code: "internal_error", message: "The gateway rejected this send." }));
+      } else {
+        gateway.send(data);
+      }
+    });
+  });
+  await send(page, "Revise this request");
+  await expect(page.getByRole("button", { name: "Ask again" })).toBeEnabled();
+  await page.getByRole("button", { name: "Edit message", exact: true }).click();
+  await page.getByRole("textbox", { name: "Edit message" }).fill(edited);
+  await page.getByRole("button", { name: "Send edited message" }).click();
+  const request = page.getByLabel("Your message").filter({ hasText: edited });
+  const error = request.getByRole("alert");
+  await expect(error).toBeVisible();
+  await error.getByText("Technical details").click();
+  await expect(error).toContainText("The gateway rejected this send.");
+});
+
+test("sends on Enter only after input-method composition ends", async ({ page }) => {
+  await send(page, "Start the composition fixture");
+  await expect(page.getByRole("button", { name: "Ask again", exact: true })).toBeEnabled();
+  const composer = page.getByRole("textbox", { name: "Message" });
+  const text = "変換";
+  const browser = await page.context().newCDPSession(page);
+  try {
+    await composer.focus();
+    await browser.send("Input.imeSetComposition", {
+      text, selectionStart: text.length, selectionEnd: text.length,
+    });
+    await composer.press("Enter");
+    await expect(composer).toHaveValue(new RegExp(text));
+    await expect(page.getByLabel("Your message")).toHaveCount(1);
+
+    await browser.send("Input.insertText", { text });
+    await composer.press("Enter");
+    await expect(page.getByLabel("Your message").last().getByText(text, { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Your message")).toHaveCount(2);
+  } finally {
+    await browser.detach();
+  }
+});
+
+test("resends the submitted text after inbound admission, with or without a reload", async ({ page }) => {
+  const directory = await mkdtemp(join(process.env.SWAGE_E2E_INVOCATION_DIR!, "inbound-rewrite-"));
+  const plugin = "test-inbound-replay";
+  const original = "Repeat this inbound fixture";
+  const rewritten = `${original} [rewritten]`;
+  await writeFile(join(directory, "plugin.toml"), `
+name = "${plugin}"
+version = "1"
+description = "Rewrites one test fixture input."
+script = "plugin.js"
+
+[[provides.hooks]]
+point = "message_inbound"
+mode = "rewrite"
+`);
+  await writeFile(join(directory, "plugin.js"), `
+swage.provide.hook("message_inbound", (event) =>
+  event.content.startsWith("${original}")
+    ? { action: "rewrite", event: { content: event.content + " [rewritten]" } }
+    : { action: "continue" });
+`);
+  await expect(await page.request.post("/api/plugins", { data: { source_path: directory } })).toBeOK();
+  await expect(await page.request.put(`/api/plugins/${plugin}/enablement`, { data: { enabled: true } })).toBeOK();
+  const response = await page.request.get("/api/turn-graph");
+  await expect(response).toBeOK();
+  const { active, revisions }: TurnGraphResponse = await response.json();
+  const graph = revisions.find((revision) => revision.revision === active)!.graph;
+  const revision = await page.request.post("/api/turn-graph/revisions", {
+    data: { graph: { ...graph, hooks: [...(graph.hooks ?? []), { point: "message_inbound", plugin, mode: "rewrite" }] } },
+  });
+  await expect(revision).toBeOK();
+  expect(await revision.json()).toMatchObject({ activation: "active" });
+
+  const composer = page.getByRole("textbox", { name: "Message" });
+  const sendButton = page.getByRole("button", { name: "Send", exact: true });
+  const askAgain = page.getByRole("button", { name: "Ask again", exact: true });
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  const userMessages = page.getByLabel("Your message");
+  const recordedPrompt = async (text: string) => (await providerRequests())
+    .map(({ prompt }) => prompt)
+    .filter((prompt) => typeof prompt === "string" && prompt.startsWith(text));
+
+  async function sendRewritten(prompt: string) {
+    await page.goto("/");
+    await openComposer(page);
+    await composer.fill(prompt);
+    await sendButton.click();
+    await expect(userMessages.getByText(`${prompt} [rewritten]`, { exact: true })).toBeVisible();
+  }
+
+  await sendRewritten(original);
+  await expect(askAgain).toBeEnabled();
+  await askAgain.click();
+  await expect(threads).not.toHaveValue("");
+  await expect(askAgain).toBeEnabled();
+  expect(await recordedPrompt(original)).toEqual([rewritten, rewritten]);
+
+  await threads.selectOption({ label: "Main thread" });
+  await expect(threads).toHaveValue("");
+  await page.reload();
+  await expect(userMessages.getByText(rewritten, { exact: true })).toBeVisible();
+  await askAgain.click();
+  await expect(threads).not.toHaveValue("");
+  await expect(askAgain).toBeEnabled();
+  expect((await recordedPrompt(original)).at(-1)).toBe(rewritten);
+
+  const editOriginal = `${original}: edit`;
+  await sendRewritten(editOriginal);
+  await expect(askAgain).toBeEnabled();
+  await page.getByRole("button", { name: "Edit message", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "Edit message", exact: true });
+  await expect(editor).toHaveValue(editOriginal);
+  await editor.press("End");
+  await editor.pressSequentially(" with a correction");
+  await page.getByRole("button", { name: "Send edited message", exact: true }).click();
+  await expect(threads).not.toHaveValue("");
+  await expect(askAgain).toBeEnabled();
+  expect((await recordedPrompt(editOriginal)).at(-1)).toBe(`${editOriginal} with a correction [rewritten]`);
+
+  // The provider rejects this prompt with a terminal error, exposing Retry.
+  const failed = `${original}: failed batch second`;
+  await sendRewritten(failed);
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  await expect(retry).toBeEnabled();
+  await retry.click();
+  await expect(retry).toHaveCount(2);
+  expect(await recordedPrompt(failed)).toEqual([`${failed} [rewritten]`, `${failed} [rewritten]`]);
 });
 
 test("cancels an active turn from the rendered conversation", async ({ page }) => {
@@ -728,28 +907,66 @@ test("settles a reconnected turn while another conversation is open", async ({ p
   await send(page, "Which conversation stays in view?");
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   const other = new URL(page.url()).pathname;
-  let interruptedSocket: WebSocketRoute | undefined;
-  await page.routeWebSocket(isConversationSocket, (socket) => {
-    socket.connectToServer();
-    interruptedSocket ??= socket;
+  const gateId = randomUUID();
+  const prompt = `reconnect this turn ${gateId}`;
+  // The return read finds the ending without a separate session notification.
+  await page.routeWebSocket((url) => url.pathname === "/api/work-surface/ws", (socket) => {
+    const gateway = socket.connectToServer();
+    gateway.onMessage((message) => {
+      if (JSON.parse(String(message)).type !== "session_updated") socket.send(message);
+    });
   });
-  await send(page, "finish an off-screen turn");
+  let interruptedSocket: WebSocketRoute | undefined;
+  await page.routeWebSocket(
+    (url) => isConversationSocket(url) && url.pathname !== `/api${other}/ws`,
+    (socket) => {
+      const gateway = socket.connectToServer();
+      if (!interruptedSocket) {
+        interruptedSocket = socket;
+        return;
+      }
+      // The reconnect carries live output but the page misses the terminal frames.
+      gateway.onMessage((message) => {
+        const event = JSON.parse(String(message));
+        if (event.type === "token") socket.send(message);
+      });
+    },
+  );
+
+  await send(page, prompt);
   const running = new URL(page.url()).pathname;
-  await expect(page.getByLabel("Assistant message")).toContainText("The turn began.");
+  await expect(page.getByLabel("Assistant message")).toContainText("First half before disconnect.");
   const switcher = page.getByRole("combobox", { name: "Active conversation" });
   await switcher.selectOption(other.split("/").at(-1)!);
   await expect(page).toHaveURL(other);
   await expect(page.getByLabel("Your message").getByText("Which conversation stays in view?", { exact: true })).toBeVisible();
+
+  const detailPath = `/api${running}`;
+  const recovery = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === detailPath && response.request().method() === "GET",
+  );
   await interruptedSocket!.close({ code: 4000 });
-  // Wait on the gateway's completed transcript while the other session is in view.
+  const snapshot = await (await recovery).json();
+  expect(snapshot.messages).toEqual(expect.arrayContaining([
+    expect.objectContaining({ content: prompt, turn_state: "processing" }),
+  ]));
+
+  await writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `reconnect-${gateId}`), "");
+  const reply = "First half before disconnect. Second half after reconnect.";
   await expect.poll(async () => {
-    const response = await page.request.get(`/api${running}`);
+    const response = await page.request.get(detailPath);
     const detail = await response.json();
-    return detail.messages.some((message: { content: string }) => message.content.includes("The off-screen turn finished."));
-  }).toBe(true);
+    return detail.messages;
+  }).toEqual(expect.arrayContaining([
+    expect.objectContaining({ role: "assistant", content: reply, turn_state: "completed" }),
+  ]));
+
   await switcher.selectOption(running.split("/").at(-1)!);
-  await expect(page.getByLabel("Assistant message").getByText(/The off-screen turn finished/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
+  await expect(page).toHaveURL(running);
+  const shown = page.getByLabel("Assistant message");
+  await expect(shown).toHaveCount(1);
+  await expect(shown).toContainText(reply);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 });
 
 test("reports that a denied tool call did not run before and after reload", async ({ page }) => {
@@ -1018,7 +1235,14 @@ test("keeps a long topic heading compact and all workspace controls visible", as
   await expect(heading).toBeVisible();
   const bounds = await heading.boundingBox();
   expect(bounds!.height).toBeLessThanOrEqual(80);
-  await expect(page.getByRole("button", { name: "Attach workspace", exact: true })).toBeInViewport({ ratio: 1 });
+  for (const control of [
+    page.getByRole("textbox", { name: "Repository folder" }),
+    page.getByRole("textbox", { name: "Label (optional)" }),
+    page.getByRole("checkbox", { name: "Allow file changes" }),
+    page.getByRole("button", { name: "Attach workspace", exact: true }),
+  ]) {
+    await expect(control).toBeInViewport({ ratio: 1 });
+  }
   const rows = page.locator(".record-row");
   await expect(rows).toHaveCount(3);
   for (const row of await rows.all()) {

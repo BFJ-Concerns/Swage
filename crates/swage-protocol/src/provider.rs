@@ -47,6 +47,20 @@ pub struct ToolCall {
     pub arguments: serde_json::Value,
 }
 
+/// The outcome of executing a tool call.
+///
+/// `is_error` distinguishes a tool that ran but produced an error message
+/// (e.g. command not found, permission denied) from one that succeeded.
+/// Both cases carry a `content` string the model can read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ToolResult {
+    /// Matches the `call_id` on the originating `ToolCall`.
+    pub call_id: String,
+    pub content: String,
+    /// True when the tool execution failed; false on success.
+    pub is_error: bool,
+}
+
 /// The control a provider adapter puts on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]

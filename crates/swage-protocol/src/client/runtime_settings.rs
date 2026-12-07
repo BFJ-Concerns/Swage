@@ -360,6 +360,12 @@ runtime_settings! {
     }
     /// Memory curation for attended conversations.
     section memory in "automation" as MemoryConfig / PartialMemoryConfig {
+        /// Whether the curator reads conversations you are in into your memory once they go quiet. Off stops every pass it would run unasked; an instruction you give it in Settings still runs.
+        curator: bool = true => {
+            label: "Memory curator",
+            levels: [Global],
+            input_label: "Curate memory from idle conversations",
+        },
         /// Minutes a conversation you are in must have been idle before the curator reads what was said into your memory.
         #[ts(type = "number")]
         curator_idle_minutes: u64 = 10 => {
@@ -660,7 +666,7 @@ mod tests {
     fn collecting_runtime_sections_keeps_the_save_envelope_closed() {
         let mut body = json!({
             "providers": {}, "default_provider": "", "models": {}, "default_model": "",
-            "memory": { "curator_idle_minutes": 15 }
+            "memory": { "curator": true, "curator_idle_minutes": 15 }
         });
         let request: SaveSettingsRequest = serde_json::from_value(body.clone()).unwrap();
         assert_eq!(request.runtime.memory.unwrap().curator_idle_minutes, 15);

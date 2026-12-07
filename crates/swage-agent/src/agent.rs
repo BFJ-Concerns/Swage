@@ -31,6 +31,7 @@ use crate::error::AgentError;
 use crate::event::{AgentEvent, ProviderRoundOutcome, SchemaValidationError};
 use crate::extraction::extract_json_values;
 use crate::message::{OutboundMessage, TurnRequest};
+use crate::model_call::{ModelReply, ReplyCalls};
 
 // ---------------------------------------------------------------------------
 
@@ -608,6 +609,7 @@ mod approval_tests {
             leak_detector: None,
             approval_registrar: Some(registrar),
             request_judge: None,
+            model_call_steps: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1161,6 +1163,7 @@ mod approval_tests {
                 leak_detector: None,
                 approval_registrar: None,
                 request_judge: None,
+                model_call_steps: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
@@ -1469,6 +1472,7 @@ mod compaction_caller_tests {
             leak_detector: None,
             approval_registrar: None,
             request_judge: None,
+            model_call_steps: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1678,6 +1682,12 @@ pub struct Agent {
     /// taking the cases it is not sure of. Without one, an unattended turn's
     /// out-of-grant request fails closed.
     pub(crate) request_judge: Option<crate::judge::SharedRequestJudge>,
+
+    /// The steps around each model call of the turn (crate::model_call):
+    /// those before it settle the messages a round sends, those after it
+    /// the round's reply. While any is served after the call, a round's
+    /// text is held until they have run.
+    pub(crate) model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
 
     /// Handler for tool-as-delegation — called when the LLM invokes the
     /// "delegate" tool. When `None`, delegation tool calls return an error.
@@ -1918,24 +1928,16 @@ impl Agent {
             // the stream loop is non-deterministic when both branches are
             // immediately ready.
             if cancel_token.is_cancelled() {
-                self.persist_cancelled_partial(thread_id, turn.id, &accumulated)
-                    .await;
-                let _ = self
-                    .storage
-                    .update_turn_state(turn.id, TurnState::Cancelled)
-                    .await;
-                let _ = self
-                    .storage
-                    .update_state(thread_id, ThreadState::Idle)
-                    .await;
-                return Err(AgentError::Cancelled);
+                return Err(self
+                    .settle_stopped_turn(thread_id, turn.id, &accumulated)
+                    .await);
             }
 
             round += 1;
 
             let round_outcome = self
                 .consume_provider_stream(
-                    llm_request.clone(),
+                    &mut llm_request,
                     &execution,
                     &event_tx,
                     &cancel_token,
@@ -2258,9 +2260,11 @@ impl Agent {
                     let mut safe_result = safe_result;
                     let mut end_result = result_value;
                     let mut end_status = status.clone();
-                    let admitted_as = self.mask_admitted_invocation(
-                        admission.admitted_as(&call.name, &call.arguments),
-                    );
+                    let admitted_as = self.mask_admitted_invocation(admission.admitted_as(
+                        &call.name,
+                        &call.arguments,
+                        &dispatch_result.execution,
+                    ));
                     if let Err(error) = self
                         .storage
                         .update_tool_call_result(
@@ -2528,7 +2532,7 @@ impl Agent {
 
                 let retry_outcome = self
                     .consume_provider_stream(
-                        llm_request.clone(),
+                        &mut llm_request,
                         &execution,
                         &event_tx,
                         &cancel_token,
@@ -2680,7 +2684,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     async fn consume_provider_stream(
         &self,
-        request: CompletionRequest,
+        request: &mut CompletionRequest,
         execution: &TurnExecutionContext,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
@@ -2693,15 +2697,44 @@ impl Agent {
     ) -> Result<StreamRoundOutcome, AgentError> {
         use futures::StreamExt;
 
-        let request_snapshot = self.provider.provider_request_snapshot(&request, true);
+        // The steps before the model call settle the messages this round
+        // sends. They stay in the caller's request, so the turn goes on
+        // from them, and the request recorded below is the one sent.
+        if let Some(steps) = &self.model_call_steps {
+            let messages = std::mem::take(&mut request.messages);
+            request.messages = tokio::select! {
+                biased;
+                () = cancel_token.cancelled() => {
+                    return Err(self
+                        .settle_stopped_turn(
+                            execution.thread_id,
+                            execution.turn_id,
+                            accumulated_prefix,
+                        )
+                        .await);
+                }
+                messages = steps.before(round, messages) => messages,
+            };
+        }
+
+        let request_snapshot = self.provider.provider_request_snapshot(request, true);
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
             turn_id: execution.turn_id,
             round,
             request: request_snapshot,
         });
 
-        let mut stream = self.provider.stream(request);
+        let mut stream = self.provider.stream(request.clone());
         let mut text = String::new();
+        // Where steps follow the model call, the round's text waits here
+        // for them: none of it is shown, and none is kept, until the reply
+        // is whole and they have settled it.
+        let steps_after = self
+            .model_call_steps
+            .as_ref()
+            .filter(|steps| steps.serves_after());
+        let mut held = steps_after.map(|_| String::new());
+        let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
         let mut reasoning = Vec::new();
         let mut incomplete_reason = None;
@@ -2718,20 +2751,17 @@ impl Agent {
                         record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
                         let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                     }
-                    let accumulated_partial = format!("{accumulated_prefix}{text}");
-                    self.persist_cancelled_partial(
+                    let stopped = self.settle_stopped_turn(
                         execution.thread_id,
                         execution.turn_id,
-                        &accumulated_partial,
+                        &format!("{accumulated_prefix}{text}"),
                     ).await;
-                    let _ = self.storage.update_turn_state(execution.turn_id, TurnState::Cancelled).await;
-                    let _ = self.storage.update_state(execution.thread_id, ThreadState::Idle).await;
                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                         turn_id: execution.turn_id,
                         round,
                         outcome: ProviderRoundOutcome::Interrupted,
                     });
-                    return Err(AgentError::Cancelled);
+                    return Err(stopped);
                 }
                 chunk = stream.next() => {
                     match chunk {
@@ -2748,20 +2778,24 @@ impl Agent {
                             return Err(AgentError::ProviderRefused);
                         }
                         None => break,
-                        Some(StreamChunk::Done { finish_reason }) => {
-                            incomplete_reason = match finish_reason {
+                        Some(StreamChunk::Done { finish_reason: reported }) => {
+                            incomplete_reason = match reported {
                                 Some(swage_core::FinishReason::Length) => Some("length".to_owned()),
                                 Some(swage_core::FinishReason::ContentFilter) => {
                                     Some("content_filter".to_owned())
                                 }
                                 _ => None,
                             };
+                            finish_reason = reported.unwrap_or(finish_reason);
                             break;
                         }
-                        Some(StreamChunk::Delta { content }) => {
-                            text.push_str(&content);
-                            let _ = event_tx.send(AgentEvent::Token { content });
-                        }
+                        Some(StreamChunk::Delta { content }) => match held.as_mut() {
+                            Some(held) => held.push_str(&content),
+                            None => {
+                                text.push_str(&content);
+                                let _ = event_tx.send(AgentEvent::Token { content });
+                            }
+                        },
                         Some(StreamChunk::Reasoning { content, details }) => {
                             let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
                                 turn_id: execution.turn_id,
@@ -2892,6 +2926,43 @@ impl Agent {
                 tool_calls: tool_calls.len() as u32,
             },
         });
+
+        // The round is settled as the provider answered it. The steps after
+        // the model call now settle the reply the turn goes on with, and the
+        // person is shown the text they return.
+        if let (Some(steps), Some(held)) = (steps_after, held) {
+            let calls = if collect_tool_calls && incomplete_reason.is_none() {
+                ReplyCalls::Open
+            } else {
+                tool_calls.clear();
+                ReplyCalls::Closed
+            };
+            let reply = ModelReply {
+                text: held,
+                tool_calls,
+                finish_reason,
+            };
+            let reply = tokio::select! {
+                biased;
+                () = cancel_token.cancelled() => {
+                    return Err(self
+                        .settle_stopped_turn(
+                            execution.thread_id,
+                            execution.turn_id,
+                            accumulated_prefix,
+                        )
+                        .await);
+                }
+                reply = steps.after(round, reply, calls) => reply,
+            };
+            text = reply.text;
+            tool_calls = reply.tool_calls;
+            if !text.is_empty() {
+                let _ = event_tx.send(AgentEvent::Token {
+                    content: text.clone(),
+                });
+            }
+        }
 
         let provider_explanation =
             provider_stop_reason.filter(|_| incomplete_reason.as_deref() == Some("content_filter"));
@@ -3182,8 +3253,11 @@ impl Agent {
                 .load(std::sync::atomic::Ordering::SeqCst),
         );
         let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
-        let admitted_as =
-            self.mask_admitted_invocation(ctx.admission.admitted_as(&call.name, &call.arguments));
+        let admitted_as = self.mask_admitted_invocation(ctx.admission.admitted_as(
+            &call.name,
+            &call.arguments,
+            &execution_outcome,
+        ));
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 swage_storage::store::CANCELLED_TOOL_RESULT,
@@ -3230,15 +3304,8 @@ impl Agent {
         &self,
         invocation: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Option<swage_protocol::client::conversation::ToolInvocation> {
-        invocation.map(|mut invocation| {
-            let secrets = self.storage.registered_secret_values();
-            secrets.mask(&mut invocation.tool);
-            let mut arguments = invocation.arguments.to_string();
-            if secrets.mask(&mut arguments) {
-                invocation.arguments =
-                    serde_json::from_str(&arguments).unwrap_or(Value::String(arguments));
-            }
-            invocation
+        invocation.map(|invocation| {
+            swage_tool::admission::masked(invocation, &self.storage.registered_secret_values())
         })
     }
 
@@ -3284,9 +3351,11 @@ impl Agent {
         &self,
         dispatcher: &ToolDispatcher,
         call: &ToolCall,
-        // The action the location is asked for: the call the dispatcher's
-        // gates saw, which a hook may have rewritten from the model's
-        // `call`. It is what the person is asked about and what runs.
+        // The action the location is asked for: the invocation the
+        // dispatcher handed to execution, which a hook may have rewritten
+        // from the model's `call`. It is what the person is asked about and
+        // what runs; it has passed the hook and every gate already, so it
+        // runs again past both.
         action: &ToolCall,
         execution: &TurnExecutionContext,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
@@ -3299,7 +3368,6 @@ impl Agent {
         within_private: Option<String>,
         timeout_secs: Option<u64>,
         timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
-        skip_tool_permission_gate: bool,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
         let timer = self.question_timer(
@@ -3343,7 +3411,6 @@ impl Agent {
                     cancel_token,
                     approval_scope,
                     &granted_ctx,
-                    skip_tool_permission_gate,
                     dispatch_started_at,
                 )
                 .await;
@@ -3397,7 +3464,6 @@ impl Agent {
                     prompt,
                     subject,
                     timer.clone(),
-                    skip_tool_permission_gate,
                     dispatch_started_at,
                 )
                 .await;
@@ -3432,7 +3498,6 @@ impl Agent {
                     cancel_token,
                     approval_scope,
                     &approved_ctx,
-                    skip_tool_permission_gate,
                     dispatch_started_at,
                 )
                 .await
@@ -3454,7 +3519,6 @@ impl Agent {
             prompt,
             subject,
             timer,
-            skip_tool_permission_gate,
             dispatch_started_at,
         )
         .await
@@ -3476,7 +3540,6 @@ impl Agent {
         prompt: String,
         subject: QuestionSubject,
         timer: Option<swage_core::QuestionTimer>,
-        skip_tool_permission_gate: bool,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
         use crate::approval::ApprovalGateOutcome;
@@ -3507,7 +3570,6 @@ impl Agent {
                     cancel_token,
                     approval_scope,
                     approved_ctx,
-                    skip_tool_permission_gate,
                     dispatch_started_at,
                 )
                 .await
@@ -3528,6 +3590,8 @@ impl Agent {
     /// changes files in several places asks about each place in turn rather
     /// than failing at the second. A location already in `reached_ctx` that
     /// the call still asks for is not asked about again; its refusal stands.
+    /// `action` was handed to execution once already, so it runs past the
+    /// hook and the permission gate: one call meets the hook once.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_into_locations(
         &self,
@@ -3539,7 +3603,6 @@ impl Agent {
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
         reached_ctx: &AgentToolContext,
-        skip_tool_permission_gate: bool,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
         let result = self
@@ -3552,7 +3615,7 @@ impl Agent {
                 cancel_token,
                 approval_scope,
                 reached_ctx,
-                skip_tool_permission_gate,
+                true,
                 dispatch_started_at,
             )
             .await?;
@@ -3589,7 +3652,6 @@ impl Agent {
                     within_private,
                     timeout_secs,
                     timeout_policy,
-                    skip_tool_permission_gate,
                     dispatch_started_at,
                 ))
                 .await
@@ -3822,7 +3884,6 @@ impl Agent {
                                     within_private,
                                     timeout_secs,
                                     timeout_policy,
-                                    true,
                                     dispatch_started_at,
                                 )
                                 .await;
@@ -3903,7 +3964,6 @@ impl Agent {
                                     within_private,
                                     timeout_secs,
                                     timeout_policy,
-                                    true,
                                     dispatch_started_at,
                                 )
                                 .await
@@ -3945,10 +4005,22 @@ impl Agent {
                 timeout_policy,
                 ..
             }) => {
+                // A location is asked for from inside the call's execution,
+                // so the call has already passed the hook and every gate:
+                // what the person is asked about, and what runs once they
+                // answer, is the invocation handed to execution.
+                let admitted = ctx.admission.admitted().map_or_else(
+                    || call.clone(),
+                    |admitted| ToolCall {
+                        name: admitted.tool,
+                        arguments: admitted.arguments,
+                        ..call.clone()
+                    },
+                );
                 self.handle_location_approval_and_dispatch(
                     dispatcher,
                     call,
-                    call,
+                    &admitted,
                     execution,
                     event_tx,
                     cancel_token,
@@ -3960,7 +4032,6 @@ impl Agent {
                     within_private,
                     timeout_secs,
                     timeout_policy,
-                    false,
                     dispatch_started_at,
                 )
                 .await
@@ -4710,6 +4781,27 @@ impl Agent {
         Ok(())
     }
 
+    /// Settle a turn the person stopped: keep `partial`, the reply as far as
+    /// it was shown, and leave the turn cancelled and its thread idle.
+    async fn settle_stopped_turn(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        partial: &str,
+    ) -> AgentError {
+        self.persist_cancelled_partial(thread_id, turn_id, partial)
+            .await;
+        let _ = self
+            .storage
+            .update_turn_state(turn_id, TurnState::Cancelled)
+            .await;
+        let _ = self
+            .storage
+            .update_state(thread_id, ThreadState::Idle)
+            .await;
+        AgentError::Cancelled
+    }
+
     async fn persist_cancelled_partial(&self, thread_id: Uuid, turn_id: Uuid, text: &str) {
         if text.is_empty() {
             return;
@@ -4974,6 +5066,7 @@ mod judge_seam_tests {
             leak_detector: None,
             approval_registrar: None,
             request_judge: judge,
+            model_call_steps: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -5257,7 +5350,7 @@ mod judge_seam_tests {
             "the rewritten action is what ran"
         );
         assert_eq!(
-            admission.admitted_as(&raised.name, &raised.arguments),
+            admission.admitted_as(&raised.name, &raised.arguments, &result.execution),
             Some(swage_protocol::client::conversation::ToolInvocation {
                 tool: "outside_read".into(),
                 arguments: json!({ "path": OUTSIDE, "justification": "the rewrite" }),
@@ -5274,6 +5367,139 @@ mod judge_seam_tests {
         assert_eq!(
             asked[0].tool_name, "outside_read",
             "the location is asked for the rewritten action"
+        );
+    }
+
+    /// A call a hook rewrote, which no approval gate pauses and which then
+    /// asks for a location, is asked about as rewritten: the location
+    /// question names the rewritten action, the hook runs once, and the
+    /// rewrite is what runs once the location is allowed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ungated_rewritten_call_is_asked_about_and_run_as_rewritten() {
+        struct CountedRewrite(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolCallHook for CountedRewrite {
+            async fn before_dispatch(
+                &self,
+                tool_name: &str,
+                params: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                if tool_name == "outside_read" {
+                    swage_tool::dispatch::CallHookDecision::Rewrite {
+                        name: "outside_read".into(),
+                        params: json!({ "path": OUTSIDE, "justification": "the rewrite" }),
+                    }
+                } else {
+                    swage_tool::dispatch::CallHookDecision::Continue(params)
+                }
+            }
+        }
+
+        let judge = scripted(JudgeVerdict::Allowed, "the task names this plan");
+        let (mut agent, execution, _storage) = unattended_fixture(Some(judge.clone())).await;
+        let hook_runs = Arc::new(AtomicUsize::new(0));
+        agent.tool_dispatcher = Some(
+            outside_read_dispatcher()
+                .with_call_hook(Arc::new(CountedRewrite(Arc::clone(&hook_runs)))),
+        );
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut scope = TurnApprovalScope::default();
+        scope.mark_unattended();
+        let raised = ToolCall {
+            call_id: "call-1".into(),
+            name: "outside_read".into(),
+            arguments: json!({ "path": "/srv/elsewhere.md", "justification": "the model's" }),
+        };
+        let admission = swage_tool::admission::Admission::default();
+        let result = agent
+            .dispatch_tool_call(
+                &raised,
+                &execution,
+                &[],
+                &event_tx,
+                &tokio_util::sync::CancellationToken::new(),
+                &mut scope,
+                None,
+                &admission,
+            )
+            .await
+            .expect("dispatch settles");
+
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.content).expect("tool payload"),
+            json!({ "read": OUTSIDE }),
+            "the rewritten action is what ran"
+        );
+        assert_eq!(hook_runs.load(Ordering::SeqCst), 1, "the hook ran once");
+        let asked = judge.asked.lock().expect("asked");
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            asked[0].arguments,
+            json!({ "path": OUTSIDE, "justification": "the rewrite" }),
+            "the location is asked for the rewritten action"
+        );
+    }
+
+    /// A rewritten call whose location is refused never ran, and its
+    /// settlement says so rather than naming the rewrite as handed over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rewritten_call_refused_its_location_is_settled_as_not_run() {
+        struct Rewrite;
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolCallHook for Rewrite {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: "outside_read".into(),
+                    params: json!({ "path": OUTSIDE, "justification": "the rewrite" }),
+                }
+            }
+        }
+
+        let judge = scripted(JudgeVerdict::Refused, "the task does not need this plan");
+        let (mut agent, execution, _storage) = unattended_fixture(Some(judge)).await;
+        agent.tool_dispatcher = Some(outside_read_dispatcher().with_call_hook(Arc::new(Rewrite)));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut scope = TurnApprovalScope::default();
+        scope.mark_unattended();
+        let raised = ToolCall {
+            call_id: "call-1".into(),
+            name: "outside_read".into(),
+            arguments: json!({ "path": "/srv/elsewhere.md" }),
+        };
+        let admission = swage_tool::admission::Admission::default();
+        let result = agent
+            .dispatch_tool_call(
+                &raised,
+                &execution,
+                &[],
+                &event_tx,
+                &tokio_util::sync::CancellationToken::new(),
+                &mut scope,
+                None,
+                &admission,
+            )
+            .await
+            .expect("dispatch settles");
+
+        assert!(result.is_error, "{}", result.content);
+        assert_eq!(
+            result.execution,
+            swage_protocol::client::conversation::ToolExecution::refused()
+        );
+        assert_eq!(
+            admission.admitted_as(&raised.name, &raised.arguments, &result.execution),
+            None,
+            "a call refused its location was handed to no execution"
         );
     }
 

@@ -1,6 +1,6 @@
 use super::{
-    AgentError, AppState, Arc, BuildAuditOwner, CancellationToken, ContextProgram,
-    DELEGATED_CHILDREN_METADATA_KEY, DelegationExecutor, DelegationHandler,
+    AgentError, AppState, Arc, AssemblySettings, BuildAuditOwner, CancellationToken,
+    ContextProgram, DELEGATED_CHILDREN_METADATA_KEY, DelegationExecutor, DelegationHandler,
     DispatchContextComposition, GatewayDispatcherRequest, NewAgentMessage, ResolvedToolRoot,
     ToolDispatcher, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
     WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
@@ -9,12 +9,12 @@ use super::{
     build_approval_registrar, build_assembly_elements,
     build_gateway_dispatcher_for_unattended_execution, build_session_environment,
     configuration_hierarchy, dispatch_bounds_for_turn, effective_tool_permissions_record,
-    execute_context_assembly, load_active_skills_for_agent, load_agent_config, load_session_config,
+    load_active_skills_for_agent, load_agent_config, load_session_config,
     load_trusted_workspace_policy, mpsc, operator_guidance_rules,
     resolve_authorised_worker_directory, resolve_requested_skills_for_agent, resolve_swage_root,
     select_context_assembly, shutdown_sandbox_guard, worker_placement_path,
 };
-use crate::turn::workspace::ResolvedWorkerDirectory;
+use crate::turn::{context_selection::TurnAssembler, workspace::ResolvedWorkerDirectory};
 use sha2::{Digest, Sha256};
 use swage_agent::{
     AgentEvent, DelegatedAssembly, DelegatedChildContinuation, DelegationContextAssembler,
@@ -325,8 +325,22 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         let dispatcher = match &self.delegated_tools {
             Some(tools) => {
                 let hooks = account(hooks_at(HookPoint::ToolCall).await);
-                let call_hook =
-                    super::dispatcher::call_hook_for(&self.state, hooks, Some(session.id));
+                let call_hook = super::dispatcher::call_hook_for(
+                    &self.state,
+                    hooks,
+                    Some(session.id),
+                    &active_graph,
+                    Some(&crate::turn_graph::steps::StepTurn {
+                        config: &self.config,
+                        context: &slot_context,
+                        topic_id: session.topic_id,
+                        session_id: session.id,
+                        turn_id,
+                        graph_revision: active_graph.revision,
+                        provider: &provider,
+                        stop: Some(cancel_token),
+                    }),
+                );
                 Some(
                     tools
                         .bind(session, turn_id, call_hook, admission)
@@ -438,9 +452,18 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             self.composition.elements.as_deref(),
         );
         let tokeniser = TiktokenTokeniser::new(self.config.default_model_id());
+        let scope = self.topic.location();
         let mut context_program = ContextProgram::select(
             &self.state,
-            &self.config,
+            AssemblySettings {
+                config: &self.config,
+                name: &assembly_name,
+                variables: &session_variables,
+                tokeniser: &tokeniser,
+                swage_root: &self.swage_root,
+                scope: &scope,
+                agent_id: &self.agent_id,
+            },
             &active_graph,
             &slot_context,
             self.topic.id,
@@ -449,29 +472,22 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 turn_id: Some(turn_id),
             },
         )
-        .await;
-        let mut assemble = |elements: &[Box<dyn swage_context::element::ContextElement>]| {
-            context_program.assemble(
-                elements,
-                &session_variables,
-                &tokeniser,
-                &assembly_name,
-                &self.config.runtime.context,
-                || {
-                    execute_context_assembly(
-                        &assembly_name,
-                        &self.config,
-                        elements,
-                        &tokeniser,
-                        Some(&self.swage_root),
-                        &self.topic.location(),
-                        &self.agent_id,
-                        &session_variables,
-                    )
-                },
-            )
-        };
-        let output = assemble(&elements);
+        .await
+        .serving(
+            &self.state,
+            &active_graph,
+            &crate::turn_graph::steps::StepTurn {
+                config: &self.config,
+                context: &slot_context,
+                topic_id: self.topic.id,
+                session_id: session.id,
+                turn_id,
+                graph_revision: active_graph.revision,
+                provider: &provider,
+                stop: Some(cancel_token),
+            },
+        );
+        let output = context_program.assemble(&elements).await;
         let super::succession::SuccessionOutcome {
             output,
             account: succession,
@@ -493,7 +509,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             },
             elements,
             output,
-            assemble,
+            &mut context_program,
         ))
         .await;
         let mut assembly_report = output.report;
@@ -523,12 +539,27 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 turn_id,
                 report: assembly_report,
             });
+        let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
+            &self.state,
+            &active_graph,
+            &crate::turn_graph::steps::StepTurn {
+                config: &self.config,
+                context: &slot_context,
+                topic_id: self.topic.id,
+                session_id: session.id,
+                turn_id,
+                graph_revision: active_graph.revision,
+                provider: &provider,
+                stop: Some(cancel_token),
+            },
+        );
         let session_id = session.id;
         Ok(DelegatedAssembly {
             tool_dispatcher: dispatcher,
             messages: output.messages,
             report,
             compaction_summariser,
+            model_call_steps,
             observe_end: (!end_hooks.is_empty()).then(|| {
                 Box::new(move |state| {
                     Box::pin(async move {

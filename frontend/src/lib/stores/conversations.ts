@@ -37,7 +37,11 @@ export interface ConversationStore {
   readonly historyRecoveryIncomplete?: boolean;
   loadConversations(topicId: string | null): Promise<void>;
   refreshConversations?(): Promise<void>;
-  selectConversation(id: string, shouldInstall?: () => boolean): Promise<void>;
+  selectConversation(
+    id: string,
+    shouldInstall?: () => boolean,
+    onSelected?: (record: ConversationDetail) => void,
+  ): Promise<void>;
   // topicId is required by the underlying store but optional here so that
   // the router-aware proxy in App.svelte can satisfy this interface without
   // threading topicId through every intermediate component. `shouldInstall`
@@ -132,7 +136,7 @@ export interface ConversationStore {
   /** Show `threadId`'s messages, or the root thread's for null. */
   selectThread?(threadId: string | null): Promise<void>;
   /** Branch at the anchor and return the child ID once it is in view. */
-  branchFrom?(messageId: string, before?: boolean): Promise<string | null>;
+  branchFrom?(messageId: string, before?: boolean, signal?: AbortSignal): Promise<string | null>;
   /** Set the active branch aside and return to the root thread. */
   abandonActiveBranch?(): Promise<void>;
 }
@@ -197,17 +201,22 @@ export function createConversationStore(): ConversationStore & {
 
   // Load a conversation's root view and its branches together, so the
   // thread switcher never shows a stale set beside a fresh history.
-  async function loadConversationDetail(id: string, shouldInstall?: () => boolean): Promise<void> {
+  async function loadConversationDetail(
+    id: string,
+    shouldInstall: () => boolean,
+    onSelected?: (record: ConversationDetail) => void,
+  ): Promise<void> {
     const [detail, branches] = await Promise.all([
       api.getConversation(id),
       api.listBranches(id),
     ]);
-    if (shouldInstall && !shouldInstall()) return;
+    if (!shouldInstall()) return;
     rememberRoot(detail);
     activeConversationStore.set(detail);
     activeThreadIdStore.set(null);
     branchesStore.set(branches);
     markIncomplete(conversationViewKey(id, null), false);
+    onSelected?.(detail);
   }
 
   // Show one thread's messages inside the active conversation. The root is
@@ -380,6 +389,7 @@ export function createConversationStore(): ConversationStore & {
       role: MessageView["role"];
       origin?: MessageView["origin"];
       content: string;
+      submitted_content?: MessageView["submitted_content"];
       timestamp: string;
       turn_state: MessageView["turn_state"];
       thread_id?: string;
@@ -413,6 +423,7 @@ export function createConversationStore(): ConversationStore & {
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       role: message.role,
       content: message.content,
+      ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
       ...(message.id === undefined ? {} : { id: message.id }),
@@ -473,6 +484,7 @@ export function createConversationStore(): ConversationStore & {
       role: message.role === "assistant" ? "assistant" : "user",
       origin: message.origin,
       content: message.content,
+      ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
       timestamp: message.timestamp,
       turn_state: message.turn_state,
       thread_id: message.thread_id,
@@ -563,11 +575,13 @@ export function createConversationStore(): ConversationStore & {
       }
     },
 
-    async selectConversation(id, shouldInstall) {
+    async selectConversation(id, shouldInstall, onSelected) {
       const request = ++selectionRequest;
       isSelectingStore.set(true);
       try {
-        await loadConversationDetail(id, () => request === selectionRequest && (shouldInstall?.() ?? true));
+        await loadConversationDetail(
+          id, () => request === selectionRequest && (shouldInstall?.() ?? true), onSelected,
+        );
       } finally {
         if (request === selectionRequest) isSelectingStore.set(false);
       }
@@ -729,6 +743,7 @@ export function createConversationStore(): ConversationStore & {
         ...pending,
         id: message.id,
         content: message.content,
+        submitted_content: message.submitted_content,
         thread_id: message.thread_id,
         origin: message.origin,
         timestamp: message.timestamp,
@@ -796,7 +811,7 @@ export function createConversationStore(): ConversationStore & {
       await showThread(threadId);
     },
 
-    async branchFrom(messageId, before = false) {
+    async branchFrom(messageId, before = false, signal) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation) return null;
       const { id, root_thread_id } = activeConversation;
@@ -804,7 +819,7 @@ export function createConversationStore(): ConversationStore & {
       const request = selectionRequest;
       const sameConversation = () =>
         request === selectionRequest && get(activeConversationStore)?.id === id;
-      const sameView = () => sameConversation() && get(activeThreadIdStore) === selectedThread;
+      const sameView = () => !signal?.aborted && sameConversation() && get(activeThreadIdStore) === selectedThread;
       const parentThreadId = selectedThread ?? root_thread_id ?? (await api.getConversation(id)).root_thread_id;
       if (!sameView() || !parentThreadId) return null;
       const branch = await api.createBranch(id, parentThreadId, messageId, before);

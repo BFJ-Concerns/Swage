@@ -77,7 +77,7 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 #[cfg(test)]
 use context_selection::WORKING_NORMS_FAMILY_FALLBACK;
-use context_selection::{ContextProgram, execute_context_assembly, select_context_assembly};
+use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
 pub(crate) use delegation::*;
 use detached_delivery::deliver_detached_results;
 #[cfg(test)]
@@ -199,9 +199,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         other => Some(other),
     };
     let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
-    let announce_request_with_reply = unrecorded_input
-        .as_ref()
-        .is_some_and(|input| input.client_id.is_some());
+    let announce_request_with_reply = unrecorded_input.is_some();
     let result = Box::pin(coordinate_turn(
         state,
         session_id,
@@ -264,6 +262,27 @@ pub(super) async fn process_turn_with_composition_and_focus(
 /// on its own publishes its ending, clears `prepared_turn_id` and takes
 /// `held` to hand its session on.
 #[allow(clippy::too_many_arguments)]
+/// The graph revision a turn serves under: the active one, less the step a
+/// workflow worker's run serves when the turn is that worker's.
+async fn served_graph(
+    state: &AppState,
+    workflow_run_id: Option<Uuid>,
+) -> Result<Arc<crate::turn_graph::ActiveGraph>, GatewayError> {
+    let active = state.turn_graph.active();
+    let Some(run_id) = workflow_run_id else {
+        return Ok(active);
+    };
+    let step = state
+        .storage
+        .get_workflow_run(run_id)
+        .await?
+        .and_then(|run| run.models.graph_step);
+    Ok(match step {
+        Some(step) => Arc::new(active.without_step(&step)),
+        None => active,
+    })
+}
+
 async fn coordinate_turn(
     state: &AppState,
     session_id: Uuid,
@@ -574,7 +593,7 @@ async fn coordinate_turn(
     // resolved here against what serves this scope; an attachment skipped
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
-    let active_graph = state.turn_graph.active();
+    let active_graph = served_graph(state, workflow_run_id).await?;
     let slot_context =
         crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
     let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
@@ -599,7 +618,22 @@ async fn coordinate_turn(
     let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
     let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
-    let call_hook = dispatcher::call_hook_for(state, call_hooks, Some(session_id));
+    let call_hook = dispatcher::call_hook_for(
+        state,
+        call_hooks,
+        Some(session_id),
+        &active_graph,
+        Some(&crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            graph_revision: active_graph.revision,
+            provider: &hook_provider,
+            stop: Some(&cancel_token),
+        }),
+    );
 
     // Step 6: Canonicalise inbound content before persisting any thread message.
     // Input a drained queue recorded for this turn waits for this admission:
@@ -624,10 +658,17 @@ async fn coordinate_turn(
     let mut admitted = Vec::with_capacity(awaiting_admission.len());
     let mut refused = Vec::new();
     let mut modified_by_hooks = Vec::new();
+    let mut submitted_inputs = Vec::new();
     for message in &awaiting_admission {
         match admit_queued_message(state, &config, session_id, &inbound_plugin_hooks, message).await
         {
             Ok(result) => {
+                if message.origin == swage_storage::MessageOrigin::User {
+                    submitted_inputs.push(
+                        (message.content != result.canonical_content)
+                            .then(|| message.content.clone()),
+                    );
+                }
                 modified_by_hooks.extend(result.modified_by_hooks);
                 admitted.push((message.id, result.canonical_content));
             }
@@ -735,6 +776,10 @@ async fn coordinate_turn(
     .await;
 
     if !before_inbound.modified_by_hooks.is_empty() {
+        if awaiting_admission.is_empty() && origin == swage_storage::MessageOrigin::User {
+            submitted_inputs
+                .push((content != before_inbound.canonical_content).then(|| content.clone()));
+        }
         record_failed_turn_on_error(
             state,
             session_id,
@@ -746,6 +791,7 @@ async fn coordinate_turn(
                     &InboundAudit {
                         canonical_input: before_inbound.canonical_content.clone(),
                         modified_by_hooks: before_inbound.modified_by_hooks.clone(),
+                        submitted_inputs,
                     },
                 )
                 .await
@@ -837,10 +883,17 @@ async fn coordinate_turn(
                 .map_err(GatewayError::from),
         )
         .await?;
-        // A person's message reached their own view as they sent it; a row
-        // the platform composed — a schedule's brief, a workflow's prompt —
-        // reaches every open view here, so nobody learns of it on reload.
-        if origin != swage_storage::MessageOrigin::User {
+        // A request with a client ID already has an optimistic row. Send
+        // uncorrelated user requests on the ordered session relay, when
+        // this entry point publishes live conversation events.
+        let publish_session_request = origin == swage_storage::MessageOrigin::User
+            && client_id.is_none()
+            && state
+                .turn_event_deliveries
+                .lock()
+                .await
+                .contains_key(&prepared_turn_id);
+        if origin != swage_storage::MessageOrigin::User || publish_session_request {
             let view = record_failed_turn_on_error(
                 state,
                 session_id,
@@ -852,7 +905,15 @@ async fn coordinate_turn(
                 ),
             )
             .await?;
-            crate::service::announce_appended_message(state, session_id, view);
+            if publish_session_request {
+                let _ = ws_tx.send(ServerEvent::RequestRecorded {
+                    session_id,
+                    message: view,
+                });
+                crate::service::announce_session_updated(&state.broadcast, session_id);
+            } else {
+                crate::service::announce_appended_message(state, session_id, view);
+            }
         } else {
             crate::service::announce_session_updated(&state.broadcast, session_id);
         }
@@ -1034,7 +1095,15 @@ async fn coordinate_turn(
 
     let mut context_program = ContextProgram::select(
         state,
-        &config,
+        AssemblySettings {
+            config: &config,
+            name: &assembly_name,
+            variables: &session_variables,
+            tokeniser: &tokeniser,
+            swage_root,
+            scope: &scope,
+            agent_id: &session.agent_id,
+        },
         &active_graph,
         &slot_context,
         topic_id,
@@ -1043,29 +1112,22 @@ async fn coordinate_turn(
             turn_id: Some(prepared_turn_id),
         },
     )
-    .await;
-    let mut assemble = |elements: &[Box<dyn ContextElement>]| {
-        context_program.assemble(
-            elements,
-            &session_variables,
-            &tokeniser,
-            &assembly_name,
-            &config.runtime.context,
-            || {
-                execute_context_assembly(
-                    &assembly_name,
-                    &config,
-                    elements,
-                    &tokeniser,
-                    Some(swage_root),
-                    &scope,
-                    &session.agent_id,
-                    &session_variables,
-                )
-            },
-        )
-    };
-    let output = assemble(&elements);
+    .await
+    .serving(
+        state,
+        &active_graph,
+        &crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            graph_revision: active_graph.revision,
+            provider: &hook_provider,
+            stop: Some(&cancel_token),
+        },
+    );
+    let output = context_program.assemble(&elements).await;
     let succession::SuccessionOutcome {
         output,
         account: succession_record,
@@ -1087,7 +1149,7 @@ async fn coordinate_turn(
         },
         elements,
         output,
-        assemble,
+        &mut context_program,
     ))
     .await;
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
@@ -1188,6 +1250,20 @@ async fn coordinate_turn(
     )?;
     let model_name = config.default_model_id().to_string();
     let provider_route = crate::startup::selected_provider_route(&config);
+    let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
+        state,
+        &active_graph,
+        &crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &slot_context,
+            topic_id,
+            session_id,
+            turn_id: prepared_turn_id,
+            graph_revision: active_graph.revision,
+            provider: &hook_provider,
+            stop: Some(&cancel_token),
+        },
+    );
     let agent_handle = launch_turn_runtime(
         state,
         RuntimeLaunch {
@@ -1207,6 +1283,7 @@ async fn coordinate_turn(
             user_message: before_inbound.canonical_content.clone(),
             assembled_messages,
             compaction_summariser,
+            model_call_steps,
             agent_config,
             dispatcher,
             compaction_focus,
@@ -1458,13 +1535,8 @@ async fn coordinate_turn(
     // `turn_end` run: the next message need not wait on them. Whatever
     // queued behind the turn drains only if nothing has taken the session
     // in the meantime (`hand_off`).
-    turn_release::publish_recorded_ending(
-        state,
-        session_id,
-        final_turn_id,
-        !reuse_persisted_input && client_id.is_some(),
-    )
-    .await;
+    turn_release::publish_recorded_ending(state, session_id, final_turn_id, !reuse_persisted_input)
+        .await;
     *prepared_turn_slot = None;
     let drain = match held.take() {
         Some(owner) => turn_release::hand_off(state, owner, None).await,

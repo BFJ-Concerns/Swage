@@ -1273,17 +1273,17 @@ pub struct NewAuditEvent {
     pub metadata: serde_json::Value,
 }
 
-/// A single agent turn within a thread.
-///
-/// Turns belong to a thread (not directly to a session). Each turn captures
-/// one round-trip with the LLM: the user's input, the model's response, and
-/// the token counts for billing and context management.
+/// An inbound rewrite and the inputs as submitted.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InboundAudit {
     /// Final canonical input after `BeforeInbound` hook processing.
     pub canonical_input: String,
     /// Ordered hook names that returned `ContinueModified`.
     pub modified_by_hooks: Vec<String>,
+    /// Original text for rewritten person-authored inputs, in their
+    /// recorded order. An unchanged input needs no separate copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submitted_inputs: Vec<Option<String>>,
 }
 
 /// A turn's execution isolation, recorded when its dispatcher settles:
@@ -1326,6 +1326,11 @@ impl TurnIsolation {
     }
 }
 
+/// A single agent turn within a thread.
+///
+/// Turns belong to a thread (not directly to a session). Each turn captures
+/// one round-trip with the LLM: the user's input, the model's response, and
+/// the token counts for billing and context management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
     pub id: Uuid,
@@ -2541,6 +2546,13 @@ pub struct NewMessage {
     pub agent_id: String,
 }
 
+/// Request settings that belong to one turn and cannot be shared by a batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuedTurnOptions {
+    pub output_schema: Option<serde_json::Value>,
+    pub compaction_focus: Option<String>,
+}
+
 /// A message accepted while the session's turn was running, waiting in
 /// arrival order to be the next turn's input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2557,6 +2569,7 @@ pub struct QueuedTurnInput {
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.
     pub requested_model: Option<String>,
+    pub turn_options: Option<QueuedTurnOptions>,
     /// Arrival order within the session's queue.
     pub seq: i64,
     pub origin: MessageOrigin,
@@ -2575,6 +2588,8 @@ impl QueuedTurnInput {
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
             && self.unattended_only == other.unattended_only
+            && (self.id == other.id
+                || (self.turn_options.is_none() && other.turn_options.is_none()))
     }
 }
 
@@ -2589,6 +2604,7 @@ pub struct NewQueuedTurnInput {
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.
     pub requested_model: Option<String>,
+    pub turn_options: Option<QueuedTurnOptions>,
     pub origin: MessageOrigin,
     pub content: String,
     pub attachments: Vec<serde_json::Value>,
@@ -2598,7 +2614,7 @@ pub struct NewQueuedTurnInput {
     pub channel_message_ids: Vec<Uuid>,
 }
 
-/// The queue's first consecutive group for one thread and model choice.
+/// The queue's first consecutive group of inputs that can run together.
 #[derive(Debug, Clone)]
 pub struct DrainedTurnQueue {
     /// A batch is attended if any of its inputs was attended at its source.
@@ -2708,7 +2724,8 @@ pub struct WorkflowRunWorkerPlacement {
     pub authority_context_id: Uuid,
 }
 
-/// Catalogue choices captured at launch and carried through workflow replay.
+/// Catalogue choices captured at launch and carried through workflow replay,
+/// with the turn-graph step a run serves.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkflowRunModels {
     pub roles: std::collections::BTreeMap<String, String>,
@@ -2716,6 +2733,10 @@ pub struct WorkflowRunModels {
     pub catalogue_scope: Option<WorkflowCatalogueScope>,
     /// The calling turn's catalogue key when the run serves a graph step.
     pub inherited: Option<String>,
+    /// The id of the graph step the run serves. Its workers' turns, and
+    /// those of the runs it composes, run without that step, so a step never
+    /// starts itself again.
+    pub graph_step: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

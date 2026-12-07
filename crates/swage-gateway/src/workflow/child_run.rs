@@ -256,6 +256,7 @@ pub(super) async fn admit_child_workflow(
         .map(|parent| WorkflowRunModels {
             inherited: parent.models.inherited,
             catalogue_scope: parent.models.catalogue_scope,
+            graph_step: parent.models.graph_step,
             roles: Default::default(),
         })
         .unwrap_or_default();

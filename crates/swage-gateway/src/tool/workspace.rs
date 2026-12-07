@@ -496,9 +496,10 @@ pub async fn require_workspace_write_access(
     tool_name: &str,
 ) -> Result<(), ToolError> {
     require_runtime_read_only(ctx, path, tool_name)?;
-    // Both DeviceConnection and NestedToolRuntime preflight gateway attachments
-    // before dispatching native tools with this wire context. The type alone
-    // carries no attachment authority; those callers own the preceding check.
+    // The gateway's execution strategy checks attachments before it sends a
+    // native tool to a device, or a call made on the session's behalf to a
+    // sandbox, with this wire context. The type alone carries no attachment
+    // authority; those callers own the preceding check.
     if ctx
         .as_any()
         .is::<swage_tool::context::SerializableToolContext>()

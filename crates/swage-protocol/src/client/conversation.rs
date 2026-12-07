@@ -106,11 +106,12 @@ impl ToolExecution {
 /// — holds one in a field named `admitted_as`: the invocation the dispatcher
 /// handed to execution in place of the raised call, where a hook replaced
 /// the call's tool or arguments and the replacement passed every gate. The
-/// field is absent where the call was handed over as raised and where
-/// nothing was handed over; [`ToolExecution`] says which, and how far the
-/// work got. The arguments are the ones the gates checked, before any secret
-/// they refer to is resolved, and a carrier masks and bounds them as it does
-/// the raised call's arguments.
+/// field is absent where the call was handed over as raised, where nothing
+/// was handed over, and where the call was refused after it was handed over
+/// (a location it then asked for was refused, so it ran nothing);
+/// [`ToolExecution`] says which, and how far the work got. The arguments are the ones the gates checked, before any secret
+/// they refer to is resolved, and a carrier masks them as it masks the
+/// raised call's arguments; nothing bounds the size of either.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct ToolInvocation {
     pub tool: String,
@@ -387,6 +388,10 @@ pub struct MessageView {
     /// Who authored it — what the author label is keyed on.
     pub origin: MessageOrigin,
     pub content: String,
+    /// Text to resubmit when repeating a person-authored input whose
+    /// recorded content was rewritten on admission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_content: Option<String>,
     /// Content parts recorded beside the text when the message was
     /// submitted; absent for text-only messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

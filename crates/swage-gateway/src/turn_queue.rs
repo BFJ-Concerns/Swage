@@ -79,23 +79,25 @@ pub async fn queue_input(
     thread_id: Uuid,
     input: TurnInput,
 ) -> Result<QueuedMessageView, GatewayError> {
-    queue_input_with_model(
+    queue_input_with_options(
         state,
         session_id,
         thread_id,
         input,
+        None,
         None,
         QueueAttendance::Attended,
     )
     .await
 }
 
-pub(crate) async fn queue_input_with_model(
+pub(crate) async fn queue_input_with_options(
     state: &AppState,
     session_id: Uuid,
     thread_id: Uuid,
     input: TurnInput,
     requested_model: Option<String>,
+    turn_options: Option<swage_storage::QueuedTurnOptions>,
     attendance: QueueAttendance,
 ) -> Result<QueuedMessageView, GatewayError> {
     queue_input_with_attribution(
@@ -104,6 +106,7 @@ pub(crate) async fn queue_input_with_model(
         thread_id,
         input,
         requested_model,
+        turn_options,
         None,
         Vec::new(),
         attendance,
@@ -120,6 +123,7 @@ pub(crate) async fn queue_input_with_attribution(
     thread_id: Uuid,
     input: TurnInput,
     requested_model: Option<String>,
+    turn_options: Option<swage_storage::QueuedTurnOptions>,
     schedule_run_id: Option<Uuid>,
     channel_message_ids: Vec<Uuid>,
     attendance: QueueAttendance,
@@ -129,6 +133,7 @@ pub(crate) async fn queue_input_with_attribution(
         .storage
         .enqueue_turn_input(NewQueuedTurnInput {
             requested_model,
+            turn_options,
             delivery_targets: delivery_targets
                 .into_iter()
                 .map(serde_json::to_value)
@@ -334,10 +339,13 @@ async fn drain_claimed(
     let turn = drained.turn;
     let thread_id = turn.thread_id;
     let turn_id = turn.id;
-    let requested_model = drained
-        .inputs
-        .first()
-        .and_then(|input| input.requested_model.clone());
+    let request = drained.inputs.first();
+    let requested_model = request.and_then(|input| input.requested_model.clone());
+    let turn_options = request.and_then(|input| input.turn_options.clone());
+    let (output_schema, compaction_focus) = match turn_options {
+        Some(options) => (options.output_schema, options.compaction_focus),
+        None => (None, None),
+    };
 
     let owner = claim.start(turn_id, tokio_util::sync::CancellationToken::new());
     // No single client owns a turn the queue started.
@@ -381,14 +389,14 @@ async fn drain_claimed(
                 .map(|message| message.origin)
                 .unwrap_or(MessageOrigin::User),
         };
-        Box::pin(crate::turn::process_turn_with_composition_and_model(
+        Box::pin(crate::turn::process_turn_with_composition_and_focus(
             state,
             session_id,
             Some(thread_id),
             input,
             events_tx,
             Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
-            None,
+            output_schema,
             None,
             None,
             crate::turn::TurnAuthority::Owned(owner),
@@ -401,6 +409,7 @@ async fn drain_claimed(
             },
             Default::default(),
             None,
+            compaction_focus,
             requested_model,
             None,
             None,
@@ -1391,6 +1400,7 @@ mod tests {
             .enqueue_turn_input(NewQueuedTurnInput {
                 unattended_only: false,
                 requested_model: None,
+                turn_options: None,
                 delivery_targets: Vec::new(),
                 attended: true,
                 client_id: None,
@@ -1651,11 +1661,12 @@ mod tests {
         queue_input(&state, session_id, thread.id, TurnInput::text("BLOCK this"))
             .await
             .unwrap();
-        queue_input_with_model(
+        queue_input_with_options(
             &state,
             session_id,
             thread.id,
             TurnInput::text("background brief").with_origin(swage_storage::MessageOrigin::Schedule),
+            None,
             None,
             QueueAttendance::UnattendedUnlessBatched,
         )
@@ -1862,12 +1873,13 @@ mod tests {
             .await;
         // Two groups: a model the catalogue lacks refuses the first at
         // admission; the second asks for none and runs.
-        queue_input_with_model(
+        queue_input_with_options(
             &state,
             session_id,
             thread.id,
             TurnInput::text("first"),
             Some("no-such-model".into()),
+            None,
             QueueAttendance::Attended,
         )
         .await

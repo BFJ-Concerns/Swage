@@ -229,3 +229,29 @@ pub async fn list_runs(
 
 #[cfg(test)]
 mod tests;
+
+/// The session whose turn started `run`, or started the run it was
+/// composed from: a child run records none of its own, so the chain is
+/// followed to the first run that does. `None` for a chain the operator API
+/// or a schedule started.
+pub(crate) async fn dispatching_session(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+) -> Result<Option<Uuid>, swage_core::StorageError> {
+    if run.dispatching_session_id.is_some() {
+        return Ok(run.dispatching_session_id);
+    }
+    // A run's parent is recorded when the run starts and names a run that
+    // already exists, so the chain ends.
+    let mut parent = run.parent_run_id;
+    while let Some(id) = parent {
+        let Some(record) = state.storage.get_workflow_run(id).await? else {
+            return Ok(None);
+        };
+        if record.dispatching_session_id.is_some() {
+            return Ok(record.dispatching_session_id);
+        }
+        parent = record.parent_run_id;
+    }
+    Ok(None)
+}

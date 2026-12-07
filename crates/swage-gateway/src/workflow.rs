@@ -102,7 +102,7 @@ pub(crate) use hold::{answer_run_hold, hold_projection};
 pub(crate) use journal::{journal_with_live_workers, resolve_agent_call_attempt};
 pub(crate) use resumption::spawn_workflow_wake_loop;
 pub(crate) use run_event::{RunEventSource, post_external_run_event};
-pub(crate) use run_projection::ending_notice;
+pub(crate) use run_projection::{dispatching_session, ending_notice};
 pub(crate) use scripts::list_scripts_for_session;
 pub(crate) use start::run_saved_workflow_for_slot;
 

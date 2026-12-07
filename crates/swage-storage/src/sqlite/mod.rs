@@ -428,6 +428,7 @@ mod tests {
             .enqueue_turn_input(NewQueuedTurnInput {
                 unattended_only: false,
                 requested_model: None,
+                turn_options: None,
                 delivery_targets: Vec::new(),
                 client_id: None,
                 attended: true,

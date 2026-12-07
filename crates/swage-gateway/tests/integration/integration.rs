@@ -229,6 +229,325 @@ async fn ws_recv_until(stream: &mut WsStream, predicate: impl Fn(&Value) -> bool
 // Tests
 // ---------------------------------------------------------------------------
 
+/// An HTTP-started turn uses the live conversation stream, including the
+/// observability channels requested by the receiving socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_turn_streams_live_events_to_the_conversation_socket() {
+    use crate::support::{journey, live_http_json, ws_collect_through};
+
+    journey(async {
+        let (subscribed_tx, subscribed_rx) = tokio::sync::mpsc::channel(2);
+        let (baseline_tx, baseline_rx) = tokio::sync::mpsc::channel(2);
+        let provider = ChannelProvider::new("channel-model", vec![subscribed_rx, baseline_rx]);
+        let (_, addr, _) = start_test_server(provider).await;
+
+        for (subscribed, provider_tx) in [(true, subscribed_tx), (false, baseline_tx)] {
+            let (status, conversation) = live_http_json(
+                addr,
+                reqwest::Method::POST,
+                "/api/conversations",
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let id = conversation["id"].as_str().unwrap();
+            let (status, detail) = live_http_json(
+                addr,
+                reqwest::Method::GET,
+                &format!("/api/conversations/{id}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let (mut writer, mut reader) = connect_ws(addr, id).await;
+            let channels = if subscribed {
+                vec!["context", "tools", "future_channel", "retry"]
+            } else {
+                vec![]
+            };
+            ws_send(
+                &mut writer,
+                json!({"type": "subscribe", "channels": channels}),
+            )
+            .await;
+            let acknowledgement =
+                ws_recv_until(&mut reader, |event| event["type"] == "subscribed").await;
+            assert_eq!(
+                acknowledgement["channels"],
+                if subscribed {
+                    json!(["context", "tools", "retry"])
+                } else {
+                    json!([])
+                }
+            );
+
+            let (status, submitted) = live_http_json(
+                addr,
+                reqwest::Method::POST,
+                "/api/turns",
+                Some(json!({"conversation_id": id, "message": "Test streaming"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(submitted["status"], "pending");
+            let turn_id = submitted["turn_id"].as_str().unwrap();
+
+            provider_tx
+                .send(StreamChunk::Delta {
+                    content: "live reply".into(),
+                })
+                .await
+                .unwrap();
+            // Observe the token while the provider's stream is still open.
+            let live = ws_collect_through(&mut reader, "token").await;
+            assert_eq!(live.last().unwrap()["content"], "live reply");
+            assert_eq!(
+                live.first().unwrap(),
+                &json!({
+                    "type": "turn_started",
+                    "turn_id": turn_id,
+                    "thread_id": detail["root_thread_id"],
+                })
+            );
+            let request = live
+                .iter()
+                .find(|event| event["type"] == "request_recorded")
+                .unwrap();
+            assert_eq!(request["message"]["content"], "Test streaming");
+            assert_eq!(request["message"]["turn_id"], turn_id);
+            let context = live
+                .iter()
+                .find(|event| event["type"] == "context_assembled");
+            assert_eq!(
+                context.map(|event| event["turn_id"].as_str().unwrap()),
+                subscribed.then_some(turn_id)
+            );
+
+            provider_tx
+                .send(StreamChunk::Usage(swage_core::TokenUsage {
+                    input_tokens: 20,
+                    output_tokens: 4,
+                }))
+                .await
+                .unwrap();
+            provider_tx
+                .send(StreamChunk::Done {
+                    finish_reason: None,
+                })
+                .await
+                .unwrap();
+            drop(provider_tx);
+            let ended = ws_collect_through(&mut reader, "turn_complete").await;
+            let completion = ended.last().unwrap();
+            assert_eq!(completion["turn_id"], turn_id);
+            assert_eq!(
+                completion["input_tokens"].as_u64(),
+                subscribed.then_some(20)
+            );
+            assert_eq!(
+                completion["output_tokens"].as_u64(),
+                subscribed.then_some(4)
+            );
+            let reply =
+                ws_recv_until(&mut reader, |event| event["type"] == "message_appended").await;
+            assert_eq!(reply["message"]["content"], "live reply");
+            assert_eq!(reply["message"]["turn_id"], turn_id);
+
+            writer
+                .send(tungstenite::Message::Close(None))
+                .await
+                .unwrap();
+            assert!(matches!(
+                reader.next().await,
+                Some(Ok(tungstenite::Message::Close(_)))
+            ));
+        }
+    })
+    .await;
+}
+
+/// A queued HTTP request keeps its turn-specific settings through the
+/// durable queue and into both output validation and the compaction call.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_turn_queue_keeps_schema_and_compaction_focus() {
+    use crate::support::journey;
+    use swage_storage::{MessageOrigin, MessageStore, model::AppendMessage};
+
+    struct CompactionProvider {
+        rounds: ChannelProvider,
+        summaries: tokio::sync::mpsc::UnboundedSender<CompletionRequest>,
+    }
+    #[async_trait]
+    impl LlmProvider for CompactionProvider {
+        fn model_id(&self) -> &str {
+            self.rounds.model_id()
+        }
+
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            self.summaries.send(request).unwrap();
+            Ok(CompletionResponse {
+                content: "The fixture conversation continued.".into(),
+                input_tokens: 10,
+                output_tokens: 5,
+                usage_reported: true,
+                finish_reason: swage_core::FinishReason::Stop,
+                provider_stop_reason: None,
+                cost: None,
+                model: None,
+            })
+        }
+
+        async fn complete_with_tools(
+            &self,
+            request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            self.rounds.complete_with_tools(request).await
+        }
+
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+            self.rounds.stream(request)
+        }
+    }
+
+    journey(async {
+        let (first_tx, first_rx) = tokio::sync::mpsc::channel(2);
+        let (queued_tx, queued_rx) = tokio::sync::mpsc::channel(2);
+        let (summaries, mut summary_requests) = tokio::sync::mpsc::unbounded_channel();
+        let provider = CompactionProvider {
+            rounds: ChannelProvider::new("channel-model", vec![first_rx, queued_rx]),
+            summaries,
+        };
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(provider),
+            swage_config::ResolvedConfig::default(),
+            swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let (addr, _server) = start_live_server(build_router(state.clone())).await;
+        let post = |path, body| live_http_json(addr, reqwest::Method::POST, path, Some(body));
+        let (status, conversation) = post("/api/conversations", json!({})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = conversation["id"].as_str().unwrap();
+        let (_, detail) = live_http_json(
+            addr,
+            reqwest::Method::GET,
+            &format!("/api/conversations/{id}"),
+            None,
+        )
+        .await;
+        let thread_id = serde_json::from_value(detail["root_thread_id"].clone()).unwrap();
+        for index in 0..12 {
+            let (role, origin) = if index % 2 == 0 {
+                (swage_core::Role::User, MessageOrigin::User)
+            } else {
+                (swage_core::Role::Assistant, MessageOrigin::Assistant)
+            };
+            storage
+                .append_message(AppendMessage {
+                    client_id: None,
+                    thread_id,
+                    attachments: Vec::new(),
+                    turn_id: None,
+                    role,
+                    origin,
+                    delivered: false,
+                    content: format!("Earlier message {index}"),
+                    agent_id: "gateway".into(),
+                })
+                .await
+                .unwrap();
+        }
+        let (mut writer, mut reader) = connect_ws(addr, id).await;
+        ws_send(&mut writer, json!({"type": "subscribe", "channels": []})).await;
+        ws_recv_until(&mut reader, |event| event["type"] == "subscribed").await;
+
+        let (status, first) = post(
+            "/api/turns",
+            json!({"conversation_id": id, "message": "Hold the first turn"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(first["status"], "pending");
+        first_tx
+            .send(StreamChunk::Delta {
+                content: "The first reply.".into(),
+            })
+            .await
+            .unwrap();
+        ws_recv_until(&mut reader, |event| event["type"] == "token").await;
+
+        // The second turn, which runs after the held one, needs a summary.
+        state
+            .runtime_config
+            .write()
+            .unwrap()
+            .runtime
+            .context
+            .compaction_threshold =
+            Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(6));
+        let focus = "Keep the dates for the queued request.";
+        let (status, queued) = post(
+            "/api/turns",
+            json!({
+                "conversation_id": id,
+                "message": "Return the answer as JSON",
+                "compaction_focus": focus,
+                "output_schema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "integer"}},
+                    "required": ["answer"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["turn_id"], first["turn_id"]);
+
+        for (sender, content) in [(first_tx, None), (queued_tx, Some(r#"{"answer":42}"#))] {
+            if let Some(content) = content {
+                sender
+                    .send(StreamChunk::Delta {
+                        content: content.into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            sender
+                .send(StreamChunk::Done {
+                    finish_reason: Some(swage_core::FinishReason::Stop),
+                })
+                .await
+                .unwrap();
+        }
+        let drained = ws_recv_until(&mut reader, |event| event["type"] == "queue_drained").await;
+        assert_eq!(drained["queued_ids"], json!([queued["queued"]["id"]]));
+        assert_ne!(drained["turn_id"], first["turn_id"]);
+        let completed = ws_recv_until(&mut reader, |event| event["type"] == "turn_complete").await;
+        assert_eq!(completed["turn_id"], drained["turn_id"]);
+        assert_eq!(completed["structured_output"], json!({"answer":42}));
+        let summary = summary_requests
+            .try_recv()
+            .expect("queued turn requested compaction");
+        assert!(
+            summary
+                .messages
+                .iter()
+                .any(|message| message.text_content().contains(focus))
+        );
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_credential_matching_session_effort_keeps_later_turns_usable() {
     let (provider, requests) = CapturingProvider::repeating(
@@ -497,23 +816,24 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
         .unwrap()
         .turn_id
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The reply and the turn's settled state are separate writes, and the
+    // history below asserts both: wait for the turn to settle. The bound
+    // catches a hang, not a slow host.
+    let settled = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if client
-                .poll_turn(turn)
-                .await
-                .unwrap()
-                .assistant_response
-                .as_deref()
-                == Some("fixture reply")
+            let polled = client.poll_turn(turn).await.unwrap();
+            if !["pending", "processing", "awaiting_approval", "delegating"]
+                .contains(&polled.state.as_str())
             {
-                break;
+                break polled;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("fixture reply should be recorded");
+    .expect("the fixture turn should settle");
+    assert_eq!(settled.state, "completed", "{settled:?}");
+    assert_eq!(settled.assistant_response.as_deref(), Some("fixture reply"));
 
     let history = client
         .get_conversation(conversation.id)
@@ -750,7 +1070,12 @@ async fn conversation_lifecycle_with_streaming() {
     )
     .await;
 
-    // 4. Collect token events, then turn_complete.
+    // 4. The saved request arrives before the provider stream.
+    let request = ws_recv(&mut ws_read).await;
+    assert_eq!(request["type"], "request_recorded");
+    assert_eq!(request["message"]["content"], "Hi there");
+
+    // Collect token events, then turn_complete.
     let mut tokens = Vec::new();
     let turn_id = loop {
         let event = ws_recv(&mut ws_read).await;
@@ -763,7 +1088,7 @@ async fn conversation_lifecycle_with_streaming() {
         }
     };
     assert_eq!(tokens, ["Hello", " world", "!"]);
-    assert!(!turn_id.is_empty());
+    assert_eq!(request["message"]["turn_id"], turn_id);
 
     // Close WebSocket before HTTP inspection.
     drop(ws_write);
@@ -1001,6 +1326,9 @@ async fn stream_cancellation_preserves_partial_response() {
     .await
     .unwrap();
 
+    let request = ws_recv(&mut ws_read).await;
+    assert_eq!(request["type"], "request_recorded");
+    assert_eq!(request["message"]["content"], "Tell me a story");
     let event = ws_recv(&mut ws_read).await;
     assert_eq!(event["type"], "token");
     assert_eq!(event["content"], "Once");
@@ -1227,6 +1555,9 @@ async fn a_message_sent_during_an_active_turn_queues_and_runs_as_the_next_turn()
     })
     .await
     .unwrap();
+    let request = ws_recv(&mut ws_read).await;
+    assert_eq!(request["type"], "request_recorded");
+    assert_eq!(request["message"]["content"], "First");
     let event = ws_recv(&mut ws_read).await;
     assert_eq!(event["type"], "token");
 

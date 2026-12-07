@@ -132,7 +132,7 @@ mod tests {
             let state = state.clone();
             async move { run_placeholder_turn(&state, session_id, "Work", turn_id).await }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), polled.notified())
+        tokio::time::timeout(crate::turn::tests::HANG_BOUND, polled.notified())
             .await
             .expect("automated turn reaches its provider");
         crate::turn::cancel_turn(&state, session_id).await.unwrap();

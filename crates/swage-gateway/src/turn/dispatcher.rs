@@ -1645,7 +1645,7 @@ pub(crate) async fn build_gateway_dispatcher(
         credentials,
         python_egress: egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled),
     });
-    let dispatcher = environment.dispatcher(registry, admission)?;
+    let dispatcher = environment.dispatcher(registry, environment.call_hook.clone(), admission)?;
     let delegated_tools = session_id.is_none().then(|| DelegatedTools {
         environment,
         base_registry,
@@ -1702,11 +1702,11 @@ impl DelegatedTools {
                 )
                 .await;
         }
-        let dispatcher = self.environment.dispatcher(Arc::new(registry), admission)?;
-        Ok(match call_hook {
-            Some(hook) => dispatcher.with_call_hook(hook),
-            None => dispatcher,
-        })
+        self.environment.dispatcher(
+            Arc::new(registry),
+            call_hook.or_else(|| self.environment.call_hook.clone()),
+            admission,
+        )
     }
 }
 
@@ -1727,9 +1727,12 @@ struct DispatcherEnvironment {
 }
 
 impl DispatcherEnvironment {
+    /// The turn's dispatcher over `registry`, with `call_hook` seeing the
+    /// calls the model raises and the calls a program it runs makes.
     fn dispatcher(
         &self,
         registry: Arc<swage_tool::registry::ToolRegistry>,
+        call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
         let state = &self.state;
@@ -1760,7 +1763,7 @@ impl DispatcherEnvironment {
         // The plugin hooks the turn's revision attaches at `tool_call` see
         // every call the model raises before the gates — a rewrite is what the
         // gates then check, as if the model had raised it.
-        let dispatcher = match self.call_hook.clone() {
+        let dispatcher = match call_hook.clone() {
             Some(hook) => dispatcher.with_call_hook(hook),
             None => dispatcher,
         };
@@ -1803,33 +1806,44 @@ impl DispatcherEnvironment {
         }
         // Calls from Python inherit the same permissions and question
         // policy as calls that come directly from the model.
-        let nested_dispatcher = ToolDispatcher::new(
-            Arc::new(nested_registry),
-            permissions,
-            Arc::new(RateLimiter::new()),
-            RateLimitConfig::default(),
-            Arc::new(LeakDetector::default()),
-            false,
-        )
-        .with_call_policy(call_policy)
-        .with_execution_strategy(Arc::new(strategy()));
-        let python_execution = crate::tool_executor::PythonExecution {
-            boundary: self.python_boundary.clone(),
-            egress: self.python_egress.clone(),
-            dispatcher: Arc::new(nested_dispatcher),
-            credentials: Arc::clone(&self.credentials),
+        let nested_registry = Arc::new(nested_registry);
+        let python_execution = |call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>| {
+            let nested_dispatcher = ToolDispatcher::new(
+                Arc::clone(&nested_registry),
+                permissions.clone(),
+                Arc::new(RateLimiter::new()),
+                RateLimitConfig::default(),
+                Arc::new(LeakDetector::default()),
+                false,
+            )
+            .with_call_policy(call_policy)
+            .with_execution_strategy(Arc::new(strategy()));
+            let nested_dispatcher = match call_hook {
+                Some(hook) => nested_dispatcher.with_call_hook(hook),
+                None => nested_dispatcher,
+            };
+            crate::tool_executor::PythonExecution {
+                boundary: self.python_boundary.clone(),
+                egress: self.python_egress.clone(),
+                dispatcher: Arc::new(nested_dispatcher),
+                credentials: Arc::clone(&self.credentials),
+            }
         };
 
+        // A program the model runs makes its calls on the model's behalf,
+        // so they meet the `tool_call` hooks the model's own calls meet. A
+        // program a plugin's call runs does not: like the plugin's other
+        // calls, a hook served by the plugin's own isolate would wait on it.
         let session_dispatcher = Arc::new(
             session_dispatcher_base.with_execution_strategy(Arc::new(
                 strategy()
                     .with_process_placement(Arc::clone(&self.process_placement))
-                    .with_python_execution(python_execution.clone()),
+                    .with_python_execution(python_execution(None)),
             )),
         );
         Ok(dispatcher.with_execution_strategy(Arc::new(
             strategy()
-                .with_python_execution(python_execution)
+                .with_python_execution(python_execution(call_hook))
                 .with_session_dispatcher(session_dispatcher)
                 .with_process_placement(Arc::clone(&self.process_placement)),
         )))
@@ -1983,6 +1997,9 @@ pub(crate) async fn record_sandbox_setup_failure(
 /// The dispatcher's call hook over the `tool_call` attachments a turn
 /// resolved, in the revision's order, each rewrite recorded to the audit
 /// trail under `session_id`; none when nothing attached serves.
+/// The dispatcher's call hook for a turn: the plugin hooks attached at
+/// `tool_call`, each rewrite recorded, and the captured revision's steps
+/// around tool dispatch, bound to `turn` when the turn is known.
 pub(crate) fn call_hook_for(
     state: &AppState,
     hooks: Vec<(
@@ -1990,8 +2007,10 @@ pub(crate) fn call_hook_for(
         crate::plugin::slot::PluginSlot,
     )>,
     session_id: Option<Uuid>,
+    graph: &Arc<crate::turn_graph::ActiveGraph>,
+    turn: Option<&crate::turn_graph::steps::StepTurn<'_>>,
 ) -> Option<Arc<dyn swage_tool::dispatch::ToolCallHook>> {
-    (!hooks.is_empty()).then(|| {
+    let hooks = (!hooks.is_empty()).then(|| {
         Arc::new(crate::plugin::slot::PluginCallHook::new(
             hooks,
             Some(crate::plugin::slot::audit_rewrite_recorder(
@@ -1999,7 +2018,19 @@ pub(crate) fn call_hook_for(
                 session_id,
             )),
         )) as Arc<dyn swage_tool::dispatch::ToolCallHook>
-    })
+    });
+    match turn {
+        Some(turn) => crate::turn_graph::tool_dispatch::ToolDispatchSite::for_turn(
+            hooks,
+            Arc::clone(graph),
+            crate::turn_graph::steps::StepRunner::for_turn(
+                state,
+                swage_protocol::client::turn_graph::TurnSlot::ToolDispatch.as_str(),
+                turn,
+            ),
+        ),
+        None => hooks,
+    }
 }
 
 /// The tools the model will be offered on this turn, by name, read before
@@ -2106,8 +2137,35 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
             },
         )
         .await;
+        let context = crate::plugin::slot::slot_context(
+            session_id,
+            &request.agent_config.agent_id,
+            &request.agent_config.working_directory,
+        );
+        let step_turn = match (session_id, turn_id, topic_id) {
+            (Some(session_id), Some(turn_id), Some(topic_id)) => {
+                Some(crate::turn_graph::steps::StepTurn {
+                    config: request.config,
+                    context: &context,
+                    topic_id,
+                    session_id,
+                    turn_id,
+                    graph_revision: graph.revision,
+                    provider: &provider,
+                    stop: None,
+                })
+            }
+            _ => None,
+        };
+        let call_hook = call_hook_for(
+            state,
+            hooks.attached,
+            session_id,
+            &graph,
+            step_turn.as_ref(),
+        );
         GatewayDispatcherRequest {
-            call_hook: call_hook_for(state, hooks.attached, session_id),
+            call_hook,
             ..request
         }
     } else {

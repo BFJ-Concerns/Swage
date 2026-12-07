@@ -347,6 +347,16 @@
     }
   });
 
+  export function sendRequest(text: string, attachments?: MessageAttachment[]) {
+    const requestedModel = canSelectAgent && selectedAgentId ? modelOverride : selectedModel;
+    const model = requestedModel || null;
+    const agent = selectedAgentId || null;
+    const effort = selectedEffort || null;
+    return attachments?.length
+      ? store?.startTurn(text, model, agent, effort, attachments)
+      : store?.startTurn(text, model, agent, effort);
+  }
+
   function send() {
     const trimmed = content.trim();
     // Guard: no-op when there is nothing to send. A turn in progress is not
@@ -355,7 +365,6 @@
 
     // At session start the gateway resolves the agent's current preference
     // unless the person explicitly chose a model in the composer.
-    const requestedModel = canSelectAgent && selectedAgentId ? modelOverride : selectedModel;
     const sentImages = images;
     const clearSentDraft = () => {
       images = images.filter((image) => !sentImages.includes(image));
@@ -364,9 +373,7 @@
     };
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
     if (!sessionId) creatingSession = true;
-    const result = attachments.length
-      ? store.startTurn(trimmed, requestedModel || null, selectedAgentId || null, selectedEffort || null, attachments)
-      : store.startTurn(trimmed, requestedModel || null, selectedAgentId || null, selectedEffort || null);
+    const result = sendRequest(trimmed, attachments);
     if (result) {
       sending = true;
       void result.then(async (sentTo) => {
@@ -380,8 +387,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    // Enter sends; Shift+Enter falls through to the browser's default newline.
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       send();
     }

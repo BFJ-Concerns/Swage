@@ -19,6 +19,11 @@ client_id?: string | null, thread_id: string, turn_id?: string | null, role: str
  */
 origin: MessageOrigin, content: string,
 /**
+ * Text to resubmit when repeating a person-authored input whose
+ * recorded content was rewritten on admission.
+ */
+submitted_content?: string | null,
+/**
  * Content parts recorded beside the text when the message was
  * submitted; absent for text-only messages.
  */
