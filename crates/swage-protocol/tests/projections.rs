@@ -48,6 +48,7 @@ fn typescript_bindings_are_regenerated() {
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
     write_settings_controls();
+    write_settings_labels();
 
     plugin::ContextCompactionOutput::export_all(&cfg).expect("export context compaction");
     plugin::ContextOperation::export_all(&cfg).expect("export context operations");
@@ -487,6 +488,36 @@ fn write_settings_controls() {
     std::fs::write(repo_root().join("frontend/src/lib/protocol/settings-controls.ts"),
         format!("// Generated from the runtime settings schema.\nexport const settingsControls = {body} as const;\n"))
         .expect("write settings controls");
+}
+
+/// Project the Settings document's labels into the browser bundle, so a
+/// Settings form shows a setting under the words its record names it by.
+fn write_settings_labels() {
+    let tables = [
+        (
+            "settingsLabels",
+            &*client::settings_labels::SETTINGS_DOCUMENT,
+        ),
+        (
+            "securitySettingsLabels",
+            &*client::settings_labels::SECURITY_SETTINGS,
+        ),
+        (
+            "topicSettingsLabels",
+            &*client::settings_labels::TOPIC_SETTINGS,
+        ),
+    ];
+    let mut output = "// Generated from the Settings labels in swage-protocol.\n".to_owned();
+    for (name, table) in tables {
+        let body =
+            serde_json::to_string_pretty(table.by_pattern()).expect("settings labels serialise");
+        output.push_str(&format!("export const {name} = {body} as const;\n"));
+    }
+    std::fs::write(
+        repo_root().join("frontend/src/lib/protocol/settings-labels.ts"),
+        output,
+    )
+    .expect("write settings labels");
 }
 
 /// The field a `name: Type,` line declares, in a struct body or an

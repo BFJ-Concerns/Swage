@@ -541,6 +541,13 @@
         "action": {
           "type": "string"
         },
+        "changes": {
+          "description": "Each setting that differs between the two states, named as the\nsettings surface names it. Empty where the states do not differ.",
+          "items": {
+            "$ref": "#/$defs/SettingChange"
+          },
+          "type": "array"
+        },
         "id": {
           "type": "string"
         },
@@ -575,6 +582,7 @@
         "source",
         "prior_state",
         "new_state",
+        "changes",
         "recorded_at"
       ],
       "type": "object"
@@ -2369,6 +2377,35 @@
           "type": "object"
         }
       ]
+    },
+    "SettingChange": {
+      "description": "One setting a configuration change altered: what the settings surface\ncalls it, and its value before and after.",
+      "properties": {
+        "label": {
+          "description": "The setting's name in the settings surface's words, with the\ncollection member or group it belongs to: `Providers › local › Base URL`.",
+          "type": "string"
+        },
+        "new": {
+          "description": "The value after the change, under the same rules as `prior`: null\nwhere the change unset the setting or removed the entity."
+        },
+        "path": {
+          "description": "Where the setting sits in the changed entity's recorded state, one\nsegment per key. A key that names a member of a collection, a\nprovider's id for one, is a whole segment whatever characters it holds.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prior": {
+          "description": "The value before the change, as the prior state recorded it: null\nwhere the setting was unset or the entity did not yet exist. A secret\nappears as its record redacts it, never as its value."
+        }
+      },
+      "required": [
+        "path",
+        "label",
+        "prior",
+        "new"
+      ],
+      "type": "object"
     },
     "SubstitutedFile": {
       "description": "A file the sandbox shows at `path` with the content of `source`, a\nfile on the host.",

@@ -117,11 +117,19 @@ The operator history pane reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
 (`GET /api/operator/audit-events`).
 
-Configuration changes carry the whole prior and new state of the named
-entity. The pane derives a per-field diff from those two snapshots:
-nested settings are named by their path (e.g. "Context › Assembly"),
-and each changed field shows its prior and new value in a table.
-The whole prior and new objects are kept collapsed beneath each entry.
+A configuration change names each setting it altered (`changes`, a list of
+`SettingChange`: the setting's `path` in the entity's recorded state, its
+`label` in the settings surface's words, and its `prior` and `new` value)
+beside the whole prior and new state of the named entity. The gateway
+derives the list from the two states when it records the change
+(`config_change.rs`), so a mutation surface supplies only the states. The
+labels come from the tables in `swage_protocol::client::settings_labels`,
+which the Settings forms read through their generated projection
+(`frontend/src/lib/protocol/settings-labels.ts`): a form and a record
+call a setting by the same words. A setting of one provider or model is
+named under it ("Models › local:fast › Default effort"). The pane shows
+each named setting with its prior and new value in a table, and keeps the
+whole prior and new objects collapsed beneath each entry.
 
 The pane also shows variant selections (location, variant, reason, session,
 turn) and assembly decisions.

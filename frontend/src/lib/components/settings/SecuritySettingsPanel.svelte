@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { securitySettingsLabels as labels } from "../../protocol/settings-labels";
   import { onMount } from "svelte";
   import { fetchInstallSecuritySettings, saveInstallSecuritySettings, fetchTopicSecuritySettings, saveTopicSecuritySettings } from "../../api/settings";
   import type { SecuritySettingsResponse } from "../../protocol/SecuritySettingsResponse";
@@ -135,7 +136,7 @@
   {#if security}
     <div aria-label="Effective security checks">
       <p>New sessions start: {PRESET_LABELS[security.effective.permission_preset]}</p>
-      <p>Sandbox: {security.effective.sandbox_enabled && security.effective.permission_preset !== "unrestricted" ? "On" : "Off"}</p>
+      <p>{labels.sandbox_enabled}{security.effective.sandbox_enabled && security.effective.permission_preset === "unrestricted" ? " for new sessions" : ""}: {security.effective.sandbox_enabled && security.effective.permission_preset !== "unrestricted" ? "On" : "Off"}</p>
       <p>Sandbox network: {NETWORK_LABELS[security.effective.sandbox_network]}</p>
       {#if security.effective.permission_preset === "workspace" && !security.effective.questions_skipped}
         <p>Configured approval rules: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
@@ -152,7 +153,7 @@
     </div>
     <form onsubmit={(event) => { event.preventDefault(); void save(); }}>
       <fieldset disabled={busy}>
-        <label>Preset new sessions start under
+        <label>{labels.permission_preset}
           <select aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => edited.add("permission_preset")}>
             <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (workspace)"}</option>
             {#each Object.entries(PRESET_LABELS) as [value, label] (value)}
@@ -160,20 +161,20 @@
             {/each}
           </select>
         </label>
-        <label>Sandbox
+        <label>{labels.sandbox_enabled}
           <select aria-label={`Sandbox for ${scopeLabel}`} bind:value={sandbox} onchange={() => edited.add("sandbox_enabled")}>
             <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
             <option value="on">On</option><option value="off">Off (relaxed)</option>
           </select>
         </label>
-        <label>Sandbox network
+        <label>{labels.sandbox_network}
           <select aria-label={`Sandbox network for ${scopeLabel}`} bind:value={network} onchange={() => edited.add("sandbox_network")}>
             <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
             <option value="open">{NETWORK_LABELS.open}</option><option value="none">{NETWORK_LABELS.none}</option>
             {#if network === "proxy"}<option value="proxy">{NETWORK_LABELS.proxy}</option>{/if}
           </select>
         </label>
-        <label>Approval prompts
+        <label>{labels.require_approval}
           <select aria-label={`Approval prompts for ${scopeLabel}`} bind:value={approvalMode} onchange={() => edited.add("require_approval")}>
             <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
             <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
@@ -183,7 +184,7 @@
           <ApprovalToolPicker tools={security.available_tools} entries={approvals} onChange={(entries) => { approvals = entries; edited.add("require_approval"); }} />
         {/if}
         {#if !topicId}
-          <label>Access gate
+          <label>{labels.access_gate}
             <select aria-label="Access gate for the install" bind:value={access} onchange={() => edited.add("access_gate")}>
               <option value="inherit">Use shipped default</option><option value="token">Require token</option>
               <option value="warn">Warn (relaxed)</option><option value="off">Off (relaxed)</option>

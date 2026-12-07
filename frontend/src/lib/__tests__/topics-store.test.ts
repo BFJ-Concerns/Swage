@@ -82,6 +82,22 @@ describe("initial state", () => {
 // ---------------------------------------------------------------------------
 
 describe("loadTopics", () => {
+  it("keeps a renamed topic when an older list read finishes last", async () => {
+    const older = Promise.withResolvers<Awaited<ReturnType<typeof api.listTopics>>>();
+    vi.mocked(api.listTopics)
+      .mockReturnValueOnce(older.promise)
+      .mockResolvedValueOnce([{ ...topicA, name: "Renamed topic" }]);
+    const store = createTopicStore();
+
+    const firstRead = store.loadTopics();
+    await store.loadTopics();
+    older.resolve([topicA]);
+    await firstRead;
+
+    expect(store.topics).toEqual([{ ...topicA, name: "Renamed topic" }]);
+    expect(store.isLoading).toBe(false);
+  });
+
   it("fetches topics and stores them", async () => {
     const store = createTopicStore();
     vi.mocked(api.listTopics).mockResolvedValueOnce([topicA, topicB]);

@@ -78,7 +78,7 @@ with a body send JSON.
 The path must exist on the gateway host and is canonicalised. Use an
 absolute path. The attach request also accepts `label`, `set_as_default`
 (default false), `active_session_id` (a session in the same topic),
-and `permissions` (default `["read"]`; use `["read","write"]` to allow
+and `permissions` (default `["read","write"]`; use `["read"]` to disallow
 writes). Set `set_as_default: true` to make the attachment the topic's
 default.
 

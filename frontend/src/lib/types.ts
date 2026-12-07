@@ -229,6 +229,7 @@ const serverEventKinds = {
   session_updated: true,
   workflow_run_updated: true,
   agent_definitions_changed: true,
+  settings_changed: true,
   context_assembled: true,
   turn_complete: true,
   output_schema_retry: true,

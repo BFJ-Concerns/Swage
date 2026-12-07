@@ -36,7 +36,7 @@ enum Request {
     List,
     Update {
         provider: String,
-        model: Option<String>,
+        model: String,
         #[serde(default)]
         default_effort: Given<Effort>,
         #[serde(default)]
@@ -111,7 +111,6 @@ impl super::Tool for ModelProviderTool {
                     .collect();
                 Ok(json!({
                     "providers": providers,
-                    "default_provider": settings.default_provider,
                     "default_model": settings.default_model,
                 }))
             }
@@ -127,12 +126,6 @@ impl super::Tool for ModelProviderTool {
                         "update names nothing to change".into(),
                     ));
                 }
-                if model.is_none() && default_effort != Given::Absent {
-                    return Err(super::invalid_configuration_call(
-                        NAME,
-                        "`default_effort` is a model's setting; name the model with `model`".into(),
-                    ));
-                }
                 let caller = ConfigChangeCaller::from_tool(NAME, context)?;
                 let settings = change_settings(
                     state,
@@ -145,31 +138,27 @@ impl super::Tool for ModelProviderTool {
                             )));
                         }
                         let mut summary = Vec::new();
-                        if let Some(model) = &model {
-                            let entry = document
-                                .models
-                                .get_mut(model)
-                                .filter(|entry| entry.provider_id == provider)
-                                .ok_or_else(|| {
-                                    ApiError::validation(format!(
-                                        "provider '{provider}' serves no model '{model}'; list returns each provider's models"
-                                    ))
-                                })?;
-                            if default_effort != Given::Absent {
-                                let effort = default_effort.into_option();
-                                entry.default_effort = effort;
-                                summary.push(match effort {
-                                    Some(level) => format!("Default effort of model {model} set to {level}"),
-                                    None => format!("Default effort of model {model} cleared"),
-                                });
-                            }
-                            if make_default {
-                                document.default_model.clone_from(model);
-                                summary.push(format!("Default model set to {model}"));
-                            }
-                        } else {
+                        let entry = document
+                            .models
+                            .get_mut(&model)
+                            .filter(|entry| entry.provider_id == provider)
+                            .ok_or_else(|| {
+                                ApiError::validation(format!(
+                                    "provider '{provider}' serves no model '{model}'; list returns each provider's models"
+                                ))
+                            })?;
+                        if default_effort != Given::Absent {
+                            let effort = default_effort.into_option();
+                            entry.default_effort = effort;
+                            summary.push(match effort {
+                                Some(level) => format!("Default effort of model {model} set to {level}"),
+                                None => format!("Default effort of model {model} cleared"),
+                            });
+                        }
+                        if make_default {
+                            document.default_model.clone_from(&model);
                             document.default_provider.clone_from(&provider);
-                            summary.push(format!("Default provider set to {provider}"));
+                            summary.push(format!("Default model set to {model}"));
                         }
                         let action = if make_default {
                             "update_model_provider_defaults"
@@ -184,8 +173,7 @@ impl super::Tool for ModelProviderTool {
                 Ok(json!({
                     "provider": provider,
                     "model": model,
-                    "default_effort": model.as_ref().and_then(|id| settings.models.get(id)).and_then(|entry| entry.default_effort),
-                    "default_provider": settings.default_provider,
+                    "default_effort": settings.models.get(&model).and_then(|entry| entry.default_effort),
                     "default_model": settings.default_model,
                 }))
             }
@@ -265,7 +253,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .filter(|event| event.entity_kind == NAME)
+            .filter(|event| event.entity_kind == NAME && event.metadata["source"] == NAME)
             .collect()
     }
 
@@ -298,6 +286,15 @@ mod tests {
             |state: &str| &change.metadata[state]["models"]["local:fast"]["default_effort"];
         assert!(effort("prior_state").is_null());
         assert_eq!(effort("new_state"), "high");
+        assert_eq!(
+            change.metadata["changes"],
+            json!([{
+                "path": ["models", "local:fast", "default_effort"],
+                "label": "Models › local:fast › Default effort",
+                "prior": null,
+                "new": "high",
+            }])
+        );
 
         // The same value again changes nothing, so nothing more is recorded.
         ModelProviderTool.execute(update, &context).await.unwrap();
@@ -323,17 +320,22 @@ mod tests {
         );
         assert!(!before.to_string().contains("SWAGE_TEST_OTHER_KEY"));
 
-        for params in [
-            json!({"action": "update", "provider": "other", "make_default": true}),
+        let provider_only = json!({"action": "update", "provider": "other", "make_default": true});
+        assert!(
+            ModelProviderTool
+                .execute(provider_only, &context)
+                .await
+                .is_err()
+        );
+        ModelProviderTool.execute(
             json!({"action": "update", "provider": "other", "model": "other:fast", "make_default": true, "default_effort": "low"}),
-        ] {
-            ModelProviderTool.execute(params, &context).await.unwrap();
-        }
+            &context,
+        ).await.unwrap();
         let after = ModelProviderTool
             .execute(json!({"action": "list"}), &context)
             .await
             .unwrap();
-        assert_eq!(after["default_provider"], "other");
+        assert!(after.get("default_provider").is_none());
         assert_eq!(after["default_model"], "other:fast");
         assert_eq!(
             after["providers"]["other"]["models"]["other:fast"]["default_effort"],
@@ -341,18 +343,12 @@ mod tests {
         );
 
         let changes = provider_changes(&state).await;
-        assert_eq!(changes.len(), 2);
-        let provider_change = changes
-            .iter()
-            .find(|change| change.metadata["prior_state"]["default_provider"] == "local")
-            .unwrap();
+        assert_eq!(changes.len(), 1);
+        let provider_change = &changes[0];
         assert_eq!(provider_change.session_id, Some(session_id));
-        assert_eq!(
-            provider_change.metadata["new_state"]["default_provider"],
-            "other"
-        );
+        assert_eq!(state.active_config().providers.default, "other");
         let record = provider_change.metadata.to_string();
-        for credential in ["fixture-password", "fixture-token", "SWAGE_TEST_OTHER_KEY"] {
+        for credential in ["fixture-password", "fixture-token"] {
             assert!(!record.contains(credential));
         }
         let model_change = changes

@@ -1848,7 +1848,8 @@
           },
           "permissions": {
             "default": [
-              "read"
+              "read",
+              "write"
             ],
             "items": {
               "type": "string"
@@ -3801,6 +3802,26 @@
             "type": "boolean"
           }
         },
+        "type": "object"
+      },
+      "ModelCatalogueBaseline": {
+        "additionalProperties": false,
+        "description": "Model catalogue the Settings page read before making its edits.",
+        "properties": {
+          "default_model": {
+            "type": "string"
+          },
+          "models": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelSettings"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "default_model",
+          "models"
+        ],
         "type": "object"
       },
       "ModelDiscoveryResponse": {
@@ -6474,6 +6495,17 @@
             ],
             "default": null
           },
+          "model_baseline": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelCatalogueBaseline"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With a baseline, apply only the catalogue fields the caller edited.\nWithout one, replace the catalogue with the supplied settings."
+          },
           "models": {
             "additionalProperties": {
               "$ref": "#/components/schemas/ModelSettings"
@@ -7528,6 +7560,19 @@
             "properties": {
               "type": {
                 "const": "agent_definitions_changed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Topics or install settings changed. Refetch their current readings.",
+            "properties": {
+              "type": {
+                "const": "settings_changed",
                 "type": "string"
               }
             },

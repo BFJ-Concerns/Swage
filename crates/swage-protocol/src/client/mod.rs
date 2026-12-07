@@ -26,6 +26,7 @@ pub mod runtime_settings;
 pub mod schedule;
 pub mod security_settings;
 pub mod settings;
+pub mod settings_labels;
 pub mod settings_section;
 pub mod skill;
 pub mod surface;

@@ -461,12 +461,17 @@
   let pendingStart = $state<{ topicId: string | null; agentId: string | null } | null>(null);
   const desktopRuntime = getDesktopRuntime();
 
+  let catalogueRequest = 0;
   async function refreshModelCatalogue(): Promise<void> {
+    const request = ++catalogueRequest;
     const settings = await fetchSettings();
+    if (request !== catalogueRequest) return;
     globalModelOptions = Object.keys(settings.models);
     globalDefaultModelId = settings.default_model;
     modelCatalogueReady = true;
   }
+
+  let settingsRevision = $state(0);
 
   async function refreshModelCatalogueAfterSave(): Promise<void> {
     try {
@@ -664,10 +669,16 @@
     }
     channel.onSignal((event) => {
       if (event.type === "agent_definitions_changed" || event.type === "lagged") refreshPickers();
+      if (event.type === "settings_changed" || event.type === "lagged") {
+        settingsRevision++;
+        void refreshModelCatalogueAfterSave();
+      }
       if (event.type === "session_updated") refreshUnseenRecovery(event.session_id);
       if (event.type === "lagged") refreshUnseenRecoveries();
     });
     channel.onReconnect(() => {
+      settingsRevision++;
+      void refreshModelCatalogueAfterSave();
       refreshPickers();
       refreshUnseenRecoveries();
     });
@@ -781,6 +792,7 @@
     onNewConversation={startNewConversation}
     route={currentRoute}
     onNavigate={navigate}
+    {settingsRevision}
     onSettingsSaved={refreshModelCatalogueAfterSave}
     />
 

@@ -160,6 +160,8 @@ pub enum ServerEvent {
     SessionUpdated { session_id: Uuid },
     /// Agent pickers refetch their effective definitions after a mutation.
     AgentDefinitionsChanged,
+    /// Topics or install settings changed. Refetch their current readings.
+    SettingsChanged,
     /// A message was recorded on a conversation by something other than the
     /// person at this client — a schedule's brief, a delegation's completion
     /// notice, a notice from the platform — so open views append it where it

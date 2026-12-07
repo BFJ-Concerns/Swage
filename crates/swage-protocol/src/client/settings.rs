@@ -445,6 +445,14 @@ pub struct SettingsResponse {
     pub can_restart: bool,
 }
 
+/// Model catalogue the Settings page read before making its edits.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCatalogueBaseline {
+    pub default_model: String,
+    pub models: HashMap<String, ModelSettings>,
+}
+
 /// A general settings save. The sandbox and approval requirements are saved
 /// through the scoped security settings, and the restart flags are the
 /// gateway's to report; a save carrying any field not declared here is
@@ -457,6 +465,12 @@ pub struct SaveSettingsRequest {
     pub providers: HashMap<String, SaveProviderSettings>,
     pub default_model: String,
     pub models: HashMap<String, ModelSettings>,
+    /// With a baseline, apply only the catalogue fields the caller edited.
+    /// Without one, replace the catalogue with the supplied settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub model_baseline: Option<ModelCatalogueBaseline>,
+
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub generation_presets: HashMap<String, GenerationPresetConfig>,

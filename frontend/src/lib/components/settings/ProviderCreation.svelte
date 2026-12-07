@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { SETTINGS_LABELS } from "../../settings-labels";
+  import { settingsLabels } from "../../protocol/settings-labels";
   import type { ProviderProtocol } from "../../types";
 
   export type ProviderKind = "OpenAi" | "OpenAiResponses" | "Anthropic" | "Google" | "OpenRouter" | "OpenAiCompatible" | "Plugin" | "Codex";
@@ -91,7 +91,7 @@
           </div>
           {#if endpoint.kind.id === "Plugin"}
             <div class="compatible-field">
-              <label class="key" for="compatible-adapter">{SETTINGS_LABELS["providers.*.adapter"]}</label>
+              <label class="key" for="compatible-adapter">{settingsLabels["providers.*.adapter"]}</label>
               <select id="compatible-adapter" class="text" value={endpoint.draft.adapter} onchange={(event) => { if (endpoint) endpoint.draft.adapter = event.currentTarget.value; connectError = null; }} aria-describedby="compatible-adapter-help">
                 <option value="" disabled>Choose an adapter</option>
                 {#each adapters as adapter (adapter.value)}<option value={adapter.value}>{adapter.label}</option>{/each}
@@ -100,7 +100,7 @@
             </div>
           {/if}
           <div class="compatible-field">
-            <label class="key" for="compatible-base-url">{SETTINGS_LABELS["providers.*.base_url"]}</label>
+            <label class="key" for="compatible-base-url">{settingsLabels["providers.*.base_url"]}</label>
             <input id="compatible-base-url" type="text" class="text" value={endpoint.draft.baseUrl} oninput={(event) => { if (endpoint) endpoint.draft.baseUrl = event.currentTarget.value; connectError = null; }} placeholder={placeholders[endpoint.kind.id]?.baseUrl} autocomplete="off" aria-describedby="compatible-base-url-help compatible-base-url-error" />
             <small id="compatible-base-url-help" class="field-help">{endpoint.kind.id === "Plugin" ? "The endpoint the adapter's routes are relative to." : "Override the provider's canonical endpoint."}</small>
             <p id="compatible-base-url-error" class="field-error" role="alert">{connectError ?? ""}</p>

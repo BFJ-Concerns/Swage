@@ -25,8 +25,6 @@ pub struct AgentDefinitionTool;
 pub const NAME: &str = swage_tool::configuration::AGENT_DEFINITION.kind();
 const ACTIONS: &[&str] = &["create", "update", "delete", "list"];
 const SCOPES: &[&str] = &["global", "topic"];
-/// The surface named in each recorded change.
-const SOURCE: &str = "agent_tool";
 
 fn state(ctx: &dyn ToolContext) -> Result<&AppState, ToolError> {
     super::require_gateway_state(
@@ -415,7 +413,7 @@ impl Tool for AgentDefinitionTool {
                     output_max_retries: given_u32(&params, "output_max_retries")?.into_option(),
                 };
                 let change =
-                    service::upsert_agent_definition(gateway, definition, SOURCE, session_id(ctx))
+                    service::upsert_agent_definition(gateway, definition, NAME, session_id(ctx))
                         .await
                         .map_err(map)?;
                 changed(gateway, change).await
@@ -465,7 +463,7 @@ impl Tool for AgentDefinitionTool {
                     ),
                 };
                 let change =
-                    service::upsert_agent_definition(gateway, definition, SOURCE, session_id(ctx))
+                    service::upsert_agent_definition(gateway, definition, NAME, session_id(ctx))
                         .await
                         .map_err(map)?;
                 changed(gateway, change).await
@@ -474,15 +472,10 @@ impl Tool for AgentDefinitionTool {
                 let _write = gateway.agent_definition_writes.lock().await;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
-                let change = service::delete_agent_definition(
-                    gateway,
-                    &id,
-                    topic_id,
-                    SOURCE,
-                    session_id(ctx),
-                )
-                .await
-                .map_err(map)?;
+                let change =
+                    service::delete_agent_definition(gateway, &id, topic_id, NAME, session_id(ctx))
+                        .await
+                        .map_err(map)?;
                 Ok(json!({
                     "id": change.agent_id,
                     "scope": scope_word(change.topic_id),
@@ -675,7 +668,7 @@ mod tests {
         );
         assert!(changes.iter().all(|event| {
             event.metadata["action"] == "upsert_agent_definition"
-                && event.metadata["source"] == SOURCE
+                && event.metadata["source"] == NAME
                 && event.entity_id == "heron@global"
         }));
         let creation = changes

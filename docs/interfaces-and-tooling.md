@@ -161,11 +161,12 @@ ran in. An entry with returned content shows it under **What it returned**.
 The configuration, variant selection and assembly sections follow the audit
 record.
 
-Each configuration change entry names the changed fields with their prior
-and new values. Nested settings appear by their path — for example,
-"Context > Assembly" — so you can see at a glance what moved. The
-whole prior and new objects are kept collapsed beneath each entry for
-the complete picture.
+Each configuration change entry names the settings that changed, in the
+words Settings uses for them, with their prior and new values. A setting
+of one provider or model appears under it — for example,
+"Models › local:fast › Default effort" — so you can see at a glance what
+moved. The whole prior and new objects are kept collapsed beneath each
+entry for the complete picture.
 
 ## Turn context inspector
 

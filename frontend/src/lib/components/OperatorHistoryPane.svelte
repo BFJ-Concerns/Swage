@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { SETTINGS_LABELS } from "../settings-labels";
   import { fetchAuditEvents, fetchOperatorHistory } from "../api/operator";
   import type { OperatorHistoryResponse } from "../protocol/OperatorHistoryResponse";
   import type { AuditEventView } from "../protocol/AuditEventView";
@@ -27,55 +26,15 @@
     return JSON.stringify(state, null, 2);
   }
 
-  type ChangedField = { id: string; label: string; prior: string; next: string };
-
   function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
   }
 
-  function labelSegment(key: string): string {
-    const words = key.replace(/_/g, " ");
-    return words.charAt(0).toUpperCase() + words.slice(1);
-  }
-
+  // A recorded value as it stood; a setting held unset, or absent on that
+  // side of the change, is recorded as null.
   function formatValue(value: unknown): string {
     if (value == null) return "unset";
     return JSON.stringify(value);
-  }
-
-  function fieldLabel(path: string[]): string {
-    // Dictionary keys are identities, even when they contain dots or underscores.
-    const named = ["providers", "models", "generation_presets"].includes(path[0]) && path.length > 1;
-    const lookup = path.map((segment, index) => named && index === 1 ? "*" : segment);
-    if (lookup[0] === "context" && lookup[1] === "assembly") lookup.splice(1, 1);
-    for (let length = lookup.length; length > 0; length--) {
-      const label = SETTINGS_LABELS[lookup.slice(0, length).join(".")];
-      if (label) {
-        const identity = named ? [labelSegment(path[0]), path[1]]
-          : lookup[0] === "tools" && lookup[1] === "search" && length > 2
-            ? [SETTINGS_LABELS["tools.search"]] : [];
-        return [...identity, label, ...lookup.slice(length).map(labelSegment)].join(" › ");
-      }
-    }
-    return path.map((segment, index) => named && index === 1 ? segment : labelSegment(segment)).join(" › ") || "Value";
-  }
-
-  // Objects compare by field, including when the other snapshot is absent.
-  // Arrays and scalars compare whole; redacted values stay as recorded.
-  function changedFields(prior: unknown, next: unknown, path: string[] = []): ChangedField[] {
-    if (JSON.stringify(prior ?? null) === JSON.stringify(next ?? null)) return [];
-    if ((isRecord(prior) && (isRecord(next) || next == null)) ||
-        (isRecord(next) && prior == null)) {
-      const before = isRecord(prior) ? prior : {};
-      const after = isRecord(next) ? next : {};
-      const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
-      if (keys.length > 0) {
-        return keys.flatMap((key) => changedFields(before[key], after[key], [...path, key]));
-      }
-    }
-    const priorValue = formatValue(prior);
-    const nextValue = formatValue(next);
-    return [{ id: JSON.stringify(path), label: fieldLabel(path), prior: priorValue, next: nextValue }];
   }
 
   // What a tool call or completion gave back, as the text it was, rather
@@ -215,7 +174,6 @@
       {:else}
         <div class="entries">
           {#each history.configuration_changes as event (event.id)}
-            {@const changes = changedFields(event.prior_state, event.new_state)}
             <article class="history-entry configuration-entry">
               <div class="entry-heading">
                 <strong>{event.resource_kind} · {event.resource_id}</strong>
@@ -226,14 +184,14 @@
                 <div><dt>Source</dt><dd>{event.source}</dd></div>
                 <div><dt>Session</dt><dd class="mono">{event.session_id ?? "none"}</dd></div>
               </dl>
-              {#if changes.length === 0}
+              {#if event.changes.length === 0}
                 <p class="empty-copy">No field differs between the recorded states.</p>
               {:else}
                 <table class="changed-fields">
                   <thead><tr><th scope="col">Setting</th><th scope="col">Prior</th><th scope="col">New</th></tr></thead>
                   <tbody>
-                    {#each changes as change (change.id)}
-                      <tr><th scope="row">{change.label}</th><td>{change.prior}</td><td>{change.next}</td></tr>
+                    {#each event.changes as change (JSON.stringify(change.path))}
+                      <tr><th scope="row">{change.label}</th><td>{formatValue(change.prior)}</td><td>{formatValue(change.new)}</td></tr>
                     {/each}
                   </tbody>
                 </table>

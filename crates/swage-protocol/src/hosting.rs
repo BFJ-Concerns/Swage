@@ -198,7 +198,32 @@ pub struct ConfigurationHistoryEvent {
     pub prior_state: serde_json::Value,
     #[ts(type = "unknown")]
     pub new_state: serde_json::Value,
+    /// Each setting that differs between the two states, named as the
+    /// settings surface names it. Empty where the states do not differ.
+    pub changes: Vec<SettingChange>,
     pub recorded_at: DateTime<Utc>,
+}
+
+/// One setting a configuration change altered: what the settings surface
+/// calls it, and its value before and after.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct SettingChange {
+    /// Where the setting sits in the changed entity's recorded state, one
+    /// segment per key. A key that names a member of a collection, a
+    /// provider's id for one, is a whole segment whatever characters it holds.
+    pub path: Vec<String>,
+    /// The setting's name in the settings surface's words, with the
+    /// collection member or group it belongs to: `Providers › local › Base URL`.
+    pub label: String,
+    /// The value before the change, as the prior state recorded it: null
+    /// where the setting was unset or the entity did not yet exist. A secret
+    /// appears as its record redacts it, never as its value.
+    #[ts(type = "unknown")]
+    pub prior: serde_json::Value,
+    /// The value after the change, under the same rules as `prior`: null
+    /// where the change unset the setting or removed the entity.
+    #[ts(type = "unknown")]
+    pub new: serde_json::Value,
 }
 
 /// One recorded experiment selection, exposed only in operator history.

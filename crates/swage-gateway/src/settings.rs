@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use swage_core::ScopeLocation;
 
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
@@ -209,50 +209,150 @@ async fn validate_context_assembly(state: &AppState, name: &str) -> Result<(), A
 /// whole document, or the one entity of a registered configuration resource
 /// that the change addressed. Its state before and after the change is the
 /// record's prior and new state.
+#[derive(Clone, Copy)]
 pub enum SettingsEntity<'a> {
-    /// The whole document, which the Settings page saves as one.
+    /// Install settings and any affected providers from a Settings page save.
     Document,
     /// One model provider, by its id, with the models it serves.
     ModelProvider(&'a str),
 }
 
-impl SettingsEntity<'_> {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Document => "settings",
-            Self::ModelProvider(_) => swage_tool::configuration::MODEL_PROVIDER.kind(),
-        }
-    }
+/// The resource kind of a record made against the whole Settings document.
+pub(crate) const SETTINGS_DOCUMENT_KIND: &str = "settings";
 
-    fn id(&self) -> &str {
-        match self {
-            Self::Document => "global",
-            Self::ModelProvider(id) => id,
-        }
-    }
+type CredentialRotation = (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>);
 
-    /// The entity as a reading of the document holds it, or nothing where
-    /// the reading has no such entity. The provider overview records
-    /// credential presence and the address without URL authentication.
-    fn snapshot(&self, settings: &SettingsResponse) -> Result<Option<serde_json::Value>, ApiError> {
-        match self {
-            Self::Document => serde_json::to_value(settings).map(Some).map_err(|error| {
-                ApiError::validation(format!("failed to snapshot settings: {error}"))
-            }),
-            Self::ModelProvider(id) => Ok(settings.providers.get(*id).map(|provider| {
-                let models: std::collections::BTreeMap<_, _> = settings
-                    .models
-                    .iter()
-                    .filter(|(_, model)| model.provider_id == *id)
-                    .collect();
-                json!({
-                    "provider": provider_overview(provider),
-                    "models": models,
-                    "default_provider": settings.default_provider,
-                    "default_model": settings.default_model,
-                })
-            })),
+fn provider_snapshot(
+    settings: &SettingsResponse,
+    id: &str,
+    include_default: bool,
+    credential_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<serde_json::Value> {
+    let models: std::collections::BTreeMap<_, _> = settings
+        .models
+        .iter()
+        .filter(|(_, model)| model.provider_id == id)
+        .collect();
+    let provider = settings.providers.get(id);
+    if provider.is_none() && models.is_empty() {
+        return None;
+    }
+    let mut view = json!({ "models": models });
+    if let Some(provider) = provider {
+        let mut visible = json!(provider);
+        visible["base_url"] = json!(provider_overview(provider).base_url);
+        if let Some(updated_at) = credential_updated_at {
+            visible["api_key"] = json!(format!("Updated {}", updated_at.to_rfc3339()));
         }
+        view["providers"] = json!({ (id): visible });
+    }
+    if include_default {
+        view["default_model"] = json!(settings.default_model);
+    }
+    Some(view)
+}
+
+fn install_snapshot(
+    settings: &SettingsResponse,
+    include_default: bool,
+) -> Result<serde_json::Value, ApiError> {
+    let mut value = serde_json::to_value(settings)
+        .map_err(|error| ApiError::validation(format!("failed to snapshot settings: {error}")))?;
+    let fields = value
+        .as_object_mut()
+        .expect("settings serialise as an object");
+    for key in [
+        "providers",
+        "models",
+        "default_provider",
+        "can_restart",
+        "restart_required",
+    ] {
+        fields.remove(key);
+    }
+    if !include_default {
+        fields.remove("default_model");
+    }
+    Ok(value)
+}
+
+struct SettingsAudit<'a> {
+    before: &'a SettingsResponse,
+    after: &'a SettingsResponse,
+    action: &'static str,
+    summary: &'a str,
+    caller: ConfigChangeCaller<'a>,
+    rotations: &'a HashMap<String, CredentialRotation>,
+}
+
+impl SettingsAudit<'_> {
+    async fn record(&self, state: &AppState, entity: SettingsEntity<'_>) -> Result<bool, ApiError> {
+        let default_provider = self
+            .after
+            .models
+            .get(&self.after.default_model)
+            .map(|model| model.provider_id.as_str());
+        let (kind, id, prior_state, new_state) = match entity {
+            SettingsEntity::Document => (
+                SETTINGS_DOCUMENT_KIND,
+                "global",
+                Some(install_snapshot(self.before, default_provider.is_none())?),
+                Some(install_snapshot(self.after, default_provider.is_none())?),
+            ),
+            SettingsEntity::ModelProvider(id) => {
+                let include_default = default_provider == Some(id);
+                let rotation = self.rotations.get(id);
+                let mut prior = provider_snapshot(
+                    self.before,
+                    id,
+                    include_default,
+                    rotation.map(|pair| pair.0),
+                );
+                let mut new =
+                    provider_snapshot(self.after, id, include_default, rotation.map(|pair| pair.1));
+                if let (Some(before), Some(after), Some(prior), Some(new)) = (
+                    self.before.providers.get(id),
+                    self.after.providers.get(id),
+                    prior.as_mut(),
+                    new.as_mut(),
+                ) && before.base_url != after.base_url
+                    && prior["providers"][id]["base_url"] == new["providers"][id]["base_url"]
+                {
+                    // The visible endpoint stayed the same. Record the change
+                    // without retaining the hidden URL details.
+                    let visible = new["providers"][id]["base_url"].as_str();
+                    new["providers"][id]["base_url"] = json!(match visible {
+                        Some(url) => format!("{url} (redacted details changed)"),
+                        None => "Redacted URL details changed".to_owned(),
+                    });
+                }
+                (
+                    swage_tool::configuration::MODEL_PROVIDER.kind(),
+                    id,
+                    prior,
+                    new,
+                )
+            }
+        };
+        if prior_state == new_state {
+            return Ok(false);
+        }
+        let (source, session_id) = self.caller.audit_fields();
+        crate::config_change::record_config_change(
+            state,
+            crate::config_change::ConfigChange {
+                entity_kind: kind,
+                entity_id: id,
+                action: self.action,
+                source,
+                session_id,
+                summary: self.summary,
+                prior_state,
+                new_state,
+            },
+        )
+        .await?;
+        Ok(true)
     }
 }
 
@@ -270,6 +370,7 @@ pub struct SettingsEdit {
 /// unedited leaves both as they are.
 fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
     SaveSettingsRequest {
+        model_baseline: None,
         default_provider: settings.default_provider.clone(),
         providers: settings
             .providers
@@ -311,6 +412,20 @@ pub async fn save_settings(
         ConfigChangeCaller::OPERATOR_HTTP,
         SettingsEntity::Document,
         |document| {
+            let mut request = request;
+            if let Some(baseline) = request.model_baseline.take() {
+                if request.default_model == baseline.default_model {
+                    request.default_model.clone_from(&document.default_model);
+                    request
+                        .default_provider
+                        .clone_from(&document.default_provider);
+                }
+                request.models =
+                    apply_model_edits(baseline.models, request.models, &document.models)?;
+                if let Some(model) = request.models.get(&request.default_model) {
+                    request.default_provider.clone_from(&model.provider_id);
+                }
+            }
             *document = request;
             Ok(SettingsEdit {
                 action: "save_settings",
@@ -319,6 +434,56 @@ pub async fn save_settings(
         },
     )
     .await
+}
+
+fn apply_model_edits(
+    baseline: HashMap<String, ModelSettings>,
+    draft: HashMap<String, ModelSettings>,
+    live: &HashMap<String, ModelSettings>,
+) -> Result<HashMap<String, ModelSettings>, ApiError> {
+    let mut merged = live.clone();
+    for (id, original) in &baseline {
+        if !draft.contains_key(id) {
+            merged.remove(id);
+            continue;
+        }
+        let edited = &draft[id];
+        if original == edited {
+            continue;
+        }
+        let Some(current) = merged.get_mut(id) else {
+            return Err(ApiError::validation(format!(
+                "Model '{id}' was removed while Settings was open. Reopen Settings to edit the current catalogue."
+            )));
+        };
+        let (Value::Object(before), Value::Object(after), Value::Object(mut fields)) =
+            (json!(original), json!(edited), json!(current))
+        else {
+            return Err(ApiError::validation(
+                "Model settings must serialise as an object".into(),
+            ));
+        };
+        for key in before.keys().chain(after.keys()) {
+            if before.get(key) != after.get(key) {
+                match after.get(key) {
+                    Some(value) => {
+                        fields.insert(key.clone(), value.clone());
+                    }
+                    None => {
+                        fields.remove(key);
+                    }
+                }
+            }
+        }
+        *current = serde_json::from_value(Value::Object(fields))
+            .map_err(|error| ApiError::validation(error.to_string()))?;
+    }
+    for (id, model) in draft {
+        if !baseline.contains_key(&id) {
+            merged.insert(id, model);
+        }
+    }
+    Ok(merged)
 }
 
 /// Change the install's settings: the one entry point for every surface
@@ -350,8 +515,8 @@ pub async fn change_settings(
     if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
     }
-    let prior_state = entity.snapshot(&prior_settings)?;
     let SaveSettingsRequest {
+        model_baseline: _,
         default_provider,
         providers: requested_providers,
         default_model,
@@ -501,12 +666,17 @@ pub async fn change_settings(
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
     let mut failed_credentials = Vec::new();
+    let mut rotations = HashMap::new();
     for (provider_id, write) in credentials {
-        if let Err(error) = write.apply(state).await {
-            failed_credentials.push(format!(
+        match write.apply(state).await {
+            Ok(Some(rotation)) => {
+                rotations.insert(provider_id, rotation);
+            }
+            Ok(None) => {}
+            Err(error) => failed_credentials.push(format!(
                 "{provider_id} ({})",
                 ApiError::from(error).message()
-            ));
+            )),
         }
     }
     let provider = crate::startup::create_state_provider(state, &runtime_config).await;
@@ -540,23 +710,35 @@ pub async fn change_settings(
     state.replace_runtime(runtime_config, provider, tool_dispatcher);
     state.replace_voice_provider(voice_provider);
 
-    let new_state = entity.snapshot(&response)?;
-    if new_state != prior_state {
-        let (source, session_id) = caller.audit_fields();
-        crate::config_change::record_config_change(
-            state,
-            crate::config_change::ConfigChange {
-                entity_kind: entity.kind(),
-                entity_id: entity.id(),
-                action,
-                source,
-                session_id,
-                summary: &summary,
-                prior_state,
-                new_state,
-            },
-        )
-        .await?;
+    let audit = SettingsAudit {
+        before: &prior_settings,
+        after: &response,
+        action,
+        summary: &summary,
+        caller,
+        rotations: &rotations,
+    };
+    let mut changed = audit.record(state, entity).await?;
+    if matches!(entity, SettingsEntity::Document) {
+        let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
+            .into_iter()
+            .flat_map(|settings| {
+                settings
+                    .providers
+                    .keys()
+                    .chain(settings.models.values().map(|model| &model.provider_id))
+            })
+            .collect();
+        for id in providers {
+            changed |= audit
+                .record(state, SettingsEntity::ModelProvider(id))
+                .await?;
+        }
+    }
+    if changed {
+        let _ = state
+            .broadcast
+            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     }
     if !failed_credentials.is_empty() {
         return Err(ApiError::new(
@@ -938,18 +1120,29 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
 /// A pasted API key, ready to store once the configuration is written.
 enum CredentialWrite {
     Create(Box<swage_storage::NewSecretRecord>),
-    Rotate { id: uuid::Uuid, value: String },
+    Rotate {
+        id: uuid::Uuid,
+        value: String,
+        prior_updated_at: chrono::DateTime<chrono::Utc>,
+    },
 }
 
 impl CredentialWrite {
-    async fn apply(self, state: &AppState) -> Result<(), swage_core::GatewayError> {
+    async fn apply(
+        self,
+        state: &AppState,
+    ) -> Result<Option<CredentialRotation>, swage_core::GatewayError> {
         match self {
             Self::Create(record) => state
                 .secret_manager
                 .create_prepared(*record)
                 .await
-                .map(|_| ()),
-            Self::Rotate { id, value } => state
+                .map(|_| None),
+            Self::Rotate {
+                id,
+                value,
+                prior_updated_at,
+            } => state
                 .secret_manager
                 .rotate_secret(
                     id,
@@ -960,7 +1153,7 @@ impl CredentialWrite {
                     },
                 )
                 .await
-                .map(|_| ()),
+                .map(|rotated| Some((prior_updated_at, rotated.updated_at))),
         }
     }
 }
@@ -996,6 +1189,7 @@ async fn provider_credential_write(
         return Ok(Some(CredentialWrite::Rotate {
             id,
             value: value.to_string(),
+            prior_updated_at: existing.updated_at,
         }));
     }
     Ok(Some(CredentialWrite::Create(Box::new(
@@ -1931,6 +2125,66 @@ mod tests {
         unsafe { std::env::remove_var("SWAGE_SETTINGS_WARNING_TEST_KEY") };
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changing_only_redacted_provider_url_details_is_recorded_once() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::turn::tests::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let request = |token: &str| {
+            let mut request = succession_settings_request(None);
+            request.providers.get_mut("local").unwrap().base_url =
+                Some(format!("https://127.0.0.1:65535/v1?token={token}"));
+            request
+        };
+        save_settings(&state, request("fixture-original"))
+            .await
+            .unwrap();
+        let mut signals = state.broadcast.subscribe();
+        for _ in 0..2 {
+            save_settings(&state, request("fixture-replacement"))
+                .await
+                .unwrap();
+        }
+
+        let events = state.storage.list_audit_events().await.unwrap();
+        let changes: Vec<_> = events
+            .iter()
+            .filter(|event| event.entity_kind == "model_provider" && event.entity_id == "local")
+            .collect();
+        assert_eq!(changes.len(), 2, "initial save and URL change");
+        let update = changes
+            .iter()
+            .find(|event| !event.metadata["prior_state"].is_null())
+            .unwrap();
+        assert_eq!(
+            update.metadata["changes"],
+            json!([{
+                "path": ["providers", "local", "base_url"],
+                "label": "Providers › local › Base URL",
+                "prior": "https://127.0.0.1:65535/v1",
+                "new": "https://127.0.0.1:65535/v1 (redacted details changed)",
+            }])
+        );
+        assert!(
+            changes
+                .iter()
+                .all(|event| !event.metadata.to_string().contains("fixture-"))
+        );
+        assert!(matches!(
+            signals.try_recv(),
+            Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
+        ));
+        assert!(signals.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn provider_url_updates_refuse_invalid_endpoints_without_writing_and_allow_clearing() {
         let home = SwageHomeGuard::new();
@@ -2459,6 +2713,30 @@ mod tests {
         assert!(!global_config_path(&state.config_root).exists());
     }
 
+    #[test]
+    fn settings_draft_merges_catalogue_edits_into_the_live_models() {
+        let model: ModelSettings = serde_json::from_value(json!({
+            "provider_id": "local", "model_id": "fast", "aliases": [], "default_effort": "low"
+        }))
+        .unwrap();
+        let baseline = HashMap::from([("local:fast".into(), model)]);
+        let mut live = baseline.clone();
+        live.get_mut("local:fast").unwrap().default_effort = Some(swage_core::Effort::High);
+        let mut draft = baseline.clone();
+        draft
+            .get_mut("local:fast")
+            .unwrap()
+            .aliases
+            .push("fast".into());
+
+        let merged = apply_model_edits(baseline, draft, &live).unwrap();
+        assert_eq!(
+            merged["local:fast"].default_effort,
+            Some(swage_core::Effort::High)
+        );
+        assert_eq!(merged["local:fast"].aliases, ["fast"]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn save_settings_hot_applies_model_runtime_without_restart() {
         let swage_home = SwageHomeGuard::new();
@@ -2494,6 +2772,7 @@ mod tests {
         );
 
         let request = SaveSettingsRequest {
+            model_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -2585,27 +2864,43 @@ mod tests {
             .iter()
             .filter(|event| event.event_kind == "configuration_change")
             .collect();
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].entity_kind, "settings");
-        assert_eq!(changes[0].metadata["action"], "save_settings");
+        assert_eq!(changes.len(), 2);
+        let provider_change = changes
+            .iter()
+            .find(|event| event.entity_kind == "model_provider")
+            .unwrap();
+        assert_eq!(provider_change.entity_id, "local");
+        assert_eq!(provider_change.metadata["source"], "operator_http");
+        assert_eq!(provider_change.metadata["action"], "save_settings");
+        assert!(
+            provider_change.metadata["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|setting| {
+                    setting["label"] == "Models › local:fast › Default effort"
+                        && setting["prior"] == "low"
+                        && setting["new"] == "high"
+                })
+        );
+        let install_change = changes
+            .iter()
+            .find(|event| event.entity_kind == "settings")
+            .unwrap();
+        assert_eq!(install_change.entity_id, "global");
         assert_eq!(
-            changes[0].metadata["prior_state"]["models"]["local:fast"]["default_effort"],
-            "low"
+            install_change.metadata["new_state"]["context"]["timeout"],
+            7
         );
         assert_eq!(
-            changes[0].metadata["new_state"]["models"]["local:fast"]["default_effort"],
-            "high"
-        );
-        assert_ne!(
-            changes[0].metadata["prior_state"]["models"]["local:fast"]["default_effort"],
-            changes[0].metadata["new_state"]["models"]["local:fast"]["default_effort"]
-        );
-        assert_eq!(changes[0].metadata["new_state"]["context"]["timeout"], 7);
-        assert_eq!(
-            changes[0].metadata["new_state"]["tools"]["deny"][0],
+            install_change.metadata["new_state"]["tools"]["deny"][0],
             "shell"
         );
-        assert!(changes[0].metadata["prior_state"]["providers"].is_object());
+        assert!(
+            install_change.metadata["new_state"]
+                .get("providers")
+                .is_none()
+        );
 
         let reloaded = swage_config::load_resolved_config_from(
             swage_home.path(),
@@ -2732,6 +3027,7 @@ mod tests {
         voice: Option<swage_protocol::client::settings::VoiceConfig>,
     ) -> SaveSettingsRequest {
         SaveSettingsRequest {
+            model_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -3049,6 +3345,7 @@ mod tests {
             })
             .collect();
         let request = SaveSettingsRequest {
+            model_baseline: None,
             default_provider: "patient".to_string(),
             providers,
             default_model: String::new(),
@@ -3124,6 +3421,7 @@ mod tests {
             base_url: search_url.clone(),
         });
         let request = SaveSettingsRequest {
+            model_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -3203,7 +3501,9 @@ mod tests {
         let events = state.storage.list_audit_events().await.unwrap();
         let change = events
             .iter()
-            .find(|event| event.event_kind == "configuration_change")
+            .find(|event| {
+                event.event_kind == "configuration_change" && event.entity_kind == "settings"
+            })
             .expect("settings configuration change");
         assert_eq!(
             change.metadata["prior_state"]["tools"]["search"]["base_url"],
@@ -3280,6 +3580,7 @@ mod tests {
         };
 
         let request = SaveSettingsRequest {
+            model_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -3349,6 +3650,7 @@ mod tests {
     #[test]
     fn validate_settings_rejects_invalid_runtime_controls() {
         let mut request = SaveSettingsRequest {
+            model_baseline: None,
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: String::new(),
@@ -3448,6 +3750,7 @@ mod tests {
             metadata: None,
         };
         let mut request = SaveSettingsRequest {
+            model_baseline: None,
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: "fast".to_string(),

@@ -174,6 +174,7 @@ impl SubscriptionState {
             | ServerEvent::SessionUpdated { .. }
             | ServerEvent::WorkflowRunUpdated { .. }
             | ServerEvent::AgentDefinitionsChanged
+            | ServerEvent::SettingsChanged
             | ServerEvent::Lagged { .. } => true,
 
             // Retry progress is observability noise — only deliver to subscribers.

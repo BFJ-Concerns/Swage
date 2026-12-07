@@ -45,7 +45,7 @@ parent_call_id?: string | null, } | { "type": "lagged", dropped: number, } | { "
 /**
  * The module written; absent for surface-level changes (creation).
  */
-module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "session_updated", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, message: MessageView, } | { "type": "request_recorded", session_id: string, message: MessageView, } | { "type": "messages_removed", session_id: string, message_ids: Array<string>, } | { "type": "turn_started", turn_id: string, thread_id: string,
+module_id?: string | null, } | { "type": "library_updated", entry_id: string, } | { "type": "workflow_run_updated", run_id: string, } | { "type": "session_updated", session_id: string, } | { "type": "agent_definitions_changed" } | { "type": "settings_changed" } | { "type": "message_appended", session_id: string, message: MessageView, } | { "type": "message_queued", session_id: string, queued: QueuedMessageView, } | { "type": "queued_message_sent", session_id: string, queued_id: string, message: MessageView, } | { "type": "request_recorded", session_id: string, message: MessageView, } | { "type": "messages_removed", session_id: string, message_ids: Array<string>, } | { "type": "turn_started", turn_id: string, thread_id: string,
 /**
  * Correlates a WebSocket submission with its local request.
  */

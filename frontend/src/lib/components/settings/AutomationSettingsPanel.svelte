@@ -8,7 +8,7 @@
 <script lang="ts">
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
   import { searchProviders } from "../../runtime-settings";
-  import { SETTINGS_LABELS } from "../../settings-labels";
+  import { settingsLabels } from "../../protocol/settings-labels";
   import type { SettingsResponse } from "../../types";
   // bundlesDraft is Tool bundles text that does not parse: the page holds it
   // so its save state counts it, and the editor shows it until it parses.
@@ -75,7 +75,7 @@
   {#if path === "hitl.timeout" && settings.hitl.timeout == null && kindsKeepingTimers.length > 0}<small class="kind-timers">With this empty, questions about {kindsKeepingTimers.join(", ")} still time out on their own timer from the configuration file; other questions wait until answered.</small>{/if}
 {/snippet}
 <RuntimeSettingsFields panel="automation" bind:settings {refusals} fieldNote={kindTimersNote} />
-<div class="field"><div class="key">{SETTINGS_LABELS["tools.search"]}<small>Enable SearxNG search and choose its endpoint. Saved changes apply to new turns.</small></div><div class="val val-stack">
+<div class="field"><div class="key">{settingsLabels["tools.search"]}<small>Enable SearxNG search and choose its endpoint. Saved changes apply to new turns.</small></div><div class="val val-stack">
   <label><input type="checkbox" aria-label="Enable web search" checked={settings.tools.search != null} onchange={(event) => {
     settings.tools.search = event.currentTarget.checked ? { provider_type: searchProviders[0], base_url: "" } : null;
     changed();
@@ -85,11 +85,11 @@
       {#each searchProviders as provider}<option value={provider}>{provider}</option>{/each}
     </select></label>
     <small>Search changes wait until the base URL is filled. Other settings save normally.</small>
-    <label>{SETTINGS_LABELS["tools.search.base_url"]}<input type="url" class="text" aria-label="Search base URL" bind:value={settings.tools.search.base_url} oninput={changed} autocomplete="off" placeholder="https://search.example.org" required/></label>
+    <label>{settingsLabels["tools.search.base_url"]}<input type="url" class="text" aria-label="Search base URL" bind:value={settings.tools.search.base_url} oninput={changed} autocomplete="off" placeholder="https://search.example.org" required/></label>
   {/if}
 </div></div>
-<div class="field"><div class="key"><label for={`${id}-allow`}>{SETTINGS_LABELS["tools.allow"]}</label><small>One rule per line. Use * for broad availability.</small></div><div class="val"><textarea class="text" rows="4" id={`${id}-allow`} value={lines(settings.tools.allow)} oninput={(event)=>{settings.tools.allow=parseLines(event.currentTarget.value);changed();}}></textarea></div></div>
-<div class="field"><div class="key"><label for={`${id}-deny`}>{SETTINGS_LABELS["tools.deny"]}</label><small>One denied tool name or pattern per line.</small></div><div class="val"><textarea class="text" rows="4" id={`${id}-deny`} value={lines(settings.tools.deny)} oninput={(event)=>{settings.tools.deny=parseLines(event.currentTarget.value);changed();}}></textarea></div></div>
-<div class="field"><div class="key"><label for={`${id}-bundles`}>{SETTINGS_LABELS["tools.bundles"]}</label><small>JSON object mapping bundle names to tool arrays.</small></div><div class="val val-stack"><textarea class="text code" rows="7" id={`${id}-bundles`} value={bundlesDraft ?? JSON.stringify(settings.tools.bundles,null,2)} spellcheck="false" aria-label={SETTINGS_LABELS["tools.bundles"]} aria-invalid={bundlesError ? "true" : undefined} aria-describedby={bundlesError ? "tool-bundles-error" : undefined} oninput={(event)=>updateBundles(event.currentTarget.value)}></textarea>{#if bundlesError}<small id="tool-bundles-error" role="alert">{bundlesError}</small>{/if}</div></div>
+<div class="field"><div class="key"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small>One rule per line. Use * for broad availability.</small></div><div class="val"><textarea class="text" rows="4" id={`${id}-allow`} value={lines(settings.tools.allow)} oninput={(event)=>{settings.tools.allow=parseLines(event.currentTarget.value);changed();}}></textarea></div></div>
+<div class="field"><div class="key"><label for={`${id}-deny`}>{settingsLabels["tools.deny"]}</label><small>One denied tool name or pattern per line.</small></div><div class="val"><textarea class="text" rows="4" id={`${id}-deny`} value={lines(settings.tools.deny)} oninput={(event)=>{settings.tools.deny=parseLines(event.currentTarget.value);changed();}}></textarea></div></div>
+<div class="field"><div class="key"><label for={`${id}-bundles`}>{settingsLabels["tools.bundles"]}</label><small>JSON object mapping bundle names to tool arrays.</small></div><div class="val val-stack"><textarea class="text code" rows="7" id={`${id}-bundles`} value={bundlesDraft ?? JSON.stringify(settings.tools.bundles,null,2)} spellcheck="false" aria-label={settingsLabels["tools.bundles"]} aria-invalid={bundlesError ? "true" : undefined} aria-describedby={bundlesError ? "tool-bundles-error" : undefined} oninput={(event)=>updateBundles(event.currentTarget.value)}></textarea>{#if bundlesError}<small id="tool-bundles-error" role="alert">{bundlesError}</small>{/if}</div></div>
 <p>Sandbox and approval-gated tools are configured in <a href="/settings/security" onclick={(event) => { if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onNavigate("/settings/security"); }}>Security settings</a>.</p>
 

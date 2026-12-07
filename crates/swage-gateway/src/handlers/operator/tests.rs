@@ -166,7 +166,8 @@ async fn operator_history_reconstructs_only_configuration_and_experiment_records
                 "action": "updated",
                 "source": "settings_ui",
                 "prior_state": {"model": "old", "api_key": "[REDACTED]"},
-                "new_state": {"model": "new", "api_key": "[REDACTED]"}
+                "new_state": {"model": "new", "api_key": "[REDACTED]"},
+                "changes": [{"path": ["model"], "label": "Model", "prior": "old", "new": "new"}]
             }),
         })
         .await
@@ -183,7 +184,8 @@ async fn operator_history_reconstructs_only_configuration_and_experiment_records
                 "action": "created",
                 "source": "operator_http",
                 "prior_state": null,
-                "new_state": {"message": "Daily report", "status": "active"}
+                "new_state": {"message": "Daily report", "status": "active"},
+                "changes": []
             }),
         })
         .await
@@ -294,6 +296,7 @@ async fn operator_history_reconstructs_only_configuration_and_experiment_records
     assert_eq!(changes[1]["session_id"], session.id.to_string());
     assert_eq!(changes[1]["prior_state"]["model"], "old");
     assert_eq!(changes[1]["new_state"]["model"], "new");
+    assert_eq!(changes[1]["changes"][0]["label"], "Model");
     assert_eq!(changes[1]["prior_state"]["api_key"], "[REDACTED]");
     assert!(!body.to_string().contains("must not leak"));
 

@@ -106,6 +106,6 @@ pub struct WorkspaceAttachmentListResponse {
     pub workspaces: Vec<WorkspaceAttachmentResponse>,
 }
 
-fn default_workspace_permissions() -> Vec<String> {
-    vec!["read".to_string()]
+pub fn default_workspace_permissions() -> Vec<String> {
+    vec!["read".to_string(), "write".to_string()]
 }
