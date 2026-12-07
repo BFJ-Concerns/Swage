@@ -13,6 +13,7 @@
 //! rewrite, and a rewritten tool call still meets the dispatcher's gates.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -115,34 +116,53 @@ impl PluginHost for CompletionRecorder {
     }
 }
 
+/// What an added step's transform returned, and whether it read a secret
+/// on the way.
+pub(crate) struct StepReturn {
+    pub value: Value,
+    pub read_secret: bool,
+}
+
+/// The host an added step runs under: the slot body's own, noting whether
+/// a secret was delivered.
+struct SecretReadWatch {
+    inner: Arc<dyn PluginHost>,
+    read: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl PluginHost for SecretReadWatch {
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
+        self.inner.call_tool(name, arguments).await
+    }
+
+    async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
+        self.inner.complete(request).await
+    }
+
+    async fn context(&self, request: Value) -> Result<Value, HostCallFailure> {
+        self.inner.context(request).await
+    }
+
+    async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        let secret = self.inner.read_secret(name).await?;
+        self.read.store(true, Ordering::SeqCst);
+        Ok(secret)
+    }
+
+    fn log(&self, message: &str) {
+        self.inner.log(message);
+    }
+
+    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.inner.invocation_stop()
+    }
+}
+
 /// A completion a summariser made, as the succession record's call. A reply
 /// cut at its output limit, refused or filtered fails the pass, as the
 /// kernel's does; an empty one is recorded as such, and the summary the
 /// plugin writes is judged on its own.
-/// A rewrite is passed to another implementation or to the turn's model.
-/// Limit its host to the effects that cannot release a credential into
-/// that rewritten payload.
-struct StepTransformHost(Arc<dyn PluginHost>);
-
-#[async_trait]
-impl PluginHost for StepTransformHost {
-    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
-        self.0.call_tool(name, arguments).await
-    }
-
-    async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        self.0.complete(request).await
-    }
-
-    fn log(&self, message: &str) {
-        self.0.log(message);
-    }
-
-    fn invocation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
-        self.0.invocation_stop()
-    }
-}
-
 fn summary_call(reply: &Value) -> RecordedSummaryCall {
     let tokens = |key: &str| {
         reply
@@ -435,30 +455,42 @@ impl PluginSlot {
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<Value, SuccessionError> {
-        let host = Arc::new(StepTransformHost(self.summary_host(function)?));
+        let host = self.summary_host(function)?;
         self.invoke_summary_step(function, input, model, calls, host)
             .await
     }
 
     /// An added step's transform at a site other than succession: the
-    /// plugin's `function` over `input`, under a host that reads no secrets,
-    /// since what it returns goes on to a tool, a model or the next step.
-    pub(crate) async fn transform(&self, function: &str, input: &Value) -> Result<Value, String> {
+    /// plugin's `function` over `input`, under the host a slot body runs
+    /// under, so it reads a secret its serving revision is granted and is
+    /// refused one it is not, each delivery recorded as a body's is. The
+    /// answer says whether the step read a secret, which decides whether it
+    /// may still choose a tool call.
+    pub(crate) async fn transform(
+        &self,
+        function: &str,
+        input: &Value,
+    ) -> Result<StepReturn, String> {
         let host = self
             .invocation_host("slot", function)
             .map_err(|error| format!("{}: {error}", self.plugin))?;
-        self.runtime
-            .invoke_slot(
-                function,
-                input,
-                &self.context,
-                Arc::new(StepTransformHost(host)) as Arc<dyn PluginHost>,
-            )
+        let read_secret = Arc::new(AtomicBool::new(false));
+        let host = Arc::new(SecretReadWatch {
+            inner: host,
+            read: Arc::clone(&read_secret),
+        });
+        let value = self
+            .runtime
+            .invoke_slot(function, input, &self.context, host)
             .await
             .map_err(|error| {
                 self.note_failure(function, &error);
                 format!("{}: {error}", self.plugin)
-            })
+            })?;
+        Ok(StepReturn {
+            value,
+            read_secret: read_secret.load(Ordering::SeqCst),
+        })
     }
 
     fn summary_host(&self, function: &str) -> Result<Arc<dyn PluginHost>, SuccessionError> {

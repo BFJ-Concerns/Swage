@@ -1703,12 +1703,17 @@ A slot's filler completes on the serving turn's own provider and model,
 including a delegated agent's, when its `swage.complete` names no model.
 A saved workflow's workers, in a step or in any run a conversation starts,
 and in every workflow such a run composes, run under that conversation's
-permission preset. A transform's host reads
-no secrets, because what it returns goes on to a
-tool, a model or the next step. The `turn_graph_step` audit events
+permission preset. A plugin's step reads, with `swage.readSecret`, a
+secret its serving revision is granted, as a slot body does, and each
+delivery is recorded. A secret it holds no grant for is refused. A step
+that has read a secret cannot change which tool calls run: before
+`tool_dispatch` it must hand on the call as given, and after
+`model_call` it must keep the reply's calls. The value it returns is
+masked like any plugin result. The `turn_graph_step` audit events
 identify the captured graph revision, turn, site, step, implementation,
-outcome, the input the step received and its result for every site. Ordinary and delegated turns use these
-steps; succession steps run only when the turn's history is eligible.
+outcome, the input the step received and its result for every site.
+Ordinary and delegated turns use these steps; succession steps run only
+when the turn's history is eligible.
 
 A plugin filling a slot runs in its isolate with the `model` grant's
 `swage.complete({ messages, model?, max_tokens?, temperature? })` answered

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use swage_config::model::ExperimentationConfig;
 use swage_plugin::InvocationContext;
-use swage_protocol::client::turn_graph::StepFiller;
+use swage_protocol::client::turn_graph::{StepFiller, StepPosition};
 use swage_provider::LlmProvider;
 use swage_storage::NewAuditEvent;
 use uuid::Uuid;
@@ -89,6 +89,21 @@ pub(crate) async fn record_step(
         .await
     {
         tracing::warn!(%error, "could not record turn graph step");
+    }
+}
+
+/// Whether a step's `returned` value changes which tool calls run: the call
+/// a step before a dispatch hands on, or the calls a step after the model
+/// call leaves in its reply. A step that read a secret may not, as a
+/// `tool_call` hook that read one may not rewrite the call, so a secret
+/// cannot be carried into a tool's arguments.
+fn chooses_tool_call(site: &str, position: StepPosition, given: &Value, returned: &Value) -> bool {
+    match (site, position) {
+        ("tool_dispatch", StepPosition::Before) => returned != given,
+        ("model_call", StepPosition::After) => {
+            returned.get("tool_calls") != given.get("tool_calls")
+        }
+        _ => false,
     }
 }
 
@@ -173,7 +188,24 @@ impl StepRunner {
                         implementation = Some(format!("plugin {}", slot.plugin));
                         slot.use_provider(&self.state, &self.provider);
                         slot.serve_turn(&self.serving);
-                        slot.transform(call.step.function_name(), &input).await
+                        slot.transform(call.step.function_name(), &input)
+                            .await
+                            .and_then(|returned| {
+                                if returned.read_secret
+                                    && chooses_tool_call(
+                                        self.site,
+                                        call.step.position,
+                                        &given,
+                                        &returned.value,
+                                    )
+                                {
+                                    Err("a step that reads a secret cannot change which tool \
+                                         calls run"
+                                        .into())
+                                } else {
+                                    Ok(returned.value)
+                                }
+                            })
                     }
                     Err(reason) => Err(reason),
                 }
@@ -217,5 +249,72 @@ impl StepRunner {
         )
         .await;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a step that chooses a tool call is held to it: the call a step
+    /// before a dispatch hands on and the calls a reply keeps. Text, results
+    /// and the messages a model call is sent are not tool calls.
+    #[test]
+    fn a_step_chooses_a_tool_call_only_where_it_changes_one() {
+        let call = json!({ "call_id": "a", "name": "read", "arguments": {} });
+        let rewritten = json!({ "call_id": "a", "name": "read", "arguments": { "path": "x" } });
+        assert!(!chooses_tool_call(
+            "tool_dispatch",
+            StepPosition::Before,
+            &call,
+            &call
+        ));
+        assert!(chooses_tool_call(
+            "tool_dispatch",
+            StepPosition::Before,
+            &call,
+            &rewritten
+        ));
+
+        let reply =
+            json!({ "text": "Reading.", "tool_calls": [call], "finish_reason": "tool_use" });
+        let edited_text =
+            json!({ "text": "Reading it.", "tool_calls": [call], "finish_reason": "tool_use" });
+        let dropped = json!({ "text": "Reading.", "tool_calls": [], "finish_reason": "tool_use" });
+        assert!(!chooses_tool_call(
+            "model_call",
+            StepPosition::After,
+            &reply,
+            &edited_text
+        ));
+        assert!(chooses_tool_call(
+            "model_call",
+            StepPosition::After,
+            &reply,
+            &dropped
+        ));
+
+        let result = json!({ "call_id": "a", "content": "text", "is_error": false });
+        let edited = json!({ "call_id": "a", "content": "edited", "is_error": false });
+        assert!(!chooses_tool_call(
+            "tool_dispatch",
+            StepPosition::After,
+            &result,
+            &edited
+        ));
+        let messages = json!({ "messages": [] });
+        let more = json!({ "messages": [{ "role": "user", "content": "x" }] });
+        assert!(!chooses_tool_call(
+            "model_call",
+            StepPosition::Before,
+            &messages,
+            &more
+        ));
+        assert!(!chooses_tool_call(
+            "context_program",
+            StepPosition::After,
+            &messages,
+            &more
+        ));
     }
 }

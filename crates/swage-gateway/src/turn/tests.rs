@@ -30860,6 +30860,205 @@ async fn a_step_before_context_assembly_edits_the_elements_the_program_composes(
     assert!(given.iter().all(|element| element["name"] != "brief-note"));
 }
 
+/// A plugin step reads a secret its serving revision is granted, as a slot
+/// body does, and the delivery is recorded; a declared secret it holds no
+/// grant for is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_the_model_call_reads_a_granted_secret() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    use tower::ServiceExt;
+
+    const MATERIAL: &str = "test-only probe credential";
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured_requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("secret-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+        name = "secret-steps"
+        version = "1"
+        description = "Reads a credential before the model call."
+        script = "plugin.js"
+        [[secrets]]
+        name = "probe_key"
+        description = "Probe credential."
+        [[secrets]]
+        name = "ungranted_key"
+        description = "A credential nobody granted."
+        [[provides.slots]]
+        name = "secret_probe"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("secret_probe", async ({ messages }) => {
+            const key = await swage.readSecret("probe_key");
+            let refused = "none";
+            try {
+                await swage.readSecret("ungranted_key");
+            } catch (error) {
+                refused = error.name;
+            }
+            const note = `read ${key.length} characters; ungranted: ${refused}`;
+            return { messages: [...messages, { role: "user", content: note }] };
+        });"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("secret-steps", None, true, None)
+        .await
+        .unwrap();
+
+    let router = crate::server::build_router(state.clone());
+    let call = |method: &'static str, path: &'static str, body: serde_json::Value| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64_000)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(status.is_success(), "{path}: {status} {body}");
+            body
+        }
+    };
+    let held_path = root.path().join("probe-material");
+    std::fs::write(&held_path, MATERIAL).unwrap();
+    let held = call(
+        "POST",
+        "/api/secrets",
+        serde_json::json!({
+            "name": "Probe key", "material_kind": "plugin_secret", "owner_kind": "operator",
+            "scope_kind": "plugin", "scope_id": "secret-steps",
+            "backend_kind": "file", "external_reference": held_path,
+        }),
+    )
+    .await;
+    call(
+        "PUT",
+        "/api/plugins/secret-steps/secret-bindings",
+        serde_json::json!({
+            "action": "grant", "revision": 1, "name": "probe_key", "secret_id": held["id"],
+        }),
+    )
+    .await;
+    state.plugins.load().await.unwrap();
+
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "secret_probe".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "secret-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let requests = captured_requests.lock().unwrap().clone();
+    let last = requests[0].messages.last().expect("a message");
+    assert_eq!(
+        last.text_content(),
+        format!(
+            "read {} characters; ungranted: HostCapabilityError",
+            MATERIAL.len()
+        )
+    );
+    let events = storage.list_audit_events().await.unwrap();
+    let step: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "turn_graph_step")
+        .collect();
+    assert_eq!(step.len(), 1, "{step:?}");
+    assert_eq!(step[0].metadata["site"], "model_call");
+    assert_eq!(step[0].metadata["outcome"], "completed", "{:?}", step[0]);
+    let deliveries: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "secret_delivered")
+        .collect();
+    assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+    assert_eq!(deliveries[0].entity_id, "secret-steps");
+    assert_eq!(deliveries[0].metadata["declared_name"], "probe_key");
+    assert_eq!(deliveries[0].metadata["secret_id"], held["id"]);
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.metadata.to_string().contains(MATERIAL)),
+        "the credential stays out of the record"
+    );
+}
+
 /// A step after the model call edits the reply the turn shows and stores,
 /// and its visit records the reply as the model gave it.
 #[tokio::test(flavor = "multi_thread")]

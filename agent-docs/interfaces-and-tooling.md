@@ -1173,8 +1173,11 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
 
   Each visit is recorded as a `turn_graph_step` audit event with the
   revision, `site`, step, implementation, outcome and the input the step
-  received. A step's host reads
-  no secrets. A slot filler's `swage.complete` with no model goes to the
+  received. A plugin step reads a secret its serving revision is granted
+  through `swage.readSecret`, as a slot body does, with each delivery
+  recorded; an ungranted secret is refused. After reading a secret, a
+  step before `tool_dispatch` must return the call unchanged, and a step
+  after `model_call` must keep the reply's `tool_calls`. A slot filler's `swage.complete` with no model goes to the
   serving turn's model, a delegated agent's included. Workers of a
   workflow run that a session starts, and of the workflows it composes,
   run under that session's permission preset.
