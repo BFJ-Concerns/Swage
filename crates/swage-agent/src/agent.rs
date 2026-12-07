@@ -2962,18 +2962,6 @@ impl Agent {
                 tool_calls: tool_calls.len() as u32,
             },
         });
-        // Kept with the conversation, so a later turn's history sends the
-        // round's reasoning back as this turn's tool rounds do.
-        if !native_reasoning.is_empty() {
-            self.storage
-                .record_provider_round_reasoning(
-                    execution.turn_id,
-                    round as i64,
-                    native_reasoning.clone(),
-                )
-                .await?;
-        }
-
         // The round is settled as the provider answered it. The steps after
         // the model call now settle the reply the turn goes on with, and the
         // person is shown the text they return.
@@ -3006,6 +2994,20 @@ impl Agent {
             text = reply.text;
             tool_calls = reply.tool_calls;
             reply_events.push(&text);
+        }
+
+        // Kept with the conversation, with the text the round settled on, so
+        // a later turn's history sends the round's reasoning back beside that
+        // text, as this turn's tool rounds do.
+        if !native_reasoning.is_empty() {
+            self.storage
+                .record_provider_round_reasoning(
+                    execution.turn_id,
+                    round as i64,
+                    text.clone(),
+                    native_reasoning.clone(),
+                )
+                .await?;
         }
 
         let provider_explanation =

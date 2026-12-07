@@ -69,8 +69,9 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
-/// Copy the native reasoning each of a turn's provider rounds returned, so a
-/// branch sends the model its earlier reasoning back as the source would.
+/// Copy the native reasoning each of a turn's provider rounds returned, and
+/// the text each such round settled on, so a branch sends the model its
+/// earlier reasoning back as the source would.
 fn copy_round_reasoning_for_branch(
     conn: &rusqlite::Connection,
     source_turn_id: &str,
@@ -80,6 +81,11 @@ fn copy_round_reasoning_for_branch(
         "INSERT INTO provider_round_reasoning (turn_id, round, seq, reasoning_json)
          SELECT ?2, round, seq, reasoning_json FROM provider_round_reasoning
          WHERE turn_id = ?1",
+        params![source_turn_id, child_turn_id],
+    )?;
+    conn.execute(
+        "INSERT INTO provider_round_text (turn_id, round, text)
+         SELECT ?2, round, text FROM provider_round_text WHERE turn_id = ?1",
         params![source_turn_id, child_turn_id],
     )?;
     Ok(())
@@ -1307,6 +1313,7 @@ mod tests {
             &storage,
             parent_turn.id,
             2,
+            "Looking.".into(),
             vec![reasoning.clone()],
         )
         .await
@@ -1336,6 +1343,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(2, &reasoning)],
             "the branch sends the model the reasoning its source turn returned"
+        );
+        let child_text =
+            crate::store::ProviderRoundStore::list_provider_round_text(&storage, child_turns[0].id)
+                .await
+                .unwrap();
+        assert_eq!(
+            child_text
+                .iter()
+                .map(|kept| (kept.round, kept.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(2, "Looking.")],
+            "the branch keeps the text that round's reasoning came with"
         );
 
         let child_messages = storage

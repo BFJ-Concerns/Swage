@@ -25,13 +25,23 @@ fn kept(provider: &str, signature: &str) -> NativeReasoning {
 /// A conversation on `claude-test` served by the Anthropic provider
 /// `house`, its reasoning sent back as `replay` sets.
 fn house_config(replay: Option<ReasoningReplay>) -> swage_config::ResolvedConfig {
+    served_by_house(swage_config::Protocol::Anthropic, "claude-test", replay)
+}
+
+/// A conversation on `model` served by the provider `house` over `protocol`,
+/// its reasoning sent back as `replay` sets.
+fn served_by_house(
+    protocol: swage_config::Protocol,
+    model: &str,
+    replay: Option<ReasoningReplay>,
+) -> swage_config::ResolvedConfig {
     let mut config = swage_config::ResolvedConfig::default();
-    config.models.default = "house:claude".into();
+    config.models.default = "house:model".into();
     config.models.entries.insert(
-        "house:claude".into(),
+        "house:model".into(),
         swage_config::ModelEndpointConfig {
             provider_id: "house".into(),
-            model_id: "claude-test".into(),
+            model_id: model.into(),
             capabilities: swage_config::ModelCapabilitiesConfig {
                 reasoning_replay: replay,
                 ..Default::default()
@@ -42,7 +52,7 @@ fn house_config(replay: Option<ReasoningReplay>) -> swage_config::ResolvedConfig
     config.providers.entries.insert(
         "house".into(),
         swage_config::ProviderEndpointConfig {
-            protocol: swage_config::Protocol::Anthropic,
+            protocol,
             base_url: Some("http://house.invalid".into()),
             ..Default::default()
         },
@@ -55,7 +65,9 @@ fn house_config(replay: Option<ReasoningReplay>) -> swage_config::ResolvedConfig
 /// its tool round, and again on the next turn's first request: there with
 /// the tool round it led to, and with the reply the turn ended on, but not
 /// what another provider returned. Within a turn only, the next turn's first
-/// request carries none; off, no request does.
+/// request carries none; off, no request does. Whatever the setting, the
+/// tool round goes back with the text it came with, as on the request
+/// straight after it, and the reply with its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn earlier_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
     for replay in [
@@ -68,7 +80,7 @@ async fn earlier_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
         let tool_round = |signatures: &[&str]| {
             (
                 signatures.iter().map(|&s| s.to_owned()).collect::<Vec<_>>(),
-                "tool round".to_owned(),
+                "tool round: Checking. ".to_owned(),
             )
         };
         let reply = |signatures: &[&str]| {
@@ -105,10 +117,18 @@ fn reasoning_of(request: &swage_core::CompletionRequest) -> Vec<(Vec<String>, St
                     .iter()
                     .map(|kept| kept.item["signature"].as_str().unwrap().to_owned())
                     .collect(),
-                if message.tool_replay().is_some() {
-                    "tool round".to_owned()
-                } else {
-                    message.text_content()
+                match message.tool_replay() {
+                    Some(parts) => format!(
+                        "tool round: {}",
+                        parts
+                            .iter()
+                            .filter_map(|part| match part {
+                                swage_core::ToolReplayPart::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<String>()
+                    ),
+                    None => message.text_content(),
                 },
             )
         })
@@ -118,6 +138,113 @@ fn reasoning_of(request: &swage_core::CompletionRequest) -> Vec<(Vec<String>, St
 /// Two turns under `config`: a tool round and a reply, each returning
 /// reasoning, then a reply. The requests the provider was sent.
 async fn two_turns(config: swage_config::ResolvedConfig) -> Vec<swage_core::CompletionRequest> {
+    two_turns_returning(
+        config,
+        vec![
+            StreamChunk::NativeReasoning(kept("house", "before-call")),
+            StreamChunk::Delta {
+                content: "Checking. ".into(),
+            },
+        ],
+        vec![
+            StreamChunk::NativeReasoning(kept("house", "before-reply")),
+            StreamChunk::NativeReasoning(kept("mirror", "from-mirror")),
+            StreamChunk::Delta {
+                content: "first complete".into(),
+            },
+        ],
+    )
+    .await
+}
+
+/// A Gemini model's tool round that came as two signed text parts and a
+/// call goes back on the next turn as it came: each text part with its own
+/// signature, ahead of the call, and the reply after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gemini_tool_round_goes_back_on_the_next_turn_as_its_signed_parts() {
+    let signed = |signature: &str, item: serde_json::Value| NativeReasoning {
+        format: NativeReasoningFormat::GoogleGenerateContent,
+        provider: "house".into(),
+        model: "gemini-test".into(),
+        item: {
+            let mut item = item;
+            item["thoughtSignature"] = signature.into();
+            item
+        },
+    };
+    let requests = two_turns_returning(
+        served_by_house(swage_config::Protocol::Google, "gemini-test", None),
+        vec![
+            StreamChunk::Delta {
+                content: "Checking.".into(),
+            },
+            StreamChunk::Delta {
+                content: "More checking.".into(),
+            },
+            StreamChunk::NativeReasoning(signed(
+                "signed-call",
+                serde_json::json!({"call_id": "c1"}),
+            )),
+            StreamChunk::NativeReasoning(signed(
+                "signed-checking",
+                serde_json::json!({"text": "Checking.", "text_from_end": 23}),
+            )),
+            StreamChunk::NativeReasoning(signed(
+                "signed-more",
+                serde_json::json!({"text": "More checking.", "text_from_end": 14}),
+            )),
+        ],
+        vec![StreamChunk::Delta {
+            content: "Done.".into(),
+        }],
+    )
+    .await;
+    assert_eq!(requests.len(), 3, "two rounds, then the next turn's first");
+
+    let gemini = swage_provider::google::GoogleProvider::from_config(
+        swage_provider::ProviderConfig::new("key", "gemini-test", "http://house.invalid")
+            .with_provider_id("house"),
+    );
+    for (request, when) in [
+        (&requests[1], "after the call"),
+        (&requests[2], "next turn"),
+    ] {
+        let wire = gemini.provider_request_snapshot(request, true);
+        let model_turns: Vec<&serde_json::Value> = wire["body"]["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|content| content["role"] == "model")
+            .collect();
+        assert_eq!(
+            model_turns[0]["parts"],
+            serde_json::json!([
+                {"text": "Checking.", "thoughtSignature": "signed-checking"},
+                {"text": "More checking.", "thoughtSignature": "signed-more"},
+                {
+                    "functionCall": {"id": "c1", "name": "echo", "args": {"text": "hi"}},
+                    "thoughtSignature": "signed-call"
+                },
+            ]),
+            "{when}"
+        );
+        if when == "next turn" {
+            assert_eq!(
+                model_turns[1]["parts"],
+                serde_json::json!([{"text": "Done."}])
+            );
+        }
+    }
+}
+
+/// Two turns under `config`: a tool round returning `tool_round` before its
+/// call to the echo tool, and a reply returning `reply`; then a reply. The
+/// requests the provider was sent.
+async fn two_turns_returning(
+    config: swage_config::ResolvedConfig,
+    tool_round: Vec<StreamChunk>,
+    reply: Vec<StreamChunk>,
+) -> Vec<swage_core::CompletionRequest> {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("create default topic");
     let session_id = storage
@@ -136,28 +263,22 @@ async fn two_turns(config: swage_config::ResolvedConfig) -> Vec<swage_core::Comp
     .expect("create default thread");
 
     let tool: Arc<dyn crate::tool::Tool> = Arc::new(EchoMockTool);
+    let done = || StreamChunk::Done {
+        finish_reason: None,
+    };
     let (provider, captured) = CapturingMultiRoundProvider::new(vec![
-        vec![
-            StreamChunk::NativeReasoning(kept("house", "before-call")),
-            StreamChunk::ToolUse {
-                call_id: "c1".into(),
-                name: tool.name().into(),
-                arguments: serde_json::json!({ "text": "hi" }),
-            },
-            StreamChunk::Done {
-                finish_reason: None,
-            },
-        ],
-        vec![
-            StreamChunk::NativeReasoning(kept("house", "before-reply")),
-            StreamChunk::NativeReasoning(kept("mirror", "from-mirror")),
-            StreamChunk::Delta {
-                content: "first complete".into(),
-            },
-            StreamChunk::Done {
-                finish_reason: None,
-            },
-        ],
+        tool_round
+            .into_iter()
+            .chain([
+                StreamChunk::ToolUse {
+                    call_id: "c1".into(),
+                    name: tool.name().into(),
+                    arguments: serde_json::json!({ "text": "hi" }),
+                },
+                done(),
+            ])
+            .collect(),
+        reply.into_iter().chain([done()]).collect(),
         vec![
             StreamChunk::Delta {
                 content: "second complete".into(),

@@ -159,9 +159,14 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         &self,
         turn_id: Uuid,
         round: i64,
+        text: String,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), swage_core::StorageError> {
         let mut db = self.db.lock().await;
+        db.provider_round_text
+            .retain(|(turn, kept)| !(*turn == turn_id && kept.round == round));
+        db.provider_round_text
+            .push((turn_id, swage_storage::ProviderRoundText { round, text }));
         db.provider_round_reasoning
             .retain(|(turn, kept)| !(*turn == turn_id && kept.round == round));
         db.provider_round_reasoning
@@ -181,6 +186,21 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         let db = self.db.lock().await;
         let mut kept = db
             .provider_round_reasoning
+            .iter()
+            .filter(|(turn, _)| *turn == turn_id)
+            .map(|(_, kept)| kept.clone())
+            .collect::<Vec<_>>();
+        kept.sort_by_key(|kept| kept.round);
+        Ok(kept)
+    }
+
+    async fn list_provider_round_text(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Vec<swage_storage::ProviderRoundText>, swage_core::StorageError> {
+        let db = self.db.lock().await;
+        let mut kept = db
+            .provider_round_text
             .iter()
             .filter(|(turn, _)| *turn == turn_id)
             .map(|(_, kept)| kept.clone())
@@ -593,6 +613,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) managed_secret_values: HashMap<Uuid, String>,
     pub(crate) provider_rounds: Vec<swage_storage::ProviderRoundRecord>,
     pub(crate) provider_round_reasoning: Vec<(Uuid, swage_storage::ProviderRoundReasoning)>,
+    pub(crate) provider_round_text: Vec<(Uuid, swage_storage::ProviderRoundText)>,
     pub(crate) session_variables: Vec<swage_storage::SessionVariable>,
     pub(crate) turn_queue: Vec<swage_storage::QueuedTurnInput>,
     /// Each drained input's source and admission decision, keyed by the

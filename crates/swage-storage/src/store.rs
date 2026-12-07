@@ -21,14 +21,14 @@ use crate::model::{
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
     PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
-    PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, QueuedInputAdmission,
-    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
-    SecretRecord, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime,
-    SessionVariable, SourceCapture, SourceObservation, StoredRememberedAnswer, Surface,
-    SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
-    TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
+    QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun,
+    ScheduleRunUpdate, SecretRecord, Session, SessionActivity, SessionDispatchBounds,
+    SessionListing, SessionRuntime, SessionVariable, SourceCapture, SourceObservation,
+    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
+    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
+    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
+    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
     WorkspaceAttachment,
 };
@@ -1808,12 +1808,13 @@ pub trait ProviderRoundStore: Send + Sync {
         outcome: serde_json::Value,
     ) -> Result<(), StorageError>;
     /// Keep the reasoning a round returned, in the order the provider
-    /// returned it, in place of whatever an earlier run of the same round
-    /// kept.
+    /// returned it, and the text the round's reply settled on, in place of
+    /// whatever an earlier run of the same round kept.
     async fn record_provider_round_reasoning(
         &self,
         turn_id: Uuid,
         round: i64,
+        text: String,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), StorageError>;
     /// The reasoning the turn's rounds returned, by round and then in the
@@ -1822,6 +1823,12 @@ pub trait ProviderRoundStore: Send + Sync {
         &self,
         turn_id: Uuid,
     ) -> Result<Vec<ProviderRoundReasoning>, StorageError>;
+    /// The text each of the turn's rounds that kept reasoning settled its
+    /// reply on, by round.
+    async fn list_provider_round_text(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Vec<ProviderRoundText>, StorageError>;
 }
 
 #[async_trait]
@@ -3909,6 +3916,7 @@ mod tests {
             &self,
             _: Uuid,
             _: i64,
+            _: String,
             _: Vec<swage_core::NativeReasoning>,
         ) -> Result<(), StorageError> {
             unimplemented!()
@@ -3917,6 +3925,12 @@ mod tests {
             &self,
             _: Uuid,
         ) -> Result<Vec<ProviderRoundReasoning>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_provider_round_text(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<ProviderRoundText>, StorageError> {
             unimplemented!()
         }
     }

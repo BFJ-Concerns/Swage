@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 
-use crate::model::{ProviderRoundReasoning, ProviderRoundRecord};
+use crate::model::{ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText};
 use crate::sqlite::SqliteStorage;
 use crate::store::ProviderRoundStore;
 
@@ -161,6 +161,7 @@ impl ProviderRoundStore for SqliteStorage {
         &self,
         turn_id: Uuid,
         round: i64,
+        text: String,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), StorageError> {
         let rows = reasoning
@@ -181,6 +182,11 @@ impl ProviderRoundStore for SqliteStorage {
                     params![turn_id.to_string(), round, seq as i64, reasoning_json],
                 )?;
             }
+            tx.execute(
+                "INSERT INTO provider_round_text (turn_id, round, text) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (turn_id, round) DO UPDATE SET text = excluded.text",
+                params![turn_id.to_string(), round, text],
+            )?;
             tx.commit()
         })
         .await
@@ -206,6 +212,25 @@ impl ProviderRoundStore for SqliteStorage {
                     )
                 })?;
                 Ok(ProviderRoundReasoning { round, reasoning })
+            })?;
+            rows.collect()
+        })
+        .await
+    }
+
+    async fn list_provider_round_text(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Vec<ProviderRoundText>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT round, text FROM provider_round_text WHERE turn_id=?1 ORDER BY round ASC",
+            )?;
+            let rows = stmt.query_map(params![turn_id.to_string()], |row| {
+                Ok(ProviderRoundText {
+                    round: row.get(0)?,
+                    text: row.get(1)?,
+                })
             })?;
             rows.collect()
         })

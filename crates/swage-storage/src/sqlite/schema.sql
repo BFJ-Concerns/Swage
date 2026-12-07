@@ -1261,6 +1261,16 @@ CREATE TABLE provider_round_reasoning (
     PRIMARY KEY (turn_id, round, seq)
 );
 
+-- The text a round that kept reasoning settled its reply on, so that a later
+-- request can put that text back in the round it came in, beside the
+-- reasoning that came with it, rather than only in the turn's reply.
+CREATE TABLE provider_round_text (
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (turn_id, round)
+);
+
 CREATE INDEX idx_sessions_origin ON sessions(origin_kind, origin_source_id);
 
 CREATE INDEX idx_sessions_archived ON sessions(archived_at);

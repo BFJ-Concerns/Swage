@@ -624,15 +624,20 @@ mod tests {
         let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
 
         storage
-            .record_provider_round_reasoning(turn.id, 1, vec![kept("b")])
+            .record_provider_round_reasoning(turn.id, 1, "Then.".into(), vec![kept("b")])
             .await
             .unwrap();
         storage
-            .record_provider_round_reasoning(turn.id, 0, vec![kept("stale")])
+            .record_provider_round_reasoning(turn.id, 0, "Stale.".into(), vec![kept("stale")])
             .await
             .unwrap();
         storage
-            .record_provider_round_reasoning(turn.id, 0, vec![kept("a1"), kept("a2")])
+            .record_provider_round_reasoning(
+                turn.id,
+                0,
+                "First.".into(),
+                vec![kept("a1"), kept("a2")],
+            )
             .await
             .unwrap();
 
@@ -651,6 +656,14 @@ mod tests {
             .collect();
         assert_eq!(read, [(0, "a1"), (0, "a2"), (1, "b")]);
         assert_eq!(listed[0].reasoning, kept("a1"));
+        let texts: Vec<(i64, String)> = storage
+            .list_provider_round_text(turn.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|kept| (kept.round, kept.text))
+            .collect();
+        assert_eq!(texts, [(0, "First.".into()), (1, "Then.".into())]);
 
         let turn_id = turn.id;
         storage
@@ -665,6 +678,13 @@ mod tests {
         assert!(
             storage
                 .list_provider_round_reasoning(turn.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .list_provider_round_text(turn.id)
                 .await
                 .unwrap()
                 .is_empty()

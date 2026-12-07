@@ -114,6 +114,7 @@ async fn rebuild_thread_history(
         let replay_before = replay_turn.filter(|_| message.role == Role::Assistant);
         let replay_after = replay_turn.filter(|_| message.role != Role::Assistant);
 
+        let mut message = message;
         if let Some(turn_id) = replay_before {
             replay_inserted_for_turn.insert(turn_id);
             let tool_calls = storage.list_tool_calls_by_turn(turn_id).await?;
@@ -123,7 +124,11 @@ async fn rebuild_thread_history(
                 retrieval,
                 secret_values,
                 frame,
-                &reasoning.rounds,
+                RoundReplies {
+                    reasoning: &reasoning.rounds,
+                    text: &reasoning.round_text,
+                    reply: Some(&mut message.content),
+                },
             )?);
         }
 
@@ -171,7 +176,11 @@ async fn rebuild_thread_history(
                 retrieval,
                 secret_values,
                 frame,
-                &reasoning.rounds,
+                RoundReplies {
+                    reasoning: &reasoning.rounds,
+                    text: &reasoning.round_text,
+                    reply: None,
+                },
             )?);
         }
     }
@@ -188,7 +197,11 @@ pub(super) fn compact_tool_replay_messages(
         None,
         Some(&[]),
         &swage_core::DeliveredMaterialFrame::authored(),
-        &BTreeMap::new(),
+        RoundReplies {
+            reasoning: &BTreeMap::new(),
+            text: &BTreeMap::new(),
+            reply: None,
+        },
     )
 }
 
@@ -247,11 +260,13 @@ fn reasoning_format(
 }
 
 /// What a turn's provider rounds returned of their reasoning, as history
-/// sends it back: by tool round, and for the reply the turn ended on.
+/// sends it back: by tool round, and for the reply the turn ended on; and
+/// the text each round that kept reasoning settled on.
 #[derive(Default)]
 struct TurnReasoning {
     rounds: BTreeMap<i32, Vec<NativeReasoning>>,
     reply: Vec<NativeReasoning>,
+    round_text: BTreeMap<i32, String>,
 }
 
 async fn turn_reasoning_for<'a>(
@@ -274,6 +289,11 @@ async fn load_turn_reasoning(
     let mut reasoning = TurnReasoning::default();
     if kept.is_empty() {
         return Ok(reasoning);
+    }
+    for kept in storage.list_provider_round_text(turn_id).await? {
+        if let Ok(round) = i32::try_from(kept.round) {
+            reasoning.round_text.insert(round, kept.text);
+        }
     }
     let tool_rounds: HashSet<i32> = storage
         .list_tool_calls_by_turn(turn_id)
@@ -301,12 +321,50 @@ async fn load_turn_reasoning(
     Ok(reasoning)
 }
 
+/// What a turn's tool rounds returned besides their calls, for rebuilding
+/// them: each round's kept reasoning, the text each round that kept
+/// reasoning settled on, and the turn's reply, which holds that text too.
+struct RoundReplies<'a> {
+    reasoning: &'a BTreeMap<i32, Vec<NativeReasoning>>,
+    text: &'a BTreeMap<i32, String>,
+    reply: Option<&'a mut String>,
+}
+
+impl RoundReplies<'_> {
+    /// The text each of `rounds` goes back with. The agent's reply holds
+    /// every round's text in order, so where each round's text is known and
+    /// the reply opens with them, each round takes its own back from the
+    /// reply's front, beside the reasoning that came with it, and the reply
+    /// keeps the rest. Otherwise every round goes back without text and the
+    /// reply whole, as a reply rewritten after its rounds, or a round that
+    /// kept no reasoning, leaves no way to tell the rounds' text apart.
+    fn round_text(&mut self, rounds: impl Iterator<Item = i32>) -> BTreeMap<i32, String> {
+        let Some(known) = rounds
+            .map(|round| Some((round, self.text.get(&round)?.clone())))
+            .collect::<Option<BTreeMap<_, _>>>()
+        else {
+            return BTreeMap::new();
+        };
+        let Some(reply) = self.reply.as_deref_mut() else {
+            return known;
+        };
+        let opening: String = known.values().map(String::as_str).collect();
+        match reply.strip_prefix(&opening) {
+            Some(rest) if !rest.is_empty() => {
+                *reply = rest.to_owned();
+                known
+            }
+            _ => BTreeMap::new(),
+        }
+    }
+}
+
 fn compact_tool_replay_messages_with_retrieval(
     records: &[ToolCallRecord],
     retrieval: Option<swage_core::ReplayRetrieval>,
     secret_values: Option<&[String]>,
     frame: &swage_core::DeliveredMaterialFrame,
-    round_reasoning: &BTreeMap<i32, Vec<NativeReasoning>>,
+    mut replies: RoundReplies<'_>,
 ) -> Result<Vec<ChatMessage>, swage_core::StorageError> {
     let parent_rounds: HashMap<&str, i32> = records
         .iter()
@@ -338,6 +396,7 @@ fn compact_tool_replay_messages_with_retrieval(
             .push(record);
     }
 
+    let round_text = replies.round_text(records_by_round.keys().copied());
     let mut replay_messages = Vec::new();
     for (round, mut round_records) in records_by_round {
         round_records.sort_by_key(|record| record.position);
@@ -366,8 +425,8 @@ fn compact_tool_replay_messages_with_retrieval(
             replay_messages.extend(build_tool_round_messages_with_reasoning(
                 &tool_calls,
                 &tool_results,
-                "",
-                round_reasoning.get(&round).map_or(&[], Vec::as_slice),
+                round_text.get(&round).map_or("", String::as_str),
+                replies.reasoning.get(&round).map_or(&[], Vec::as_slice),
             ));
         }
     }

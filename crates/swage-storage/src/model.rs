@@ -3018,6 +3018,13 @@ pub struct ProviderRoundReasoning {
     pub reasoning: swage_core::NativeReasoning,
 }
 
+/// The text a provider round that kept reasoning settled its reply on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderRoundText {
+    pub round: i64,
+    pub text: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewWorkflowJournalIntent {
     pub run_id: Uuid,

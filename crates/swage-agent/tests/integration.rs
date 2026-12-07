@@ -2455,6 +2455,9 @@ async fn native_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
         let provider = Arc::new(StreamingProvider::new(vec![
             vec![
                 StreamChunk::NativeReasoning(reasoning("this turn")),
+                StreamChunk::Delta {
+                    content: "Counting. ".into(),
+                },
                 StreamChunk::ToolUse {
                     call_id: "call-1".into(),
                     name: "counting".into(),
@@ -2513,5 +2516,16 @@ async fn native_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
             .await
             .expect("recorded reasoning");
         assert_eq!(recorded.len(), 1, "recorded whether sent back or not");
+        let text = storage
+            .list_provider_round_text(outbound.turn_id)
+            .await
+            .expect("recorded text");
+        assert_eq!(
+            text.iter()
+                .map(|kept| kept.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Counting. "],
+            "the round's text is kept with its reasoning"
+        );
     }
 }
