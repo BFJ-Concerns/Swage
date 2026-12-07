@@ -1069,7 +1069,12 @@ async fn conversation_lifecycle_with_streaming() {
     )
     .await;
 
-    // 4. Collect token events, then turn_complete.
+    // 4. The saved request arrives before the provider stream.
+    let request = ws_recv(&mut ws_read).await;
+    assert_eq!(request["type"], "request_recorded");
+    assert_eq!(request["message"]["content"], "Hi there");
+
+    // Collect token events, then turn_complete.
     let mut tokens = Vec::new();
     let turn_id = loop {
         let event = ws_recv(&mut ws_read).await;
@@ -1082,7 +1087,7 @@ async fn conversation_lifecycle_with_streaming() {
         }
     };
     assert_eq!(tokens, ["Hello", " world", "!"]);
-    assert!(!turn_id.is_empty());
+    assert_eq!(request["message"]["turn_id"], turn_id);
 
     // Close WebSocket before HTTP inspection.
     drop(ws_write);
@@ -1320,6 +1325,9 @@ async fn stream_cancellation_preserves_partial_response() {
     .await
     .unwrap();
 
+    let request = ws_recv(&mut ws_read).await;
+    assert_eq!(request["type"], "request_recorded");
+    assert_eq!(request["message"]["content"], "Tell me a story");
     let event = ws_recv(&mut ws_read).await;
     assert_eq!(event["type"], "token");
     assert_eq!(event["content"], "Once");
@@ -1546,6 +1554,9 @@ async fn a_message_sent_during_an_active_turn_queues_and_runs_as_the_next_turn()
     })
     .await
     .unwrap();
+    let request = ws_recv(&mut ws_read).await;
+    assert_eq!(request["type"], "request_recorded");
+    assert_eq!(request["message"]["content"], "First");
     let event = ws_recv(&mut ws_read).await;
     assert_eq!(event["type"], "token");
 
