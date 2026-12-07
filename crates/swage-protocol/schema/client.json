@@ -5605,7 +5605,7 @@
       "type": "object"
     },
     "ReasoningReplay": {
-      "description": "How much of a model's earlier reasoning is sent back to it, in its\nprovider's own form: signed thinking blocks on Anthropic Messages,\nreasoning items on OpenAI Responses, thought signatures on Gemini, and the\nreasoning fields a Chat Completions provider returned, in the fields it\nreturned them in. Reasoning goes back only to the model on the provider\nthat produced it.\n\nA model that sets none takes its provider's default: `every_request`\nwherever the provider's form is known — every built-in protocol — and\n`off` for a provider a plugin serves. On OpenAI Responses a setting other\nthan `off` also asks for the encrypted reasoning that is sent back, which\nthe default asks for only of a model the gateway knows to reason.",
+      "description": "How much of a model's earlier reasoning is sent back to it, in its\nprovider's own form: signed thinking blocks on Anthropic Messages,\nreasoning items on OpenAI Responses, thought signatures on Gemini, and the\nreasoning fields a Chat Completions provider returned, in the fields it\nreturned them in. Reasoning goes back only to the model on the provider\nthat produced it.\n\nA model that sets none takes its provider's default: `every_request`\nwherever Swage knows the form the provider takes reasoning in, and `off`\nwhere it does not, as for Codex or a provider a plugin serves. On OpenAI\nResponses a setting other than `off` also asks for the encrypted\nreasoning that is sent back, which the default asks for only of a model\nthe gateway knows to reason or one with an effort set.",
       "oneOf": [
         {
           "const": "off",

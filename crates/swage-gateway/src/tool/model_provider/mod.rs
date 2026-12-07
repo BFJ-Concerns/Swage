@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use swage_core::{Effort, ToolError};
+use swage_core::{Effort, ReasoningReplay, ToolError};
 use swage_tool::{
     configuration, context::ToolContext, normalisation::without_ignored_arguments,
     session_policy::CallEffect,
@@ -24,8 +24,8 @@ use swage_tool::{
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::settings::{
-    ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity, change_settings, load_settings,
-    provider_overview,
+    ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity, SettingsResponse,
+    change_settings, load_settings, provider_default_reasoning_replay, provider_overview,
 };
 use crate::tool::Given;
 
@@ -43,6 +43,8 @@ enum Request {
         #[serde(default)]
         default_effort: Given<Effort>,
         #[serde(default)]
+        reasoning_replay: Given<ReasoningReplay>,
+        #[serde(default)]
         make_default: bool,
     },
 }
@@ -51,7 +53,52 @@ enum Request {
 struct ProviderListing<'a> {
     #[serde(flatten)]
     provider: ProviderOverview<'a>,
-    models: BTreeMap<&'a str, &'a ModelSettings>,
+    models: BTreeMap<&'a str, ModelListing<'a>>,
+}
+
+#[derive(Serialize)]
+struct ModelListing<'a> {
+    #[serde(flatten)]
+    settings: &'a ModelSettings,
+    #[serde(flatten)]
+    reasoning_replay: ReasoningReplayInForce,
+}
+
+/// How far a model's earlier reasoning is sent back as Settings stand, and
+/// whether the model's own setting decides it or its provider's default.
+#[derive(Serialize)]
+struct ReasoningReplayInForce {
+    reasoning_replay: ReasoningReplay,
+    reasoning_replay_source: ReasoningReplaySource,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReasoningReplaySource {
+    Model,
+    ProviderDefault,
+}
+
+impl ReasoningReplayInForce {
+    /// A model whose provider is not configured is sent none, as a turn on
+    /// it would be.
+    fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
+        Ok(match model.capabilities.reasoning_replay {
+            Some(reasoning_replay) => Self {
+                reasoning_replay,
+                reasoning_replay_source: ReasoningReplaySource::Model,
+            },
+            None => Self {
+                reasoning_replay: settings
+                    .providers
+                    .get(&model.provider_id)
+                    .map(provider_default_reasoning_replay)
+                    .transpose()?
+                    .unwrap_or(ReasoningReplay::Off),
+                reasoning_replay_source: ReasoningReplaySource::ProviderDefault,
+            },
+        })
+    }
 }
 
 #[async_trait]
@@ -97,7 +144,7 @@ impl super::Tool for ModelProviderTool {
                 let settings = load_settings(state)
                     .await
                     .map_err(|error| super::configuration_call_error(NAME, error))?;
-                let providers: BTreeMap<_, _> = settings
+                let providers = settings
                     .providers
                     .iter()
                     .map(|(id, provider)| {
@@ -105,17 +152,28 @@ impl super::Tool for ModelProviderTool {
                             .models
                             .iter()
                             .filter(|(_, model)| model.provider_id == *id)
-                            .map(|(model_id, model)| (model_id.as_str(), model))
-                            .collect();
-                        (
+                            .map(|(model_id, model)| {
+                                Ok((
+                                    model_id.as_str(),
+                                    ModelListing {
+                                        settings: model,
+                                        reasoning_replay: ReasoningReplayInForce::of(
+                                            &settings, model,
+                                        )?,
+                                    },
+                                ))
+                            })
+                            .collect::<Result<_, ApiError>>()?;
+                        Ok((
                             id,
                             ProviderListing {
                                 provider: provider_overview(provider),
                                 models,
                             },
-                        )
+                        ))
                     })
-                    .collect();
+                    .collect::<Result<BTreeMap<_, _>, ApiError>>()
+                    .map_err(|error| super::configuration_call_error(NAME, error))?;
                 Ok(json!({
                     "providers": providers,
                     "default_model": settings.default_model,
@@ -125,9 +183,13 @@ impl super::Tool for ModelProviderTool {
                 provider,
                 model,
                 default_effort,
+                reasoning_replay,
                 make_default,
             } => {
-                if !make_default && default_effort == Given::Absent {
+                if !make_default
+                    && default_effort == Given::Absent
+                    && reasoning_replay == Given::Absent
+                {
                     return Err(super::invalid_configuration_call(
                         NAME,
                         "update names nothing to change".into(),
@@ -145,6 +207,7 @@ impl super::Tool for ModelProviderTool {
                             )));
                         }
                         let mut summary = Vec::new();
+                        let mut actions = Vec::new();
                         let entry = document
                             .models
                             .get_mut(&model)
@@ -161,26 +224,46 @@ impl super::Tool for ModelProviderTool {
                                 Some(level) => format!("Default effort of model {model} set to {level}"),
                                 None => format!("Default effort of model {model} cleared"),
                             });
+                            actions.push("set_model_default_effort");
+                        }
+                        if reasoning_replay != Given::Absent {
+                            let replay = reasoning_replay.into_option();
+                            entry.capabilities.reasoning_replay = replay;
+                            summary.push(match replay {
+                                Some(reach) => format!("Earlier reasoning of model {model} set to {reach}"),
+                                None => format!("Earlier reasoning of model {model} returned to the provider default"),
+                            });
+                            actions.push("set_model_reasoning_replay");
                         }
                         if make_default {
                             document.default_model.clone_from(&model);
                             document.default_provider.clone_from(&provider);
                             summary.push(format!("Default model set to {model}"));
+                            actions.push("set_default_model");
                         }
-                        let action = if make_default {
-                            "update_model_provider_defaults"
-                        } else {
-                            "set_model_default_effort"
+                        let action = match actions.as_slice() {
+                            [action] => action,
+                            _ => "update_model_settings",
                         };
                         Ok(SettingsEdit { action, summary: summary.join(". ") })
                     },
                 )
                 .await
                 .map_err(|error| super::configuration_call_error(NAME, error))?;
+                let entry = settings.models.get(&model).ok_or_else(|| {
+                    super::configuration_call_error(
+                        NAME,
+                        ApiError::internal(format!("model '{model}' is missing after its update")),
+                    )
+                })?;
+                let reasoning_replay = ReasoningReplayInForce::of(&settings, entry)
+                    .map_err(|error| super::configuration_call_error(NAME, error))?;
                 Ok(json!({
                     "provider": provider,
                     "model": model,
-                    "default_effort": settings.models.get(&model).and_then(|entry| entry.default_effort),
+                    "default_effort": entry.default_effort,
+                    "reasoning_replay": reasoning_replay.reasoning_replay,
+                    "reasoning_replay_source": reasoning_replay.reasoning_replay_source,
                     "default_model": settings.default_model,
                 }))
             }
@@ -367,6 +450,118 @@ mod tests {
             model_change.metadata["prior_state"]["default_model"],
             "local:fast"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_reasoning_is_listed_as_in_force_and_changed_or_returned_to_the_default() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let in_force = |listing: &Value| {
+            let model = &listing["providers"]["local"]["models"]["local:fast"];
+            (
+                model["reasoning_replay"].clone(),
+                model["reasoning_replay_source"].clone(),
+            )
+        };
+        let list = || ModelProviderTool.execute(json!({"action": "list"}), &context);
+        let update = |reasoning_replay: Value| {
+            ModelProviderTool.execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:fast",
+                    "reasoning_replay": reasoning_replay
+                }),
+                &context,
+            )
+        };
+
+        assert_eq!(
+            in_force(&list().await.unwrap()),
+            (json!("every_request"), json!("provider_default"))
+        );
+
+        let changed = update(json!("tool_rounds")).await.unwrap();
+        assert_eq!(changed["reasoning_replay"], "tool_rounds");
+        assert_eq!(changed["reasoning_replay_source"], "model");
+        assert_eq!(changed["default_model"], "local:fast");
+        assert_eq!(
+            state.active_config().models.entries["local:fast"]
+                .capabilities
+                .reasoning_replay,
+            Some(ReasoningReplay::ToolRounds)
+        );
+        assert_eq!(
+            in_force(&list().await.unwrap()),
+            (json!("tool_rounds"), json!("model"))
+        );
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].metadata["action"], "set_model_reasoning_replay");
+        assert_eq!(
+            changes[0].metadata["changes"],
+            json!([{
+                "path": ["models", "local:fast", "capabilities", "reasoning_replay"],
+                "label": "Models › local:fast › Earlier reasoning",
+                "prior": null,
+                "new": "tool_rounds",
+            }])
+        );
+
+        let cleared = update(Value::Null).await.unwrap();
+        assert_eq!(cleared["reasoning_replay"], "every_request");
+        assert_eq!(cleared["reasoning_replay_source"], "provider_default");
+        assert_eq!(
+            state.active_config().models.entries["local:fast"]
+                .capabilities
+                .reasoning_replay,
+            None
+        );
+        assert_eq!(provider_changes(&state).await.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_changing_several_settings_is_recorded_as_one_change_naming_each() {
+        let (context, state, _session_id, _home) = configured_session().await;
+
+        ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "other", "model": "other:fast",
+                    "default_effort": "low", "reasoning_replay": "off", "make_default": true
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].metadata["action"], "update_model_settings");
+        let summary = &changes[0].summary;
+        for named in [
+            "Default effort of model other:fast set to low",
+            "Earlier reasoning of model other:fast set to off",
+            "Default model set to other:fast",
+        ] {
+            assert!(summary.contains(named), "{named} missing from {summary}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_naming_nothing_to_change_is_refused() {
+        let (context, state, _session_id, _home) = configured_session().await;
+
+        let refused = ModelProviderTool
+            .execute(
+                json!({"action": "update", "provider": "local", "model": "local:fast"}),
+                &context,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(refused, ToolError::BeforeExecution { .. }),
+            "{refused:?}"
+        );
+        assert!(provider_changes(&state).await.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

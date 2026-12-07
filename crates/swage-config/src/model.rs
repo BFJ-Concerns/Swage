@@ -153,19 +153,28 @@ pub use swage_protocol::client::settings::{ModelCapabilitiesConfig, ReasoningRep
 impl ModelEndpointConfig {
     /// How far this model's earlier reasoning is sent back to it when
     /// `protocol` serves it: the model's own setting, or, where it sets none,
-    /// every request wherever the protocol's form of reasoning is known, and
-    /// never for a plugin's adapter, whose form Swage does not know.
+    /// the protocol's default.
     pub fn reasoning_replay(&self, protocol: &Protocol) -> ReasoningReplay {
         self.capabilities
             .reasoning_replay
-            .unwrap_or(match protocol {
-                Protocol::OpenAi
-                | Protocol::OpenAiResponses
-                | Protocol::Anthropic
-                | Protocol::Google
-                | Protocol::OpenRouter => ReasoningReplay::EveryRequest,
-                Protocol::Codex | Protocol::Plugin => ReasoningReplay::Off,
-            })
+            .unwrap_or_else(|| protocol.default_reasoning_replay())
+    }
+}
+
+impl Protocol {
+    /// How far a model this protocol serves has its earlier reasoning sent
+    /// back when the model sets nothing: every request wherever Swage knows
+    /// the form the protocol takes reasoning in, and never where it does not,
+    /// as for Codex or a plugin's adapter.
+    pub fn default_reasoning_replay(&self) -> ReasoningReplay {
+        match self {
+            Self::OpenAi
+            | Self::OpenAiResponses
+            | Self::Anthropic
+            | Self::Google
+            | Self::OpenRouter => ReasoningReplay::EveryRequest,
+            Self::Codex | Self::Plugin => ReasoningReplay::Off,
+        }
     }
 }
 
@@ -681,10 +690,13 @@ mod tests {
                 "{protocol:?}"
             );
         }
-        assert_eq!(
-            unset.reasoning_replay(&Protocol::Plugin),
-            ReasoningReplay::Off
-        );
+        for protocol in [Protocol::Codex, Protocol::Plugin] {
+            assert_eq!(
+                unset.reasoning_replay(&protocol),
+                ReasoningReplay::Off,
+                "{protocol:?}"
+            );
+        }
 
         let set = |replay| ModelEndpointConfig {
             capabilities: ModelCapabilitiesConfig {

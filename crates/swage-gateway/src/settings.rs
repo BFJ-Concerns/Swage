@@ -162,6 +162,15 @@ pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview
     }
 }
 
+/// How far a model served by `provider` has its earlier reasoning sent back
+/// when the model sets nothing: the default of the provider's protocol.
+pub(crate) fn provider_default_reasoning_replay(
+    provider: &ProviderSettings,
+) -> Result<swage_config::ReasoningReplay, ApiError> {
+    config_from_wire::<swage_config::Protocol, _>(&provider.protocol)
+        .map(|protocol| protocol.default_reasoning_replay())
+}
+
 /// A global save can name an assembly used only in a topic or agent scope.
 /// Accept it when any known hierarchy resolves it; turn-time resolution still
 /// chooses the assembly for the particular session's scope and agent.

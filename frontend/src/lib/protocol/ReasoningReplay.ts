@@ -9,9 +9,10 @@
  * that produced it.
  *
  * A model that sets none takes its provider's default: `every_request`
- * wherever the provider's form is known — every built-in protocol — and
- * `off` for a provider a plugin serves. On OpenAI Responses a setting other
- * than `off` also asks for the encrypted reasoning that is sent back, which
- * the default asks for only of a model the gateway knows to reason.
+ * wherever Swage knows the form the provider takes reasoning in, and `off`
+ * where it does not, as for Codex or a provider a plugin serves. On OpenAI
+ * Responses a setting other than `off` also asks for the encrypted
+ * reasoning that is sent back, which the default asks for only of a model
+ * the gateway knows to reason or one with an effort set.
  */
 export type ReasoningReplay = "off" | "tool_rounds" | "every_request";
