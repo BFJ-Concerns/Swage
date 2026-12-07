@@ -447,8 +447,9 @@ Dispatch-bound intersection also handles approval requirements:
   `require_approval` entries for tools in the resulting allow set. A wildcard
   dispatcher leaves the worker's existing entries in place, including any for
   tools the worker cannot call.
-- The dispatcher adds approval requirements for tools in the resulting allow
-  set that the worker's policy does not already require approval for. An
+- The dispatcher's own `require_approval` entries carry onto the worker, for
+  tools in the resulting allow set that the worker's policy does not already
+  require approval for. No other approval requirement is added. An
   attended worker pauses for a decision. An unattended worker passes tool
   review automatically.
 
@@ -744,6 +745,8 @@ you also choose how far your answer reaches.
 | A tool's call | The tool is on the `require_approval` list, or a hook asked for a review |
 | A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
 | Running without the sandbox | The sandbox could not start (see above) |
+| A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
+| Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
 
 ### How far an answer reaches
 
@@ -1080,7 +1083,9 @@ which variants are available. `context.working_norms` offers `authored-v1`
 
 `browser.snapshot_priority` offers `page-outline` (the default), which keeps
 a page's headings and navigation longest when a snapshot is cut down, and
-`interactive`, which treats them like any other links and controls. Both
+`interactive`, which gives them no special place: sections holding links or
+controls are kept longest, and headings or navigation without any are cut
+like prose. Both
 are drawn only once the location has an entry of its own under
 `[experimentation.locations]`; without one, every session uses
 `page-outline`. A session's choice is made the first time one of its

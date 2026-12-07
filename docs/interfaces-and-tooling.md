@@ -460,7 +460,8 @@ In `config.toml` the setting is the model's `capabilities.reasoning_replay`:
 reasoning_replay = "tool_rounds"
 ```
 
-A change applies from the next turn of every session on that model. An agent
+A change saved in Settings applies from the next turn of every session on
+that model; after hand-editing `config.toml`, restart the gateway. An agent
 granted `model_provider` can also read and change it (see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
@@ -1600,7 +1601,7 @@ what it does: a `tool_result_read` reads a stored result only of the
 reply's own thread, and a `python_execute` program's calls run as calls of
 the action under the program's call. Pressing the control answers no
 question. A call that needs the person's approval, such as `file_write`
-under the default settings, or that reaches a location outside what the
+where `require_approval` lists it, or that reaches a location outside what the
 session may reach, is asked in the reply's conversation as the action's
 own question — the tool first, then the location, as for a turn's call.
 A Python program's call is asked about the same way, on its own: the

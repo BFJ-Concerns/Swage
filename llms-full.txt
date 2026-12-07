@@ -151,8 +151,9 @@ is refused. On `model_provider`, `topic`, `security_settings`,
 `list` or `read` action never reads are discarded before any check
 (`Tool::normalise_call`, `swage-tool/src/normalisation.rs`); an argument
 the action does read is validated as sent. The call record keeps the
-arguments as raised; one that was not refused also records the arguments it
-ran with under `admitted_as`.
+arguments as raised; a call that discarded arguments and was not refused
+also records the arguments it ran with under `admitted_as`
+(`Admission::admitted_as` is absent when they equal the raised ones).
 
 Every applied change is one `configuration_change` event with `source` the
 tool's name and `session_id` the calling session (`config_change.rs`).
@@ -1148,8 +1149,10 @@ Outside `context.assembly`, use the choices registered by the gateway.
 `context.working_norms` offers `authored-v1` (default) and
 `family-fallback`. `task.prompt` offers only `definition`.
 `prompts.memory_curator` offers only `default`.
-`turn.reasoning_replay_default` offers only `provider_default`, drawn at
-every turn's admission; a model's own `reasoning_replay` overrides it.
+`turn.reasoning_replay_default` offers only `provider_default`; selection
+runs at turn admission, so it binds when the session starts its first turn
+and later turns reuse the record. A model's own `reasoning_replay`
+overrides it.
 `browser.snapshot_priority` offers `page-outline` (default: subtrees holding
 a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved
@@ -2985,7 +2988,7 @@ The location names are `tools.<name>`,
 
 A provider entry with `protocol = "plugin"` names its adapter as
 `adapter = "<plugin>/<provider>"` and needs `base_url`; validation refuses
-either missing (`providers.entries.<id>.adapter`, `.base_url`). Settings
+an entry that lacks either (`providers.entries.<id>.adapter`, `.base_url`). Settings
 offers the `Plugin adapter` kind only while an installed plugin declares a
 provider. `swage_provider::TranslatedProvider` owns transport: it posts the
 body `request` returns to `<base_url>/<completion_path>` with

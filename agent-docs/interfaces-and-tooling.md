@@ -1626,7 +1626,7 @@ The location names are `tools.<name>`,
 
 A provider entry with `protocol = "plugin"` names its adapter as
 `adapter = "<plugin>/<provider>"` and needs `base_url`; validation refuses
-either missing (`providers.entries.<id>.adapter`, `.base_url`). Settings
+an entry that lacks either (`providers.entries.<id>.adapter`, `.base_url`). Settings
 offers the `Plugin adapter` kind only while an installed plugin declares a
 provider. `swage_provider::TranslatedProvider` owns transport: it posts the
 body `request` returns to `<base_url>/<completion_path>` with
