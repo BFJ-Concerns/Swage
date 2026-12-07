@@ -376,8 +376,9 @@ requires approval for none: inside the workspace, the sandbox and the preset
 decide what runs. A `require_approval` list adds a review to a granted tool
 — an attended session pauses each call until you approve or reject it. A
 Python program's own calls through the `swage` module meet the same review:
-a call that needs one asks its own question, and where nobody can be asked
-it is refused. This
+a call that needs one asks its own question, apart from the answer given
+for the `python_execute` call. A turn nobody attends, or one that skips
+questions, reviews neither. This
 default is defined in `ToolPermissionConfig::default()`; a `require_approval`
 list in a global, topic or agent config file replaces it rather than adding
 to it. An agent definition's permission overlay narrows grants only; an
@@ -423,11 +424,10 @@ only narrow as the chain grows; a child never gains access its parent lacked.
 
 ### How the lineage builds
 
-Each delegation appends the sender's agent id to a lineage stored in the
-child's session metadata. When the child's turn configuration is resolved,
-`apply_dispatch_bounds` walks this lineage, loading each ancestor's resolved
-config (file config plus its own agent-definition overlay) and applying it as
-a bound.
+Each delegation records the sending agent in the child's lineage. When the
+child's turn starts, every agent in that lineage bounds it: each ancestor's
+own configuration, including its agent definition's permission overlay, can
+only take tools away from the child.
 
 ### Bundle expansion before intersection
 
@@ -461,8 +461,8 @@ session preset. It is empty under unrestricted or with questions skipped.
 Where a workspace turn meant to run sandboxed runs without the sandbox, it
 lists every tool that can change something. The gateway attaches the record to the delegated assembly
 report and emits it in the `ContextAssembled` event.
-It is not injected into the child's model context — enforcement is handled at
-the dispatch and permission seam (`check_permission`), not via prompt text.
+The child's model is not told these lists; they are enforced when each call
+is dispatched.
 
 ## Topic-targeted session creation
 
@@ -477,12 +477,8 @@ The request body is the same `CreateConversationRequest` used elsewhere
 omitted entirely. The endpoint returns 201 on success or 404 if the topic is
 not found.
 
-There is no `topic_id` field in the request body. `CreateConversationRequest`
-carries `deny_unknown_fields` — any unrecognised field in the JSON body,
-`topic_id` included, is rejected at deserialisation as a 422 error. This is
-a structural guarantee from serde's `deny_unknown_fields` attribute, not a
-topic_id-specific validation check: the same rejection applies to any
-unexpected field.
+The topic comes from the path; the body has no `topic_id` field. Any field
+the request does not define, `topic_id` included, is rejected with 422.
 
 ## Sandbox isolation
 
@@ -807,12 +803,15 @@ ends the turn — no further tool calls or completions are issued. The
 question whether to run without the sandbox is the exception: refusing it,
 or letting its timer run out under **Reject**, fails the turn.
 
-A question does not survive a gateway restart. Every question still
-waiting when the gateway starts again expires, timer or not, and the turn
-that asked it is interrupted; send the request again.
+A question a turn asked does not survive a gateway restart. Every such
+question still waiting when the gateway starts again expires, timer or not,
+and the turn that asked it is interrupted; send the request again. The
+confirmation of a switch to unrestricted belongs to the session, not a
+turn: it stays open across a restart unless its timer ran out meanwhile.
 
 Each kind of question can have a timer of its own, in a table named for the
-kind — `tool_call`, `location`, `site` or `unsandboxed`. A field the table
+kind — `tool_call`, `location`, `site`, `unsandboxed` or `unrestricted`
+(the confirmation of a switch to the unrestricted preset). A field the table
 leaves out is taken from `[hitl]`:
 
 ```toml

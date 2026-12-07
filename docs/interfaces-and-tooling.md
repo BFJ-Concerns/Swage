@@ -185,7 +185,10 @@ running.
 The panel opens with a summary line — the assembly's name, the request's
 total tokens and how long assembly took — and a table of elements, each with
 its source, an estimated token count and, where recorded, its full text.
-Around them, these sections appear when there is something to show:
+**Tool settings** is always shown: whether the turn's commands ran
+sandboxed, off by configuration or without the sandbox and why, and, where
+recorded, the turn's tool permissions and workspace root. Around them, these
+sections appear when there is something to show:
 
 - **Effective request** — the selected model and provider, the attempt that
   served the turn and its endpoint, the effort requested and the level and
@@ -194,7 +197,6 @@ Around them, these sections appear when there is something to show:
 - **Provider requests** — each round's request as sent, with where it went
   and how it differed from what was asked.
 - **Provider attempts** — each attempt, with its error, endpoint and request.
-- **Tool settings** — the turn's tool permissions and workspace root.
 - **Turn graph** — the revision, the context programme and succession
   fillers and fallbacks, and hooks that were available or skipped at setup.
 - **Compaction** — each compacted element, the strategy used, the token
@@ -550,8 +552,10 @@ neither sign-in nor Codex turns. These OAuth-token records cannot be used as
 
 ## Surfaces
 
-Surfaces are a session's work surfaces, assembled from ordered module
-instances. A surface belongs to the session that created it and stays with
+A surface is a working page that sits beside a conversation, such as a
+report a schedule keeps current or a set of notes an agent maintains. It is
+made of modules in order; each module holds one piece of content, a
+document (`document` is the only module kind). A surface belongs to the session that created it and stays with
 that session's record: another session in the same topic does not see it. An
 agent or workflow can write to a surface's modules, and users can annotate
 individual modules with notes. A module a run delivers records what
@@ -1116,18 +1120,20 @@ to that device.
 built-ins and standard-library imports. It starts in the session's working
 directory under the turn's own sandbox, as `shell` runs: the same files
 writable, the same private paths masked and the same network. The supplied `swage` module
-can call the file, shell and web tools available to the turn. Those calls run
-under the answer already given for the `python_execute` call — the person's
-approval, or the turn's pass where it asks nothing — so a tool on the approval
-list does not ask again; a tool the turn is denied stays refused, and every
-call keeps the turn's grants and sandbox.
+can call the file, shell and web tools available to the turn. Each of those
+calls is checked as the model's own call would be, apart from the answer
+given for the `python_execute` call: a tool on the approval list, or a
+location outside the turn's grants, asks its own question in an attended
+turn; a tool the turn is denied stays refused, and every call keeps the
+turn's grants and sandbox.
 
 The interpreter is the one `runtime_path` names under `[tools.python_execute]`
 when it is set. Otherwise the gateway looks for a bundled runtime — a `python`
 directory beside the `swage` binary, then `~/.swage/python` — and falls back
-to `python3` or `python` on `PATH`. The tool is registered at startup only
-when a runtime is found and, unless `require_sandbox = false` is set there,
-bubblewrap is available; otherwise the gateway logs why it was left out.
+to `python3` or `python` on `PATH`. The tool is offered whenever
+`enabled` under `[tools.python_execute]` is true (the default). Where no
+runtime is found, the gateway logs why and the tool refuses each call with
+that reason.
 
 **Browser** — `browser_navigate`, `browser_snapshot`, `browser_click`,
 `browser_type`, `browser_select`, and `browser_scroll`.
@@ -1172,8 +1178,10 @@ its reference, from the general memory or the session's topic. Only the
 platform's memory curator holds `memory_write`; other agents change memory
 by asking the curator (see [Settings memory view](#settings-memory-view)).
 
-**Delegation** — `delegate` dispatches a child turn to a named agent: one
-with a stored definition, or one configured only by its files.
+**Delegation** — `delegate` dispatches a child turn to a named agent:
+**Swage default** or a selectable definition visible in the session's
+scope. The child also runs under that agent's configuration files, where
+it has any.
 
 **External** — `url_fetch` and `web_search`.
 
@@ -1515,8 +1523,8 @@ question. A call that needs the person's approval, such as `file_write`
 under the default settings, or that reaches a location outside what the
 session may reach, is asked in the reply's conversation as the action's
 own question — the tool first, then the location, as for a turn's call.
-A Python program's call is covered by the answer to its `python_execute`
-call, except for a location, which is asked about the same way. An
+A Python program's call is asked about the same way, on its own: the
+answer to its `python_execute` call does not cover it. An
 `approval_required` event names the action
 (`reply_action`, with its `invocation_id` and `message_id`) where a turn's
 names `turn_id`, and the person answers it through the same decision
@@ -1564,8 +1572,10 @@ failure.
 The turn graph is a versioned declaration of which implementation fills each
 slot in the turn pipeline. The gateway looks up `context_program`,
 `succession`, `model_call`, `tool_dispatch`, `curator` and `judge` at fixed
-points in the pipeline. Changing the order of the declared slots has no effect on when
-they run. A slot's filler is `builtin` (the kernel's own implementation), `plugin` (an installed plugin
+points in the pipeline, in that order. A graph must declare its steps in
+the same order, each slot's before steps, then its body, then its after
+steps; one declared out of order is refused ("live steps must follow the
+kernel's order"). A slot's filler is `builtin` (the kernel's own implementation), `plugin` (an installed plugin
 that provides the slot with `swage.provide.slot(name, handler)`), or
 `workflow` (a saved workflow in the general scope, run with the step's
 input as its arguments and its return value as the step's output). It also

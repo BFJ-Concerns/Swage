@@ -57,6 +57,9 @@ when it was created.
 
 ## Attach a workspace
 
+A workspace is attached to a topic. If you have none yet, choose **+ New
+topic** under **New session**, enter a name and click **Create**.
+
 Open the topic's settings — click its name in the top bar, or choose it
 under **Settings** — and click the **Workspaces** tab.
 
@@ -121,8 +124,8 @@ If only the shipped default is available (a fresh install with no
 operator-authored definitions), the picker has one entry and the choice is
 automatic.
 
-**+ New** in the conversation list or the channel's session bar opens a draft
-in the same scope.
+**+ New conversation** in the conversation list, or **+ New** in the
+channel's session bar, opens a draft in the same scope.
 
 [Agents and permissions](agents-and-permissions.md#what-agents-are-available)
 covers what the registry contains and how topic-scoped definitions shadow

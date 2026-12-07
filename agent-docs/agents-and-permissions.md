@@ -28,7 +28,20 @@ and optional output schema. Each definition carries a stable `id` that sessions 
 At each turn, the gateway overlays the session's topic and agent layers
 (their `config.toml` files and `instructions/` directories, Global → Topic →
 Agent) on the running configuration — the global layer as loaded at startup
-and replaced by Settings saves — then overlays the agent definition on top:
+and replaced by Settings saves — then overlays the agent definition on top.
+The layers' directories, relative to the data root (`~/.swage`, or
+`SWAGE_HOME`), are (`ScopeLocation` in `swage-core/src/scope.rs`):
+
+| Layer | Directory |
+|---|---|
+| Global | the data root itself |
+| Topic | `topics/<slug>/`; `slug` is the topic's field in `GET /api/topics` or the `topic` tool's `list` |
+| Agent in a topic | `topics/<slug>/agents/<agent_id>/` |
+| Agent in the general scope | `general/agents/<agent_id>/` |
+
+`agent_id` is the session's `agent_id` (on every conversation read). The
+general scope has no topic layer.
+
 
 1. Instructions are appended to the configuration's `instructions`
    (`apply_agent_definition` in `turn/configuration.rs`).
@@ -389,11 +402,18 @@ plugin and nested Python dispatchers:
   itself is not consulted.
 - Read-only refuses reach beyond the workspace before the judge runs.
 - A nested Python call meets the gates a model's own call meets
-  (`tool/nested_tool_runtime.rs`): grants and the read-only refusal, then a
-  `tool_call` or `location` question of its own, raised through the turn's
-  question gate (`ToolContext::ask`). Unattended turns, and turns that skip
-  questions, have no gate, so the call is refused where it would have
-  asked.
+  (`tool/nested_tool_runtime.rs`), independently of the answer to its
+  `python_execute` call: grants and the read-only refusal, then, in an
+  attended workspace turn that does not skip questions, a `tool_call` or
+  `location` question of its own, raised through the turn's question gate
+  (`ToolContext::ask`). A remembered answer covers it as it would a
+  model's call. A `require_approval` review applies only there
+  (`SessionPolicy::check_call` allows the call in unattended turns and when
+  questions are skipped). A location outside the grants
+  (`SessionPolicy::unanswered`) is refused under read-only and in an
+  unattended workspace turn, and allowed and recorded as
+  `reach_allowed_unanswered` under unrestricted or when questions are
+  skipped.
 - The Codex harness (`codex/mod.rs`) follows the preset within the grants:
   read-only runs its sandbox read-only and declines every command and file
   change it asks to make; workspace and unrestricted both run it
@@ -454,7 +474,9 @@ The file-config default (`ToolPermissionConfig::default()` in
   `require_approval` list at any configuration level replaces this list
   (`merge.rs`).
 - Default bundles: `browsing`, `browser_actions`, `scheduling`,
-  `session-authoring`, `definition-authoring`, `surfaces-read`, `surfaces-write`,
+  `session-authoring`, `definition-authoring`, `configuration` (see
+  [Configuration in conversation](#configuration-in-conversation)),
+  `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
   `knowledge-citation`, `knowledge-orientation-curation`, `materials-read`
   (`material_read`)
@@ -617,11 +639,8 @@ The bubblewrap child's environment is cleared and rebuilt from a named
 list (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
 `RUSTUP_*` settings, git's configuration-file selectors) plus what the
 policy adds. Explicit names in `sandbox.environment_passthrough` are copied
-when present, including provider credential variables. The child's agent loop
-(`swage-sandbox/src/agent_loop.rs`) serves tool calls only and sends no
-completion request. The sandbox IPC defines one (`LlmRequest`/`LlmResponse`,
-the `sandbox` schema), which the host answers through `HostLlmHandler`, but
-no shipped sandboxed caller uses it.
+when present, including provider credential variables. Nothing inside the
+sandbox calls a model: the child serves tool calls only.
 
 ### Sandbox configuration
 
@@ -780,10 +799,8 @@ connected client. A question's owner (`QuestionOwner`) is a turn or a
 plugin reply action (`reply_action`, with `invocation_id` and
 `message_id`); a reply action's `tool_call` and `location` questions are
 raised by `plugin/reply_control/action.rs` and wait beside the
-conversation's turns without pausing them. `swage-protocol/src/client/question.rs` is the one
-definition of what a question is and what an answer to it is remembered as;
-the gates, the decision routes, turn configuration, the wire events and the
-approval card all read it and none keeps a table of its own.
+conversation's turns without pausing them. Question and answer types are
+defined in `swage-protocol/src/client/question.rs`.
 
 A question has a **subject** (`QuestionSubject`), the one thing asked about:
 
@@ -871,8 +888,9 @@ composer and Stop stay usable while a question waits.
 | `hitl.timeout_policy` | `Reject` |
 | `hitl.<kind>.timeout`, `hitl.<kind>.timeout_policy` | taken from `hitl` |
 
-`<kind>` is a `QuestionKind`: `tool_call`, `location`, `site` or
-`unsandboxed`. `HitlConfig::timer_for` resolves a kind's timer; a gate
+`<kind>` is a `QuestionKind`: `tool_call`, `location`, `site`,
+`unsandboxed` or `unrestricted` (`[hitl.unrestricted]` times the
+session-owned confirmation of a switch to unrestricted). `HitlConfig::timer_for` resolves a kind's timer; a gate
 with a timer of its asker's (a tool's `require_approval` entry, a hook's
 request) uses that one (`Agent::question_timer`). A question with no timer
 is stored and sent with no `timeout_at`, and its gate waits until it is
@@ -902,7 +920,11 @@ The object form accepts `tool` (required), `timeout` (seconds), and
 At startup `shutdown::recover_expired_approvals` marks every question still
 `Pending` `Expired` — timed out during downtime, or unanswered at restart —
 and sets its turn `Interrupted` under either policy; a reply action's
-question has no turn to settle.
+question has no turn to settle. A session-owned question
+(`QuestionOwner::Session`, the `unrestricted` confirmation) is the
+exception: it expires only if its `timeout_at` has passed, and otherwise
+stays `Pending`, to be answered through `POST /api/approvals/{id}` as
+before the restart.
 
 ## Context configuration
 

@@ -178,7 +178,7 @@ The inspector panel displays:
 | Effective request | A model, effort, attempt or budget is recorded | Selected model and provider, serving attempt and endpoint, `provider_visible.effort` (requested, sent control, note), `budget`, `budget_remaining` |
 | Provider requests | Full requests are recorded | Each round's request, destination and divergences |
 | Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
-| Tool settings | Tool permissions or workspace root recorded | Permissions and workspace root |
+| Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); permissions and workspace root where recorded |
 | Elements | Always | Table: element name, source (with optional preview and `full_text`), token count |
 | Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, each call's stage, model, usage, stop or failure reason, request and reply |
@@ -210,18 +210,9 @@ and note — and `GET /api/turns/{id}/context` returns it.
 ## Turn identity in streamed messages
 
 The `turn_complete` WebSocket event carries the turn's `turn_id`
-(`swage-protocol::client::websocket`). The streaming store
-(`streaming.ts`) passes it to `conversationStore.appendAssistantMessage` at
-turn-complete, and the conversation store (`conversations.ts`) merges it into
-the persisted message object. This lets the context-inspector button appear
-on a just-completed message without a surface reload — the `turn_id` guard
-in `MessageDisplay.svelte` matches live messages and API-loaded messages
-alike.
-
-The `RouterOptions.conversationStore` interface (`router.ts`) is a
-four-member contract — `activeConversationId`, `checkConversationExists`,
-`clearActiveConversation`, `selectConversation` — decoupled from Svelte store
-internals.
+(`swage-protocol::client::websocket`), the same ID a loaded `MessageView`
+carries, so `GET /api/turns/{id}/context` can be read for a reply as soon as
+it completes.
 
 ## Conversation branching
 
@@ -1072,25 +1063,20 @@ Conversation links use `/conversations/{id}` and
 `/conversations/{id}/surfaces/{surface_id}`. Browser back/forward navigation
 to a conversation behaves as follows:
 
-- **Already active:** calls `checkConversationExists`, which `App.svelte`
-  implements as a full `getConversation` fetch whose result is discarded:
-  it confirms the conversation still exists without replacing the loaded
-  state. On 404,
-  clears the active conversation and falls back to root with a not-found
-  notice. On transient failure (non-404), the conversation is kept and the
-  error is swallowed.
-- **Different conversation:** calls `selectConversation`, which fully loads
-  it. A stale link that returns 404 falls back to root with a not-found
-  notice. A 404 from in-page selection while a conversation is open, or
-  another load error, calls `onNavigationError`. In the web app this
-  displays the error and restores the open conversation's URL, or root
+- **Already active:** the web UI fetches `GET /api/conversations/{id}` to
+  confirm the conversation still exists, keeping the loaded state. On 404 it
+  clears the conversation and falls back to root with a "conversation not
+  found" notice; on any other failure it keeps the conversation.
+- **Different conversation:** the conversation is loaded in full. A stale
+  link that returns 404 falls back to root with the not-found notice. A 404
+  from in-page selection while a conversation is open, or another load
+  error, shows the error and restores the open conversation's URL, or root
   if none is open.
 
-Route changes propagate `notFound` state to the UI, so the "conversation not
-found" notice appears for `popstate`-triggered navigations and initial surface
-loads alike. When a scope was in view, `App.svelte` keeps a pending start in
-it (the composer stays open; the next message creates a session there);
-otherwise the front door serves.
+The not-found notice appears for back/forward navigation and for an initial
+surface link alike. When a scope was in view, it keeps a pending start (the
+composer stays open; the next message creates a session there); otherwise
+the front door serves.
 
 A session requested before a scope change remains in the requested scope;
 it does not become active in the newly selected scope.
@@ -1177,8 +1163,11 @@ for `context_program` and `succession`. The `hooks.attached` and
 `hooks.skipped` lists describe resolution at turn setup. An attached hook
 can have no matching event to handle during that turn.
 
-The active revision specifies the fillers for fixed kernel slots. Declaration
-order leaves slot execution order unchanged. The `succession` slot can use a
+The active revision specifies the fillers for fixed kernel slots. `steps`
+must list slots in `TurnSlot::ALL` order (`context_program`, `succession`,
+`model_call`, `tool_dispatch`, `curator`, `judge`), each slot's `before`
+steps, body, then `after` steps; otherwise validation fails with "live
+steps must follow the kernel's order: …". The `succession` slot can use a
 saved workflow from the general scope. Hook attachments have their own order.
 
 Send `{"graph":{"steps":[...],"hooks":[...],"branches":[...]}}`.
@@ -1312,12 +1301,6 @@ read one. A document longer than the tool's output limit pages by byte offset
 (`offset_bytes`), the same continuation shape `url_fetch` uses. On the
 local device, the tool executes in the gateway process
 (`requires_device_execution: true`).
-
-The `catalogue_embeds_every_document_byte_for_byte` test
-(`swage-gateway::shipped_docs`) proves each compiled document is
-byte-identical to the repository source. The
-`every_shipped_document_carries_a_title_and_description` test verifies the
-metadata the listing returns.
 
 ## Voice capabilities
 
@@ -1454,7 +1437,7 @@ turn's grants and installed capabilities.
 
 | Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent: one with a stored definition, or one configured only by files, whose file configuration it runs under (`turn/delegation.rs`). |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). |
 
 ### External
 
