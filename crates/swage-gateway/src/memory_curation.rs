@@ -378,13 +378,20 @@ async fn run_curator_turn(
         &brief,
     )
     .await?;
-    let steps = CuratorSteps::for_pass(state, curator_session_id, turn_id).await?;
-    let brief = match &steps {
-        Some(steps) => steps.before(brief).await,
-        None => Ok(brief),
-    };
-    let brief = match brief {
-        Ok(brief) => brief,
+    // Setting the steps up reads the topic's configuration, which can fail
+    // like a step can; either failure settles the turn, so it no longer
+    // holds the curator session against the next pass.
+    let prepared = async {
+        let steps = CuratorSteps::for_pass(state, curator_session_id, turn_id).await?;
+        let brief = match &steps {
+            Some(steps) => steps.before(brief).await?,
+            None => brief,
+        };
+        Ok::<_, GatewayError>((steps, brief))
+    }
+    .await;
+    let (steps, brief) = match prepared {
+        Ok(prepared) => prepared,
         Err(error) => {
             crate::turn::turn_release::settle_failed_turn(
                 state,
@@ -1531,6 +1538,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pass_over_an_unreadable_topic_configuration_fails_and_the_next_runs_once_it_is_mended()
      {
+        unreadable_topic_configuration_fails_a_pass(false).await;
+    }
+
+    /// Setting up the steps around a pass reads the same configuration; its
+    /// failure settles the turn as well, so the next pass is not refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_with_steps_over_an_unreadable_topic_configuration_fails_and_the_next_runs_once_it_is_mended()
+     {
+        unreadable_topic_configuration_fails_a_pass(true).await;
+    }
+
+    async fn unreadable_topic_configuration_fails_a_pass(with_step: bool) {
         let root = tempfile::tempdir().unwrap();
         let (state, storage) = state_with(
             vec![vec![
@@ -1559,6 +1578,52 @@ mod tests {
         let session_id = create_curator_session(&state, topic.id, None)
             .await
             .unwrap();
+        if with_step {
+            use swage_protocol::client::turn_graph::{
+                RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+            };
+            use swage_storage::WorkflowStore;
+            let general = storage.general_scope().await.unwrap();
+            storage
+                .create_workflow_script(swage_storage::NewWorkflowScript {
+                    topic_id: general.id,
+                    name: "frame".into(),
+                    description: String::new(),
+                    source: "return args;".into(),
+                    delivery_grant: None,
+                    captured_sources_grant: false,
+                    authoring_session_id: None,
+                })
+                .await
+                .unwrap();
+            let mut graph = TurnGraph::shipped();
+            for step in &mut graph.steps {
+                step.filler = StepFiller::Builtin;
+            }
+            let body = graph
+                .steps
+                .iter()
+                .position(|step| step.slot == TurnSlot::Curator)
+                .unwrap();
+            graph.steps.insert(
+                body,
+                TurnStep {
+                    id: "frame".into(),
+                    slot: TurnSlot::Curator,
+                    position: StepPosition::Before,
+                    filler: StepFiller::Workflow {
+                        name: "frame".into(),
+                    },
+                },
+            );
+            let revision = state.turn_graph.propose(graph, None).await.unwrap();
+            assert_eq!(
+                revision.activation,
+                RevisionActivation::Active,
+                "{:?}",
+                revision.failure
+            );
+        }
 
         let error = run_curator_turn(&state, session_id, "Brief".into())
             .await
