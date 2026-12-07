@@ -9,6 +9,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use serde_json::Value;
+use swage_core::secret_masking::{RegisteredSecretValues, StreamMasking};
 use swage_core::{
     ChatMessage, CompletionRequest, Role, StreamChunk, ToolCall, ToolReplayReasoning, ToolResult,
     build_tool_round_messages_with_reasoning, compact_tool_result_for_model_with_reference,
@@ -1903,14 +1904,24 @@ impl Agent {
                 .unwrap_or_default(),
         };
 
-        // A finished-reply hook or scan can rewrite text across rounds.
-        // Hold the whole reply when one can run, while tool and provider
-        // progress continue to go out as they happen.
-        let reply_events = ReplyEvents {
+        let secrets = self.storage.registered_secret_values();
+        let has_registered_secrets = !secrets.current().is_empty();
+        // Whole-reply hooks and pattern scans can rewrite any earlier text.
+        // When masking structured output, wait for the accepted attempt.
+        let reply_text = if self.hook_registry.is_some()
+            || self.leak_detector.is_some()
+            || (self.config.output_schema.is_some() && has_registered_secrets)
+        {
+            ReplyText::Held
+        } else if has_registered_secrets {
+            ReplyText::Start(String::new())
+        } else {
+            ReplyText::Plain
+        };
+        let mut reply_events = ReplyEvents {
             sender: &event_tx,
-            defer_text: self.hook_registry.is_some()
-                || self.leak_detector.is_some()
-                || !self.storage.registered_secret_values().current().is_empty(),
+            text: reply_text,
+            secrets,
         };
         // 5–6. Streaming LLM loop with tool dispatch.
         let mut accumulated = String::new();
@@ -1938,7 +1949,7 @@ impl Agent {
             // immediately ready.
             if cancel_token.is_cancelled() {
                 return Err(self
-                    .settle_stopped_turn(thread_id, turn.id, &accumulated, &reply_events)
+                    .settle_stopped_turn(thread_id, turn.id, &accumulated, &mut reply_events)
                     .await);
             }
 
@@ -1948,7 +1959,7 @@ impl Agent {
                 .consume_provider_stream(
                     &mut llm_request,
                     &execution,
-                    &reply_events,
+                    &mut reply_events,
                     &cancel_token,
                     &accumulated,
                     &mut total_input_tokens,
@@ -2346,7 +2357,7 @@ impl Agent {
                 Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut)) => {
                     self.settle_interrupted_tool_calls(turn.id, &event_tx).await;
                     if let Err(error) = self
-                        .persist_terminal_response(&execution, &accumulated, &reply_events)
+                        .persist_terminal_response(&execution, &accumulated, &mut reply_events)
                         .await
                     {
                         let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
@@ -2359,8 +2370,13 @@ impl Agent {
                 Err(AgentError::Cancelled) => {
                     // This function owns the accumulated partial: no cancellation
                     // from tool dispatch may leave without persisting it here.
-                    self.persist_cancelled_partial(thread_id, turn.id, &accumulated, &reply_events)
-                        .await;
+                    self.persist_cancelled_partial(
+                        thread_id,
+                        turn.id,
+                        &accumulated,
+                        &mut reply_events,
+                    )
+                    .await;
                     // Settle every started row without a recorded result as
                     // cancelled. Completion certainty remains separate.
                     if let Err(error) = self
@@ -2397,7 +2413,7 @@ impl Agent {
                             provider_failure: false,
                         },
                         &error.to_string(),
-                        &reply_events,
+                        &mut reply_events,
                     )
                     .await;
                     return Err(error);
@@ -2492,7 +2508,7 @@ impl Agent {
                             errors: validation_errors,
                         },
                         &AgentError::OutputSchemaFailed { attempts: attempt }.to_string(),
-                        &reply_events,
+                        &mut reply_events,
                     )
                     .await;
                     return Err(AgentError::OutputSchemaFailed { attempts: attempt });
@@ -2543,7 +2559,7 @@ impl Agent {
                     .consume_provider_stream(
                         &mut llm_request,
                         &execution,
-                        &reply_events,
+                        &mut reply_events,
                         &cancel_token,
                         &prior_attempts,
                         &mut total_input_tokens,
@@ -2582,7 +2598,7 @@ impl Agent {
                         provider_failure: false,
                     },
                     &error.to_string(),
-                    &reply_events,
+                    &mut reply_events,
                 )
                 .await;
                 return Err(error);
@@ -2661,13 +2677,7 @@ impl Agent {
             .update_state(thread_id, ThreadState::Idle)
             .await?;
 
-        if reply_events.defer_text {
-            reply_events.send_text(&safe_content);
-        } else if let Some(content) = closing_notice
-            && safe_content.ends_with(&content)
-        {
-            reply_events.send_text(&content);
-        }
+        reply_events.finish(&safe_content, closing_notice.as_deref());
 
         // 13. Emit TurnCompleted — final event, signals the turn is done.
         let _ = event_tx.send(AgentEvent::TurnCompleted {
@@ -2697,7 +2707,7 @@ impl Agent {
         &self,
         request: &mut CompletionRequest,
         execution: &TurnExecutionContext,
-        reply_events: &ReplyEvents<'_>,
+        reply_events: &mut ReplyEvents<'_>,
         cancel_token: &tokio_util::sync::CancellationToken,
         accumulated_prefix: &str,
         total_input_tokens: &mut u32,
@@ -2807,9 +2817,7 @@ impl Agent {
                             Some(held) => held.push_str(&content),
                             None => {
                                 text.push_str(&content);
-                                if !reply_events.defer_text {
-                                    let _ = event_tx.send(AgentEvent::Token { content });
-                                }
+                                reply_events.push(&content);
                             }
                         },
                         Some(StreamChunk::Reasoning { content, details }) => {
@@ -2975,9 +2983,7 @@ impl Agent {
             };
             text = reply.text;
             tool_calls = reply.tool_calls;
-            if !reply_events.defer_text {
-                reply_events.send_text(&text);
-            }
+            reply_events.push(&text);
         }
 
         let provider_explanation =
@@ -2992,23 +2998,71 @@ impl Agent {
     }
 }
 
+enum ReplyText {
+    Held,
+    Plain,
+    // A leading object or array may need JSON-aware masking. Keep any
+    // leading whitespace until we know how the reply starts.
+    Start(String),
+    Masked(StreamMasking),
+}
+
 struct ReplyEvents<'a> {
     sender: &'a tokio::sync::mpsc::UnboundedSender<AgentEvent>,
-    defer_text: bool,
+    text: ReplyText,
+    secrets: RegisteredSecretValues,
 }
 
 impl ReplyEvents<'_> {
+    fn push(&mut self, text: &str) {
+        match &mut self.text {
+            ReplyText::Held => {}
+            ReplyText::Plain => self.send_text(text),
+            ReplyText::Masked(masking) => {
+                let safe = masking.push(text, &self.secrets.current());
+                self.send_text(&safe);
+            }
+            ReplyText::Start(start) => {
+                start.push_str(text);
+                match start.trim_start().as_bytes().first() {
+                    None => {}
+                    Some(b'{' | b'[') => self.text = ReplyText::Held,
+                    Some(_) => {
+                        let mut masking = StreamMasking::default();
+                        let safe = masking.push(start, &self.secrets.current());
+                        self.text = ReplyText::Masked(masking);
+                        self.send_text(&safe);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, safe_content: &str, closing_notice: Option<&str>) {
+        match &mut self.text {
+            ReplyText::Held | ReplyText::Start(_) => self.send_text(safe_content),
+            ReplyText::Plain => {
+                if let Some(notice) = closing_notice.filter(|notice| safe_content.ends_with(notice))
+                {
+                    self.send_text(notice);
+                }
+            }
+            ReplyText::Masked(masking) => {
+                let values = self.secrets.current();
+                let mut tail = closing_notice
+                    .map(|notice| masking.push(notice, &values))
+                    .unwrap_or_default();
+                tail.push_str(&masking.finish(&values));
+                self.send_text(&tail);
+            }
+        }
+    }
+
     fn send_text(&self, text: &str) {
         if !text.is_empty() {
             let _ = self.sender.send(AgentEvent::Token {
                 content: text.to_owned(),
             });
-        }
-    }
-
-    fn send_deferred_text(&self, text: &str) {
-        if self.defer_text {
-            self.send_text(text);
         }
     }
 }
@@ -4768,7 +4822,7 @@ impl Agent {
         text: &str,
         failure: AgentEvent,
         explanation: &str,
-        reply_events: &ReplyEvents<'_>,
+        reply_events: &mut ReplyEvents<'_>,
     ) {
         let event_tx = reply_events.sender;
         let persisted = self
@@ -4791,7 +4845,7 @@ impl Agent {
         &self,
         execution: &TurnExecutionContext,
         text: &str,
-        reply_events: &ReplyEvents<'_>,
+        reply_events: &mut ReplyEvents<'_>,
     ) -> Result<(), AgentError> {
         let safe_content = self.scan_output(text);
         if safe_content.is_empty()
@@ -4819,7 +4873,7 @@ impl Agent {
         self.storage
             .update_response(execution.turn_id, &safe_content)
             .await?;
-        reply_events.send_deferred_text(&safe_content);
+        reply_events.finish(&safe_content, None);
         Ok(())
     }
 
@@ -4829,7 +4883,7 @@ impl Agent {
         thread_id: Uuid,
         turn_id: Uuid,
         partial: &str,
-        reply_events: &ReplyEvents<'_>,
+        reply_events: &mut ReplyEvents<'_>,
     ) -> AgentError {
         self.persist_cancelled_partial(thread_id, turn_id, partial, reply_events)
             .await;
@@ -4849,7 +4903,7 @@ impl Agent {
         thread_id: Uuid,
         turn_id: Uuid,
         text: &str,
-        reply_events: &ReplyEvents<'_>,
+        reply_events: &mut ReplyEvents<'_>,
     ) {
         if text.is_empty() {
             return;
@@ -4884,7 +4938,7 @@ impl Agent {
                 "failed to persist cancelled turn's partial response"
             );
         }
-        reply_events.send_deferred_text(&safe_content);
+        reply_events.finish(&safe_content, None);
     }
 
     /// Mask registered secret values before scanning for credential patterns.
