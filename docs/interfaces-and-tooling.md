@@ -185,7 +185,10 @@ running.
 The panel opens with a summary line — the assembly's name, the request's
 total tokens and how long assembly took — and a table of elements, each with
 its source, an estimated token count and, where recorded, its full text.
-Around them, these sections appear when there is something to show:
+**Tool settings** is always shown: whether the turn's commands ran
+sandboxed, off by configuration or without the sandbox and why, and, where
+recorded, the turn's tool permissions and workspace root. Around them, these
+sections appear when there is something to show:
 
 - **Effective request** — the selected model and provider, the attempt that
   served the turn and its endpoint, the effort requested and the level and
@@ -194,7 +197,6 @@ Around them, these sections appear when there is something to show:
 - **Provider requests** — each round's request as sent, with where it went
   and how it differed from what was asked.
 - **Provider attempts** — each attempt, with its error, endpoint and request.
-- **Tool settings** — the turn's tool permissions and workspace root.
 - **Turn graph** — the revision, the context programme and succession
   fillers and fallbacks, and hooks that were available or skipped at setup.
 - **Compaction** — each compacted element, the strategy used, the token
@@ -256,6 +258,19 @@ exist, and the composer sends on whichever thread is active. A branch can be
 abandoned — a terminal state that keeps its history and lineage but takes no
 further turns. Both branching and abandoning are recorded in the session's
 audit trail.
+
+Two actions branch and send in one step, while no reply is streaming:
+
+- **Edit message** on one of your requests opens it for editing, with the
+  text you originally typed where a hook rewrote it. **Send edited message**
+  (or Enter) opens a branch whose history ends just before that request
+  and sends the edited text there. **Cancel** (or Escape) keeps you on the
+  current thread.
+- **Ask again** on a turn's last reply opens a branch the same way and
+  sends the turn's request again, so you get a fresh reply beside the old one.
+
+Both send with the composer's current model choice. The original thread
+stays as it was and remains in the thread switcher.
 
 Each branch listing entry shows which message the branch was taken from, a
 preview of that message's opening (so a person can tell branches apart), and
@@ -537,8 +552,10 @@ neither sign-in nor Codex turns. These OAuth-token records cannot be used as
 
 ## Surfaces
 
-Surfaces are a session's work surfaces, assembled from ordered module
-instances. A surface belongs to the session that created it and stays with
+A surface is a working page that sits beside a conversation, such as a
+report a schedule keeps current or a set of notes an agent maintains. It is
+made of modules in order; each module holds one piece of content, a
+document (`document` is the only module kind). A surface belongs to the session that created it and stays with
 that session's record: another session in the same topic does not see it. An
 agent or workflow can write to a surface's modules, and users can annotate
 individual modules with notes. A module a run delivers records what
@@ -1013,13 +1030,6 @@ desktop test state and for gateway integration tests using the shared
 scratch helper. Other integration tests can still use the system temporary
 directory directly.
 
-Set `SWAGE_ESTATE_DENYLIST` to a file outside the tracked tree to include
-an estate scan in `just check-gate` and `just verify`. The file takes one
-UTF-8 term per line, with surrounding whitespace and blank lines ignored.
-The scan matches literal terms in Git index paths, file contents and staged
-symlink targets, folding ASCII case. To require the denylist and run the
-scan on its own, use `cargo run -p xtask -- check-estate-leakage`.
-
 `just fetch-v8` downloads and checks the pinned archive. `just
 build-dev-embedded` builds the gateway with the web frontend embedded.
 
@@ -1091,10 +1101,6 @@ no arguments lists the documents, and calling it with a name reads one. A
 long document pages by byte offset, the same continuation shape
 `url_fetch` uses.
 
-The compiled set is byte-identical to the repository source by test, and
-every document must carry a title and a description — both are enforced
-by the gateway's test suite.
-
 ## Voice capabilities
 
 The voice capabilities endpoint reports what the current runtime can do with
@@ -1136,18 +1142,20 @@ to that device.
 built-ins and standard-library imports. It starts in the session's working
 directory under the turn's own sandbox, as `shell` runs: the same files
 writable, the same private paths masked and the same network. The supplied `swage` module
-can call the file, shell and web tools available to the turn. Those calls run
-under the answer already given for the `python_execute` call — the person's
-approval, or the turn's pass where it asks nothing — so a tool on the approval
-list does not ask again; a tool the turn is denied stays refused, and every
-call keeps the turn's grants and sandbox.
+can call the file, shell and web tools available to the turn. Each of those
+calls is checked as the model's own call would be, apart from the answer
+given for the `python_execute` call: a tool on the approval list, or a
+location outside the turn's grants, asks its own question in an attended
+turn; a tool the turn is denied stays refused, and every call keeps the
+turn's grants and sandbox.
 
 The interpreter is the one `runtime_path` names under `[tools.python_execute]`
 when it is set. Otherwise the gateway looks for a bundled runtime — a `python`
 directory beside the `swage` binary, then `~/.swage/python` — and falls back
-to `python3` or `python` on `PATH`. The tool is registered at startup only
-when a runtime is found and, unless `require_sandbox = false` is set there,
-bubblewrap is available; otherwise the gateway logs why it was left out.
+to `python3` or `python` on `PATH`. The tool is offered whenever
+`enabled` under `[tools.python_execute]` is true (the default). Where no
+runtime is found, the gateway logs why and the tool refuses each call with
+that reason.
 
 **Browser** — `browser_navigate`, `browser_snapshot`, `browser_click`,
 `browser_type`, `browser_select`, and `browser_scroll`.
@@ -1181,14 +1189,21 @@ are cleared. See [Creating and editing
 definitions](agents-and-permissions.md#creating-and-editing-definitions) for
 the conversational route and its grant.
 
+**Configuration** — `model_provider`, `topic`, `security_settings`,
+`session_permission_preset` and `plugin_settings` read and change the
+install's settings from a conversation; see
+[Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
+
 **Session and memory** — `session_values`, `tool_result_read`,
 `material_read` and `memory_read`. `memory_read` reads a memory entry by
 its reference, from the general memory or the session's topic. Only the
 platform's memory curator holds `memory_write`; other agents change memory
 by asking the curator (see [Settings memory view](#settings-memory-view)).
 
-**Delegation** — `delegate` dispatches a child turn to a named agent: one
-with a stored definition, or one configured only by its files.
+**Delegation** — `delegate` dispatches a child turn to a named agent:
+**Swage default** or a selectable definition visible in the session's
+scope. The child also runs under that agent's configuration files, where
+it has any.
 
 **External** — `url_fetch` and `web_search`.
 
@@ -1323,7 +1338,11 @@ the succession step: it sends the step's request to the model under its
 `model` grant and answers the model's summary.
 
 A package lists its shared functions in the top-level `variant_of` array.
-This manifest fragment makes the package a candidate for both slots. A
+A location is `slot.<slot>`, `tools.<name>`, `providers.<name>`,
+`reply_controls.<name>` or `hooks.<point>.<function>`. Where several
+installed packages declare the same location, a session sees one tool,
+provider adapter, reply control or hook there, from the package it has
+chosen. This manifest fragment makes the package a candidate for both slots. A
 session can select it for either slot independently.
 
 ```toml
@@ -1526,8 +1545,8 @@ question. A call that needs the person's approval, such as `file_write`
 under the default settings, or that reaches a location outside what the
 session may reach, is asked in the reply's conversation as the action's
 own question — the tool first, then the location, as for a turn's call.
-A Python program's call is covered by the answer to its `python_execute`
-call, except for a location, which is asked about the same way. An
+A Python program's call is asked about the same way, on its own: the
+answer to its `python_execute` call does not cover it. An
 `approval_required` event names the action
 (`reply_action`, with its `invocation_id` and `message_id`) where a turn's
 names `turn_id`, and the person answers it through the same decision
@@ -1575,8 +1594,10 @@ failure.
 The turn graph is a versioned declaration of which implementation fills each
 slot in the turn pipeline. The gateway looks up `context_program`,
 `succession`, `model_call`, `tool_dispatch`, `curator` and `judge` at fixed
-points in the pipeline. Changing the order of the declared slots has no effect on when
-they run. A slot's filler is `builtin` (the kernel's own implementation), `plugin` (an installed plugin
+points in the pipeline, in that order. A graph must declare its steps in
+the same order, each slot's before steps, then its body, then its after
+steps; one declared out of order is refused ("live steps must follow the
+kernel's order"). A slot's filler is `builtin` (the kernel's own implementation), `plugin` (an installed plugin
 that provides the slot with `swage.provide.slot(name, handler)`), or
 `workflow` (a saved workflow in the general scope, run with the step's
 input as its arguments and its return value as the step's output). It also
@@ -1609,6 +1630,17 @@ still runs.
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its
   declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
+- A hook can instead name a shared function with `function` (lower-case
+  letters, digits and `_`, starting with a letter, unique at its point).
+  The candidates for that one position in the chain are the packages
+  serving in the topic whose `variant_of` lists `hooks.<point>.<function>`
+  and whose declared mode the attachment's mode accepts; a package disabled
+  in the topic, or one declaring a narrower mode than the attachment's, is
+  not drawn. Each session chooses one candidate through the experimentation
+  seam at that location. The attachment's `plugin` serves when
+  experimentation is off, and its mode caps whichever package serves. A position whose
+  session choice is no longer eligible in the topic is skipped, and the
+  other hooks still run.
 - Branches must have unique IDs. Each branch points to the live succession
   step and contains exactly one succession step that follows the same
   filler rules. Its step ID must be unique across the graph. A succession
@@ -1643,9 +1675,12 @@ workflow:
   to make, after any `tool_call` hooks. The dispatcher's permission,
   approval and argument checks then apply to the returned call as if the
   model had raised it. A before step that fails refuses the call, and the
-  model reads why. An after step receives the result of a tool that ran
+  model reads why. An after step receives the output a tool returned
   as a `ToolResult` (`{ call_id, content, is_error }`) and returns the
-  content the model reads. A step may not change `call_id` or `is_error`.
+  content the model reads. `is_error` is true when the tool returned an
+  unsuccessful outcome. A call refused before it ran, a tool that ended in
+  an error instead of returning output, and a `delegate` call never reach
+  an after step. A step may not change `call_id` or `is_error`.
   An after step that fails leaves the result as the tool returned it.
 - **Before and after `context_program`.** A before step receives the
   assembly's elements as a `ContextProgramInput` and returns the elements
@@ -1710,7 +1745,9 @@ A saved workflow's workers, in a step or in any run a conversation starts,
 and in every workflow such a run composes, run under that conversation's
 permission preset. A workflow serving a step is cancelled when its turn is
 stopped. Its workers' turns, and those of every workflow it composes, run
-without that step, so a step never starts itself again. A plugin's step reads, with `swage.readSecret`, a
+without that step, so their own turns do not start it again. An agent such
+a worker delegates to runs the whole graph, that step included, and so do
+the workers of a workflow filling `succession`. A plugin's step reads, with `swage.readSecret`, a
 secret its serving revision is granted, as a slot body does, and each
 delivery is recorded. A secret it holds no grant for is refused. A step
 that has read a secret cannot change which tool calls run: before
@@ -1751,8 +1788,14 @@ it carried and what it declared left out, and adds its warnings. A hook at
 `tool_call` sees the model's call before the dispatcher's gates, and a
 rewritten call meets them as if the model had raised it — an approval
 asked for is of the rewritten call, and the rewrite is recorded as
-`tool_call_rewritten` against the call the model raised. A plugin's own
-calls through `swage.callTool` are not hooked. Each turn captures the active
+`tool_call_rewritten` against the call the model raised. The same hook
+sees each call a `python_execute` program makes through the `swage` module,
+in a delegated child's turn as well; an approval or location answer then
+runs that call as the hook left it. The audit trail's settled `tool_call`
+event names what ran in place of a rewritten call under `admitted_as`, and
+its summary reads `tool <raised> ran as <admitted>` when the tool changed.
+A plugin's own calls through `swage.callTool`, and Python a plugin runs that
+way, are not hooked. Each turn captures the active
 revision when it starts. Under **Turn graph**, the context inspector shows
 that revision and the configured and serving implementations for context
 programme and succession, with any fallback reason. It shows whether

@@ -51,6 +51,9 @@ knowledge base, no inherited files or context from any topic, and no
 `topic_id` on the wire. `GET /api/topics` never lists the general scope,
 and it cannot be opened or deleted. Schedules can run in the general scope:
 a schedule created without a topic resolves to the general scope.
+A topic's `slug` is fixed when it is created and names the directory that
+holds its memory, files and configuration; renaming the topic keeps the
+`slug`, so take a topic's directory from `slug`, never from its `name`.
 
 A session without a topic sees a built-in orientation element at every
 turn. It identifies the general scope and the session's scratch directory
@@ -84,10 +87,11 @@ default.
 
 Attaching a folder trusts it: the file tools can work in it from the
 agent's next call, a running turn included, and its workspace guidance
-applies from the next turn. Revoking trust takes the folder away
-from the topic's agents — an untrusted attachment grants no file access
-and contributes no `AGENTS.md` — until it is trusted again. A read-only attachment still blocks writes where it governs
-the path. A deeper trusted writable attachment can grant writes inside
+applies from the next turn. An untrusted attachment grants no file access
+and contributes no `AGENTS.md`. Revoking trust applies from the next turn: a
+turn already running keeps the folder for its file tools until it ends,
+while its sandboxed commands lose it at once. A read-only attachment still
+blocks writes where it governs the path. A deeper trusted writable attachment can grant writes inside
 its own root. Revocation keeps the access mode and attachment. Detach
 clears active references to it. Later turns use the remaining default
 attachment if eligible, or session scratch

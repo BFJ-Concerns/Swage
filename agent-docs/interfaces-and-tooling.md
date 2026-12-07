@@ -35,11 +35,18 @@ its hello frame) are ungated; assets outside `/api/` are never gated.
 
 Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
-and writes `sandbox_enabled`, `sandbox_network`, `require_approval` and,
+and writes `sandbox_enabled`, `sandbox_network`, `require_approval`,
+`permission_preset` (the preset new sessions in the scope start under) and,
 for the install only, `access_gate` (a topic request carrying it is
-refused). A response carries `effective`, the scope's own `overrides`, and
-`relaxed`: each check below the shipped default with the scope that
-relaxed it. A save that changes the scope's overrides writes one
+refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
+override, `null` clears it so the scope beneath decides, and a supplied
+`require_approval` list replaces the stored one. A response
+(`SecuritySettingsResponse`) carries `available_tools` (the names an
+approval list accepts), `scope`, `effective` (`EffectiveSecurityChecks`:
+the five settings in force plus the read-only `questions_skipped`, true when
+`dangerously_skip_permissions` is set for the scope or the gateway), the
+scope's own `overrides`, and `relaxed`: each check below the shipped default
+with the scope that relaxed it. A save that changes the scope's overrides writes one
 `configuration_change` audit event (`entity_kind` `security_settings`,
 `action` `save_security_settings`) whose `prior_state` and `new_state` are
 the readings before and after, and whose summary names how each check
@@ -178,7 +185,7 @@ The inspector panel displays:
 | Effective request | A model, effort, attempt or budget is recorded | Selected model and provider, serving attempt and endpoint, `provider_visible.effort` (requested, sent control, note), `budget`, `budget_remaining` |
 | Provider requests | Full requests are recorded | Each round's request, destination and divergences |
 | Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
-| Tool settings | Tool permissions or workspace root recorded | Permissions and workspace root |
+| Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); permissions and workspace root where recorded |
 | Elements | Always | Table: element name, source (with optional preview and `full_text`), token count |
 | Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, each call's stage, model, usage, stop or failure reason, request and reply |
@@ -210,18 +217,9 @@ and note — and `GET /api/turns/{id}/context` returns it.
 ## Turn identity in streamed messages
 
 The `turn_complete` WebSocket event carries the turn's `turn_id`
-(`swage-protocol::client::websocket`). The streaming store
-(`streaming.ts`) passes it to `conversationStore.appendAssistantMessage` at
-turn-complete, and the conversation store (`conversations.ts`) merges it into
-the persisted message object. This lets the context-inspector button appear
-on a just-completed message without a surface reload — the `turn_id` guard
-in `MessageDisplay.svelte` matches live messages and API-loaded messages
-alike.
-
-The `RouterOptions.conversationStore` interface (`router.ts`) is a
-four-member contract — `activeConversationId`, `checkConversationExists`,
-`clearActiveConversation`, `selectConversation` — decoupled from Svelte store
-internals.
+(`swage-protocol::client::websocket`), the same ID a loaded `MessageView`
+carries, so `GET /api/turns/{id}/context` can be read for a reply as soon as
+it completes.
 
 ## Conversation branching
 
@@ -237,11 +235,18 @@ from `GET /api/threads/{id}` (`ConversationThreadDetail`).
 | Route | Method | Purpose |
 |---|---|---|
 | `/api/conversations/{id}/branches` | GET | List a conversation's branches (`ConversationBranchListResponse`) |
-| `/api/conversations/{id}/branches` | POST | Branch at a message (`CreateConversationBranchRequest`: `thread_id`, `from_message_id`) → `ConversationBranchResponse` (201) |
+| `/api/conversations/{id}/branches` | POST | Branch at a message (`CreateConversationBranchRequest`: `thread_id`, `from_message_id`, optional `before`: `true` ends the copied history immediately before that message) → `ConversationBranchResponse` (201) |
 | `/api/threads/{id}` | GET | Read one thread with its messages and, for a branch, its lineage |
 | `/api/threads/{id}/abandon` | POST | Abandon a branch: it keeps its history and lineage but takes no further turns |
 
 All four routes are in the client route manifest.
+
+To edit or repeat a request, branch with `before: true` at the request's
+message and submit the new text with `POST /api/turns`, `thread_id` set to
+the branch's thread. A person-authored
+`MessageView` whose recorded `content` was rewritten on admission carries
+the text as sent in `submitted_content`; resubmit that, not `content`, so an
+inbound hook rewrites it once.
 
 ### Branch listing
 
@@ -1036,8 +1041,24 @@ Keep reading the socket and send `POST /api/turns` with
 The HTTP response is `202 Accepted`. On an idle conversation its
 `turn_id` identifies the new turn. If the response says `"status":"queued"`,
 `turn_id` identifies the running turn the request found on its thread, or is
-null when the gateway could not identify one. Match `queued.id` against
-`queued_ids` in `queue_drained` to find the new turn's ID.
+null when the gateway could not identify one. When the queue drains,
+`queue_drained` lists `queued.id` in `queued_ids` with the turn ID of the
+whole batch, and `queued_message_sent` maps each `queued_id` to the
+recorded message's `id`. A request in the batch that is refused does not
+run in that turn:
+
+- Refused at admission, or by an inbound hook that refuses: the message is
+  kept, its `turn_id` names a failed turn of its own, and
+  `request_recorded` carries it; read it in `GET /api/conversations/<id>`
+  (`ConversationDetail.messages`) and poll that turn.
+- Vetoed by a plugin's `message_inbound` hook: the message is deleted
+  (`messages_removed` names its `id`), and a platform-origin message saying
+  the request was refused and not kept carries the failed turn's
+  `turn_id`.
+
+When no request in the batch is admitted, the last refused one fails on
+the batch's own turn rather than a separate one. Poll the turn a request's
+message (or its refusal notice) names for its record.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the
@@ -1052,9 +1073,7 @@ events sent while it is disconnected.
 ## Build and test commands
 
 See [Build and test commands](../docs/interfaces-and-tooling.md#build-and-test-commands)
-for test prerequisites, runner selection and scratch scope. `just verify`
-adds repository checks to the test suite. Its cleanup runs `cargo sweep`
-when `cargo-sweep` is installed.
+for test prerequisites, runner selection and scratch scope.
 
 ## Client-side route preservation
 
@@ -1062,25 +1081,20 @@ Conversation links use `/conversations/{id}` and
 `/conversations/{id}/surfaces/{surface_id}`. Browser back/forward navigation
 to a conversation behaves as follows:
 
-- **Already active:** calls `checkConversationExists`, which `App.svelte`
-  implements as a full `getConversation` fetch whose result is discarded:
-  it confirms the conversation still exists without replacing the loaded
-  state. On 404,
-  clears the active conversation and falls back to root with a not-found
-  notice. On transient failure (non-404), the conversation is kept and the
-  error is swallowed.
-- **Different conversation:** calls `selectConversation`, which fully loads
-  it. A stale link that returns 404 falls back to root with a not-found
-  notice. A 404 from in-page selection while a conversation is open, or
-  another load error, calls `onNavigationError`. In the web app this
-  displays the error and restores the open conversation's URL, or root
+- **Already active:** the web UI fetches `GET /api/conversations/{id}` to
+  confirm the conversation still exists, keeping the loaded state. On 404 it
+  clears the conversation and falls back to root with a "conversation not
+  found" notice; on any other failure it keeps the conversation.
+- **Different conversation:** the conversation is loaded in full. A stale
+  link that returns 404 falls back to root with the not-found notice. A 404
+  from in-page selection while a conversation is open, or another load
+  error, shows the error and restores the open conversation's URL, or root
   if none is open.
 
-Route changes propagate `notFound` state to the UI, so the "conversation not
-found" notice appears for `popstate`-triggered navigations and initial surface
-loads alike. When a scope was in view, `App.svelte` keeps a pending start in
-it (the composer stays open; the next message creates a session there);
-otherwise the front door serves.
+The not-found notice appears for back/forward navigation and for an initial
+surface link alike. When a scope was in view, it keeps a pending start (the
+composer stays open; the next message creates a session there); otherwise
+the front door serves.
 
 A session requested before a scope change remains in the requested scope;
 it does not become active in the newly selected scope.
@@ -1167,8 +1181,11 @@ for `context_program` and `succession`. The `hooks.attached` and
 `hooks.skipped` lists describe resolution at turn setup. An attached hook
 can have no matching event to handle during that turn.
 
-The active revision specifies the fillers for fixed kernel slots. Declaration
-order leaves slot execution order unchanged. The `succession` slot can use a
+The active revision specifies the fillers for fixed kernel slots. `steps`
+must list slots in `TurnSlot::ALL` order (`context_program`, `succession`,
+`model_call`, `tool_dispatch`, `curator`, `judge`), each slot's `before`
+steps, body, then `after` steps; otherwise validation fails with "live
+steps must follow the kernel's order: …". The `succession` slot can use a
 saved workflow from the general scope. Hook attachments have their own order.
 
 Send `{"graph":{"steps":[...],"hooks":[...],"branches":[...]}}`.
@@ -1192,8 +1209,11 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     and returns the call to make. The session's permission and approval
     checks apply to the returned call. A failed step refuses the call.
   - `tool_dispatch`, after: receives `ToolResult`
-    `{call_id, content, is_error}` for a tool that ran and returns the
-    content the model reads. `call_id` and `is_error` must not change. A
+    `{call_id, content, is_error}` for a tool that returned output
+    (`is_error` when its outcome was not success) and returns the
+    content the model reads. A call refused before execution, a tool whose
+    execution returned an error, and a `delegate` call skip it
+    (`ToolDispatcher::after_run` in `swage-tool/src/dispatch.rs`). `call_id` and `is_error` must not change. A
     failed step leaves the result unchanged.
   - `context_program`, before: receives `ContextProgramInput` and returns
     the elements the program composes. It may drop, reorder,
@@ -1236,13 +1256,30 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   serving turn's model, a delegated agent's included. Workers of a
   workflow run that a session starts, and of the workflows it composes,
   run under that session's permission preset. Stopping the turn cancels a
-  step's workflow run. That run's workers, and those of the workflows it
-  composes, run without the step, so a step never starts itself again.
-- A hook is `{point, plugin, mode}`. Points are `message_inbound`,
+  step's workflow run. That run records the step (`graph_step`), and its
+  workers' turns, and those of the workflows it composes, serve the active
+  graph without that step (`served_graph` in `turn.rs`). An agent a worker
+  delegates to serves the whole graph, the step included, as do the
+  workers of a workflow filling `succession`, which records no step.
+- A hook is `{point, plugin, mode, function?}`. Points are `message_inbound`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.
   Modes are `observe`, `rewrite` and `veto` in ascending order. The requested
-  mode must be at or below the declared mode.
+  mode must be at or below the declared mode. `function` (`[a-z][a-z0-9_]*`,
+  unique at the point) makes the position a shared function: candidates
+  are the serving packages whose `variant_of` lists
+  `hooks.<point>.<function>` and whose declared mode the attachment's
+  `mode` accepts; the session's recorded draw at that location picks one,
+  `plugin` is the default with experimentation off, and a position with no
+  eligible choice is skipped (`hooks.skipped`). A `tool_call` hook sees the
+  model's calls and the nested calls of the `python_execute` programs the
+  turn runs, a delegated child's included; a question about a rewritten
+  call shows it as the hook left it, and the approved call reruns as left,
+  past the hook. A plugin's `swage.callTool` calls, and Python run through
+  them, are not hooked. The settled `tool_call` audit event carries
+  `admitted_as` (tool and arguments) when the call ran as something other
+  than what was raised; its summary reads `tool <raised> ran as <admitted>
+  <status>` when the tool differs.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
@@ -1282,12 +1319,6 @@ read one. A document longer than the tool's output limit pages by byte offset
 (`offset_bytes`), the same continuation shape `url_fetch` uses. On the
 local device, the tool executes in the gateway process
 (`requires_device_execution: true`).
-
-The `catalogue_embeds_every_document_byte_for_byte` test
-(`swage-gateway::shipped_docs`) proves each compiled document is
-byte-identical to the repository source. The
-`every_shipped_document_carries_a_title_and_description` test verifies the
-metadata the listing returns.
 
 ## Voice capabilities
 
@@ -1404,6 +1435,12 @@ turn's grants and installed capabilities.
 | `agent_definition` | Create, update, list or delete named agents selectable for future sessions; see [Creating and editing definitions](agents-and-permissions.md#creating-and-editing-definitions) for the grant, fields and limits |
 | `task_definition` | Create or replace (`upsert`), list or delete reusable delegated work contracts; these do not appear in the new-session picker. An upsert replaces the whole definition, so omitted fields are cleared. |
 
+### Configuration
+
+`model_provider`, `topic`, `security_settings`,
+`session_permission_preset` and `plugin_settings`: see
+[Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
+
 ### Session and memory
 
 | Tool | Use |
@@ -1418,7 +1455,7 @@ turn's grants and installed capabilities.
 
 | Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent: one with a stored definition, or one configured only by files, whose file configuration it runs under (`turn/delegation.rs`). |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). |
 
 ### External
 

@@ -28,7 +28,20 @@ and optional output schema. Each definition carries a stable `id` that sessions 
 At each turn, the gateway overlays the session's topic and agent layers
 (their `config.toml` files and `instructions/` directories, Global → Topic →
 Agent) on the running configuration — the global layer as loaded at startup
-and replaced by Settings saves — then overlays the agent definition on top:
+and replaced by Settings saves — then overlays the agent definition on top.
+The layers' directories, relative to the data root (`~/.swage`, or
+`SWAGE_HOME`), are (`ScopeLocation` in `swage-core/src/scope.rs`):
+
+| Layer | Directory |
+|---|---|
+| Global | the data root itself |
+| Topic | `topics/<slug>/`; `slug` is the topic's field in `GET /api/topics` or the `topic` tool's `list` |
+| Agent in a topic | `topics/<slug>/agents/<agent_id>/` |
+| Agent in the general scope | `general/agents/<agent_id>/` |
+
+`agent_id` is the session's `agent_id` (on every conversation read). The
+general scope has no topic layer.
+
 
 1. Instructions are appended to the configuration's `instructions`
    (`apply_agent_definition` in `turn/configuration.rs`).
@@ -112,6 +125,36 @@ optional.
 
 A definition request whose `tool_permissions` contains `require_approval`
 is refused with HTTP 422, including when its value is an empty list.
+
+## Configuration in conversation
+
+Each configurable domain is one tool whose name is also its grant and the
+`entity_kind` of its `configuration_change` records
+(`swage-tool/src/configuration.rs`). The shipped `configuration` bundle is
+`agent_definition`, `model_provider`, `topic`, `security_settings` and
+`session_permission_preset`.
+
+| Tool | Actions | Changes |
+|---|---|---|
+| `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
+| `model_provider` | `list`; `update` with `provider`, `model` and `default_effort` (a level or `null` to clear) and/or `make_default: true` | The install's providers and models. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
+| `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
+| `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
+| `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section`; `save` with `plugin`, `section`, `revision`, `values` | One installed plugin's settings section, replaced whole; see [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
+
+Every applied change is one `configuration_change` event with `source` the
+tool's name and `session_id` the calling session (`config_change.rs`).
+Changes apply to turns that start after them; a session keeps a model or
+effort chosen when it started.
+
+`session_permission_preset` `switch` needs the session's running turn
+(`session_authority::Admission`); a call with none is refused with "A preset
+switch requires a running session turn." A switch to a stricter preset
+(to `read_only`, or away from `unrestricted`) takes effect at once: other
+work in the session is stopped and every further tool call in the turn is
+refused. A switch to a looser preset applies from the next turn. A
+`read_only` session's `switch` is refused like any other change.
 
 ## Effort
 
@@ -327,7 +370,12 @@ plugin and nested Python dispatchers:
 - A tool's `CallEffect` is `Observe`, `Act` or `Run` (shell,
   `python_execute`). Read-only refuses anything but `Observe`.
 - Workspace asks per call for every `Act` and `Run` tool — anything that
-  can change state outside the conversation — when the turn is unsandboxed.
+  can change state outside the conversation — when the configuration enables
+  the sandbox and the call runs outside it (the sandbox could not start).
+  With the sandbox switched off in configuration (`sandbox_enabled = false`)
+  no such question is added: commands run unconfined under the grants'
+  ordinary review (`SessionPolicy::check_call`). Unattended turns and turns
+  that skip questions are not reviewed.
 - Unrestricted turns the sandbox off for the turn (recorded as
   `SandboxDisabled`) and allows unanswered location reach, writing a
   `reach_allowed_unanswered` audit event for each.
@@ -341,7 +389,10 @@ plugin and nested Python dispatchers:
   interception) — unsent until its host is configured or decided. While a
   browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
   held request is decided by that call as above and then goes on unchanged,
-  a POST with its body included, or fails. With no call running, an
+  a POST with its body included, or fails. A site question cancelled by
+  stopping the turn aborts the held request: the page keeps the document
+  it had loaded, and the stop is reported with the browser's next
+  observation. With no call running, an
   undecided host is refused and reported with the next observation. A
   decided host is kept for the page only while later calls run under the
   same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset
@@ -351,16 +402,24 @@ plugin and nested Python dispatchers:
   itself is not consulted.
 - Read-only refuses reach beyond the workspace before the judge runs.
 - A nested Python call meets the gates a model's own call meets
-  (`tool/nested_tool_runtime.rs`): grants and the read-only refusal, then a
-  `tool_call` or `location` question of its own, raised through the turn's
-  question gate (`ToolContext::ask`). Unattended turns, and turns that skip
-  questions, have no gate, so the call is refused where it would have
-  asked.
+  (`tool/nested_tool_runtime.rs`), independently of the answer to its
+  `python_execute` call: grants and the read-only refusal, then, in an
+  attended workspace turn that does not skip questions, a `tool_call` or
+  `location` question of its own, raised through the turn's question gate
+  (`ToolContext::ask`). A remembered answer covers it as it would a
+  model's call. A `require_approval` review applies only there
+  (`SessionPolicy::check_call` allows the call in unattended turns and when
+  questions are skipped). A location outside the grants
+  (`SessionPolicy::unanswered`) is refused under read-only and in an
+  unattended workspace turn, and allowed and recorded as
+  `reach_allowed_unanswered` under unrestricted or when questions are
+  skipped.
 - The Codex harness (`codex/mod.rs`) follows the preset within the grants:
   read-only runs its sandbox read-only and declines every command and file
-  change it asks to make; workspace writes within the workspace where a
-  write-capable tool is granted without asking; unrestricted runs it
-  without its sandbox (`danger-full-access`) under the same condition.
+  change it asks to make; workspace and unrestricted both run it
+  `workspace-write`, writing only within the workspace, where `shell`,
+  `file_write` or `file_edit` is granted without asking, and read-only
+  otherwise (`sandbox_mode`). No preset runs it without its sandbox.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 A switch to unrestricted without a remembered answer raises a question the
@@ -415,7 +474,9 @@ The file-config default (`ToolPermissionConfig::default()` in
   `require_approval` list at any configuration level replaces this list
   (`merge.rs`).
 - Default bundles: `browsing`, `browser_actions`, `scheduling`,
-  `session-authoring`, `definition-authoring`, `surfaces-read`, `surfaces-write`,
+  `session-authoring`, `definition-authoring`, `configuration` (see
+  [Configuration in conversation](#configuration-in-conversation)),
+  `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
   `knowledge-citation`, `knowledge-orientation-curation`, `materials-read`
   (`material_read`)
@@ -468,7 +529,9 @@ preventing a shared bundle label from smuggling a wider definition):
 registered tools whose calls the turn reviews, with their timers, and
 configured entries for unregistered tools whose calls would be reviewed.
 The list is empty when the preset asks nothing, questions are skipped or the
-turn is unattended. An unsandboxed workspace turn lists every acting tool.
+turn is unattended. A workspace turn whose configured sandbox is not running
+lists every acting tool; one whose sandbox is switched off in configuration
+does not.
 
 ```json
 { "allow": [...], "deny": [...], "require_approval": [...] }
@@ -576,11 +639,8 @@ The bubblewrap child's environment is cleared and rebuilt from a named
 list (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
 `RUSTUP_*` settings, git's configuration-file selectors) plus what the
 policy adds. Explicit names in `sandbox.environment_passthrough` are copied
-when present, including provider credential variables. The child's agent loop
-(`swage-sandbox/src/agent_loop.rs`) serves tool calls only and sends no
-completion request. The sandbox IPC defines one (`LlmRequest`/`LlmResponse`,
-the `sandbox` schema), which the host answers through `HostLlmHandler`, but
-no shipped sandboxed caller uses it.
+when present, including provider credential variables. Nothing inside the
+sandbox calls a model: the child serves tool calls only.
 
 ### Sandbox configuration
 
@@ -739,10 +799,8 @@ connected client. A question's owner (`QuestionOwner`) is a turn or a
 plugin reply action (`reply_action`, with `invocation_id` and
 `message_id`); a reply action's `tool_call` and `location` questions are
 raised by `plugin/reply_control/action.rs` and wait beside the
-conversation's turns without pausing them. `swage-protocol/src/client/question.rs` is the one
-definition of what a question is and what an answer to it is remembered as;
-the gates, the decision routes, turn configuration, the wire events and the
-approval card all read it and none keeps a table of its own.
+conversation's turns without pausing them. Question and answer types are
+defined in `swage-protocol/src/client/question.rs`.
 
 A question has a **subject** (`QuestionSubject`), the one thing asked about:
 
@@ -830,8 +888,9 @@ composer and Stop stay usable while a question waits.
 | `hitl.timeout_policy` | `Reject` |
 | `hitl.<kind>.timeout`, `hitl.<kind>.timeout_policy` | taken from `hitl` |
 
-`<kind>` is a `QuestionKind`: `tool_call`, `location`, `site` or
-`unsandboxed`. `HitlConfig::timer_for` resolves a kind's timer; a gate
+`<kind>` is a `QuestionKind`: `tool_call`, `location`, `site`,
+`unsandboxed` or `unrestricted` (`[hitl.unrestricted]` times the
+session-owned confirmation of a switch to unrestricted). `HitlConfig::timer_for` resolves a kind's timer; a gate
 with a timer of its asker's (a tool's `require_approval` entry, a hook's
 request) uses that one (`Agent::question_timer`). A question with no timer
 is stored and sent with no `timeout_at`, and its gate waits until it is
@@ -861,7 +920,11 @@ The object form accepts `tool` (required), `timeout` (seconds), and
 At startup `shutdown::recover_expired_approvals` marks every question still
 `Pending` `Expired` — timed out during downtime, or unanswered at restart —
 and sets its turn `Interrupted` under either policy; a reply action's
-question has no turn to settle.
+question has no turn to settle. A session-owned question
+(`QuestionOwner::Session`, the `unrestricted` confirmation) is the
+exception: it expires only if its `timeout_at` has passed, and otherwise
+stays `Pending`, to be answered through `POST /api/approvals/{id}` as
+before the restart.
 
 ## Context configuration
 

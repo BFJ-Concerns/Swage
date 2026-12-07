@@ -140,7 +140,15 @@ tools can also be granted individually in **Settings → Automation**.
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model and set or clear a model's default reasoning effort. |
 | `topic` | The topics and their current settings. It can change a topic's name, description and tags. |
 | `security_settings` | The installation's or a topic's security checks and preset for new sessions. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
-| `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn. |
+| `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn; a switch to a looser one applies from the next turn. |
+
+`plugin_settings`, outside the bundle, lists, reads and saves the settings
+sections installed plugins declare (see
+[Reply controls and settings sections](interfaces-and-tooling.md#reply-controls-and-settings-sections)).
+
+An agent switches its session's preset from within one of that session's
+running turns. A call made outside a running session turn is refused with
+"A preset switch requires a running session turn."
 
 Applied changes appear in configuration history with the prior and new
 values and the session that made the change. Provider credentials are
@@ -328,6 +336,8 @@ reviewed and confined.
   asks before the agent reaches a location outside its workspace or opens a
   site the browser has not been allowed, including one a page redirects
   to or a form submits to. The page's request proceeds once you allow it.
+  If you stop the turn while the question waits, the page stays on what it
+  had loaded.
   Turning the sandbox off in Security changes only the sandbox: commands
   then run unconfined, and nothing more asks than with it on. A turn meant
   to run sandboxed that runs without it — the sandbox could not start —
@@ -366,8 +376,9 @@ requires approval for none: inside the workspace, the sandbox and the preset
 decide what runs. A `require_approval` list adds a review to a granted tool
 — an attended session pauses each call until you approve or reject it. A
 Python program's own calls through the `swage` module meet the same review:
-a call that needs one asks its own question, and where nobody can be asked
-it is refused. This
+a call that needs one asks its own question, apart from the answer given
+for the `python_execute` call. A turn nobody attends, or one that skips
+questions, reviews neither. This
 default is defined in `ToolPermissionConfig::default()`; a `require_approval`
 list in a global, topic or agent config file replaces it rather than adding
 to it. An agent definition's permission overlay narrows grants only; an
@@ -413,11 +424,10 @@ only narrow as the chain grows; a child never gains access its parent lacked.
 
 ### How the lineage builds
 
-Each delegation appends the sender's agent id to a lineage stored in the
-child's session metadata. When the child's turn configuration is resolved,
-`apply_dispatch_bounds` walks this lineage, loading each ancestor's resolved
-config (file config plus its own agent-definition overlay) and applying it as
-a bound.
+Each delegation records the sending agent in the child's lineage. When the
+child's turn starts, every agent in that lineage bounds it: each ancestor's
+own configuration, including its agent definition's permission overlay, can
+only take tools away from the child.
 
 ### Bundle expansion before intersection
 
@@ -451,8 +461,8 @@ session preset. It is empty under unrestricted or with questions skipped.
 Where a workspace turn meant to run sandboxed runs without the sandbox, it
 lists every tool that can change something. The gateway attaches the record to the delegated assembly
 report and emits it in the `ContextAssembled` event.
-It is not injected into the child's model context — enforcement is handled at
-the dispatch and permission seam (`check_permission`), not via prompt text.
+The child's model is not told these lists; they are enforced when each call
+is dispatched.
 
 ## Topic-targeted session creation
 
@@ -467,12 +477,8 @@ The request body is the same `CreateConversationRequest` used elsewhere
 omitted entirely. The endpoint returns 201 on success or 404 if the topic is
 not found.
 
-There is no `topic_id` field in the request body. `CreateConversationRequest`
-carries `deny_unknown_fields` — any unrecognised field in the JSON body,
-`topic_id` included, is rejected at deserialisation as a 422 error. This is
-a structural guarantee from serde's `deny_unknown_fields` attribute, not a
-topic_id-specific validation check: the same rejection applies to any
-unexpected field.
+The topic comes from the path; the body has no `topic_id` field. Any field
+the request does not define, `topic_id` included, is rejected with 422.
 
 ## Sandbox isolation
 
@@ -797,12 +803,15 @@ ends the turn — no further tool calls or completions are issued. The
 question whether to run without the sandbox is the exception: refusing it,
 or letting its timer run out under **Reject**, fails the turn.
 
-A question does not survive a gateway restart. Every question still
-waiting when the gateway starts again expires, timer or not, and the turn
-that asked it is interrupted; send the request again.
+A question a turn asked does not survive a gateway restart. Every such
+question still waiting when the gateway starts again expires, timer or not,
+and the turn that asked it is interrupted; send the request again. The
+confirmation of a switch to unrestricted belongs to the session, not a
+turn: it stays open across a restart unless its timer ran out meanwhile.
 
 Each kind of question can have a timer of its own, in a table named for the
-kind — `tool_call`, `location`, `site` or `unsandboxed`. A field the table
+kind — `tool_call`, `location`, `site`, `unsandboxed` or `unrestricted`
+(the confirmation of a switch to the unrestricted preset). A field the table
 leaves out is taken from `[hitl]`:
 
 ```toml
