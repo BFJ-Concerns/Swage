@@ -802,6 +802,66 @@ async fn a_conversation_without_a_topic_runs_in_the_general_scope() {
 // from Topic B. Memory tool uses per-topic filesystem scoping.
 
 #[tokio::test(flavor = "multi_thread")]
+async fn topic_rename_keeps_its_storage_and_allows_reusing_its_old_name() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let router = model_default_test_router(temp_dir.path(), storage.clone());
+    let (status, before) = http_json(
+        &router,
+        "POST",
+        "/api/topics",
+        Some(json!({"name": "Garden Notes"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = before["id"].as_str().unwrap();
+    let slug = before["slug"].as_str().unwrap();
+    let directory = temp_dir.path().join("topics").join(slug);
+    std::fs::write(directory.join("memory").join("fact.md"), "A retained fact").unwrap();
+    std::fs::write(
+        directory.join("config.toml"),
+        "[models]\ndefault = \"agent-model\"\n",
+    )
+    .unwrap();
+
+    let path = format!("/api/topics/{id}");
+    let (status, renamed) =
+        http_json(&router, "PUT", &path, Some(json!({"name": "Field Notes"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["slug"], slug);
+    assert_eq!(renamed["effective_default_model"], "agent-model");
+    let renamed_topic = TopicStore::get(storage.as_ref(), id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let retained = renamed_topic.location().data_dir(temp_dir.path());
+    assert_eq!(
+        std::fs::read_to_string(retained.join("memory/fact.md")).unwrap(),
+        "A retained fact"
+    );
+    assert!(retained.join("config.toml").is_file());
+    let (status, reused) = http_json(
+        &router,
+        "POST",
+        "/api/topics",
+        Some(json!({"name": "Garden Notes"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(reused["slug"], slug);
+
+    let (status, attached) = http_json(
+        &router,
+        "POST",
+        &format!("{path}/workspaces"),
+        Some(json!({"path": temp_dir.path()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(attached["permissions"], json!(["read", "write"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn memory_is_isolated_between_topics() {
     let mut env_guard = ProcessEnvGuard::new();
     let temp_dir = tempfile::TempDir::new().unwrap();

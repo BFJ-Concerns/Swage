@@ -198,7 +198,7 @@ impl Tool for TaskDefinitionTool {
                 crate::service::upsert_task_definition(
                     gateway,
                     definition,
-                    "agent_tool",
+                    NAME,
                     ctx.session_id().parse().ok(),
                 )
                 .await
@@ -213,7 +213,7 @@ impl Tool for TaskDefinitionTool {
                 crate::service::delete_task_definition(
                     gateway,
                     id,
-                    "agent_tool",
+                    NAME,
                     ctx.session_id().parse().ok(),
                 )
                 .await

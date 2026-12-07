@@ -136,6 +136,10 @@ fn labels_for(entity_kind: &str) -> &'static SettingLabels {
         || entity_kind == swage_tool::configuration::MODEL_PROVIDER.kind()
     {
         &SETTINGS_DOCUMENT
+    } else if entity_kind == swage_tool::configuration::SECURITY_SETTINGS.kind() {
+        &swage_protocol::client::settings_labels::SECURITY_SETTINGS
+    } else if entity_kind == swage_tool::configuration::TOPIC.kind() {
+        &swage_protocol::client::settings_labels::TOPIC_SETTINGS
     } else {
         &FIELD_NAMES
     }
@@ -187,6 +191,10 @@ fn setting_changes(
                     .unwrap_or(&Value::Null)
             }
             for key in keys {
+                // The snapshots retain resource timestamps for context.
+                if path.is_empty() && matches!(key.as_str(), "created_at" | "updated_at") {
+                    continue;
+                }
                 path.push(key.clone());
                 collect(labels, field(prior, key), field(new, key), path, changes);
                 path.pop();
@@ -212,12 +220,61 @@ fn setting_changes(
     changes
 }
 
+// Security snapshots keep the effective reading for reconciling files. The
+// change list uses the scope's authored values and adds effective movement
+// only for settings whose authored value stayed the same.
+fn security_change_states(
+    prior: &serde_json::Value,
+    new: &serde_json::Value,
+) -> (serde_json::Value, serde_json::Value) {
+    use serde_json::json;
+
+    let mut before = json!({"overrides": {}, "effective": {}});
+    let mut after = before.clone();
+    let install = new["scope"]["kind"] == "install";
+    for key in [
+        "sandbox_enabled",
+        "sandbox_network",
+        "require_approval",
+        "access_gate",
+        "permission_preset",
+    ] {
+        let section = if prior["overrides"][key] != new["overrides"][key] {
+            "overrides"
+        } else if install {
+            "effective"
+        } else {
+            continue;
+        };
+        before[section][key] = prior[section][key].clone();
+        after[section][key] = new[section][key].clone();
+    }
+    before["approval_bundles"] = prior["approval_bundles"].clone();
+    after["approval_bundles"] = new["approval_bundles"].clone();
+    if prior["skip_questions"] != new["skip_questions"] {
+        before["skip_questions"] = prior["skip_questions"].clone();
+        after["skip_questions"] = new["skip_questions"].clone();
+    } else if install {
+        before["effective"]["questions_skipped"] = prior["effective"]["questions_skipped"].clone();
+        after["effective"]["questions_skipped"] = new["effective"]["questions_skipped"].clone();
+    }
+    (before, after)
+}
+
 fn config_change_event(change: ConfigChange<'_>) -> swage_storage::NewAuditEvent {
-    let changes = setting_changes(
-        labels_for(change.entity_kind),
-        change.prior_state.as_ref(),
-        change.new_state.as_ref(),
-    );
+    let labels = labels_for(change.entity_kind);
+    let changes = if change.entity_kind == swage_tool::configuration::SECURITY_SETTINGS.kind()
+        && let (Some(prior), Some(new)) = (&change.prior_state, &change.new_state)
+    {
+        let (before, after) = security_change_states(prior, new);
+        setting_changes(labels, Some(&before), Some(&after))
+    } else {
+        setting_changes(
+            labels,
+            change.prior_state.as_ref(),
+            change.new_state.as_ref(),
+        )
+    };
     swage_storage::NewAuditEvent {
         id: Uuid::new_v4().to_string(),
         session_id: change.session_id,
@@ -412,7 +469,7 @@ mod tests {
     #[test]
     fn a_kind_without_its_own_labels_names_each_setting_by_its_field() {
         let metadata = recorded(
-            swage_tool::configuration::TOPIC.kind(),
+            "workspace_attachment",
             json!({"name": "Field notes", "tags": ["birds"]}),
             json!({"name": "Riverside notes", "tags": ["birds"]}),
         );

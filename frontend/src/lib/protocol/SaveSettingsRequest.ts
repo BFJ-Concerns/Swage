@@ -6,6 +6,7 @@ import type { GenerationPresetConfig } from "./GenerationPresetConfig";
 import type { HitlConfig } from "./HitlConfig";
 import type { JudgeConfig } from "./JudgeConfig";
 import type { MemoryConfig } from "./MemoryConfig";
+import type { ModelCatalogueBaseline } from "./ModelCatalogueBaseline";
 import type { ModelSettings } from "./ModelSettings";
 import type { ObservabilityConfig } from "./ObservabilityConfig";
 import type { PricingConfig } from "./PricingConfig";
@@ -20,4 +21,9 @@ import type { VoiceConfig } from "./VoiceConfig";
  * gateway's to report; a save carrying any field not declared here is
  * refused rather than applied in part.
  */
-export type SaveSettingsRequest = { default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string, models: { [key in string]: ModelSettings }, generation_presets?: { [key in string]: GenerationPresetConfig }, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, sessions?: SessionsConfig | null, };
+export type SaveSettingsRequest = { default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string, models: { [key in string]: ModelSettings },
+/**
+ * With a baseline, apply only the catalogue fields the caller edited.
+ * Without one, replace the catalogue with the supplied settings.
+ */
+model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in string]: GenerationPresetConfig }, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, sessions?: SessionsConfig | null, };

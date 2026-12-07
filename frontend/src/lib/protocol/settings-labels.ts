@@ -43,3 +43,32 @@ export const settingsLabels = {
   "voice.speech_model": "Speech model",
   "voice.transcription_model": "Transcription model"
 } as const;
+export const securitySettingsLabels = {
+  "access_gate": "Access gate",
+  "approval_bundles": "Tool bundles",
+  "effective.access_gate": "Access gate",
+  "effective.approval_bundles": "Tool bundles",
+  "effective.permission_preset": "Preset new sessions start under",
+  "effective.questions_skipped": "Questions",
+  "effective.require_approval": "Approval prompts",
+  "effective.sandbox_enabled": "Sandbox",
+  "effective.sandbox_network": "Sandbox network",
+  "overrides.access_gate": "Access gate",
+  "overrides.approval_bundles": "Tool bundles",
+  "overrides.permission_preset": "Preset new sessions start under",
+  "overrides.questions_skipped": "Questions",
+  "overrides.require_approval": "Approval prompts",
+  "overrides.sandbox_enabled": "Sandbox",
+  "overrides.sandbox_network": "Sandbox network",
+  "permission_preset": "Preset new sessions start under",
+  "questions_skipped": "Questions",
+  "require_approval": "Approval prompts",
+  "sandbox_enabled": "Sandbox",
+  "sandbox_network": "Sandbox network",
+  "skip_questions": "Questions"
+} as const;
+export const topicSettingsLabels = {
+  "description": "About",
+  "name": "Topic name",
+  "tags": "Tags"
+} as const;

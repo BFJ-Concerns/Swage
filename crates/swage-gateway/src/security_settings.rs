@@ -74,7 +74,10 @@ pub async fn save_security_settings(
     validate_overrides(&scope, &request)?;
     let _config_update = state.config_updates.lock().await;
     let resolved = ResolvedScope::resolve(state, &scope).await?;
-    let prior = resolved.reading(state).await?;
+    let before = resolved.reading(state).await?;
+    let prior = resolved
+        .prior_reading(state, &before, last_record(state, &resolved).await?)
+        .await?;
 
     let file = resolved.file();
     let mut partial = read_partial(&file.path, &file.level).await?;
@@ -86,9 +89,9 @@ pub async fn save_security_settings(
     }
 
     let current = resolved.reading(state).await?;
-    let prior_overrides =
-        serde_json::to_value(&prior.response.overrides).map_err(snapshot_error)?;
-    if serde_json::to_value(&current.response.overrides).map_err(snapshot_error)? == prior_overrides
+    if recorded_settings(&prior)? == recorded_settings(&current)?
+        && serde_json::to_value(&prior.response.overrides).map_err(snapshot_error)?
+            == serde_json::to_value(&current.response.overrides).map_err(snapshot_error)?
     {
         return Ok(current.response);
     }
@@ -177,46 +180,10 @@ async fn record_file_change(state: &AppState, resolved: &ResolvedScope) -> Resul
         }
     };
     let entity_id = resolved.entity_id();
-    let recorded = state
-        .storage
-        .list_audit_events_filtered(swage_storage::AuditEventFilter {
-            entity_kind: Some(KIND.into()),
-            entity_id: Some(entity_id.clone()),
-            limit: 1,
-            ..Default::default()
-        })
-        .await
-        .map_err(storage_error)?
-        .into_iter()
-        .next()
-        .map(|event| {
-            serde_json::from_value::<RecordedReading>(event.metadata["new_state"].clone())
-                .map_err(snapshot_error)
-        })
-        .transpose()?;
-    let prior = resolved.prior_reading(state, &current, recorded).await?;
-    // What a hand edit changes, as each scope's reading shows it. The
-    // install's file takes effect when the gateway restarts and its active
-    // configuration reloads, so the install is compared on the checks in
-    // force: an edit is recorded once it applies, with the direction it has.
-    // A topic's or an agent's file is read by every turn, while its checks in
-    // force also follow the scopes it lies within, so it is compared on what
-    // it holds itself.
-    // Both are compared with the approval bundles the scope defines, so a
-    // bundle whose members change under the same name is a change.
-    let changed_by_hand = |reading: &Reading| match reading.response.scope {
-        SettingsScope::Install => {
-            serde_json::to_value((&reading.response.effective, &reading.bundles))
-        }
-        SettingsScope::Topic { .. } | SettingsScope::Agent { .. } => serde_json::to_value((
-            &reading.response.overrides,
-            reading.skip_override(),
-            &reading.bundles,
-        )),
-    };
-    if changed_by_hand(&prior).map_err(snapshot_error)?
-        == changed_by_hand(&current).map_err(snapshot_error)?
-    {
+    let prior = resolved
+        .prior_reading(state, &current, last_record(state, resolved).await?)
+        .await?;
+    if recorded_settings(&prior)? == recorded_settings(&current)? {
         return Ok(());
     }
     record_config_change(
@@ -238,6 +205,42 @@ async fn record_file_change(state: &AppState, resolved: &ResolvedScope) -> Resul
     )
     .await?;
     Ok(())
+}
+
+async fn last_record(
+    state: &AppState,
+    resolved: &ResolvedScope,
+) -> Result<Option<RecordedReading>, ApiError> {
+    state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            entity_kind: Some(KIND.into()),
+            entity_id: Some(resolved.entity_id()),
+            event_kind: Some("configuration_change".into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .map_err(storage_error)?
+        .into_iter()
+        .next()
+        .map(|event| {
+            serde_json::from_value(event.metadata["new_state"].clone()).map_err(snapshot_error)
+        })
+        .transpose()
+}
+
+fn recorded_settings(reading: &Reading) -> Result<serde_json::Value, ApiError> {
+    if reading.response.scope == SettingsScope::Install {
+        serde_json::to_value((&reading.response.effective, &reading.bundles))
+    } else {
+        serde_json::to_value((
+            &reading.response.overrides,
+            reading.skip_override(),
+            &reading.bundles,
+        ))
+    }
+    .map_err(snapshot_error)
 }
 
 /// A scope's reading beside what produced it: the tools a turn in it asks
@@ -799,9 +802,21 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
         };
         let (before, after) = (find(prior), find(current));
         let movement = match check {
-            SecurityCheck::Sandbox | SecurityCheck::SessionPreset => {
-                relaxation_movement(before, after, || None)?
+            SecurityCheck::SessionPreset => {
+                if let Some(movement) = relaxation_movement(before, after, || None) {
+                    movement
+                } else if prior.effective.permission_preset != current.effective.permission_preset {
+                    return Some(format!(
+                        "{} changed from {} to {}",
+                        check_name(check),
+                        prior.effective.permission_preset.describe(),
+                        current.effective.permission_preset.describe()
+                    ));
+                } else {
+                    return None;
+                }
             }
+            SecurityCheck::Sandbox => relaxation_movement(before, after, || None)?,
             SecurityCheck::AccessGate => relaxation_movement(before, after, || {
                 let strictness = |mode: AccessGateMode| match mode {
                     AccessGateMode::Token => 2,
@@ -1861,6 +1876,72 @@ mod tests {
                 "security settings found in the configuration file for topic Juniper: approval prompts restored"
             )
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn security_save_names_a_hand_edit_and_a_starting_preset_change() {
+        let (state, storage, root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Juniper".into(),
+                slug: "juniper".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        let req = |preset| SaveSecuritySettingsRequest {
+            permission_preset: Some(Some(preset)),
+            ..Default::default()
+        };
+        save_security_settings(&state, scope.clone(), req(PermissionPreset::ReadOnly))
+            .await
+            .unwrap();
+        let path = topic.location().data_dir(root.path()).join("config.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            path,
+            format!("dangerously_skip_permissions = true\n{before}"),
+        )
+        .unwrap();
+
+        save_security_settings(&state, scope, req(PermissionPreset::Workspace))
+            .await
+            .unwrap();
+
+        let events = storage.list_audit_events().await.unwrap();
+        let event = events
+            .iter()
+            .find(|event| {
+                event.metadata["new_state"]["effective"]["permission_preset"] == "workspace"
+            })
+            .unwrap();
+        assert!(
+            event
+                .summary
+                .contains("changed from read-only to workspace")
+        );
+        assert_eq!(
+            event.metadata["prior_state"]["effective"]["questions_skipped"],
+            false
+        );
+        assert_eq!(
+            event.metadata["new_state"]["effective"]["questions_skipped"],
+            true
+        );
+        let changes = event.metadata["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["label"] == "Questions" && change["new"] == true)
+        );
+        assert!(changes.iter().any(
+            |change| change["label"] == "Preset new sessions start under"
+                && change["prior"] == "read_only"
+                && change["new"] == "workspace"
+        ));
     }
 
     /// Turning the sandbox off relaxes the sandbox alone: it records no

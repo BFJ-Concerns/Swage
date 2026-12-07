@@ -26,6 +26,7 @@ export function createTopicStore(): TopicStore {
   const topicsStore = writable<Topic[]>([]);
   const currentTopicStore = writable<Topic | null>(null);
   const isLoadingStore = writable(false);
+  let topicsRequest = 0;
 
   const topicsState = fromStore(topicsStore);
   const currentTopicState = fromStore(currentTopicStore);
@@ -53,17 +54,18 @@ export function createTopicStore(): TopicStore {
     // ---------------------------------------------------------------------------
 
     async loadTopics() {
+      const request = ++topicsRequest;
       isLoadingStore.set(true);
       try {
         const topics = await api.listTopics();
+        if (request !== topicsRequest) return;
         topicsStore.set(topics);
         const currentTopicId = get(currentTopicStore)?.id;
         currentTopicStore.set(
           topics.find((topic) => topic.id === currentTopicId) ?? null,
         );
       } finally {
-        // Always clear loading — even on error, so the UI isn't stuck.
-        isLoadingStore.set(false);
+        if (request === topicsRequest) isLoadingStore.set(false);
       }
     },
 
@@ -92,16 +94,17 @@ export function createTopicStore(): TopicStore {
         name,
       });
 
+      topicsRequest++;
+      isLoadingStore.set(false);
       topicsStore.update((topics) => [...topics, created]);
       currentTopicStore.set(created);
     },
 
     async deleteTopic(id) {
-      const topics = get(topicsStore);
-
       await api.deleteTopic(id);
-
-      const remaining = topics.filter((p) => p.id !== id);
+      topicsRequest++;
+      isLoadingStore.set(false);
+      const remaining = get(topicsStore).filter((p) => p.id !== id);
       topicsStore.set(remaining);
 
       // If the deleted topic was current, move focus to the next one.

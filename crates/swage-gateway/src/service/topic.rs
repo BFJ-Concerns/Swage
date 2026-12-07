@@ -117,7 +117,10 @@ impl TopicService {
             )));
         }
 
-        let slug = validate_topic_slug(&slugify(&req.name))?;
+        let mut slug = validate_topic_slug(&slugify(&req.name))?;
+        if self.topic_store.get_by_slug(slug.as_str()).await?.is_some() {
+            slug = validate_topic_slug(&format!("topic-{}", Uuid::new_v4().simple()))?;
+        }
 
         // Create the topic directory under the canonical Swage root — the
         // scope's own location, never a path assembled by hand.
@@ -180,36 +183,37 @@ impl TopicService {
 
     /// Partially update a topic.
     ///
-    /// Regenerates slug when name changes.
+    /// The storage slug is allocated once, when the topic is created.
     pub async fn update_topic(
         &self,
         id: Uuid,
         req: UpdateTopicRequest,
     ) -> Result<TopicResponse, GatewayError> {
-        // Validate name if provided.
-        if let Some(ref name) = req.name
-            && name.trim().is_empty()
-        {
-            return Err(GatewayError::ValidationError(
-                "name must not be empty".into(),
-            ));
-        }
-
-        // Derive the new slug from the new name, if name is being updated.
-        let new_slug = match req.name.as_deref() {
-            Some(name) => {
-                let slug = slugify(name);
-                Some(validate_topic_slug(&slug)?)
+        if let Some(name) = &req.name {
+            if name.trim().is_empty() {
+                return Err(GatewayError::ValidationError(
+                    "name must not be empty".into(),
+                ));
             }
-            None => None,
-        };
+            validate_topic_slug(&slugify(name))?;
+            if self
+                .topic_store
+                .get_by_name(name)
+                .await?
+                .is_some_and(|topic| topic.id != id)
+            {
+                return Err(GatewayError::TopicConflict(format!(
+                    "a topic named '{name}' already exists"
+                )));
+            }
+        }
 
         // The one tag rule (`swage_core::tags`): trimmed, lower-cased, kept
         // once — the same form the library saves and the catalogue filters by.
         let tags = req.tags.map(swage_core::tags::canonical_tags);
         let topic = self
             .topic_store
-            .update(id, req.name, req.description, new_slug, tags)
+            .update(id, req.name, req.description, None, tags)
             .await
             .map_err(|e| match e {
                 swage_core::StorageError::NotFound { id: ref eid, .. } => {
@@ -253,6 +257,9 @@ pub(crate) async fn update_topic(
     let topic = service.update_topic(id, request).await?;
     let current = topic_fields(&topic);
     if prior != current {
+        let _ = state
+            .broadcast
+            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
         let (source, session_id) = caller.audit_fields();
         record_config_change(
             state,

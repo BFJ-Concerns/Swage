@@ -3,8 +3,9 @@
      attached workspaces (including relinking a folder that has moved), its
      default surfaces and tags, and its sessions. -->
 <script lang="ts">
+  import { topicSettingsLabels as labels } from "../protocol/settings-labels";
   import { sessionOutcomeLabel } from "../session-outcome";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { watchSessionList } from "../session-list-updates";
   import WorkspaceAccessOptions from "./WorkspaceAccessOptions.svelte";
   import {
@@ -78,16 +79,22 @@
   let isLoadingSurfaces = $state(false);
   let surfaceError = $state<string | null>(null);
   const displayedError = $derived(error ?? surfaceError);
-  // The description as edited here; saved explicitly.
+  let nameDraft = $state("");
   let aboutDraft = $state("");
   let aboutNotice = $state<string | null>(null);
+  let readTopic: { id: string; name: string; description: string } | null = null;
   // Replacement paths typed for workspaces whose folder is missing.
   let relinkDrafts = $state<Record<string, string>>({});
   let relinkingWorkspaceId = $state<string | null>(null);
   let pendingDelete = $state(false);
 
   $effect(() => {
-    aboutDraft = topic?.description ?? "";
+    const next = topic ? { id: topic.id, name: topic.name, description: topic.description ?? "" } : null;
+    untrack(() => {
+      if (readTopic?.id !== next?.id || nameDraft === readTopic?.name) nameDraft = next?.name ?? "";
+      if (readTopic?.id !== next?.id || aboutDraft === readTopic?.description) aboutDraft = next?.description ?? "";
+      readTopic = next;
+    });
   });
 
   onMount(loadTopicSettings);
@@ -223,12 +230,18 @@
     isMutating = true;
     aboutNotice = null;
     try {
-      const updated = await updateTopic(topic.id, { description: aboutDraft.trim() });
+      const name = nameDraft.trim();
+      const description = aboutDraft.trim();
+      const updated = await updateTopic(topic.id, {
+        name: name !== topic.name ? name : undefined,
+        description: description !== (topic.description ?? "") ? description : undefined,
+      });
+      nameDraft = updated.name;
       aboutDraft = updated.description ?? "";
       aboutNotice = "Saved.";
       await onTopicsChanged?.();
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to save the topic's description.";
+      error = err instanceof Error ? err.message : "Failed to save the topic’s details.";
     } finally {
       isMutating = false;
     }
@@ -373,7 +386,7 @@
         </div>
       </section>
       <section class="shell-section">
-        <h2 class="shell-section-title">About</h2>
+        <h2 class="shell-section-title">{labels.description}</h2>
         <p class="workspace-note">What this topic is for. Sessions in the topic see it as orientation.</p>
         <form
           class="about-form"
@@ -382,9 +395,13 @@
             void saveAbout();
           }}
         >
+          <label>
+            {labels.name}
+            <input required bind:value={nameDraft} />
+          </label>
           <textarea aria-label="Topic about text" rows="3" placeholder="What is this topic for?" bind:value={aboutDraft}></textarea>
           <div class="workspace-actions">
-            <button type="submit" disabled={isMutating || aboutDraft.trim() === (topic.description ?? "")}>Save about</button>
+            <button type="submit" disabled={isMutating || !nameDraft.trim() || (nameDraft.trim() === topic.name && aboutDraft.trim() === (topic.description ?? ""))}>Save about</button>
             {#if aboutNotice}<span class="shell-value">{aboutNotice}</span>{/if}
           </div>
         </form>
@@ -500,7 +517,7 @@
         </div>
       </section>
       <section class="shell-section">
-        <h2 class="shell-section-title">Tags</h2>
+        <h2 class="shell-section-title">{labels.tags}</h2>
         <p class="workspace-note">Labels that narrow the library catalogue an agent in this topic sees first. They grant nothing and add nothing on their own.</p>
         <form
           class="tags-form"
@@ -683,7 +700,8 @@
   }
   .topic-tabs button.active { background: var(--ink); color: var(--paper); }
   .about-form { display: flex; flex-direction: column; gap: 8px; max-width: 64ch; }
-  .about-form textarea { width: 100%; border: 1px solid var(--rule-soft); background: var(--paper); color: var(--ink); font: inherit; padding: 6px 8px; }
+  .about-form label { display: grid; gap: 4px; }
+  .about-form input, .about-form textarea { width: 100%; border: 1px solid var(--rule-soft); background: var(--paper); color: var(--ink); font: inherit; padding: 6px 8px; }
   .missing-workspace { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
   .missing-label { color: var(--error); font-family: var(--font-mono); font-size: var(--font-label-sm); letter-spacing: 0.08em; text-transform: uppercase; }
   .relink-row { display: flex; gap: 8px; flex-wrap: wrap; }

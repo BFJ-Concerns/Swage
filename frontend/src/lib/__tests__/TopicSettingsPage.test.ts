@@ -94,6 +94,21 @@ describe("TopicSettingsPage", () => {
     vi.clearAllMocks();
   });
 
+  it("submits the topic name from the About form without replacing its description", async () => {
+    const onTopicsChanged = vi.fn();
+    vi.mocked(topicsApi.updateTopic).mockResolvedValue({ ...topic, name: "Field Research" });
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, onTopicsChanged } });
+    await flushUi();
+    const form = document.querySelector<HTMLFormElement>(".about-form")!;
+    const name = form.querySelector<HTMLInputElement>("input")!;
+    expect(name.value).toBe("Research");
+    name.value = "Field Research";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    form.requestSubmit();
+    await vi.waitFor(() => expect(onTopicsChanged).toHaveBeenCalledOnce());
+    expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { name: "Field Research" });
+  });
+
   it("labels latest failures and interruptions in topic sessions and leaves recovery unmarked", async () => {
     vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
       { id: "failed", agent_id: "gateway", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Failed reply", has_interrupted_turn: false, latest_turn_state: "failed" },

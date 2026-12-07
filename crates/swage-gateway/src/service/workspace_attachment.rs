@@ -16,15 +16,8 @@ pub use swage_protocol::client::topic::{
     UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse, WorkspaceAttachmentResponse,
 };
 
-fn default_workspace_permissions() -> Vec<String> {
-    vec!["read".to_string()]
-}
+use swage_protocol::client::topic::default_workspace_permissions;
 
-/// Derives a URL-safe slug from a topic name.
-///
-/// - Lowercases the name
-/// - Replaces topics with hyphens
-/// - Strips any character that is neither ASCII alphanumeric nor a hyphen
 pub struct WorkspaceAttachmentService {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) topic_store: Arc<dyn TopicStore>,

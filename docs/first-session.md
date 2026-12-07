@@ -65,7 +65,8 @@ canonicalises the path, so a relative path resolves against the gateway
 process's working directory; an absolute path is the safer choice.
 
 **Allow file changes** is selected by default. Leave it selected for coding,
-or clear it for a repository the agent should only read. Select **Trust this
+or clear it for a repository the agent should only read. An API attach also
+grants file changes when the request omits `permissions`. Select **Trust this
 workspace** if you want to grant that access immediately, then click
 **Attach workspace**. Once trusted, the first attachment becomes the working
 folder for conversations without an explicit workspace selection.

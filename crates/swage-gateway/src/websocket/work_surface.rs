@@ -56,6 +56,7 @@ pub(crate) fn work_surface_signal(event: &ServerEvent) -> Option<ServerEvent> {
         | ServerEvent::SessionUpdated { .. }
         | ServerEvent::WorkflowRunUpdated { .. }
         | ServerEvent::AgentDefinitionsChanged
+        | ServerEvent::SettingsChanged
         | ServerEvent::Lagged { .. }
         | ServerEvent::Shutdown { .. } => Some(event.clone()),
         _ => None,

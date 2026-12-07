@@ -76,6 +76,7 @@
     defaultModelId?: string | null;
     route?: Route;
     onNavigate?: (path: string) => void;
+    settingsRevision?: number;
     onSettingsSaved?: () => void | Promise<void>;
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     onNewConversation?: () => void;
@@ -106,6 +107,7 @@
     defaultModelId = null,
     route,
     onNavigate,
+    settingsRevision,
     onSettingsSaved,
     agentDefinitions = [],
     onNewConversation,
@@ -338,6 +340,7 @@
           topics={topicStore?.topics ?? []}
           memoryPage={route?.settingsMemoryPage ?? null}
           provider={route?.settingsProvider ?? null}
+          {settingsRevision}
           {onSettingsSaved}
           {onNavigate}
         />

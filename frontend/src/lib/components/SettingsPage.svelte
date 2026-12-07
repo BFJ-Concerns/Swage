@@ -63,6 +63,7 @@
     memoryPage?: MemoryPageAddress | null;
     // The provider a failed turn's link names, brought into view on Providers.
     provider?: string | null;
+    settingsRevision?: number;
     onSettingsSaved?: () => void | Promise<void>;
     onNavigate?: (path: string) => void;
   }
@@ -75,6 +76,7 @@
     topics = [],
     memoryPage = null,
     provider = null,
+    settingsRevision = 0,
     onSettingsSaved,
     onNavigate,
   }: Props = $props();
@@ -289,6 +291,49 @@
     settings.default_provider = replacement ? settings.models[replacement].provider_id : "";
   }
 
+  type ModelCatalogue = Pick<SettingsResponse, "models" | "default_model" | "default_provider">;
+
+  function adoptCatalogue(draft: ModelCatalogue, baseline: ModelCatalogue, live: ModelCatalogue): void {
+    const models = { ...live.models };
+    for (const id of Object.keys(baseline.models)) {
+      if (!(id in draft.models)) delete models[id];
+    }
+    for (const [id, edited] of Object.entries(draft.models)) {
+      const original = baseline.models[id];
+      if (!original) {
+        models[id] = edited;
+        continue;
+      }
+      const fields = Object.entries(edited).filter(([key, value]) =>
+        JSON.stringify(value) !== JSON.stringify(original[key as keyof typeof original]));
+      const removed = Object.keys(original).filter(key => !(key in edited));
+      if (fields.length === 0 && removed.length === 0) continue;
+      models[id] = { ...(models[id] ?? original), ...Object.fromEntries(fields) };
+      for (const key of removed) Reflect.deleteProperty(models[id], key);
+    }
+    if (draft.default_model === baseline.default_model) {
+      draft.default_model = live.default_model;
+      draft.default_provider = live.default_provider;
+    }
+    draft.models = models;
+  }
+
+  let readSettingsRevision = 0;
+  $effect(() => {
+    const revision = settingsRevision;
+    if (!settings || !saved || isPersisting || revision === readSettingsRevision) return;
+    readSettingsRevision = revision;
+    const baseline = saved;
+    void fetchSettings().then(live => {
+      if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
+      adoptCatalogue(settings, baseline, live);
+      saved = { ...baseline, models: live.models, default_model: live.default_model, default_provider: live.default_provider };
+      const previous = JSON.parse(savedRequest) as SettingsPayload;
+      adoptCatalogue(previous, baseline, live);
+      savedRequest = JSON.stringify(previous);
+    }).catch(err => console.error("Failed to refresh model settings:", err));
+  });
+
   async function persist(): Promise<boolean> {
     if (!settings || !saved || isPersisting) return false;
     normaliseDefaultModel();
@@ -302,7 +347,13 @@
     status = "";
     saveSucceeded = false;
     try {
-      const answer = await saveSettings(request);
+      const answer = await saveSettings({
+        ...request,
+        model_baseline: {
+          default_model: saved.default_model,
+          models: JSON.parse(JSON.stringify(saved.models)),
+        },
+      });
       // A pasted key is stored now: the field returns to naming the stored
       // credential, unless another key was typed while it was saving.
       const stored: SettingsPayload = structuredClone(request);
@@ -319,6 +370,8 @@
         if (sent.api_key) sent.api_key = "";
         sent.api_key_secret_ref = answered.api_key_secret_ref;
       }
+      adoptCatalogue(settings, request, answer);
+      adoptCatalogue(stored, request, answer);
       settings.restart_required = answer.restart_required;
       settings.can_restart = answer.can_restart;
       saved = answer;

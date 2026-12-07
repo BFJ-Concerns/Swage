@@ -187,6 +187,38 @@ pub static SETTINGS_DOCUMENT: LazyLock<SettingLabels> = LazyLock::new(|| {
     SettingLabels::new(labels, DOCUMENT_GROUPS)
 });
 
+pub static SECURITY_SETTINGS: LazyLock<SettingLabels> = LazyLock::new(|| {
+    let fields = [
+        ("sandbox_enabled", "Sandbox"),
+        ("sandbox_network", "Sandbox network"),
+        ("require_approval", "Approval prompts"),
+        ("access_gate", "Access gate"),
+        ("permission_preset", "Preset new sessions start under"),
+        ("questions_skipped", "Questions"),
+        ("approval_bundles", "Tool bundles"),
+    ];
+    let mut labels = BTreeMap::new();
+    for (field, label) in fields {
+        labels.insert(field.to_owned(), label.to_owned());
+        labels.insert(format!("overrides.{field}"), label.to_owned());
+        labels.insert(format!("effective.{field}"), label.to_owned());
+    }
+    labels.insert("skip_questions".into(), labels["questions_skipped"].clone());
+    SettingLabels::new(labels, &[])
+});
+
+pub static TOPIC_SETTINGS: LazyLock<SettingLabels> = LazyLock::new(|| {
+    SettingLabels::new(
+        [
+            ("name", "Topic name"),
+            ("description", "About"),
+            ("tags", "Tags"),
+        ]
+        .map(|(path, label)| (path.to_owned(), label.to_owned())),
+        &[],
+    )
+});
+
 /// The `label:` each runtime section declares for a field, read from the
 /// schema the declaration generates, where it is the field's `title`.
 fn runtime_field_labels() -> BTreeMap<String, String> {

@@ -172,6 +172,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::WorkflowRunUpdated { .. }
         | ServerEvent::SessionUpdated { .. }
         | ServerEvent::AgentDefinitionsChanged
+        | ServerEvent::SettingsChanged
         | ServerEvent::QueueDrained { .. }
         | ServerEvent::MessagesRemoved { .. }
         | ServerEvent::TurnStarted { .. }

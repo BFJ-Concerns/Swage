@@ -312,7 +312,7 @@ async fn conversational_agent_definition_create_and_update_record_audited_rows()
             .iter()
             .find(|event| event.metadata["new_state"]["instructions"] == *instructions)
             .expect("the mutation's audit record contains its new instructions");
-        assert_eq!(event.metadata["source"], "agent_tool");
+        assert_eq!(event.metadata["source"], "agent_definition");
         assert_eq!(
             event.metadata["new_state"],
             serde_json::to_value(heron).unwrap()

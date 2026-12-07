@@ -488,11 +488,31 @@ fn write_settings_controls() {
 /// Project the Settings document's labels into the browser bundle, so a
 /// Settings form shows a setting under the words its record names it by.
 fn write_settings_labels() {
-    let labels = client::settings_labels::SETTINGS_DOCUMENT.by_pattern();
-    let body = serde_json::to_string_pretty(labels).expect("settings labels serialise");
-    std::fs::write(repo_root().join("frontend/src/lib/protocol/settings-labels.ts"),
-        format!("// Generated from the Settings labels in swage-protocol.\nexport const settingsLabels = {body} as const;\n"))
-        .expect("write settings labels");
+    let tables = [
+        (
+            "settingsLabels",
+            &*client::settings_labels::SETTINGS_DOCUMENT,
+        ),
+        (
+            "securitySettingsLabels",
+            &*client::settings_labels::SECURITY_SETTINGS,
+        ),
+        (
+            "topicSettingsLabels",
+            &*client::settings_labels::TOPIC_SETTINGS,
+        ),
+    ];
+    let mut output = "// Generated from the Settings labels in swage-protocol.\n".to_owned();
+    for (name, table) in tables {
+        let body =
+            serde_json::to_string_pretty(table.by_pattern()).expect("settings labels serialise");
+        output.push_str(&format!("export const {name} = {body} as const;\n"));
+    }
+    std::fs::write(
+        repo_root().join("frontend/src/lib/protocol/settings-labels.ts"),
+        output,
+    )
+    .expect("write settings labels");
 }
 
 /// The field a `name: Type,` line declares, in a struct body or an
