@@ -264,6 +264,27 @@ pub(super) async fn process_turn_with_composition_and_focus(
 /// on its own publishes its ending, clears `prepared_turn_id` and takes
 /// `held` to hand its session on.
 #[allow(clippy::too_many_arguments)]
+/// The graph revision a turn serves under: the active one, less the step a
+/// workflow worker's run serves when the turn is that worker's.
+async fn served_graph(
+    state: &AppState,
+    workflow_run_id: Option<Uuid>,
+) -> Result<Arc<crate::turn_graph::ActiveGraph>, GatewayError> {
+    let active = state.turn_graph.active();
+    let Some(run_id) = workflow_run_id else {
+        return Ok(active);
+    };
+    let step = state
+        .storage
+        .get_workflow_run(run_id)
+        .await?
+        .and_then(|run| run.models.graph_step);
+    Ok(match step {
+        Some(step) => Arc::new(active.without_step(&step)),
+        None => active,
+    })
+}
+
 async fn coordinate_turn(
     state: &AppState,
     session_id: Uuid,
@@ -574,7 +595,7 @@ async fn coordinate_turn(
     // resolved here against what serves this scope; an attachment skipped
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
-    let active_graph = state.turn_graph.active();
+    let active_graph = served_graph(state, workflow_run_id).await?;
     let slot_context =
         crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
     let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;

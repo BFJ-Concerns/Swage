@@ -233,6 +233,7 @@ async fn run_summary_workflow(
         session_id,
         topic_id,
         model_key.map(str::to_owned),
+        None,
     ))
     .await
     .map_err(SuccessionError::Summariser)

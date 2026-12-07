@@ -80,6 +80,17 @@ pub enum SlotOutcome<I, O> {
 }
 
 impl ActiveGraph {
+    /// This revision without the step `id`: what a turn working for that
+    /// step's own run serves under, so the step never starts itself again.
+    pub fn without_step(&self, id: &str) -> Self {
+        let mut graph = self.graph.clone();
+        graph.steps.retain(|step| step.id != id);
+        Self {
+            revision: self.revision,
+            graph,
+        }
+    }
+
     /// Run the site's declared steps in order. An error stops this visit at
     /// the step that failed. The caller owns the turn's failure policy.
     pub async fn execute_slot<E: SlotExecutor + Send>(

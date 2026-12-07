@@ -497,6 +497,7 @@ provider_id = "scoped"
             Some(calling_session.id),
             Some(caller.id),
             Some(key.into()),
+            None,
         )
         .await;
         let output = match output {
@@ -669,6 +670,7 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
         Some(session.id),
         Some(survey.id),
         None,
+        None,
     )
     .await
     .expect("slot run");
@@ -708,6 +710,7 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
             Some(session.id),
             Some(survey.id),
             None,
+            None,
         ),
     )
     .await;
@@ -730,6 +733,7 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
         std::time::Duration::from_secs(600),
         Some(session.id),
         Some(survey.id),
+        None,
         None,
     ));
     let parked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -825,6 +829,7 @@ async fn a_composed_childs_workers_take_the_calling_sessions_preset() {
         Some(calling_session.id),
         Some(topic.id),
         None,
+        None,
     )
     .await
     .expect("the composed workflow completes");
@@ -853,4 +858,202 @@ async fn a_composed_childs_workers_take_the_calling_sessions_preset() {
         worker.permission_preset,
         Some(swage_protocol::client::permission::PermissionPreset::ReadOnly)
     );
+}
+
+/// A graph with `step` added before context assembly and every other step
+/// served by the kernel, made active.
+async fn activate_with_step_before_assembly(state: &AppState, step: serde_json::Value) {
+    use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
+    state.turn_graph.load().await.unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ContextProgram)
+        .unwrap();
+    graph
+        .steps
+        .insert(body, serde_json::from_value(step).unwrap());
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+}
+
+/// A workflow serving a step before context assembly that asks a worker for
+/// help runs once: the worker's own turn runs without that step, so it
+/// starts no second run of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_step_s_worker_does_not_start_the_step_again() {
+    use serde_json::json;
+    use swage_storage::SessionStore;
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (state, provider) = crate::workflow::test_support::scripted_state(
+        &storage,
+        vec![
+            crate::workflow::test_support::scripted_text_output("looked"),
+            crate::workflow::test_support::scripted_text_output("replied"),
+        ],
+    );
+    let topic = storage.general_scope().await.expect("general");
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "prepare".into(),
+            description: String::new(),
+            source: "await agent('look at the elements'); return args;".into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("workflow");
+    activate_with_step_before_assembly(
+        &state,
+        json!({
+            "id": "prepare_context", "slot": "context_program", "position": "before",
+            "filler": {"kind": "workflow", "name": "prepare"}
+        }),
+    )
+    .await;
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    swage_storage::ThreadStore::create(
+        storage.as_ref(),
+        swage_storage::NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        crate::turn::process_turn(
+            &state,
+            session.id,
+            None,
+            crate::turn::TurnInput::from("hello"),
+            tx,
+            Arc::new(tokio::sync::Mutex::new(
+                crate::subscription::SubscriptionState::new(true),
+            )),
+            None,
+        ),
+    )
+    .await
+    .expect("the turn ends without its step starting itself again")
+    .unwrap();
+
+    let runs = storage.list_workflow_runs(topic.id).await.unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].state, "completed");
+    assert_eq!(
+        runs[0].models.graph_step.as_deref(),
+        Some("prepare_context")
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+}
+
+/// Stopping a turn ends the wait on a workflow serving one of its steps, and
+/// the run is cancelled rather than left holding a slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_turn_cancels_a_workflow_step_s_run() {
+    use crate::workflow::test_support::wait_for_run_state;
+    use serde_json::json;
+    use swage_storage::SessionStore;
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "slow".into(),
+            description: String::new(),
+            source: "await wait({watches: [], timerMs: 30000}); return args;".into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+        })
+        .await
+        .expect("workflow");
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let step: swage_protocol::client::turn_graph::TurnStep = serde_json::from_value(json!({
+        "id": "slow_step", "slot": "context_program", "position": "before",
+        "filler": {"kind": "workflow", "name": "slow"}
+    }))
+    .unwrap();
+    let config = state.active_config();
+    let provider: Arc<dyn swage_provider::LlmProvider> =
+        Arc::new(crate::turn::tests::MockProvider::new(vec![]));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let runner = crate::turn_graph::steps::StepRunner::for_turn(
+        &state,
+        "context_program",
+        &crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &crate::plugin::slot::slot_context(
+                Some(session.id),
+                &session.agent_id,
+                std::path::Path::new("."),
+            ),
+            topic_id: topic.id,
+            session_id: session.id,
+            turn_id: uuid::Uuid::new_v4(),
+            graph_revision: 1,
+            provider: &provider,
+            stop: Some(&stop),
+        },
+    );
+    let stopper = {
+        let stop = stop.clone();
+        let storage = Arc::clone(&storage);
+        tokio::spawn(async move {
+            while storage
+                .list_workflow_runs(topic.id)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            stop.cancel();
+        })
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        runner.transform(
+            crate::turn_graph::execution::StepInvocation {
+                graph_revision: 1,
+                step: &step,
+            },
+            json!({}),
+            Ok,
+        ),
+    )
+    .await
+    .expect("the stop ends the wait");
+    stopper.await.unwrap();
+    let error = result.unwrap_err();
+    assert!(error.contains("the turn was stopped"), "{error}");
+    let run = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .unwrap()
+        .remove(0);
+    wait_for_run_state(&storage, run.id, "cancelled").await;
 }

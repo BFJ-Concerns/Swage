@@ -1703,7 +1703,9 @@ A slot's filler completes on the serving turn's own provider and model,
 including a delegated agent's, when its `swage.complete` names no model.
 A saved workflow's workers, in a step or in any run a conversation starts,
 and in every workflow such a run composes, run under that conversation's
-permission preset. A plugin's step reads, with `swage.readSecret`, a
+permission preset. A workflow serving a step is cancelled when its turn is
+stopped. Its workers' turns, and those of every workflow it composes, run
+without that step, so a step never starts itself again. A plugin's step reads, with `swage.readSecret`, a
 secret its serving revision is granted, as a slot body does, and each
 delivery is recorded. A secret it holds no grant for is refused. A step
 that has read a secret cannot change which tool calls run: before

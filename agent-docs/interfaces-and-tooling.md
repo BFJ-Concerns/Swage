@@ -1180,7 +1180,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   after `model_call` must keep the reply's `tool_calls`. A slot filler's `swage.complete` with no model goes to the
   serving turn's model, a delegated agent's included. Workers of a
   workflow run that a session starts, and of the workflows it composes,
-  run under that session's permission preset.
+  run under that session's permission preset. Stopping the turn cancels a
+  step's workflow run. That run's workers, and those of the workflows it
+  composes, run without the step, so a step never starts itself again.
 - A hook is `{point, plugin, mode}`. Points are `message_inbound`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.

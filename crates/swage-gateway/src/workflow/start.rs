@@ -93,7 +93,8 @@ impl SessionRunBounds {
 /// ends any other way, is the step's failure. A run for a session holds no
 /// more authority than a run that session dispatched, and a step abandoned
 /// before its run ends — the turn stopped — cancels the run. A run for a
-/// session runs in that session's topic.
+/// session runs in that session's topic. A run serving the step `graph_step`
+/// records it, and its workers' turns run without that step.
 pub(crate) async fn run_saved_workflow_for_slot(
     state: AppState,
     name: &str,
@@ -102,6 +103,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     session_id: Option<Uuid>,
     catalogue_topic_id: Option<Uuid>,
     inherited_model: Option<String>,
+    graph_step: Option<&str>,
 ) -> Result<Value, String> {
     let general = state
         .topic_store
@@ -164,6 +166,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
         Some(WorkflowRunModels {
             catalogue_scope,
             inherited: inherited_model,
+            graph_step: graph_step.map(str::to_owned),
             ..Default::default()
         }),
     )

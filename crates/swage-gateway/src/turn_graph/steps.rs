@@ -212,7 +212,7 @@ impl StepRunner {
             }
             StepFiller::Workflow { name } => {
                 implementation = Some(format!("workflow {name}"));
-                Box::pin(crate::workflow::run_saved_workflow_for_slot(
+                let run = Box::pin(crate::workflow::run_saved_workflow_for_slot(
                     self.state.clone(),
                     name,
                     input,
@@ -220,8 +220,16 @@ impl StepRunner {
                     Some(self.session_id),
                     Some(self.topic_id),
                     self.model_key.clone(),
-                ))
-                .await
+                    Some(&call.step.id),
+                ));
+                // Stopping the turn drops the wait, which cancels the run.
+                match &self.serving.stop {
+                    Some(stop) => tokio::select! {
+                        result = run => result,
+                        () = stop.cancelled() => Err("the turn was stopped".into()),
+                    },
+                    None => run.await,
+                }
             }
             StepFiller::Builtin => Err("the kernel has no added step of its own".into()),
         };
