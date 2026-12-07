@@ -46,6 +46,16 @@ pub enum ShellEnvironment {
     Constructed,
 }
 
+fn shell_command<'a>(params: &'a Value, name: &str) -> Result<&'a str, ToolError> {
+    params["command"]
+        .as_str()
+        .filter(|command| !command.is_empty())
+        .ok_or_else(|| ToolError::InvalidParameters {
+            name: name.to_owned(),
+            message: "Missing or empty 'command' argument".to_owned(),
+        })
+}
+
 #[async_trait]
 impl Tool for ShellTool {
     fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
@@ -106,17 +116,12 @@ impl Tool for ShellTool {
         })
     }
 
+    fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
+        shell_command(params, self.name()).map(|_| ())
+    }
+
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        // Extract the command string from arguments.
-        let command = match params.get("command").and_then(|v| v.as_str()) {
-            Some(cmd) if !cmd.is_empty() => cmd.to_owned(),
-            _ => {
-                return Err(ToolError::InvalidParameters {
-                    name: self.name().to_owned(),
-                    message: "Missing or empty 'command' argument".to_owned(),
-                });
-            }
-        };
+        let command = shell_command(&params, self.name())?;
 
         // Spawn the command under sh -c so standard shell features are available.
         let mut process = Command::new("sh");
@@ -128,7 +133,7 @@ impl Tool for ShellTool {
         }
         process
             .arg("-c")
-            .arg(&command)
+            .arg(command)
             .current_dir(ctx.working_directory())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

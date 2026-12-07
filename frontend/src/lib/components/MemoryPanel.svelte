@@ -3,7 +3,7 @@
   import type { MemoryInstructionResponse } from "../protocol/MemoryInstructionResponse";
   import type { MemoryPageResponse } from "../protocol/MemoryPageResponse";
   import type { MemoryPageSummary } from "../protocol/MemoryPageSummary";
-  import type { MemoryPageAddress } from "../router";
+  import { conversationPath, messageAnchor, type MemoryPageAddress } from "../router";
   import type { Topic } from "../types";
 
   interface Props {
@@ -151,6 +151,23 @@
     }
   }
 
+  function memoryBodyParts(body: string): { text: string; href?: string }[] {
+    const parts: { text: string; href?: string }[] = [];
+    const source = /\(conversation ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}), message (0|[1-9][0-9]{0,9})\)/gi;
+    let offset = 0;
+    for (const match of body.matchAll(source)) {
+      const position = Number(match[2]);
+      if (position > 2_147_483_647) continue;
+      parts.push({ text: body.slice(offset, match.index) }, {
+        text: match[0],
+        href: `${conversationPath(match[1]!.toLowerCase())}#${messageAnchor(position)}`,
+      });
+      offset = match.index + match[0].length;
+    }
+    parts.push({ text: body.slice(offset) });
+    return parts;
+  }
+
   const empty = $derived(groups.every((group) => group.pages.length === 0 && !group.error));
 </script>
 
@@ -195,7 +212,7 @@
           <code>{opened.page.reference}</code>
           {#if opened.page.summary}<p class="summary">{opened.page.summary}</p>{/if}
         </header>
-        <pre>{opened.page.body}</pre>
+        <pre>{#each memoryBodyParts(opened.page.body) as part}{#if part.href}<a href={part.href}>{part.text}</a>{:else}{part.text}{/if}{/each}</pre>
       </article>
     {/if}
 
@@ -252,6 +269,7 @@
   .page { border: 2px solid var(--ink); padding: 18px; }
   .page header { border-bottom: 1px solid var(--ink); padding-bottom: 10px; }
   pre { margin: 12px 0 0; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre a { color: var(--ink); text-decoration: underline; }
   .curator { display: flex; flex-direction: column; gap: 10px; border: 2px solid var(--ink); padding: 0 0 14px; }
   .curator select, .curator textarea, .curator button { margin: 0 14px; }
   .curator textarea { font: inherit; resize: vertical; }

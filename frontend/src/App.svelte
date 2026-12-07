@@ -15,10 +15,11 @@
   none) and the first message creates the conversation there.
 -->
 <script lang="ts">
+  import { pairingRequired } from "./lib/stores/access";
   import { onDestroy, onMount } from "svelte";
   import AppLayout from "./lib/components/AppLayout.svelte";
   import PairingDialog from "./lib/components/PairingDialog.svelte";
-  import { getConversation } from "./lib/api/conversations";
+  import { getConversation, stopConversationTurn } from "./lib/api/conversations";
   import { fetchSettings } from "./lib/api/settings";
   import { openSharedWorkSurfaceChannel } from "./lib/api/work-surface";
   import { listEffectiveAgentDefinitions } from "./lib/api/agent-definitions";
@@ -62,6 +63,7 @@
     generation: number;
     threadId: string | null;
     reportMissingRequest: boolean;
+    stopping?: boolean;
     ending?: {
       accepts(record: ConversationDetail): boolean;
       visibleMessages: MessageView[];
@@ -71,10 +73,11 @@
 
   function recoveringTurn(conversationId: string): TurnRecovery | undefined {
     const recovery = recoveringTurns.get(conversationId);
-    if (recovery && (recovery.ending || (
-      connectionStore.hasLocalStream(conversationId) &&
-      streamingStore.streamFor(conversationId).activeTurnGeneration === recovery.generation
-    ))) return recovery;
+    if (recovery) {
+      const stream = streamingStore.streamFor(conversationId);
+      const waiting = recovery.stopping ? stream.isStreaming : connectionStore.hasLocalStream(conversationId);
+      if (recovery.ending || (waiting && stream.activeTurnGeneration === recovery.generation)) return recovery;
+    }
     recoveringTurns.delete(conversationId);
     return undefined;
   }
@@ -149,7 +152,20 @@
     },
   });
 
-  streamingStore = createStreamingStore({ conversationStore, connectionStore });
+  streamingStore = createStreamingStore({
+    conversationStore,
+    connectionStore,
+    stopTurn: async (id) => {
+      const stream = streamingStore.streamFor(id);
+      const generation = stream.activeTurnGeneration;
+      const threadId = connectionStore.hasLocalStream(id) ? stream.threadId : conversationStore.activeThreadId ?? null;
+      await stopConversationTurn(id);
+      if (!stream.isStreaming || stream.activeTurnGeneration !== generation) return;
+      const recovery = { generation, threadId, stopping: true, reportMissingRequest: false };
+      recoveringTurns.set(id, recovery);
+      void refreshRecoveringTurn(id, recovery);
+    },
+  });
 
   connectionStore.onServerEvent((event, conversationId) => {
     const recovery = recoveringTurn(conversationId);
@@ -661,7 +677,10 @@
       const active = conversationStore.activeConversation;
       const recovery = recoveringTurn(id);
       if (!recovery) return;
-      if (active?.id === id && conversationStore.branchIdFor(id, recovery.threadId) === (conversationStore.activeThreadId ?? null)) return;
+      // Stop can be acknowledged over HTTP even if its socket ending never
+      // reaches this view. The session signal follows the recorded ending.
+      if (!recovery.stopping && active?.id === id &&
+          conversationStore.branchIdFor(id, recovery.threadId) === (conversationStore.activeThreadId ?? null)) return;
       void refreshRecoveringTurn(id, recovery);
     }
     function refreshUnseenRecoveries(): void {
@@ -721,10 +740,10 @@
 
       // 3. Open the session and its scope when the URL names one.
       await router.init();
-    } catch {
-      // Any failure here means the gateway is unreachable. Show a clear error
-      // rather than a blank screen with no indication of what went wrong.
-      loadError = "Could not reach the gateway. Is the server running?";
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) {
+        loadError = "Could not reach the gateway. Is the server running?";
+      }
     } finally {
       isInitialising = false;
     }
@@ -733,7 +752,9 @@
 
 <PairingDialog />
 
-{#if isInitialising}
+{#if $pairingRequired}
+  <!-- Pairing reloads the page after the gateway admits the device. -->
+{:else if isInitialising}
   <!--
     Loading splash — a low-fidelity skeleton of the window grid rather than a
     bare "Loading…" fragment. The shell is strongly branded, so a content-free

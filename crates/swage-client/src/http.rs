@@ -1351,6 +1351,7 @@ mod tests {
                 {
                     "id": Uuid::new_v4(),
                     "thread_id": root_thread_id,
+                    "position": 1,
                     "turn_id": Uuid::new_v4(),
                     "role": "user",
                     "origin": "user",
@@ -1367,6 +1368,7 @@ mod tests {
         assert_eq!(detail.root_thread_id, root_thread_id);
         assert_eq!(detail.messages.len(), 1);
         assert_eq!(detail.messages[0].role, "user");
+        assert_eq!(detail.messages[0].position, 1);
         assert_eq!(detail.messages[0].thread_id, root_thread_id);
     }
 

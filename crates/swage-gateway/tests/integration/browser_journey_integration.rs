@@ -1231,6 +1231,11 @@ async fn browser_reports_dynamic_stale_refs() {
         "unexpected old-ref error: {old_ref_error}"
     );
 
+    assert_eq!(
+        old_ref_error.execution_uncertain().execution(),
+        swage_protocol::client::conversation::ToolExecution::refused()
+    );
+
     let mutating = host
         .turn("stale-session")
         .navigate(&fixture.url("/mutate"))

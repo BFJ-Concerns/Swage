@@ -215,12 +215,41 @@ fn parse_interval(text: &str) -> Result<Duration, GatewayError> {
 // CRUD
 // ---------------------------------------------------------------------------
 
+/// Errors from a schedule change, with confirmation when storage applied it.
+#[derive(Debug)]
+pub(crate) enum ScheduleChangeError {
+    Unconfirmed(GatewayError),
+    Applied(GatewayError),
+}
+
+impl From<GatewayError> for ScheduleChangeError {
+    fn from(error: GatewayError) -> Self {
+        Self::Unconfirmed(error)
+    }
+}
+
+impl From<swage_core::StorageError> for ScheduleChangeError {
+    fn from(error: swage_core::StorageError) -> Self {
+        Self::from(GatewayError::from(error))
+    }
+}
+
+impl From<ScheduleChangeError> for GatewayError {
+    fn from(error: ScheduleChangeError) -> Self {
+        match error {
+            ScheduleChangeError::Unconfirmed(error) | ScheduleChangeError::Applied(error) => error,
+        }
+    }
+}
+
 pub async fn create_schedule(
     state: &AppState,
     request: wire::CreateScheduleRequest,
     creator: ScheduleCreator,
 ) -> Result<wire::Schedule, GatewayError> {
-    create_schedule_change(state, request, creator, "operator_http", None).await
+    create_schedule_change(state, request, creator, "operator_http", None)
+        .await
+        .map_err(GatewayError::from)
 }
 
 pub(crate) async fn create_schedule_change(
@@ -229,7 +258,7 @@ pub(crate) async fn create_schedule_change(
     creator: ScheduleCreator,
     source: &str,
     session_id: Option<Uuid>,
-) -> Result<wire::Schedule, GatewayError> {
+) -> Result<wire::Schedule, ScheduleChangeError> {
     let intended = resolve_create_schedule(state, request, creator).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
@@ -237,13 +266,16 @@ pub(crate) async fn create_schedule_change(
         return Err(GatewayError::ValidationError(format!(
             "schedule {} already exists",
             intended.id
-        )));
+        ))
+        .into());
     }
 
     let schedule_id = intended.id;
     let summary = format!("created schedule '{}'", intended.message);
     state.storage.create_schedule(intended).await?;
-    let new_state = schedule_snapshot(state, schedule_id).await?;
+    let new_state = schedule_snapshot(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
 
     record_config_change(
         state,
@@ -258,8 +290,11 @@ pub(crate) async fn create_schedule_change(
             new_state,
         },
     )
-    .await?;
-    get_schedule_wire(state, schedule_id).await
+    .await
+    .map_err(ScheduleChangeError::Applied)?;
+    get_schedule_wire(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)
 }
 
 pub(crate) async fn resolve_create_schedule(
@@ -317,7 +352,9 @@ pub async fn update_schedule(
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
 ) -> Result<wire::Schedule, GatewayError> {
-    update_schedule_change(state, schedule_id, request, "operator_http", None).await
+    update_schedule_change(state, schedule_id, request, "operator_http", None)
+        .await
+        .map_err(GatewayError::from)
 }
 
 pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), GatewayError> {
@@ -335,7 +372,7 @@ pub(crate) async fn update_schedule_change(
     request: wire::UpdateScheduleRequest,
     source: &str,
     session_id: Option<Uuid>,
-) -> Result<wire::Schedule, GatewayError> {
+) -> Result<wire::Schedule, ScheduleChangeError> {
     validate_schedule_agent_update(request.agent_id.is_some())?;
     let rearm = request.spec.is_some();
     let intended = resolve_update_schedule(state, schedule_id, request).await?;
@@ -345,7 +382,9 @@ pub(crate) async fn update_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("updated schedule '{}'", intended.message);
     apply_schedule_edit(state, &intended, rearm).await?;
-    let new_state = schedule_snapshot(state, schedule_id).await?;
+    let new_state = schedule_snapshot(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
 
     record_config_change(
         state,
@@ -360,8 +399,11 @@ pub(crate) async fn update_schedule_change(
             new_state,
         },
     )
-    .await?;
-    get_schedule_wire(state, schedule_id).await
+    .await
+    .map_err(ScheduleChangeError::Applied)?;
+    get_schedule_wire(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)
 }
 
 pub(crate) async fn resolve_update_schedule(
@@ -423,7 +465,9 @@ pub async fn pause_schedule(
     state: &AppState,
     schedule_id: Uuid,
 ) -> Result<wire::Schedule, GatewayError> {
-    pause_schedule_change(state, schedule_id, "operator_http", None).await
+    pause_schedule_change(state, schedule_id, "operator_http", None)
+        .await
+        .map_err(GatewayError::from)
 }
 
 pub(crate) async fn pause_schedule_change(
@@ -431,7 +475,7 @@ pub(crate) async fn pause_schedule_change(
     schedule_id: Uuid,
     source: &str,
     session_id: Option<Uuid>,
-) -> Result<wire::Schedule, GatewayError> {
+) -> Result<wire::Schedule, ScheduleChangeError> {
     let intended = resolve_pause_schedule(state, schedule_id).await?;
     // Shape only: pausing is a recovery action, and a schedule whose
     // environment has drifted (its gate model unregistered, its
@@ -442,7 +486,9 @@ pub(crate) async fn pause_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("paused schedule '{}'", intended.message);
     apply_schedule_pause(state, &intended).await?;
-    let new_state = schedule_snapshot(state, schedule_id).await?;
+    let new_state = schedule_snapshot(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
 
     record_config_change(
         state,
@@ -457,8 +503,11 @@ pub(crate) async fn pause_schedule_change(
             new_state,
         },
     )
-    .await?;
-    get_schedule_wire(state, schedule_id).await
+    .await
+    .map_err(ScheduleChangeError::Applied)?;
+    get_schedule_wire(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)
 }
 
 pub(crate) async fn resolve_pause_schedule(
@@ -481,7 +530,9 @@ pub async fn resume_schedule(
     state: &AppState,
     schedule_id: Uuid,
 ) -> Result<wire::Schedule, GatewayError> {
-    resume_schedule_change(state, schedule_id, "operator_http", None).await
+    resume_schedule_change(state, schedule_id, "operator_http", None)
+        .await
+        .map_err(GatewayError::from)
 }
 
 pub(crate) async fn resume_schedule_change(
@@ -489,7 +540,7 @@ pub(crate) async fn resume_schedule_change(
     schedule_id: Uuid,
     source: &str,
     session_id: Option<Uuid>,
-) -> Result<wire::Schedule, GatewayError> {
+) -> Result<wire::Schedule, ScheduleChangeError> {
     let intended = resolve_resume_schedule(state, schedule_id).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
@@ -497,7 +548,9 @@ pub(crate) async fn resume_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("resumed schedule '{}'", intended.message);
     apply_schedule_resume(state, &intended).await?;
-    let new_state = schedule_snapshot(state, schedule_id).await?;
+    let new_state = schedule_snapshot(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
 
     record_config_change(
         state,
@@ -512,8 +565,11 @@ pub(crate) async fn resume_schedule_change(
             new_state,
         },
     )
-    .await?;
-    get_schedule_wire(state, schedule_id).await
+    .await
+    .map_err(ScheduleChangeError::Applied)?;
+    get_schedule_wire(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)
 }
 
 pub(crate) async fn resolve_resume_schedule(
@@ -661,7 +717,9 @@ async fn apply_schedule_resume(
 }
 
 pub async fn delete_schedule(state: &AppState, schedule_id: Uuid) -> Result<bool, GatewayError> {
-    delete_schedule_change(state, schedule_id, "operator_http", None).await
+    delete_schedule_change(state, schedule_id, "operator_http", None)
+        .await
+        .map_err(GatewayError::from)
 }
 
 pub(crate) async fn delete_schedule_change(
@@ -669,7 +727,7 @@ pub(crate) async fn delete_schedule_change(
     schedule_id: Uuid,
     source: &str,
     session_id: Option<Uuid>,
-) -> Result<bool, GatewayError> {
+) -> Result<bool, ScheduleChangeError> {
     let Some(schedule) = state.storage.get_schedule(schedule_id).await? else {
         return Ok(false);
     };
@@ -693,7 +751,8 @@ pub(crate) async fn delete_schedule_change(
             new_state: None,
         },
     )
-    .await?;
+    .await
+    .map_err(ScheduleChangeError::Applied)?;
     Ok(true)
 }
 

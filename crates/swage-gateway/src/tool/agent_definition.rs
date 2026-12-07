@@ -220,7 +220,8 @@ async fn changed(
     change: service::AgentDefinitionChange,
 ) -> Result<Value, ToolError> {
     let definition = stored(state, &change.agent_id, change.topic_id)
-        .await?
+        .await
+        .map_err(ToolError::after_execution)?
         .map(|definition| definition_json(&definition));
     Ok(json!({
         "id": change.agent_id,

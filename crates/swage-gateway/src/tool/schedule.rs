@@ -68,6 +68,19 @@ fn map_service_error(tool: &str, error: GatewayError) -> ToolError {
     }
 }
 
+fn map_change_error(tool: &str, error: crate::schedule::ScheduleChangeError) -> ToolError {
+    use crate::schedule::ScheduleChangeError;
+
+    match error {
+        ScheduleChangeError::Unconfirmed(error) => map_service_error(tool, error),
+        ScheduleChangeError::Applied(error) => ToolError::ExecutionFailed {
+            name: tool.to_owned(),
+            message: format!("The schedule change was applied: {error}"),
+        }
+        .after_execution(),
+    }
+}
+
 fn required_str<'p>(tool: &str, params: &'p Value, key: &str) -> Result<&'p str, ToolError> {
     params
         .get(key)
@@ -447,7 +460,7 @@ impl ScheduleTool {
             Some(session_id),
         )
         .await
-        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
         Ok(json!({ "schedule": schedule }))
     }
 
@@ -502,7 +515,7 @@ impl ScheduleTool {
             Some(session_id),
         )
         .await
-        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
         Ok(json!({ "schedule": schedule }))
     }
 
@@ -520,7 +533,7 @@ impl ScheduleTool {
             Some(session_id),
         )
         .await
-        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
         if !removed {
             return Err(invalid(
                 SCHEDULE_TOOL,
@@ -544,7 +557,7 @@ impl ScheduleTool {
             Some(session_id),
         )
         .await
-        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
         Ok(json!({ "schedule": schedule }))
     }
 
@@ -562,7 +575,7 @@ impl ScheduleTool {
             Some(session_id),
         )
         .await
-        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
         Ok(json!({ "schedule": schedule }))
     }
 }
@@ -855,7 +868,7 @@ impl Tool for WakeMeLaterTool {
             Some(session_id),
         )
         .await
-        .map_err(|error| map_service_error(WAKE_TOOL, error))?;
+        .map_err(|error| map_change_error(WAKE_TOOL, error))?;
         Ok(json!({
             "schedule_id": schedule.id,
             "wake_at": wake_at.to_rfc3339(),
@@ -869,6 +882,73 @@ mod tests {
 
     use super::*;
     use swage_storage::{NewSession, SessionStore, SqliteStorage, TopicStore};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedule_change_reports_failure_if_its_response_cannot_be_built() {
+        use swage_protocol::client::conversation::ToolExecution;
+        use swage_storage::{NewSchedule, ScheduleKind, ScheduleStatus, ScheduleStore};
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let schedule_id = Uuid::new_v4();
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        storage
+            .create_schedule(NewSchedule {
+                id: schedule_id,
+                message: "Work".into(),
+                status: ScheduleStatus::Active,
+                kind: ScheduleKind::Interval,
+                expression: "every 1 hour".into(),
+                session_policy: wire::SessionPolicy::Fresh {
+                    topic_id: Some(topic.id),
+                    agent_id: "gateway".into(),
+                },
+                creator: ScheduleCreator::Agent {
+                    agent_id: "gateway".into(),
+                },
+                delivery_routing: json!("invalid stored delivery routing"),
+                gate: None,
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+        let error = ScheduleTool
+            .pause(&state, &json!({"schedule_id": schedule_id}), session.id)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            storage
+                .get_schedule(schedule_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ScheduleStatus::Paused
+        );
+        assert_eq!(error.execution(), ToolExecution::failed());
+        let message = swage_agent::agent::format_tool_error_for_model(&error);
+        assert!(
+            message.contains("The schedule change was applied"),
+            "{message}"
+        );
+        assert!(
+            message.contains("invalid stored delivery routing"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn parse_delay_accepts_units() {

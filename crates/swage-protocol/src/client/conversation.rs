@@ -377,6 +377,8 @@ impl std::str::FromStr for MessageOrigin {
 pub struct MessageView {
     /// The message's own identity — what a branch is taken from.
     pub id: Uuid,
+    /// The recorded message number within its thread.
+    pub position: i32,
     /// Identifies the originating submission when the client supplied an ID.
     /// A branch copy retains this value and has its own message ID.
     #[serde(skip_serializing_if = "Option::is_none")]

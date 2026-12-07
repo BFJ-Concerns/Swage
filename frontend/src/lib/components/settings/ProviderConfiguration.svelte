@@ -84,7 +84,9 @@
         </div></div>
       {/if}
       {#if provider.protocol !== "codex"}
-        <div class="field"><div class="key">{settingsLabels["providers.*.base_url"]}<small>Override the provider's canonical endpoint when needed.</small></div><div class="val"><input type="text" class="text" aria-label={`${settingsLabels["providers.*.base_url"]} for ${displayName}`} aria-invalid={!!baseUrlError} aria-describedby={baseUrlError ? `provider-${id}-base-url-error` : undefined} value={baseUrlText} oninput={editBaseUrl} placeholder="Provider default" autocomplete="off" />{#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="field-error" role="alert">{baseUrlError}</p>{/if}</div></div>
+        <div class="field"><div class="key">{settingsLabels["providers.*.base_url"]}<small id={`provider-${id}-base-url-help`}>{provider.protocol === "anthropic"
+          ? "Use the base address, for example https://api.anthropic.com. Leave off /v1 because Swage adds /v1/messages."
+          : "Override the provider's canonical endpoint when needed."}</small></div><div class="val"><input type="text" class="text" aria-label={`${settingsLabels["providers.*.base_url"]} for ${displayName}`} aria-invalid={!!baseUrlError} aria-describedby={`provider-${id}-base-url-help${baseUrlError ? ` provider-${id}-base-url-error` : ""}`} value={baseUrlText} oninput={editBaseUrl} placeholder="Provider default" autocomplete="off" />{#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="field-error" role="alert">{baseUrlError}</p>{/if}</div></div>
         <div class="field"><div class="key">Governed credential<small>Choose an existing governed provider credential.</small></div><div class="val">
           <select class="text" aria-label={`Governed credential for ${displayName}`} value={provider.api_key_secret_ref ?? ""} onchange={selectSecret}>
             <option value="">No governed credential selected</option>

@@ -53,7 +53,7 @@ mod tests {
                     .to_string(),
         };
 
-        let formatted = format_tool_error_for_model(&error);
+        let formatted = format_tool_error_for_model(&error.execution_uncertain());
 
         assert_eq!(
             formatted,
@@ -86,7 +86,8 @@ mod tests {
                     "Tool error: invalid parameters for `{name}`: {detail}. Correct the arguments and retry."
                 )
             );
-            let after = format_tool_error_for_model(&refusal.after_execution());
+            let after =
+                format_tool_error_for_model(&refusal.after_execution().execution_uncertain());
             assert!(
                 after.contains("operation ran before its result was rejected"),
                 "{name}: {after}"
@@ -3195,17 +3196,21 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
     use swage_core::ToolError;
 
     match error {
-        ToolError::AfterExecution { source } => format!(
-            "The operation ran before its result was rejected. {}",
-            format_tool_error_for_model(source)
-        ),
+        ToolError::AfterExecution { source }
+            if matches!(source.as_ref(), ToolError::InvalidParameters { .. }) =>
+        {
+            format!(
+                "The operation ran before its result was rejected. {}",
+                format_tool_error_for_model(source)
+            )
+        }
         ToolError::ExecutionUncertain { source } => format!(
             "The operation may have run; completion is unconfirmed. {}",
             format_tool_error_for_model(source)
         ),
-        // A refusal before any work reads as the refusal itself, as one the
-        // dispatcher makes before calling the tool does.
-        ToolError::BeforeExecution { source } => format_tool_error_for_model(source),
+        ToolError::AfterExecution { source } | ToolError::BeforeExecution { source } => {
+            format_tool_error_for_model(source)
+        }
         ToolError::NotFound { name } => format!(
             "Tool error: `{name}` is not available. Use one of the advertised tools or continue without it."
         ),

@@ -268,6 +268,7 @@ pub enum ToolError {
     /// The tool refused the call before it did any of the work: nothing ran.
     #[error("{source}")]
     BeforeExecution { source: Box<ToolError> },
+    /// The requested operation ran and its failure or rejection is confirmed.
     #[error("{source}")]
     AfterExecution { source: Box<ToolError> },
     /// Tool not found in registry (permanent).
@@ -279,7 +280,9 @@ pub enum ToolError {
     #[error("tool {name} execution failed: {message}")]
     ExecutionFailed { name: String, message: String },
 
-    /// Invalid parameters supplied to tool (permanent).
+    /// The tool rejected the input before performing the requested operation.
+    /// Use `after_execution` for a rejection discovered after performing it,
+    /// or `ExecutionUncertain` if its completion cannot be established.
     #[error("invalid parameters for tool {name}: {message}")]
     InvalidParameters { name: String, message: String },
 
@@ -394,12 +397,14 @@ impl std::fmt::Display for PermissionDeniedReason {
 }
 
 impl ToolError {
-    /// Preserve declared execution facts; otherwise keep completion unknown.
+    /// Preserve parameter rejections and declared execution facts. Otherwise,
+    /// keep completion unknown.
     pub fn execution_uncertain(self) -> Self {
         match self {
             Self::RequiresApproval { .. }
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
+            | Self::InvalidParameters { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
             | Self::ExecutionUncertain { .. } => self,

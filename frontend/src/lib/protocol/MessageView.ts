@@ -10,6 +10,10 @@ export type MessageView = {
  */
 id: string,
 /**
+ * The recorded message number within its thread.
+ */
+position: number,
+/**
  * Identifies the originating submission when the client supplied an ID.
  * A branch copy retains this value and has its own message ID.
  */

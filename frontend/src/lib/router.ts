@@ -178,6 +178,11 @@ function isNotAConversation(error: Error): boolean {
   return error.message.startsWith("HTTP 404 ") || error.message.startsWith("HTTP 422 ");
 }
 
+/** The fragment for a recorded message number in a conversation's transcript. */
+export function messageAnchor(position: number): string {
+  return `message-${position}`;
+}
+
 /** The address of a conversation, or of one of its surfaces. */
 export function conversationPath(conversationId: string, surfaceId?: string | null): string {
   const base = `/conversations/${encodeURIComponent(conversationId)}`;
