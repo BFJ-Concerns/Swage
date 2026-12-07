@@ -144,11 +144,11 @@ async fn account_for_response(
         turn["state"], expected_state,
         "the provider's cause must survive turn settlement: {turn}"
     );
-    // The turn's terminal state is recorded as its events are projected; the
-    // platform account is appended once the agent task has ended, so it can
-    // follow the settled state. Wait for the account itself, and at the
-    // deadline hand the last reading to the assertions, which diagnose a
-    // missing account better than a timeout would.
+    // The agent records the turn's terminal state before it returns; the
+    // platform account is appended once the gateway has joined the agent
+    // task, so it can follow the settled state. Wait for the account
+    // itself, and at the deadline hand the last reading to the assertions,
+    // which diagnose a missing account better than a timeout would.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let detail = loop {
         let detail: Value = client
@@ -266,7 +266,9 @@ async fn account_for_response(
         announced,
         "the recorded account must be broadcast ({skipped} earlier events were overtaken)"
     );
-    let received = tokio::time::timeout(Duration::from_secs(2), async {
+    // The socket task relays the notice on its own schedule, after the
+    // broadcast above saw it: bound the wait against a hang, not a speed.
+    let received = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = ws_recv_lenient(&mut socket_stream).await {
             if event["type"] == "message_appended" {
                 return Some(event);
