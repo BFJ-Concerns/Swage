@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "Read or change the security checks of this installation or of one topic: whether \
      commands run in the sandbox, whether sandboxed commands reach the network, which \
@@ -20,6 +21,17 @@ pub(super) const DESCRIPTION: &str = "Read or change the security checks of this
      that start after it in every session of the scope, this one included, and stays until \
      it is saved again. It is recorded once in the audit trail against the calling session, \
      with the scope's settings before and after, and Settings shows the new state.";
+
+pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
+    action: "read",
+    arguments: &[
+        "sandbox_enabled",
+        "sandbox_network",
+        "require_approval",
+        "access_gate",
+        "permission_preset",
+    ],
+}];
 
 pub(super) fn parameters() -> Value {
     json!({

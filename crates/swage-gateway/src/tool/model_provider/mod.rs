@@ -16,7 +16,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swage_core::{Effort, ToolError};
-use swage_tool::{configuration, context::ToolContext, session_policy::CallEffect};
+use swage_tool::{
+    configuration, context::ToolContext, normalisation::without_ignored_arguments,
+    session_policy::CallEffect,
+};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
@@ -71,6 +74,10 @@ impl super::Tool for ModelProviderTool {
 
     fn parameters(&self) -> Value {
         definition::parameters()
+    }
+
+    fn normalise_call(&self, params: Value) -> Value {
+        without_ignored_arguments(params, "action", definition::IGNORED)
     }
 
     fn requires_device_execution(&self) -> bool {
@@ -305,10 +312,17 @@ mod tests {
     async fn provider_list_and_defaults_use_the_live_settings_catalogue() {
         let (context, state, session_id, _home) = configured_session().await;
 
-        let before = ModelProviderTool
-            .execute(json!({"action": "list"}), &context)
-            .await
-            .unwrap();
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all([Arc::new(ModelProviderTool) as Arc<dyn Tool>]);
+        let dispatch = |params| dispatcher.dispatch(NAME, params, &context, context.agent_id());
+        let before = dispatch(json!({"action": "list"})).await.unwrap().result;
+        let padded = dispatch(json!({
+            "action": "list", "provider": "", "model": "",
+            "default_effort": "", "make_default": null
+        }))
+        .await
+        .unwrap();
+        assert_eq!(padded.result, before);
         assert_eq!(
             before["providers"]["other"]["models"]["other:fast"]["model_id"],
             "other-wire"
@@ -321,20 +335,14 @@ mod tests {
         assert!(!before.to_string().contains("SWAGE_TEST_OTHER_KEY"));
 
         let provider_only = json!({"action": "update", "provider": "other", "make_default": true});
-        assert!(
-            ModelProviderTool
-                .execute(provider_only, &context)
-                .await
-                .is_err()
-        );
-        ModelProviderTool.execute(
-            json!({"action": "update", "provider": "other", "model": "other:fast", "make_default": true, "default_effort": "low"}),
-            &context,
-        ).await.unwrap();
-        let after = ModelProviderTool
-            .execute(json!({"action": "list"}), &context)
-            .await
-            .unwrap();
+        assert!(dispatch(provider_only).await.is_err());
+        dispatch(json!({
+            "action": "update", "provider": "other", "model": "other:fast",
+            "make_default": true, "default_effort": "low"
+        }))
+        .await
+        .unwrap();
+        let after = dispatch(json!({"action": "list"})).await.unwrap().result;
         assert!(after.get("default_provider").is_none());
         assert_eq!(after["default_model"], "other:fast");
         assert_eq!(

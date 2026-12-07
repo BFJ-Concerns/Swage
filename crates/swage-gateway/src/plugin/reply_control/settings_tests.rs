@@ -156,6 +156,25 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         dispatch_read_only(read.clone()).await.unwrap().result,
         operator
     );
+    assert_eq!(
+        dispatch_read_only(json!({
+            "action": "list", "plugin": "", "section": "", "revision": 0, "values": {}
+        }))
+        .await
+        .unwrap()
+        .result,
+        listing
+    );
+    assert_eq!(
+        dispatch_read_only(json!({
+            "action": "read", "plugin": "reply-notes", "section": "notes",
+            "revision": 0, "values": {}
+        }))
+        .await
+        .unwrap()
+        .result,
+        operator
+    );
     assert!(matches!(
         dispatch_read_only(save(revision, json!("read-only.md"))).await,
         Err(swage_core::ToolError::PermissionDenied {

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use serde_json::{Value, json};
 use swage_core::StreamChunk;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, NewTopic, TopicSlug, TurnState};
@@ -51,32 +52,79 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
     )
     .await
     .unwrap();
+    let reads = [
+        (
+            "topic",
+            json!({"action": "list"}),
+            json!({"action": "list", "topic_id": "", "name": "List", "description": "", "tags": []}),
+        ),
+        (
+            "security_settings",
+            json!({"action": "read", "scope": "topic", "topic_id": topic.id}),
+            json!({
+                "action": "read", "scope": "topic", "topic_id": topic.id,
+                "sandbox_enabled": null, "sandbox_network": "",
+                "require_approval": [], "access_gate": "", "permission_preset": ""
+            }),
+        ),
+        (
+            "session_permission_preset",
+            json!({"action": "read"}),
+            json!({"action": "read", "preset": ""}),
+        ),
+    ];
+    let mut tool_round = Vec::new();
+    for (tool, canonical, padded) in &reads {
+        for (shape, arguments) in [("canonical", canonical), ("padded", padded)] {
+            tool_round.push(StreamChunk::ToolUse {
+                call_id: format!("{tool}-{shape}"),
+                name: (*tool).into(),
+                arguments: arguments.clone(),
+            });
+        }
+    }
+    tool_round.extend([
+        StreamChunk::ToolUse {
+            call_id: "topic-all-empty".into(),
+            name: "topic".into(),
+            arguments: json!({"action": "list", "topic_id": "", "name": "", "description": "", "tags": []}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "topic-unknown".into(),
+            name: "topic".into(),
+            arguments: json!({"action": "list", "tags": [], "unknown": ""}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "security-empty-topic".into(),
+            name: "security_settings".into(),
+            arguments: json!({"action": "read", "scope": "topic", "topic_id": "", "sandbox_network": ""}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "topic-update".into(),
+            name: "topic".into(),
+            arguments: json!({"action": "update", "topic_id": topic.id, "description": "Updated description"}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "security-update".into(),
+            name: "security_settings".into(),
+            arguments: json!({"action": "save", "scope": "topic", "topic_id": topic.id, "sandbox_enabled": false}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "switch".into(),
+            name: "session_permission_preset".into(),
+            arguments: json!({"action": "switch", "preset": "read_only"}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "later".into(),
+            name: "agent_definition".into(),
+            arguments: json!({"action": "list"}),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
     let provider = Arc::new(MultiRoundMockProvider::new(vec![
-        vec![
-            StreamChunk::ToolUse {
-                call_id: "topic-update".into(),
-                name: "topic".into(),
-                arguments: serde_json::json!({"action": "update", "topic_id": topic.id, "description": "Updated description"}),
-            },
-            StreamChunk::ToolUse {
-                call_id: "security-update".into(),
-                name: "security_settings".into(),
-                arguments: serde_json::json!({"action": "save", "scope": "topic", "topic_id": topic.id, "sandbox_enabled": false}),
-            },
-            StreamChunk::ToolUse {
-                call_id: "switch".into(),
-                name: "session_permission_preset".into(),
-                arguments: serde_json::json!({"action": "switch", "preset": "read_only"}),
-            },
-            StreamChunk::ToolUse {
-                call_id: "later".into(),
-                name: "agent_definition".into(),
-                arguments: serde_json::json!({"action": "list"}),
-            },
-            StreamChunk::Done {
-                finish_reason: None,
-            },
-        ],
+        tool_round,
         vec![
             StreamChunk::Delta {
                 content: "Preset switched.".into(),
@@ -133,8 +181,40 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
         .remove(0);
     assert_eq!(turn.state, TurnState::Completed);
     let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
-    let switched = calls.iter().find(|call| call.call_id == "switch").unwrap();
-    let refused = calls.iter().find(|call| call.call_id == "later").unwrap();
+    let call = |id: &str| calls.iter().find(|call| call.call_id == id).unwrap();
+    for (tool, canonical, padded) in reads {
+        let clean = call(&format!("{tool}-canonical"));
+        let filled = call(&format!("{tool}-padded"));
+        assert_eq!(
+            clean.status.as_deref(),
+            Some("success"),
+            "{tool}: {clean:?}"
+        );
+        assert_eq!(
+            filled.status.as_deref(),
+            Some("success"),
+            "{tool}: {filled:?}"
+        );
+        assert_eq!(filled.result, clean.result, "{tool}");
+        assert!(clean.admitted_as.is_none(), "{tool}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&filled.arguments).unwrap(),
+            padded
+        );
+        let admitted = filled.admitted_as.as_ref().expect("normalised invocation");
+        assert_eq!(admitted.tool, tool);
+        assert_eq!(admitted.arguments, canonical);
+    }
+    let all_empty = call("topic-all-empty");
+    assert_eq!(all_empty.status.as_deref(), Some("success"));
+    assert_eq!(all_empty.result, call("topic-canonical").result);
+    assert_eq!(call("topic-unknown").status.as_deref(), Some("error"));
+    assert_eq!(
+        call("security-empty-topic").status.as_deref(),
+        Some("error")
+    );
+    let switched = call("switch");
+    let refused = call("later");
     assert_eq!(switched.status.as_deref(), Some("success"));
     assert_eq!(
         serde_json::to_value(refused.execution).unwrap()["stage"],
