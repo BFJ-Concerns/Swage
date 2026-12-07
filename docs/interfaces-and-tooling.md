@@ -1610,11 +1610,13 @@ still runs.
   declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
 - A hook can instead name a shared function with `function` (lower-case
   letters, digits and `_`, starting with a letter, unique at its point).
-  Every installed package whose `variant_of` lists
-  `hooks.<point>.<function>` is then a candidate for that one position in
-  the chain, and each session chooses one through the experimentation seam
-  at that location. The attachment's `plugin` serves when experimentation is
-  off, and its mode caps whichever package serves. A position whose
+  The candidates for that one position in the chain are the packages
+  serving in the topic whose `variant_of` lists `hooks.<point>.<function>`
+  and whose declared mode the attachment's mode accepts; a package disabled
+  in the topic, or one declaring a narrower mode than the attachment's, is
+  not drawn. Each session chooses one candidate through the experimentation
+  seam at that location. The attachment's `plugin` serves when
+  experimentation is off, and its mode caps whichever package serves. A position whose
   session choice is no longer eligible in the topic is skipped, and the
   other hooks still run.
 - Branches must have unique IDs. Each branch points to the live succession
