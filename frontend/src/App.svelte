@@ -198,12 +198,24 @@
   async function openConversation(id: string, isCurrent: () => boolean): Promise<void> {
     actionError = null;
     scopeGeneration += 1;
-    await conversationStore.selectConversation(id, isCurrent);
+    await conversationStore.selectConversation(id, isCurrent, (record) => {
+      connectionStore.connectTo(id);
+      if (!connectionStore.hasLocalStream(id)) return;
+      const stream = streamingStore.streamFor(id);
+      // A terminal row for this turn retires its live output in the same
+      // update as the selected transcript, even if the socket missed the ending.
+      if (conversationStore.branchIdFor(id, stream.threadId) === null &&
+          streamingStore.recordedTurnEnding(id)(record.messages)) {
+        streamingStore.reconcileAfterReconnect(
+          stream.activeTurnGeneration, id, record.messages, record.queued, false,
+        );
+        recoveringTurn(id);
+      }
+    });
     if (!isCurrent()) return;
     if (currentRoute.surfaceId) activeSurface = "surfaces";
     else keepSurfaceForConversation();
     pendingStart = null;
-    connectionStore.connectTo(id);
 
     const conversation = conversationStore.activeConversation;
     if (conversation) {

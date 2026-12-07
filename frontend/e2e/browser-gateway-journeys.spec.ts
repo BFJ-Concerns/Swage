@@ -845,28 +845,66 @@ test("settles a reconnected turn while another conversation is open", async ({ p
   await send(page, "Which conversation stays in view?");
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   const other = new URL(page.url()).pathname;
-  let interruptedSocket: WebSocketRoute | undefined;
-  await page.routeWebSocket(isConversationSocket, (socket) => {
-    socket.connectToServer();
-    interruptedSocket ??= socket;
+  const gateId = randomUUID();
+  const prompt = `reconnect this turn ${gateId}`;
+  // The return read finds the ending without a separate session notification.
+  await page.routeWebSocket((url) => url.pathname === "/api/work-surface/ws", (socket) => {
+    const gateway = socket.connectToServer();
+    gateway.onMessage((message) => {
+      if (JSON.parse(String(message)).type !== "session_updated") socket.send(message);
+    });
   });
-  await send(page, "finish an off-screen turn");
+  let interruptedSocket: WebSocketRoute | undefined;
+  await page.routeWebSocket(
+    (url) => isConversationSocket(url) && url.pathname !== `/api${other}/ws`,
+    (socket) => {
+      const gateway = socket.connectToServer();
+      if (!interruptedSocket) {
+        interruptedSocket = socket;
+        return;
+      }
+      // The reconnect carries live output but the page misses the terminal frames.
+      gateway.onMessage((message) => {
+        const event = JSON.parse(String(message));
+        if (event.type === "token") socket.send(message);
+      });
+    },
+  );
+
+  await send(page, prompt);
   const running = new URL(page.url()).pathname;
-  await expect(page.getByLabel("Assistant message")).toContainText("The turn began.");
+  await expect(page.getByLabel("Assistant message")).toContainText("First half before disconnect.");
   const switcher = page.getByRole("combobox", { name: "Active conversation" });
   await switcher.selectOption(other.split("/").at(-1)!);
   await expect(page).toHaveURL(other);
   await expect(page.getByLabel("Your message").getByText("Which conversation stays in view?", { exact: true })).toBeVisible();
+
+  const detailPath = `/api${running}`;
+  const recovery = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === detailPath && response.request().method() === "GET",
+  );
   await interruptedSocket!.close({ code: 4000 });
-  // Wait on the gateway's completed transcript while the other session is in view.
+  const snapshot = await (await recovery).json();
+  expect(snapshot.messages).toEqual(expect.arrayContaining([
+    expect.objectContaining({ content: prompt, turn_state: "processing" }),
+  ]));
+
+  await writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `reconnect-${gateId}`), "");
+  const reply = "First half before disconnect. Second half after reconnect.";
   await expect.poll(async () => {
-    const response = await page.request.get(`/api${running}`);
+    const response = await page.request.get(detailPath);
     const detail = await response.json();
-    return detail.messages.some((message: { content: string }) => message.content.includes("The off-screen turn finished."));
-  }).toBe(true);
+    return detail.messages;
+  }).toEqual(expect.arrayContaining([
+    expect.objectContaining({ role: "assistant", content: reply, turn_state: "completed" }),
+  ]));
+
   await switcher.selectOption(running.split("/").at(-1)!);
-  await expect(page.getByLabel("Assistant message").getByText(/The off-screen turn finished/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
+  await expect(page).toHaveURL(running);
+  const shown = page.getByLabel("Assistant message");
+  await expect(shown).toHaveCount(1);
+  await expect(shown).toContainText(reply);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 });
 
 test("reports that a denied tool call did not run before and after reload", async ({ page }) => {
