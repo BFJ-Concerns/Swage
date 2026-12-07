@@ -376,7 +376,10 @@ plugin and nested Python dispatchers:
   interception) — unsent until its host is configured or decided. While a
   browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
   held request is decided by that call as above and then goes on unchanged,
-  a POST with its body included, or fails. With no call running, an
+  a POST with its body included, or fails. A site question cancelled by
+  stopping the turn aborts the held request: the page keeps the document
+  it had loaded, and the stop is reported with the browser's next
+  observation. With no call running, an
   undecided host is refused and reported with the next observation. A
   decided host is kept for the page only while later calls run under the
   same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset

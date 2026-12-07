@@ -1256,11 +1256,17 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   graph without that step (`served_graph` in `turn.rs`). An agent a worker
   delegates to serves the whole graph, the step included, as do the
   workers of a workflow filling `succession`, which records no step.
-- A hook is `{point, plugin, mode}`. Points are `message_inbound`,
+- A hook is `{point, plugin, mode, function?}`. Points are `message_inbound`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.
   Modes are `observe`, `rewrite` and `veto` in ascending order. The requested
-  mode must be at or below the declared mode. A `tool_call` hook sees the
+  mode must be at or below the declared mode. `function` (`[a-z][a-z0-9_]*`,
+  unique at the point) makes the position a shared function: candidates
+  are the serving packages whose `variant_of` lists
+  `hooks.<point>.<function>` and whose declared mode the attachment's
+  `mode` accepts; the session's recorded draw at that location picks one,
+  `plugin` is the default with experimentation off, and a position with no
+  eligible choice is skipped (`hooks.skipped`). A `tool_call` hook sees the
   model's calls and the nested calls of the `python_execute` programs the
   turn runs, a delegated child's included; a question about a rewritten
   call shows it as the hook left it, and the approved call reruns as left,

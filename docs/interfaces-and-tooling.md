@@ -1341,7 +1341,11 @@ the succession step: it sends the step's request to the model under its
 `model` grant and answers the model's summary.
 
 A package lists its shared functions in the top-level `variant_of` array.
-This manifest fragment makes the package a candidate for both slots. A
+A location is `slot.<slot>`, `tools.<name>`, `providers.<name>`,
+`reply_controls.<name>` or `hooks.<point>.<function>`. Where several
+installed packages declare the same location, a session sees one tool,
+provider adapter, reply control or hook there, from the package it has
+chosen. This manifest fragment makes the package a candidate for both slots. A
 session can select it for either slot independently.
 
 ```toml
@@ -1627,6 +1631,15 @@ still runs.
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its
   declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
+- A hook can instead name a shared function with `function` (lower-case
+  letters, digits and `_`, starting with a letter, unique at its point).
+  Every installed package whose `variant_of` lists
+  `hooks.<point>.<function>` is then a candidate for that one position in
+  the chain, and each session chooses one through the experimentation seam
+  at that location. The attachment's `plugin` serves when experimentation is
+  off, and its mode caps whichever package serves. A position whose
+  session choice is no longer eligible in the topic is skipped, and the
+  other hooks still run.
 - Branches must have unique IDs. Each branch points to the live succession
   step and contains exactly one succession step that follows the same
   filler rules. Its step ID must be unique across the graph. A succession
