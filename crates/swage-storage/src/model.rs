@@ -1273,17 +1273,17 @@ pub struct NewAuditEvent {
     pub metadata: serde_json::Value,
 }
 
-/// A single agent turn within a thread.
-///
-/// Turns belong to a thread (not directly to a session). Each turn captures
-/// one round-trip with the LLM: the user's input, the model's response, and
-/// the token counts for billing and context management.
+/// An inbound rewrite and the inputs as submitted.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InboundAudit {
     /// Final canonical input after `BeforeInbound` hook processing.
     pub canonical_input: String,
     /// Ordered hook names that returned `ContinueModified`.
     pub modified_by_hooks: Vec<String>,
+    /// Original text for rewritten person-authored inputs, in their
+    /// recorded order. An unchanged input needs no separate copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submitted_inputs: Vec<Option<String>>,
 }
 
 /// A turn's execution isolation, recorded when its dispatcher settles:
@@ -1326,6 +1326,11 @@ impl TurnIsolation {
     }
 }
 
+/// A single agent turn within a thread.
+///
+/// Turns belong to a thread (not directly to a session). Each turn captures
+/// one round-trip with the LLM: the user's input, the model's response, and
+/// the token counts for billing and context management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
     pub id: Uuid,

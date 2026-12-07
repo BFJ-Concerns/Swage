@@ -132,7 +132,7 @@ export interface ConversationStore {
   /** Show `threadId`'s messages, or the root thread's for null. */
   selectThread?(threadId: string | null): Promise<void>;
   /** Branch at the anchor and return the child ID once it is in view. */
-  branchFrom?(messageId: string, before?: boolean): Promise<string | null>;
+  branchFrom?(messageId: string, before?: boolean, signal?: AbortSignal): Promise<string | null>;
   /** Set the active branch aside and return to the root thread. */
   abandonActiveBranch?(): Promise<void>;
 }
@@ -796,7 +796,7 @@ export function createConversationStore(): ConversationStore & {
       await showThread(threadId);
     },
 
-    async branchFrom(messageId, before = false) {
+    async branchFrom(messageId, before = false, signal) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation) return null;
       const { id, root_thread_id } = activeConversation;
@@ -804,7 +804,7 @@ export function createConversationStore(): ConversationStore & {
       const request = selectionRequest;
       const sameConversation = () =>
         request === selectionRequest && get(activeConversationStore)?.id === id;
-      const sameView = () => sameConversation() && get(activeThreadIdStore) === selectedThread;
+      const sameView = () => !signal?.aborted && sameConversation() && get(activeThreadIdStore) === selectedThread;
       const parentThreadId = selectedThread ?? root_thread_id ?? (await api.getConversation(id)).root_thread_id;
       if (!sameView() || !parentThreadId) return null;
       const branch = await api.createBranch(id, parentThreadId, messageId, before);

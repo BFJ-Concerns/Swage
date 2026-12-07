@@ -158,9 +158,10 @@
     streamingStore?: StreamingStore;
     displayPreferences?: DisplayPreferences;
     onNavigate?: (path: string) => void;
+    sendRequest?: (content: string, attachments?: MessageAttachment[]) => void | Promise<string | null>;
   }
 
-  let { store, streamingStore, onNavigate, displayPreferences = DEFAULT_DISPLAY_PREFERENCES }: Props = $props();
+  let { store, streamingStore, onNavigate, sendRequest, displayPreferences = DEFAULT_DISPLAY_PREFERENCES }: Props = $props();
 
   function messageLinks(node: HTMLElement) {
     return {
@@ -376,14 +377,17 @@
     return !messages.some((other) => other.role === "assistant" && other.turn_id === message.turn_id);
   }
 
+  function turnInputs(message: MessageView): MessageView[] {
+    if (!message.turn_id) return [];
+    return messages.filter((candidate) => isPersonsMessage(candidate) && candidate.turn_id === message.turn_id);
+  }
+
   // Queue inputs retain the recorded order and the gateway's separator.
   // Before the request is recorded, the optimistic input has no turn id.
-  function turnRequest(message: (typeof messages)[number]): Pick<(typeof messages)[number], "content" | "attachments"> | null {
-    const requests = message.turn_id
-      ? messages.filter((candidate) => isPersonsMessage(candidate) && candidate.turn_id === message.turn_id)
-      : [];
+  function turnRequest(message: MessageView): Pick<MessageView, "content" | "attachments"> | null {
+    const requests = turnInputs(message);
     if (requests.length > 0) return {
-      content: requests.map((request) => request.content).join("\n\n"),
+      content: requests.map((request) => request.submitted_content ?? request.content).join("\n\n"),
       attachments: requests.flatMap((request) => request.attachments ?? []),
     };
     const index = messages.indexOf(message);
@@ -396,9 +400,16 @@
     return previous && isPersonsMessage(previous) && !previous.id && !previous.turn_id ? previous : null;
   }
 
+  function lastReplyOfTurn(message: MessageView): boolean {
+    return !!message.turn_id && messages.findLast(
+      (candidate) => candidate.role === "assistant" && candidate.turn_id === message.turn_id,
+    ) === message;
+  }
+
   let edit = $state<{ id: string; content: string } | null>(null);
   let editField: HTMLTextAreaElement | undefined = $state();
   let branching = $state(false);
+  let editSubmission: AbortController | undefined;
   const canContinueOnBranch = $derived(!branching && !(stream?.isStreaming ?? isStreaming));
   let branchError = $state<{ messageId: string; detail: string } | null>(null);
 
@@ -416,17 +427,34 @@
     editField?.focus();
   }
 
-  function requestForReply(reply: MessageView): MessageView[] {
-    if (!reply.turn_id) return [];
-    return messages.filter((message) =>
-      message.id && message.turn_id === reply.turn_id && isPersonsMessage(message),
-    );
+  function cancelEdit() {
+    editSubmission?.abort();
+    edit = null;
+  }
+
+  function submitEdit(attachments?: MessageAttachment[]) {
+    if (!edit || !canContinueOnBranch || !(edit.content.trim() || attachments?.length)) return;
+    const submission = new AbortController();
+    editSubmission = submission;
+    void branchAt(edit.id, { content: edit.content.trim(), attachments }, edit.id, submission.signal)
+      .finally(() => { editSubmission = undefined; });
+  }
+
+  function editKeydown(event: KeyboardEvent, attachments?: MessageAttachment[]) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelEdit();
+    } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      submitEdit(attachments);
+    }
   }
 
   async function branchAt(
     messageId: string,
     request?: Pick<MessageView, "content" | "attachments">,
     actionMessageId = messageId,
+    signal?: AbortSignal,
   ) {
     if (branching || (request && !canContinueOnBranch) || !store?.branchFrom) return;
     const conversation = conversationInView;
@@ -434,13 +462,16 @@
     branchError = null;
     try {
       const child = request
-        ? await store.branchFrom(messageId, true)
+        ? await (signal ? store.branchFrom(messageId, true, signal) : store.branchFrom(messageId, true))
         : await store.branchFrom(messageId);
-      if (request && child && conversation === conversationInView && store.activeThreadId === child) {
-        retry(request);
+      if (request && child) {
+        await tick();
+        if (!signal?.aborted && conversation === conversationInView && store.activeThreadId === child) {
+          await retry(request);
+        }
       }
     } catch (error) {
-      if (conversation === conversationInView) {
+      if (conversation === conversationInView && !signal?.aborted) {
         branchError = {
           messageId: actionMessageId,
           detail: error instanceof Error ? error.message : "The branch could not be opened.",
@@ -461,7 +492,8 @@
   }
 
   // Retry resends the request through the ordinary send path.
-  function retry(request: NonNullable<ReturnType<typeof turnRequest>>): void {
+  function retry(request: NonNullable<ReturnType<typeof turnRequest>>) {
+    if (sendRequest) return sendRequest(request.content, request.attachments);
     if (request.attachments?.length) {
       streamingStore?.startTurn(request.content, undefined, undefined, undefined, request.attachments);
     } else {
@@ -571,13 +603,13 @@
           {#if edit && edit.id === message.id}
             <form class="edit-message" onsubmit={(event) => {
               event.preventDefault();
-              if (!edit || !(edit.content.trim() || message.attachments?.length)) return;
-              void branchAt(edit.id, { content: edit.content.trim(), attachments: message.attachments });
+              submitEdit(message.attachments);
             }}>
-              <textarea aria-label="Edit message" rows="3" bind:this={editField} bind:value={edit.content}></textarea>
+              <textarea aria-label="Edit message" rows="3" bind:this={editField} bind:value={edit.content}
+                onkeydown={(event) => editKeydown(event, message.attachments)}></textarea>
               {@render attachedImages(message.attachments)}
               <div class="message-actions">
-                <button type="button" class="branch-link" onclick={() => { edit = null; }}>Cancel</button>
+                <button type="button" class="branch-link" onclick={cancelEdit}>Cancel</button>
                 <button type="submit" class="branch-link"
                   disabled={!canContinueOnBranch || !(edit.content.trim() || message.attachments?.length)}
                 >Send edited message</button>
@@ -673,20 +705,17 @@
         {/if}
         {#if store?.branchFrom && (!edit || edit.id !== message.id)}
           {@const id = message.id}
-          {@const requests = isReply && streamingStore ? requestForReply(message) : []}
-          {#if id || requests[0]?.id}
+          {@const anchor = isReply && streamingStore && lastReplyOfTurn(message) ? turnInputs(message)[0]?.id : undefined}
+          {@const request = anchor ? turnRequest(message) : null}
+          {#if id || request}
             <div class="message-actions">
               {#if id && streamingStore && isPersonsMessage(message)}
                 <button class="branch-link" disabled={!canContinueOnBranch}
-                  onclick={() => openEdit(id, message.content)}>Edit message</button>
+                  onclick={() => openEdit(id, message.submitted_content ?? message.content)}>Edit message</button>
               {/if}
-              {#if requests[0]?.id}
-                {@const anchor = requests[0].id}
+              {#if anchor && request}
                 <button class="branch-link" disabled={!canContinueOnBranch}
-                  onclick={() => branchAt(anchor, {
-                    content: requests.map((request) => request.content).join("\n\n"),
-                    attachments: requests.flatMap((request) => request.attachments ?? []),
-                  }, id ?? message.timestamp)}>Ask again</button>
+                  onclick={() => branchAt(anchor, request, id ?? message.timestamp)}>Ask again</button>
               {/if}
               {#if id}
                 <button class="branch-link" disabled={branching} aria-label="Branch from this message"

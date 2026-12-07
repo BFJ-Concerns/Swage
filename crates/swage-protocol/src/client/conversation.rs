@@ -387,6 +387,10 @@ pub struct MessageView {
     /// Who authored it — what the author label is keyed on.
     pub origin: MessageOrigin,
     pub content: String,
+    /// Text to resubmit when repeating a person-authored input whose
+    /// recorded content was rewritten on admission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_content: Option<String>,
     /// Content parts recorded beside the text when the message was
     /// submitted; absent for text-only messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
