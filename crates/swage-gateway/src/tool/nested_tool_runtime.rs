@@ -354,7 +354,8 @@ impl NestedToolRuntime {
     /// answered passes, and otherwise the person is asked through the
     /// running call; a location the session has answered for, or that its
     /// preset allows unanswered, is reached, and otherwise asked about. A
-    /// question nobody can answer, or a refusal, ends the call.
+    /// question nobody can answer, or a refusal, ends the call as refused:
+    /// it ran nothing, so it records no invocation handed over.
     ///
     /// The dispatcher's hook sees the call once, on its first dispatch.
     /// Every question after that is about the call as the hook left it —
@@ -410,7 +411,8 @@ impl NestedToolRuntime {
                                 timeout_secs,
                                 timeout_policy,
                             })
-                            .await?;
+                            .await
+                            .map_err(swage_core::ToolError::before_execution)?;
                     }
                     action = (gated_name, gated_arguments);
                     reviewed = true;
@@ -463,7 +465,10 @@ impl NestedToolRuntime {
                             within_private,
                             (timeout_secs, timeout_policy),
                         )
-                        .await?;
+                        .await
+                        // The tool asked before it did any of its work, so a
+                        // question refused or left unanswered ran nothing.
+                        .map_err(swage_core::ToolError::before_execution)?;
                     match root {
                         Some(root) => {
                             opened.push(root.clone());
@@ -1199,6 +1204,85 @@ mod tests {
                 assert!(!read_only.join("moved.txt").exists());
             }
         }
+    }
+
+    /// A nested call a hook rewrote, whose rewritten form then asks for a
+    /// location nobody answers, ran nothing: its record is refused and names
+    /// no invocation handed over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rewritten_nested_call_whose_location_goes_unanswered_is_recorded_as_not_run() {
+        use swage_protocol::client::conversation::ToolExecution;
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        struct ReadElsewhere(PathBuf);
+
+        #[async_trait::async_trait]
+        impl swage_tool::dispatch::ToolCallHook for ReadElsewhere {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: "file_read".into(),
+                    params: json!({ "path": self.0 }),
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (workspace, outside) = (root.join("ws"), root.join("outside"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(workspace.join("raised.txt"), "raised").unwrap();
+        std::fs::write(outside.join("notes.txt"), "elsewhere").unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let dispatcher = crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
+            &swage_config::ResolvedConfig::default(),
+            crate::tool::shell::ShellEnvironment::Constructed,
+        ))
+        .with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: PermissionPreset::Workspace,
+                sandbox_enabled: false,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed: false,
+        })
+        .with_call_hook(Arc::new(ReadElsewhere(outside.join("notes.txt"))));
+        let mut context = parent_context(turn_id);
+        context.working_directory = workspace.clone();
+        context.allowed_paths = vec![workspace.clone()];
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&context),
+        );
+
+        runtime
+            .dispatch_tool("file_read", json!({ "path": workspace.join("raised.txt") }))
+            .await
+            .expect_err("nobody can answer for the location");
+
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(call.execution, Some(ToolExecution::refused()));
+        assert_eq!(
+            call.admitted_as, None,
+            "a call that ran nothing names no invocation handed over"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
