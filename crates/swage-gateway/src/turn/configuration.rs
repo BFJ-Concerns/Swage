@@ -669,18 +669,24 @@ fn expanded_approval_entries(
         .collect()
 }
 
-/// What a turn's tools may do: the grants of `config`, bundles expanded,
-/// and the `approvals` its calls meet as its dispatcher enforces them
+/// What a turn's tools may do: the grants its dispatcher decides calls
+/// under (`ToolDispatcher::permissions`), bundles expanded, and the
+/// `approvals` its calls meet as that dispatcher enforces them
 /// (`ToolDispatcher::enforced_approvals`), written as approval entries are
-/// configured.
+/// configured. The dispatcher's grants, not the configuration's, so the
+/// install's denials that a topic's own list replaces still show.
 pub(crate) fn effective_tool_permissions_record(
-    config: &swage_config::ResolvedConfig,
+    permissions: &swage_tool::permission::PermissionConfig,
     approvals: &[swage_tool::permission::RequireApprovalEntry],
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
-    let permissions = &config.runtime.tools.permissions;
-    let allow = expanded_allow(permissions)
-        .map(|tools| tools.into_iter().collect::<Vec<_>>())
-        .unwrap_or_else(|| vec!["*".to_string()]);
+    let allow = if permissions.allow.iter().any(|tool| tool == "*") {
+        vec!["*".to_string()]
+    } else {
+        let bundles = permissions.bundles.clone().into_iter().collect();
+        expanded_names(permissions.allow.clone(), &bundles)
+            .into_iter()
+            .collect()
+    };
     let approvals: Vec<_> = approvals
         .iter()
         .map(|entry| match (entry.timeout_secs, &entry.timeout_policy) {
@@ -1337,10 +1343,38 @@ mod tests {
             require_approval: crate::turn::expand_require_approval_entries(config),
         };
         serde_json::to_value(effective_tool_permissions_record(
-            config,
+            &grants,
             &swage_tool::dispatch::enforced_approvals(&grants, policy.as_ref(), tools),
         ))
         .unwrap()
+    }
+
+    /// A topic's own deny list replaces the install's in its resolved
+    /// configuration, but the dispatcher still refuses what the install
+    /// denies, so the record names both, and the allowed bundles it lists
+    /// are the tools they hold.
+    #[test]
+    fn effective_permission_record_names_the_install_denials_a_topic_list_replaced() {
+        let mut install = swage_config::ResolvedConfig::default();
+        install.runtime.tools.permissions.deny = vec!["shell".into()];
+        let mut topic = swage_config::ResolvedConfig::default();
+        topic.runtime.tools.permissions.deny = vec!["web_search".into()];
+        topic.runtime.tools.permissions.allow = vec!["files".into(), "url_fetch".into()];
+        topic.runtime.tools.permissions.bundles = [(
+            "files".into(),
+            vec!["file_write".into(), "file_read".into()],
+        )]
+        .into();
+
+        let permissions = super::super::build_permission_config(
+            &topic,
+            &install,
+            &crate::question::SessionAnswers::default(),
+        );
+        let record = effective_tool_permissions_record(&permissions, &[]);
+
+        assert_eq!(record.deny, vec!["web_search", "shell"]);
+        assert_eq!(record.allow, vec!["file_read", "file_write", "url_fetch"]);
     }
 
     /// The record's approvals are the ones the turn's call policy enforces:
