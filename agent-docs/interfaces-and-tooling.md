@@ -1555,8 +1555,12 @@ reports the values it resolved, `GatewayToolContext::is_resolved_secret`)
 is kept for the page's lifetime (`PageSession::typed_secrets`), and a
 capture is discarded when the browser's own DOM snapshot
 (`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
-in any string, before or after the capture; a snapshot that cannot be
-taken discards the capture too. Every browser tool writes the full accessibility snapshot
+in any string, before or after the capture. The snapshot covers in-process
+frames and shadow roots, open or closed; a frame rendered in another
+process (a cross-site `iframe`, `frame`, `object`, `embed` or
+`fencedframe` with no document in it) cannot be searched, so it discards
+the capture (`snapshot_may_hold`), as does a snapshot that cannot be
+taken. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
 returned snapshot was elided or cut; otherwise the result is inline with no
 artefact. `url_fetch` keeps every successfully fetched body

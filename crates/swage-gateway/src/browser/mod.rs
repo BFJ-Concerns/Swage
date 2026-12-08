@@ -1538,6 +1538,46 @@ async fn watch_sites(
     })))
 }
 
+/// Whether a DOM snapshot may hold any of `secrets`. A frame rendered in
+/// another process — a cross-site iframe, or a frame-like `object`,
+/// `embed` or `fencedframe` — has no document in the snapshot, so its
+/// contents cannot be searched; the page may have handed it a secret, as a
+/// message posted to a cross-site iframe does, and it counts as holding
+/// one.
+fn snapshot_may_hold(
+    snapshot: &chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotReturns,
+    secrets: &[String],
+) -> bool {
+    const FRAMES: [&str; 5] = ["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME"];
+    let strings = &snapshot.strings;
+    if strings
+        .iter()
+        .any(|text| secrets.iter().any(|secret| text.contains(secret.as_str())))
+    {
+        return true;
+    }
+    snapshot.documents.iter().any(|document| {
+        let nodes = &document.nodes;
+        let read: HashSet<i64> = nodes
+            .content_document_index
+            .as_ref()
+            .map(|documents| documents.index.iter().copied().collect())
+            .unwrap_or_default();
+        nodes
+            .node_name
+            .iter()
+            .flatten()
+            .enumerate()
+            .any(|(node, name)| {
+                usize::try_from(*name.inner())
+                    .ok()
+                    .and_then(|name| strings.get(name))
+                    .is_some_and(|name| FRAMES.contains(&name.to_ascii_uppercase().as_str()))
+                    && !i64::try_from(node).is_ok_and(|node| read.contains(&node))
+            })
+    })
+}
+
 /// What `browser_type` enters: text the call gave, or a registered secret's
 /// value, which no later screenshot of the page may show.
 #[derive(Clone, Copy)]
@@ -1854,11 +1894,12 @@ impl PageSession {
         }
     }
 
-    /// Whether a secret typed on the page is anywhere in its documents: a
-    /// field's value, its text or an attribute, in the page or any frame
-    /// rendered with it. Read from the browser's own snapshot of the DOM,
+    /// Whether a secret typed on the page may be anywhere in its documents:
+    /// a field's value, its text or an attribute, in the page, any frame
+    /// rendered with it, or a shadow root, open or closed. Read from the browser's own snapshot of the DOM,
     /// which nothing the page runs can change or hide; true where that
-    /// snapshot cannot be had.
+    /// snapshot cannot be had, or where it shows a frame whose document it
+    /// could not read (`snapshot_may_hold`).
     async fn holds_typed_secret(&self) -> bool {
         use chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotParams;
         if self.typed_secrets.is_empty() {
@@ -1868,11 +1909,7 @@ impl PageSession {
         // one out of the request, so one style is asked for.
         let snapshot = CaptureSnapshotParams::new(vec!["visibility".into()]);
         match self.page.execute(snapshot).await {
-            Ok(snapshot) => snapshot.result.strings.iter().any(|text| {
-                self.typed_secrets
-                    .iter()
-                    .any(|secret| text.contains(secret.as_str()))
-            }),
+            Ok(snapshot) => snapshot_may_hold(&snapshot.result, &self.typed_secrets),
             Err(error) => {
                 debug!(%error, "the page could not be read for typed secrets");
                 true
@@ -2857,6 +2894,61 @@ pub(crate) mod tests {
             assert!(gate.lock().unwrap().stopped.is_empty());
             drop(current);
             assert_eq!(gate.lock().unwrap().running, None);
+        }
+    }
+
+    /// A snapshot of one document whose nodes are named `names`, with the
+    /// node indexes in `read` having their own documents in the snapshot.
+    fn snapshot(
+        names: &[&str],
+        read: &[i64],
+        strings: &[&str],
+    ) -> chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotReturns {
+        let mut table: Vec<String> = strings.iter().map(|text| text.to_string()).collect();
+        let names: Vec<usize> = names
+            .iter()
+            .map(|name| {
+                table.push(name.to_string());
+                table.len() - 1
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "documents": [{
+                "documentURL": 0, "title": 0, "baseURL": 0, "contentLanguage": 0,
+                "encodingName": 0, "publicId": 0, "systemId": 0, "frameId": 0,
+                "nodes": {
+                    "nodeName": names,
+                    "contentDocumentIndex": {"index": read, "value": read},
+                },
+                "layout": {"nodeIndex": [], "styles": [], "bounds": [], "text": [],
+                    "stackingContexts": {"index": []}},
+                "textBoxes": {"layoutIndex": [], "bounds": [], "start": [], "length": []},
+            }],
+            "strings": table,
+        }))
+        .expect("snapshot shape")
+    }
+
+    #[test]
+    fn a_snapshot_holds_a_typed_secret_where_it_shows_it_or_cannot_read_a_frame() {
+        let secrets = ["REGISTERED-SECRET-123".to_string()];
+        assert!(!super::snapshot_may_hold(
+            &snapshot(&["HTML", "INPUT"], &[], &["", "plain"]),
+            &secrets
+        ));
+        assert!(super::snapshot_may_hold(
+            &snapshot(&["HTML", "INPUT"], &[], &["", "x REGISTERED-SECRET-123 y"]),
+            &secrets
+        ));
+        assert!(
+            !super::snapshot_may_hold(&snapshot(&["HTML", "IFRAME"], &[1], &[""]), &secrets),
+            "a frame whose document the snapshot read"
+        );
+        for frame in ["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME"] {
+            assert!(
+                super::snapshot_may_hold(&snapshot(&["HTML", frame], &[], &[""]), &secrets),
+                "an unread {frame}"
+            );
         }
     }
 

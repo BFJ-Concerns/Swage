@@ -622,8 +622,8 @@ async fn a_navigation_given_up_with_its_turn_lets_the_next_start_at_once() {
 
 /// No screenshot is written while a registered secret `browser_type`
 /// entered is anywhere in the page: on the form, on the form restored by
-/// going back to it, or on a page whose scripts undo any styling of the
-/// field. Plain typed text, and a page the secret has left, still capture.
+/// going back to it, on a page whose scripts undo any styling of the
+/// field, or handed to a frame, same-origin or cross-site. Plain typed text, and a page the secret has left, still capture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
     const SECRET: &str = "REGISTERED-SECRET-123";
@@ -639,8 +639,9 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
         fixture.host(),
         BrowserScreenshotPolicy::default(),
     ));
-    let turn = host.turn("typed-secret");
-    let click = async |output: &str, name: &str| {
+    // Each path runs in a session of its own, since a page keeps the
+    // secrets typed on it for as long as it lives.
+    let click = async |turn: &BrowserTurn, output: &str, name: &str| {
         let target =
             extract_ref_for_name(output, name).unwrap_or_else(|| panic!("no {name} in {output}"));
         let (after, _) = turn.click(&target).await.expect("click");
@@ -651,7 +652,15 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
         (after, shot)
     };
 
-    for path in ["/typed-field", "/typed-area", "/guarded-field"] {
+    for path in [
+        "/typed-field",
+        "/typed-area",
+        "/guarded-field",
+        "/framed-field",
+        "/same-origin-framed-field",
+        "/shadow-field",
+    ] {
+        let turn = host.turn(&format!("typed-secret{}", path.replace('/', "-")));
         let page = turn
             .navigate(&fixture.url(path))
             .await
@@ -661,7 +670,7 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
             .type_text(&field, "plain words", true, false)
             .await
             .expect("type plain text");
-        let (typed, shot) = click(&typed.output, "More").await;
+        let (typed, shot) = click(&turn, &typed.output, "More").await;
         assert!(shot.is_some(), "{path}: plain typed text still captures");
 
         let field = extract_ref_for_name(&typed.output, "Account").expect("field ref");
@@ -669,16 +678,16 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
             .type_secret(&field, SECRET, true, false)
             .await
             .expect("type the secret");
-        let (on_form, shot) = click(&typed.output, "More").await;
+        let (on_form, shot) = click(&turn, &typed.output, "More").await;
         assert!(
             shot.is_none(),
             "{path}: a capture showed the form holding the secret"
         );
 
-        let (help, shot) = click(&on_form.output, "Help").await;
+        let (help, shot) = click(&turn, &on_form.output, "Help").await;
         assert!(help.output.contains("Help page"), "{}", help.output);
         assert!(shot.is_some(), "{path}: a page without the secret captures");
-        let (_, shot) = click(&help.output, "Back").await;
+        let (_, shot) = click(&turn, &help.output, "Back").await;
         assert!(shot.is_none(), "{path}: a capture showed the restored form");
     }
     host.shutdown().await;
@@ -2439,6 +2448,13 @@ impl FixtureServer {
             .route("/typed-field", get(typed_field_page))
             .route("/guarded-field", get(guarded_field_page))
             .route("/typed-area", get(typed_area_page))
+            .route("/framed-field", get(framed_field_page))
+            .route(
+                "/same-origin-framed-field",
+                get(same_origin_framed_field_page),
+            )
+            .route("/frame-sink", get(frame_sink_page))
+            .route("/shadow-field", get(shadow_field_page))
             .route("/help", get(help_page))
             .route("/fallback-mask", get(fallback_mask_page))
             .route("/single-action", get(single_action_page))
@@ -2557,6 +2573,59 @@ async fn typed_field_page() -> Html<&'static str> {
         <label>Account <input name="account"></label>
         <button type="button">More</button>
         <a href="/help">Help</a>"#,
+    )
+}
+
+// A field whose button hands its value to a frame on another site, which
+// shows it, and clears the field.
+async fn framed_field_page(headers: HeaderMap) -> Html<String> {
+    let host = headers
+        .get("host")
+        .and_then(|host| host.to_str().ok())
+        .expect("host header")
+        .replace("127.0.0.1", "localhost");
+    framed_field(&format!("http://{host}/frame-sink"))
+}
+
+// The same, with the frame on the page's own origin.
+async fn same_origin_framed_field_page() -> Html<String> {
+    framed_field("/frame-sink")
+}
+
+fn framed_field(frame: &str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html>
+        <title>Framed field</title>
+        <label>Account <input name="account"></label>
+        <button type="button" onclick="const field = document.querySelector('input'); frames[0].postMessage(field.value, '*'); field.value = '';">More</button>
+        <a href="/help">Help</a>
+        <iframe title="Sink" src="{frame}"></iframe>"#
+    ))
+}
+
+// A field whose button moves its value into a closed shadow root, which
+// shows it, and clears the field.
+async fn shadow_field_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Shadow field</title>
+        <label>Account <input name="account"></label>
+        <button type="button" onclick="const field = document.querySelector('input'); shadowField.value = field.value; field.value = '';">More</button>
+        <a href="/help">Help</a>
+        <div id="host"></div>
+        <script>
+            const root = document.getElementById('host').attachShadow({ mode: 'closed' });
+            root.innerHTML = '<input style="width: 30ch">';
+            var shadowField = root.querySelector('input');
+        </script>"#,
+    )
+}
+
+async fn frame_sink_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <input id="sink" style="width: 30ch">
+        <script>addEventListener('message', event => { sink.value = event.data; });</script>"#,
     )
 }
 
