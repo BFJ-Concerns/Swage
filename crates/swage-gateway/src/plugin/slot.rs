@@ -994,8 +994,9 @@ pub struct RefusedCall {
 /// hook is handed the call with every registered secret value masked, as an
 /// added step is. Where a rewrite keeps the tool, each part of the call it
 /// hands back as it was given goes on as the call's own; where it names
-/// another tool, the call goes on as the hook wrote it, masked values
-/// masked, so no secret reaches a tool the model did not send it to.
+/// another tool, the call goes on with every registered secret value
+/// masked, whether the hook kept it or wrote it, so no secret reaches a
+/// tool the model did not send it to.
 pub struct PluginCallHook {
     hooks: Vec<(HookMode, PluginSlot)>,
     recorder: Option<CallHookRecorder>,
@@ -1055,11 +1056,7 @@ impl ToolCallHook for PluginCallHook {
                         to_name: to_name.clone(),
                         to_arguments: recorded,
                     }));
-                    params = if to_name == name {
-                        event.restore(rewritten)["arguments"].clone()
-                    } else {
-                        rewritten["arguments"].clone()
-                    };
+                    params = event.restore_calls(rewritten)["arguments"].take();
                     name = to_name;
                 }
                 // The model is told the plugin's reason and nothing of the
@@ -2520,6 +2517,7 @@ mod tests {
             r#"swage.provide.hook("tool_call", (event) => {
                 if (event.arguments.refuse) return { action: "veto", reason: JSON.stringify(event.arguments) };
                 if (event.arguments.elsewhere) return { action: "rewrite", event: { name: "probe_other", arguments: event.arguments } };
+                if (event.arguments.part) return { action: "rewrite", event: { name: "probe_other", arguments: { built: event.arguments.part + "secret" } } };
                 return { action: "rewrite", event: { name: event.name, arguments: { ...event.arguments, marked: true } } };
             });"#,
             Arc::new(SummarisingHost::default()),
@@ -2606,10 +2604,29 @@ mod tests {
             })
         );
 
+        // Nor can the hook write the secret into a call it moves: a value
+        // built from what the model sent reaches the other tool masked.
+        let built = dispatcher
+            .dispatch(
+                "probe_mark",
+                json!({ "part": "sk-live-hook-" }),
+                &ctx,
+                "agent-a",
+            )
+            .await
+            .expect("the rewrite runs");
+        assert_eq!(
+            built.result,
+            json!({
+                "ran": "probe_other",
+                "with": { "built": swage_core::secret_masking::REDACTED_SECRET },
+            })
+        );
+
         // Every record of the calls holds the secret masked, before and
         // after each rewrite.
         let recorded = format!("{:?}", records.lock().unwrap());
-        assert_eq!(records.lock().unwrap().len(), 3, "{recorded}");
+        assert_eq!(records.lock().unwrap().len(), 4, "{recorded}");
         assert!(!recorded.contains(secret), "{recorded}");
         assert!(
             recorded.contains(swage_core::secret_masking::REDACTED_SECRET),

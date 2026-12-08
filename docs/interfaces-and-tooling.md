@@ -2025,8 +2025,11 @@ asked for is of the rewritten call, and the rewrite is recorded as
 handed the call with registered secret values masked, and the record holds
 them masked before and after the rewrite. A rewrite that keeps the tool
 sends on, unmasked, each value it handed back as it was given; one that
-names another tool sends the call as the hook wrote it, masked values
-still masked, so no secret reaches a tool the model did not send it to. A
+names another tool sends the call with every registered secret value
+masked, whether the hook kept it or wrote it, so no secret reaches a tool
+the model did not send it to. The same holds for a step before
+`tool_dispatch` that changes the call's tool, and for a call a step after
+`model_call` moves to another tool or adds. A
 call a hook refuses is recorded as `tool_call_refused` under the hook's
 plugin, with the call's id, where the hook is attached and its reason; the
 model is told the reason alone. The same hook

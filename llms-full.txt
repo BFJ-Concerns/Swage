@@ -2797,7 +2797,11 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   <status>` when the tool differs. `PluginCallHook` hands each hook the
   call with registered secrets masked (`StepSecrets`); a rewrite that keeps
   the tool has what it left unchanged restored, and one that names another
-  tool goes on as written, masked values masked. Through
+  tool goes on with every registered value in its arguments masked, kept
+  or written (`StepSecrets::restore_calls`, which every added step's
+  return also passes through: a `tool_dispatch` before step's call, and a
+  `model_call` after step's `tool_calls` not matching a given call by
+  `call_id` and `name`). Through
   `audit_call_hook_recorder`, a rewrite is `tool_call_rewritten` (`call_id`,
   `from` and `to`, each `{name, arguments}` masked) and a veto is
   `tool_call_refused` (`call_id`, `location`, `name`, `reason`), both under
