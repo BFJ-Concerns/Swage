@@ -3,48 +3,71 @@ use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "List the model providers this installation is configured with and the models each \
      serves, or change one model's settings: its default reasoning effort, how far its \
-     earlier reasoning is sent back to it, and whether it is the installation's default \
-     model. `list` returns every provider under its id with its display name, protocol, \
-     endpoint and whether a credential is stored for it, and under each provider its \
-     models: each model's id in the catalogue, the provider's own name for it, its \
-     aliases, context window and default reasoning effort. Each model also carries \
-     `reasoning_replay`, how far its earlier reasoning is sent back as things stand, in the \
-     values the argument of that name takes, and `reasoning_replay_source`, which is \
-     `model` where that value was set for the model and `provider_default` where the model \
-     sets none and its provider's default applies. Reasoning cannot be sent back through a \
-     provider whose `protocol` is `codex` or `plugin`: every model on one is listed as \
-     `off` from `provider_default`, and no call changes that. `list` also names, as \
-     `default_model`, the installation's default model: the one a session uses unless the \
-     person or its agent definition picks another. A topic whose own configuration names a model overrides this default for its \
-     sessions; this tool neither shows nor changes a topic's own model, and `topic` lists \
-     the model each topic's sessions use by default. No provider is a default in its own \
-     right: a session on the installation's default model is served by the provider that \
-     model belongs to. `update` changes one model's default effort, changes how far its \
-     earlier reasoning is sent back, makes it the installation's default model, or does \
-     any of these in one call, and returns the model's default effort, its \
-     `reasoning_replay` with its source, and the installation's default model, as they \
-     then stand. An `update` that carries `reasoning_replay` for a model on a `codex` or \
-     `plugin` provider is refused whatever value it gives, null included, and changes \
-     nothing it named; that model's default effort and its place as the installation's \
-     default model are changed by an `update` that leaves `reasoning_replay` out.\n\n\
+     earlier reasoning is sent back to it, whether it takes reasoning a plugin supplies, \
+     whether its provider drops reasoning from earlier replies, and whether it is the \
+     installation's default model. `list` returns every provider under its id with its \
+     display name, protocol, endpoint and whether a credential is stored for it, and under \
+     each provider its models: each model's id in the catalogue, the provider's own name \
+     for it, its aliases, context window and default reasoning effort. Each model also \
+     carries `reasoning_replay`, how far its earlier reasoning is sent back as things \
+     stand, in the values the argument of that name takes, and `reasoning_replay_source`, \
+     which is `model` where that value was set for the model and `provider_default` where \
+     the model sets none and its provider's default applies. Reasoning cannot be sent back \
+     through a provider whose `protocol` is `codex` or `plugin`: every model on one is \
+     listed as `off` from `provider_default`, and no call changes that. Each model carries \
+     two more answers, each true or false as things stand: `accepts_supplied_reasoning`, \
+     whether the model takes reasoning it did not produce, which a plugin can put on an \
+     assistant message, and `drops_earlier_reasoning`, whether its provider drops reasoning \
+     from replies before the latest user message. Each has its source beside it, \
+     `accepts_supplied_reasoning_source` and `drops_earlier_reasoning_source`: `model` \
+     where the answer was set for the model, and `protocol_default` where the model sets \
+     none and the default for its provider's `protocol` applies. Every protocol has a \
+     default for both, so both are listed for every model and an `update` can set either on \
+     any. `list` also names, as `default_model`, the installation's default model: the one \
+     a session uses unless the person or its agent definition picks another. A topic whose \
+     own configuration names a model overrides this default for its sessions; this tool \
+     neither shows nor changes a topic's own model, and `topic` lists the model each \
+     topic's sessions use by default. No provider is a default in its own right: a session \
+     on the installation's default model is served by the provider that model belongs to. \
+     `update` changes one model's default effort, changes how far its earlier reasoning is \
+     sent back, sets either of the two answers or returns it to its protocol's default, \
+     makes the model the installation's default model, or does any of these in one call. It \
+     returns the model's default effort, its `reasoning_replay`, \
+     `accepts_supplied_reasoning` and `drops_earlier_reasoning`, each of those three with \
+     its source, and the installation's default model, as they then stand. An `update` that \
+     carries `reasoning_replay` for a model on a `codex` or `plugin` provider is refused \
+     whatever value it gives, null included, and changes nothing it named; that model's \
+     other settings are changed by an `update` that leaves `reasoning_replay` out. An \
+     `update` that gives a `default_effort` level to a model that takes no effort setting \
+     is refused in the same way, with an error that names the model and says to remove the \
+     setting; that model's other settings are changed by an `update` that leaves \
+     `default_effort` out.\n\n\
      It applies when the person asks which providers or models are configured, or asks for \
      one of these settings to be changed. A request to make a provider the default is a \
      request for one of its models to become the installation's default model; where the \
      provider serves more than one and the person has not said which, ask them. Whether a \
-     model reasons, and how hard, is `default_effort`. `reasoning_replay` governs only \
-     what is done with reasoning the model has already produced, and is the one to change \
-     when a provider refuses or mishandles requests that carry that reasoning, or when a \
-     model that reasons is not getting its reasoning back. For the model ids an agent \
-     definition or a workflow call may name, and the effort levels each model is served \
-     at, use `model_list`; to give one agent its own model, use `agent_definition`.\n\n\
-     An `update` changes Settings for the whole installation, not only this session. It \
-     is in force for turns that start after it: a session whose model or effort was chosen \
-     when it started keeps that choice, while a change to `reasoning_replay` reaches every \
-     session on the model from its next turn. It is written to the audit trail against the \
-     calling session and the provider, naming each setting it changed with the value \
-     before and after. The person sees the new value in Settings. Adding or removing a \
-     provider or a model, changing an endpoint and storing a credential are done by the \
-     person in Settings: this tool neither returns nor accepts a credential.";
+     model reasons, and how hard, is `default_effort`. `reasoning_replay` governs only what \
+     is done with reasoning the model has already produced, and is the one to change when a \
+     provider refuses or mishandles requests that carry that reasoning, or when a model \
+     that reasons is not getting its reasoning back. `accepts_supplied_reasoning` governs \
+     reasoning the model did not produce, which is in a request only where an installed \
+     plugin put it there, and is the one to change when the person says a model's endpoint \
+     takes such reasoning and it is being left out, or that the endpoint refuses requests \
+     that carry it. `drops_earlier_reasoning` neither sends nor withholds anything: it is \
+     what a plugin is told about the provider, and is the one to change when the listed \
+     answer is wrong about whether the provider keeps reasoning from before the latest user \
+     message. For the model ids an agent definition or a workflow call may name, and the \
+     effort levels each model is served at, use `model_list`; to give one agent its own \
+     model, use `agent_definition`.\n\n\
+     An `update` changes Settings for the whole installation, not only this session. It is \
+     in force for turns that start after it: a session whose model or effort was chosen \
+     when it started keeps that choice, while a change to `reasoning_replay`, \
+     `accepts_supplied_reasoning` or `drops_earlier_reasoning` reaches every session on the \
+     model from its next turn. It is written to the audit trail against the calling session \
+     and the provider, naming each setting it changed with the value before and after. The \
+     person sees the new value in Settings. Adding or removing a provider or a model, \
+     changing an endpoint and storing a credential are done by the person in Settings: this \
+     tool neither returns nor accepts a credential.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
     action: "list",
@@ -53,6 +76,8 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "model",
         "default_effort",
         "reasoning_replay",
+        "accepts_supplied_reasoning",
+        "drops_earlier_reasoning",
         "make_default",
     ],
 }];
@@ -64,7 +89,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider with its models and the installation's default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay` and `make_default`, and is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`."
+                "description": "Use list alone to read every provider with its models and the installation's default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning` and `make_default`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`, or gives a `default_effort` level to a model that takes no effort setting."
             },
             "provider": {
                 "type": "string",
@@ -77,12 +102,20 @@ pub(super) fn parameters() -> Value {
             "default_effort": {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
-                "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. A level the model does not offer is served at the nearest lower one it does; `model_list` shows the levels each model is served at as asked. Null clears the default, and requests to the model then carry no effort setting."
+                "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. A model whose list is empty takes no effort setting: no request to it would carry one, so an update that gives it any level, `off` included, is refused with nothing else in the call applied, and the error names the model and says to remove the setting. Call again without this argument to change that model's other settings; this tool cannot make a model take an effort setting. Null clears the default, and requests to the model then carry no effort setting."
             },
             "reasoning_replay": {
                 "type": ["string", "null"],
                 "enum": ["off", "tool_rounds", "every_request", null],
                 "description": "For update: how far the model's earlier reasoning is sent back to it on later requests of the same conversation, which many current models that reason before they answer rely on. Give it only for a model on a provider whose `protocol`, as list returns it, is neither `codex` nor `plugin`: reasoning cannot be sent back through those two, every model on one is `off`, and an update that carries this argument for such a model is refused whatever the value, null included, with nothing else in the call applied. `every_request` sends it back on the requests that follow a tool result and on every later turn. `tool_rounds` sends it back only within the turn that produced it, on the requests that follow that turn's tool results, and suits a provider that wants earlier turns' reasoning left out. `off` never sends it back, and suits a provider that rejects it. Null clears the model's own setting, so that its provider's default, `every_request`, applies; the result names the value then in force. Reasoning goes back only to the model and provider that produced it, in the form that provider returned it, so this sets how far back it reaches and not its form, and what is sent back takes up room in each request that carries it. A provider whose protocol is `openai-responses` returns reasoning for sending back only when a request asks for it: under the default the gateway asks only for a model it recognises as one that reasons or one with an effort set, while `tool_rounds` or `every_request` set here asks for any model, and `off` for none."
+            },
+            "accepts_supplied_reasoning": {
+                "type": ["boolean", "null"],
+                "description": "For update: whether the model takes reasoning it did not produce. An installed plugin can put reasoning on an assistant message before a request is sent, reasoning the plugin wrote or another model produced. True sends that reasoning to this model in its provider's own form. False leaves it out of the request and records, beside the request, that it was left out and why. The model's own earlier reasoning is not affected: `reasoning_replay` governs that. Null clears the model's own answer, so that the default for its provider's `protocol` applies; the result names the answer then in force and its source. No protocol refuses this argument, though a model on a `codex` provider is sent no supplied reasoning whatever the answer. Most providers take reasoning back only in the form their own model returned it, which is why most protocols default to false: give true where the person says this model's endpoint takes reasoning written elsewhere, since an endpoint sent reasoning it does not take can refuse the request, and false where an endpoint refuses requests that carry it."
+            },
+            "drops_earlier_reasoning": {
+                "type": ["boolean", "null"],
+                "description": "For update: whether the model's provider drops reasoning from replies before the latest user message, so that the model no longer sees it. True says the provider drops it, false that the provider keeps it. This records a fact about the provider and changes nothing in what is sent: a plugin reads the answer to decide whether to supply that reasoning again, and what it supplies reaches the model only where `accepts_supplied_reasoning` is true. Null clears the model's own answer, so that the default for its provider's `protocol` applies; the result names the answer then in force and its source. Where what a provider keeps is not known, that default is true. No protocol refuses this argument. Give a value where the person says the provider behaves otherwise than the listed answer."
             },
             "make_default": {
                 "const": true,
@@ -99,6 +132,8 @@ pub(super) fn parameters() -> Value {
                 "anyOf": [
                     { "required": ["default_effort"] },
                     { "required": ["reasoning_replay"] },
+                    { "required": ["accepts_supplied_reasoning"] },
+                    { "required": ["drops_earlier_reasoning"] },
                     { "required": ["make_default"] }
                 ]
             }
