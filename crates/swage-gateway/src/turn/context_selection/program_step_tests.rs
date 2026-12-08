@@ -925,6 +925,164 @@ async fn a_step_before_the_model_call_edits_what_each_round_sends() {
     );
 }
 
+/// A step before the model call reads the session's model and supplies
+/// reasoning on an assistant message it writes; the round sends the
+/// message with it, and where the model does not accept supplied
+/// reasoning the turn's record says it was left out, and why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_supplies_reasoning_and_the_record_says_where_it_was_left_out() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    for (protocol, accepted) in [
+        (swage_config::Protocol::OpenAi, true),
+        (swage_config::Protocol::Anthropic, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let (provider, captured_requests) =
+            CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+        let mut config = swage_config::ResolvedConfig::default();
+        config.providers.default = "house".into();
+        config.providers.entries.insert(
+            "house".into(),
+            swage_config::ProviderEndpointConfig {
+                protocol: protocol.clone(),
+                ..Default::default()
+            },
+        );
+        config.models.default = "house-model".into();
+        config.models.entries.insert(
+            "house-model".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "house".into(),
+                model_id: "house-1".into(),
+                ..Default::default()
+            },
+        );
+        let state = AppState::new_with_config_root(
+            storage.clone() as Arc<dyn swage_storage::store::Storage>,
+            storage.clone() as Arc<dyn TopicStore>,
+            Arc::new(provider) as Arc<dyn LlmProvider>,
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_owned(),
+        );
+        let plugin = root.path().join("reasoning-steps");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            "name = \"reasoning-steps\"\nversion = \"1\"\ndescription = \"Supplies reasoning.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"reason\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("plugin.js"),
+            r#"swage.provide.slot("reason", async ({ messages }) => {
+                const model = await swage.model();
+                return { messages: [
+                    ...messages,
+                    {
+                        role: "assistant",
+                        content: `${model.model} accepts: ${model.accepts_supplied_reasoning.answer}`,
+                        supplied_reasoning: "The brief asks for one line.",
+                    },
+                    { role: "user", content: "Go on." },
+                ] };
+            });"#,
+        )
+        .unwrap();
+        state.plugins.install(&plugin, &[], None).await.unwrap();
+        state
+            .plugins
+            .set_enablement("reasoning-steps", None, true, None)
+            .await
+            .unwrap();
+        let mut graph = TurnGraph::shipped();
+        for step in &mut graph.steps {
+            step.filler = StepFiller::Builtin;
+        }
+        let body = graph
+            .steps
+            .iter()
+            .position(|step| step.slot == TurnSlot::ModelCall)
+            .unwrap();
+        graph.steps.insert(
+            body,
+            TurnStep {
+                id: "reason".into(),
+                slot: TurnSlot::ModelCall,
+                position: StepPosition::Before,
+                filler: StepFiller::Plugin {
+                    name: "reasoning-steps".into(),
+                },
+            },
+        );
+        let revision = state.turn_graph.propose(graph, None).await.unwrap();
+        assert_eq!(revision.activation, RevisionActivation::Active);
+
+        let session = storage.create_session(new_session(topic.id)).await.unwrap();
+        ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session.id,
+            None,
+            TurnInput::from("Hello"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let requests = captured_requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{protocol:?}");
+        let written = &requests[0].messages[requests[0].messages.len() - 2];
+        assert_eq!(
+            written.text_content(),
+            format!("house-model accepts: {accepted}"),
+            "{protocol:?}"
+        );
+        assert_eq!(
+            written.supplied_reasoning(),
+            Some("The brief asks for one line."),
+            "{protocol:?}"
+        );
+        let left_out: Vec<_> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "supplied_reasoning_left_out")
+            .collect();
+        if accepted {
+            assert!(left_out.is_empty(), "{left_out:?}");
+        } else {
+            assert_eq!(left_out.len(), 1, "{left_out:?}");
+            let record = &left_out[0].metadata;
+            assert_eq!(record["model"], "house-model");
+            let position = requests[0].messages.len() - 2;
+            assert_eq!(record["messages"], serde_json::json!([position]));
+            assert!(
+                record["why"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("signature")),
+                "{record}"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_program_plugin_completes_on_the_turns_own_model() {
     use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};

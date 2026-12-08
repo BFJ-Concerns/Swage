@@ -336,6 +336,13 @@
           "$ref": "#/$defs/Role",
           "description": "Who sent the message."
         },
+        "supplied_reasoning": {
+          "description": "Reasoning a step before the model call supplied for this assistant\nmessage: text a plugin wrote, or that another model call produced.\nAn adapter sends it in its provider's own form where the model\naccepts supplied reasoning, and leaves it out otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tool_call_id": {
           "description": "Identifies which tool call this message responds to (Role::Tool messages).",
           "type": [

@@ -9,13 +9,13 @@ use swage_context::{
     succession::{self, SuccessionError},
     tokeniser::TiktokenTokeniser,
 };
-use swage_core::{ChatMessage, CompletionRequest, Role};
+use swage_core::{ChatMessage, CompletionRequest};
 use swage_plugin::InvocationContext;
 use swage_protocol::client::{
     context::SuccessionCall,
     turn_graph::{RemovedStep, StepFiller, SuccessionAccount, TurnSlot},
 };
-use swage_protocol::plugin::isolate::{CompletionRole, PluginCompletionRequest, SuccessionSummary};
+use swage_protocol::plugin::isolate::{PluginCompletionRequest, SuccessionSummary};
 use swage_provider::{
     LlmProvider,
     attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution},
@@ -99,6 +99,7 @@ pub(in crate::turn) async fn apply_succession(
         graph_revision: turn.graph.revision,
         default_model: Some(turn.config.default_model_id().to_owned())
             .filter(|model| !model.is_empty()),
+        session_model: turn.config.session_model(),
         stop: turn.stop.cloned(),
     };
     summariser.use_provider(turn.state, &provider);
@@ -449,14 +450,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
                 input.messages = output
                     .messages
                     .into_iter()
-                    .map(|message| {
-                        let role = match message.role {
-                            CompletionRole::System => Role::System,
-                            CompletionRole::User => Role::User,
-                            CompletionRole::Assistant => Role::Assistant,
-                        };
-                        ChatMessage::new(role, message.content)
-                    })
+                    .map(|message| ChatMessage::new(message.role.into(), message.content))
                     .collect();
                 Ok(input)
             },

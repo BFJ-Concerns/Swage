@@ -11,12 +11,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde_json::json;
 use swage_agent::model_call::{
-    ModelCallSteps, ModelReply, ModelRequest, ReplyCalls, accept_reply, accept_request,
-    model_request,
+    ModelCallSteps, ModelReply, ReplyCalls, accept_reply, accept_request_value, model_request,
 };
 use swage_core::ChatMessage;
 use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
+use swage_storage::NewAuditEvent;
+use uuid::Uuid;
 
 use super::ActiveGraph;
 use super::execution::StepInvocation;
@@ -27,6 +29,55 @@ pub(crate) struct ModelCallSite {
     graph: Arc<ActiveGraph>,
     runner: StepRunner,
     serves_after: bool,
+}
+
+/// Record that a round's request leaves out the reasoning steps supplied,
+/// where the turn's model does not accept supplied reasoning: which
+/// messages carried it, and why the model does not take it. The adapter
+/// leaves it out of what it sends; the messages keep it, so a later step
+/// receives what it returned.
+async fn record_unaccepted_reasoning(runner: &StepRunner, round: usize, messages: &[ChatMessage]) {
+    let positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.supplied_reasoning().is_some())
+        .map(|(position, _)| position)
+        .collect();
+    if positions.is_empty() {
+        return;
+    }
+    let Some(model) = runner.serving.session_model.as_ref() else {
+        return;
+    };
+    if model.accepts_supplied_reasoning.answer {
+        return;
+    }
+    let turn_id = runner.serving.turn_id;
+    if let Err(error) = runner
+        .state
+        .storage
+        .create_audit_event(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(runner.session_id),
+            entity_kind: "turn".into(),
+            entity_id: turn_id.to_string(),
+            event_kind: "supplied_reasoning_left_out".into(),
+            summary: format!(
+                "Reasoning supplied for the model was left out: {} does not accept it",
+                model.model
+            ),
+            metadata: json!({
+                "turn_id": turn_id,
+                "round": round,
+                "model": model.model,
+                "messages": positions,
+                "why": model.accepts_supplied_reasoning.why,
+            }),
+        })
+        .await
+    {
+        tracing::warn!(%error, "could not record the reasoning left out of a model request");
+    }
 }
 
 impl ModelCallSite {
@@ -58,7 +109,7 @@ impl ModelCallSite {
 
 #[async_trait]
 impl ModelCallSteps for ModelCallSite {
-    async fn before(&self, _round: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    async fn before(&self, round: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         for step in self
             .graph
             .graph
@@ -74,11 +125,7 @@ impl ModelCallSteps for ModelCallSite {
                         step,
                     },
                     input,
-                    |value| {
-                        let returned: ModelRequest =
-                            serde_json::from_value(value).map_err(|error| error.to_string())?;
-                        accept_request(returned)
-                    },
+                    accept_request_value,
                 )
                 .await;
             match returned {
@@ -91,6 +138,7 @@ impl ModelCallSteps for ModelCallSite {
                 }
             }
         }
+        record_unaccepted_reasoning(&self.runner, round, &messages).await;
         messages
     }
 

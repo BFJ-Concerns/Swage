@@ -1376,7 +1376,12 @@ async fn create_provider_with_retry(
                     provider_endpoint,
                     provider_config
                         .with_provider_id(&model_endpoint.provider_id)
-                        .with_reasoning_replay(model_endpoint.capabilities.reasoning_replay),
+                        .with_reasoning_replay(model_endpoint.capabilities.reasoning_replay)
+                        .with_supplied_reasoning(
+                            model_endpoint
+                                .accepts_supplied_reasoning(&provider_endpoint.protocol)
+                                .answer,
+                        ),
                     plugin_host,
                     config,
                 ),
