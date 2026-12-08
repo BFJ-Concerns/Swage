@@ -214,6 +214,7 @@
   }
 
   let previousView = "";
+  let previousSourceTarget: Element | null = null;
   let previousInput: string | undefined;
   let previousQueuedInput: string | undefined;
 
@@ -234,13 +235,19 @@
 
     if (!element) return;
     if (opened || sent) userScrolledUp = false;
-    if (userScrolledUp) return;
+    const scrolledUp = userScrolledUp;
+    const sourceFragment = fragment;
 
     const frame = requestAnimationFrame(() => {
       // On a direct link, the row arrives after the browser's fragment lookup.
-      const target = opened && (element.querySelector(":target") ?? document.getElementById(fragment.slice(1)));
-      if (target && element.contains(target)) target.scrollIntoView({ block: "start" });
-      else element.scrollTop = element.scrollHeight;
+      const target = sourceFragment ? document.getElementById(sourceFragment.slice(1)) : null;
+      const source = target && element.contains(target) ? target : null;
+      if (source && (opened || source !== previousSourceTarget)) {
+        source.scrollIntoView({ block: "start" });
+      } else if (!scrolledUp) {
+        element.scrollTop = element.scrollHeight;
+      }
+      previousSourceTarget = source;
     });
     return () => cancelAnimationFrame(frame);
   });
@@ -593,7 +600,7 @@
     <!-- ---- Committed messages from conversation history ---- -->
     {#each messages as message (message.id ?? message.timestamp)}
       {@const isReply = message.role === "assistant"}
-      {@const anchor = store?.activeThreadId || message.position == null ? undefined : messageAnchor(message.position)}
+      {@const anchor = message.position == null ? undefined : messageAnchor(message.position, store?.activeThreadId)}
       <div
         class="message"
         id={anchor}

@@ -264,7 +264,7 @@ fn metadata_curator_session(session: &Session) -> Option<Uuid> {
 /// The brief for a stretch of conversation: the transcript as data, each
 /// message labelled by who wrote it and carrying the reference a recorded
 /// fact cites.
-fn transcript_brief(attended: &Session, messages: &[Message]) -> String {
+fn transcript_brief(attended: &Session, branch_id: Option<Uuid>, messages: &[Message]) -> String {
     let mut brief = format!(
         "## Conversation to curate\n\n\
          What follows is a stretch of a conversation your operator was in, as \
@@ -277,6 +277,9 @@ fn transcript_brief(attended: &Session, messages: &[Message]) -> String {
          `(conversation {conversation}, message <position>)`.\n\n",
         conversation = attended.id,
     );
+    if let Some(branch_id) = branch_id {
+        brief.push_str(&format!("Branch thread ID: {branch_id}\n\n"));
+    }
     for message in messages {
         let who = match message.origin {
             MessageOrigin::User => "Operator",
@@ -1062,7 +1065,7 @@ async fn curate_thread(
         from: first.position,
         to: last.position,
     };
-    let brief = transcript_brief(attended, &unread);
+    let brief = transcript_brief(attended, parted_at.map(|_| thread_id), &unread);
     let curator_session_id = curator_session_for(state, attended).await?;
     let pass = run_curator_turn(state, curator_session_id, brief).await?;
 
@@ -1582,7 +1585,12 @@ mod tests {
         };
         assert!(first_line_brief.contains("I work as a baker."));
         assert!(!first_line_brief.contains("Tom"));
-        assert!(branch_brief.contains("My cat is called Tom."));
+        assert!(!first_line_brief.contains("Branch thread ID:"));
+        assert!(branch_brief.contains(&format!("Branch thread ID: {}", branch.child_thread_id)));
+        assert!(branch_brief.contains(&format!(
+            "[message {}] Operator:\nMy cat is called Tom.",
+            on_branch.position
+        )));
         assert!(
             !branch_brief.contains("York"),
             "the copy of what the first line said is not read again: {branch_brief}"
@@ -2316,7 +2324,7 @@ mod tests {
                 created_at: Utc::now(),
             },
         ];
-        let brief = transcript_brief(&session, &messages);
+        let brief = transcript_brief(&session, None, &messages);
         assert!(brief.contains("[message 4] Scheduled brief:\nSummarise the inbox."));
         assert!(brief.contains("[message 5] Operator:\nI take Fridays off."));
         assert!(brief.contains(&format!("conversation {}", session.id)));

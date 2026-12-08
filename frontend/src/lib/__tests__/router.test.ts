@@ -29,6 +29,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/")).toEqual({
       path: "/",
       conversationId: null,
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: null,
@@ -45,6 +46,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/conversations/abc-123")).toEqual({
       path: "/conversations/abc-123",
       conversationId: "abc-123",
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: null,
@@ -61,6 +63,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/workflow-runs/run-42")).toEqual({
       path: "/workflow-runs/run-42",
       conversationId: null,
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: "run-42",
@@ -77,6 +80,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/other/path")).toEqual({
       path: "/",
       conversationId: null,
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: null,
@@ -93,6 +97,7 @@ describe("parseRoute", () => {
     expect(parseRoute("")).toEqual({
       path: "/",
       conversationId: null,
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: null,
@@ -109,6 +114,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/workflow-runs/run-9")).toEqual({
       path: "/workflow-runs/run-9",
       conversationId: null,
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: "run-9",
@@ -125,6 +131,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/settings/generation")).toEqual({
       path: "/settings/generation",
       conversationId: null,
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: null,
@@ -166,6 +173,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/settings/topic/research/workspaces")).toEqual({
       path: "/settings/topic/research/workspaces",
       conversationId: null,
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: null,
@@ -180,6 +188,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/settings/topic/research/surfaces")).toEqual({
       path: "/settings/topic/research/surfaces",
       conversationId: null,
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: null,
@@ -484,6 +493,7 @@ describe("init with conversation store", () => {
     expect(router.currentRoute).toEqual({
       path: "/conversations/new-conv",
       conversationId: "new-conv",
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: null,
@@ -532,6 +542,7 @@ describe("init with conversation store", () => {
     expect(router.currentRoute).toEqual({
       path: "/conversations/second-conv",
       conversationId: "second-conv",
+      branchId: null,
       surfaceId: null,
       library: false,
       workflowRunId: null,

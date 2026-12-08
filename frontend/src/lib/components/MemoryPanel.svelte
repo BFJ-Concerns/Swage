@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getConversation } from "../api/conversations";
+  import { getConversation, getThread } from "../api/conversations";
   import { getMemoryPage, instructCurator, listMemoryPages } from "../api/memory";
   import type { MemoryInstructionResponse } from "../protocol/MemoryInstructionResponse";
   import type { MemoryPageResponse } from "../protocol/MemoryPageResponse";
@@ -152,19 +152,30 @@
     }
   }
 
-  type Source = { conversationId: string; position: number };
+  type Source = { conversationId: string; branchId: string | null; position: number };
+
+  function sourcePath(source: Source): string {
+    const conversation = conversationPath(source.conversationId);
+    const branch = source.branchId ? `?branch=${source.branchId}` : "";
+    return `${conversation}${branch}#${messageAnchor(source.position, source.branchId)}`;
+  }
   type BodyPart = { text: string; source?: Source };
 
   function memoryBodyParts(body: string): BodyPart[] {
     const parts: BodyPart[] = [];
-    const source = /\(conversation ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}), message (0|[1-9][0-9]{0,9})\)/gi;
+    const uuid = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+    const source = new RegExp(`\\(conversation (${uuid})(?:, branch (${uuid}))?, message (0|[1-9][0-9]{0,9})\\)`, "gi");
     let offset = 0;
     for (const match of body.matchAll(source)) {
-      const position = Number(match[2]);
+      const position = Number(match[3]);
       if (position > 2_147_483_647) continue;
       parts.push({ text: body.slice(offset, match.index) }, {
         text: "Open source conversation",
-        source: { conversationId: match[1]!.toLowerCase(), position },
+        source: {
+          conversationId: match[1]!.toLowerCase(),
+          branchId: match[2]?.toLowerCase() ?? null,
+          position,
+        },
       });
       offset = match.index + match[0].length;
     }
@@ -173,16 +184,29 @@
   }
 
   const bodyParts = $derived(memoryBodyParts(opened?.page.body ?? ""));
+  function sourceThreadKey(source: Source): string {
+    return source.branchId ? `${source.conversationId}/${source.branchId}` : source.conversationId;
+  }
+
+  async function sourceMessages(source: Source) {
+    if (!source.branchId) return (await getConversation(source.conversationId)).messages;
+    const thread = await getThread(source.branchId);
+    return thread.session_id === source.conversationId ? thread.messages : [];
+  }
+
   let sourceLabels = $state<Record<string, Record<number, string>>>({});
 
   $effect(() => {
-    const conversationIds = new Set(bodyParts.flatMap(part => part.source ? [part.source.conversationId] : []));
+    const threads = new Map<string, Source>();
+    for (const { source } of bodyParts) {
+      if (source) threads.set(sourceThreadKey(source), source);
+    }
     sourceLabels = {};
     let current = true;
-    for (const id of conversationIds) {
-      void getConversation(id).then(conversation => {
+    for (const [key, source] of threads) {
+      void sourceMessages(source).then(messages => {
         if (!current) return;
-        sourceLabels[id] = Object.fromEntries(conversation.messages.flatMap(message => {
+        sourceLabels[key] = Object.fromEntries(messages.flatMap(message => {
           const words = message.content.trim().split(/\s+/u);
           if (!words[0]) return [];
           const opening = Array.from(words.slice(0, 10).join(" "));
@@ -240,7 +264,7 @@
           <code>{opened.page.reference}</code>
           {#if opened.page.summary}<p class="summary">{opened.page.summary}</p>{/if}
         </header>
-        <pre>{#each bodyParts as part}{#if part.source}<a href={`${conversationPath(part.source.conversationId)}#${messageAnchor(part.source.position)}`}>{sourceLabels[part.source.conversationId]?.[part.source.position] ?? part.text}</a>{:else}{part.text}{/if}{/each}</pre>
+        <pre>{#each bodyParts as part}{#if part.source}<a href={sourcePath(part.source)}>{sourceLabels[sourceThreadKey(part.source)]?.[part.source.position] ?? part.text}</a>{:else}{part.text}{/if}{/each}</pre>
       </article>
     {/if}
 

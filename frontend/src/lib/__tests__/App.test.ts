@@ -493,6 +493,49 @@ describe("ambient channel control path", () => {
     },
   );
 
+  it("opens and scrolls to a branch source when both threads have that message position", async () => {
+    const main = detail("conv-1");
+    const message = { ...main.messages[0]!, position: 12 };
+    vi.mocked(getConversation).mockResolvedValue({
+      ...main, root_thread_id: "root-1", messages: [message],
+    });
+    vi.mocked(listBranches).mockResolvedValue([{
+      child_thread_id: "branch-1", parent_thread_id: "root-1",
+      branched_from_message_id: "m-0", branched_from_preview: null,
+      state: "abandoned", created_at: "2026-08-29T10:00:01Z",
+    }]);
+    const readBranch = vi.mocked(getThread);
+    readBranch.mockResolvedValueOnce({
+      id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "abandoned",
+      messages: [{ ...message, content: "Cited statement", thread_id: "branch-1" }],
+    });
+    onTestFinished(() => {
+      vi.mocked(getConversation).mockImplementation(async id => detail(id));
+      vi.mocked(listBranches).mockResolvedValue([]);
+    });
+
+    const scrolledTo: string[] = [];
+    const restoreScroll = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value(this: Element) { scrolledTo.push(this.id); },
+    });
+    onTestFinished(() => {
+      if (restoreScroll) Object.defineProperty(Element.prototype, "scrollIntoView", restoreScroll);
+      else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    });
+
+    window.history.replaceState({}, "", "/conversations/conv-1?branch=branch-1#branch-branch-1-message-12");
+    component = mount(App, { target: document.body });
+    await vi.waitFor(() => {
+      expect(readBranch).toHaveBeenCalledWith("branch-1");
+      expect(document.querySelector(".source-target")?.textContent).toContain("Cited statement");
+      expect(scrolledTo).toContain("branch-branch-1-message-12");
+      expect(document.body.textContent).toContain("This branch is abandoned");
+    });
+    expect(document.getElementById("message-12")).toBeNull();
+  });
+
   it("shows a branch's reply once when returning after its ending was missed off-screen", async () => {
     const session = { ...detail("conv-1"), root_thread_id: "root-1" };
     const getDetail = vi.mocked(getConversation);

@@ -31,6 +31,7 @@ export type TopicSettingsTab = "overview" | "workspaces" | "sessions" | "surface
 export interface Route {
   path: string;
   conversationId: string | null;
+  branchId: string | null;
   // Set with `conversationId` when the URL names one of the session's
   // surfaces, so a surface is a place the address bar can point at.
   surfaceId: string | null;
@@ -59,6 +60,7 @@ function rootRoute(pathname = "/", notFound = false): Route {
   return {
     path: pathname,
     conversationId: null,
+    branchId: null,
     surfaceId: null,
     library: false,
     workflowRunId: null,
@@ -87,7 +89,7 @@ export interface RouterOptions {
     readonly activeConversationId: string | null;
     checkConversationExists(id: string): Promise<void>;
     clearActiveConversation(): void;
-    selectConversation(id: string, isCurrent: () => boolean): Promise<void>;
+    selectConversation(id: string, isCurrent: () => boolean, sourceThread?: string | null): Promise<void>;
   };
   onRouteChange?: (route: Route) => void;
   onNavigationError?: (error: unknown) => void;
@@ -115,6 +117,7 @@ function memoryPageAddress(query: URLSearchParams): MemoryPageAddress | null {
  * Recognised patterns:
  *   /                                   → root, no active conversation
  *   /conversations/:id                  → load conversation with that ID
+ *   /conversations/:id?branch=:thread   → read that conversation on the named branch
  *   /conversations/:id/surfaces/:sid    → that conversation with one of its surfaces open
  *   /library                            → the shared surface library's catalogue
  *   /workflow-runs/:id                  → read back that run's record and terminal account
@@ -123,14 +126,16 @@ function memoryPageAddress(query: URLSearchParams): MemoryPageAddress | null {
  *   anything else                       → treated as root (unrecognised paths get SPA fallback)
  */
 export function parseRoute(location: string): Route {
-  const queryStart = location.indexOf("?");
-  const pathname = queryStart === -1 ? location : location.slice(0, queryStart);
-  const query = new URLSearchParams(queryStart === -1 ? "" : location.slice(queryStart + 1));
+  const [address = ""] = location.split("#", 1);
+  const queryStart = address.indexOf("?");
+  const pathname = queryStart === -1 ? address : address.slice(0, queryStart);
+  const query = new URLSearchParams(queryStart === -1 ? "" : address.slice(queryStart + 1));
   const match = pathname.match(/^\/conversations\/([^/]+)(?:\/surfaces\/([^/]+))?$/);
   if (match) {
     return {
       ...rootRoute(pathname),
       conversationId: match[1],
+      branchId: match[2] === undefined ? query.get("branch") : null,
       surfaceId: match[2] === undefined ? null : decodeURIComponent(match[2]),
     };
   }
@@ -179,8 +184,8 @@ function isNotAConversation(error: Error): boolean {
 }
 
 /** The fragment for a recorded message number in a conversation's transcript. */
-export function messageAnchor(position: number): string {
-  return `message-${position}`;
+export function messageAnchor(position: number, branchId?: string | null): string {
+  return branchId ? `branch-${branchId}-message-${position}` : `message-${position}`;
 }
 
 /** The address of a conversation, or of one of its surfaces. */
@@ -193,9 +198,12 @@ export function conversationPath(conversationId: string, surfaceId?: string | nu
 // Router factory
 // ---------------------------------------------------------------------------
 
-// The address bar's path and query — the part of the URL a route reads.
 function currentLocation(): string {
-  return window.location.pathname + window.location.search;
+  return window.location.pathname + window.location.search + window.location.hash;
+}
+
+function namesTranscriptSource(route: Route, location: string): boolean {
+  return route.surfaceId === null && (route.branchId !== null || /#message-[0-9]+$/.test(location));
 }
 
 export function createRouter(options?: RouterOptions): Router {
@@ -210,14 +218,19 @@ export function createRouter(options?: RouterOptions): Router {
 
   // Called on every URL change (pushState + popstate).
   async function applyLocation(generation: number, keepPreviousOnMissing = false): Promise<void> {
-    const route = parseRoute(currentLocation());
+    const location = currentLocation();
+    const route = parseRoute(location);
     updateRoute(route);
 
     if (route.conversationId && options?.conversationStore) {
       const isActiveConversation =
         route.conversationId === options.conversationStore.activeConversationId;
       try {
-        if (isActiveConversation) {
+        if (namesTranscriptSource(route, location)) {
+          await options.conversationStore.selectConversation(
+            route.conversationId, () => generation === navigationGeneration, route.branchId,
+          );
+        } else if (isActiveConversation) {
           await options.conversationStore.checkConversationExists(route.conversationId);
         } else {
           await options.conversationStore.selectConversation(
@@ -284,7 +297,8 @@ export function createRouter(options?: RouterOptions): Router {
       if (
         options?.conversationStore &&
         route.conversationId &&
-        route.conversationId !== options.conversationStore.activeConversationId
+        (namesTranscriptSource(route, path) ||
+          route.conversationId !== options.conversationStore.activeConversationId)
       ) {
         await followLocation(navigationGeneration, keepPreviousOnMissing);
       } else {

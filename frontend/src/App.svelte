@@ -230,7 +230,9 @@
     if (activeSurface === "operator") activeSurface = "conversation";
   }
 
-  async function openConversation(id: string, isCurrent: () => boolean): Promise<void> {
+  async function openConversation(
+    id: string, isCurrent: () => boolean, sourceThread?: string | null,
+  ): Promise<void> {
     actionError = null;
     scopeGeneration += 1;
     await conversationStore.selectConversation(id, isCurrent, (record) => {
@@ -258,7 +260,14 @@
       });
     });
     if (!isCurrent()) return;
-    if (currentRoute.surfaceId) activeSurface = "surfaces";
+    if (sourceThread && !conversationStore.branches?.some(branch => branch.child_thread_id === sourceThread)) {
+      actionError = "Could not open conversation branch";
+    } else if (sourceThread) {
+      await conversationStore.selectThread!(sourceThread);
+      if (!isCurrent()) return;
+    }
+    if (sourceThread !== undefined) activeSurface = "conversation";
+    else if (currentRoute.surfaceId) activeSurface = "surfaces";
     else keepSurfaceForConversation();
     pendingStart = null;
 
