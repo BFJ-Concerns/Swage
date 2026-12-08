@@ -53,6 +53,24 @@ pub(super) struct RecordedCall {
     admitted_as: Option<ToolInvocation>,
 }
 
+/// Why a control's call returned no output, and how far its execution got:
+/// a call refused before it ran, or one that ran and failed, which keeps
+/// what it was handed over as.
+pub(crate) struct DispatchFailure {
+    pub failure: HostCallFailure,
+    pub execution: ToolExecution,
+}
+
+/// A failure before the call was handed to execution.
+impl From<HostCallFailure> for DispatchFailure {
+    fn from(failure: HostCallFailure) -> Self {
+        Self {
+            failure,
+            execution: ToolExecution::refused(),
+        }
+    }
+}
+
 /// A reply control's call, as the place its admission writes what the call
 /// is handed over as: an audit event of its own, written at the handover,
 /// before any of the call's work starts.
@@ -141,7 +159,7 @@ impl ReplyAction {
         dispatch: impl FnOnce(String, Admission) -> F,
     ) -> Result<Value, HostCallFailure>
     where
-        F: Future<Output = Result<ToolOutput, HostCallFailure>>,
+        F: Future<Output = Result<ToolOutput, DispatchFailure>>,
     {
         let call_id = format!("{}:{}", self.reference.invocation_id, Uuid::new_v4());
         // The action is not over until this call is on the record, even
@@ -218,12 +236,17 @@ impl ReplyAction {
                 let stop = self.lifetime.execution_token();
                 let outcome = tokio::select! {
                     biased;
-                    () = stop.cancelled() => Err(HostCallFailure {
-                        name: "InterruptedError".into(),
-                        message: format!(
-                            "'{tool}' did not finish: {}",
-                            self.lifetime.interruption().unwrap_or("the action ended")
-                        ),
+                    () = stop.cancelled() => Err(DispatchFailure {
+                        failure: HostCallFailure {
+                            name: "InterruptedError".into(),
+                            message: format!(
+                                "'{tool}' did not finish: {}",
+                                self.lifetime.interruption().unwrap_or("the action ended")
+                            ),
+                        },
+                        // Cut short where it was: a call handed over keeps
+                        // what it ran as, one that never was has none.
+                        execution: ToolExecution::cancelled(true),
                     }),
                     outcome = dispatch(call_id.clone(), admission.clone()) => outcome,
                 };
@@ -231,17 +254,14 @@ impl ReplyAction {
                 ticket = unfinished.ticket.take();
                 outcome
             }
-            Err(error) => Err(HostCallFailure {
+            Err(error) => Err(DispatchFailure::from(HostCallFailure {
                 name: "HostUnavailableError".into(),
                 message: format!("'{tool}' was not run: its call could not be recorded ({error})"),
-            }),
+            })),
         };
-        // A call that came back without an output ran nothing it can be
-        // said to have run, unless it was cut short while it ran.
         let execution = match &outcome {
             Ok(output) => output.execution,
-            Err(error) if error.name == "InterruptedError" => ToolExecution::cancelled(true),
-            Err(_) => ToolExecution::refused(),
+            Err(failure) => failure.execution,
         };
         let admitted_as = admission
             .admitted_as(tool, arguments, &execution)
@@ -257,7 +277,9 @@ impl ReplyAction {
                     });
                 (output.result, error)
             }
-            Err(error) => (Value::String(error.message.clone()), Some(error)),
+            Err(DispatchFailure { failure, .. }) => {
+                (Value::String(failure.message.clone()), Some(failure))
+            }
         };
         let status = if error.is_some() { "error" } else { "success" };
         // The settlement is the second half of the call's record: a call that
@@ -438,7 +460,7 @@ impl ReplyAction {
         name: &str,
         arguments: Value,
         parent_call_id: Option<&str>,
-    ) -> Result<ToolOutput, HostCallFailure> {
+    ) -> Result<ToolOutput, DispatchFailure> {
         use swage_tool::context::ToolContext;
         use swage_tool::session_policy::Reach;
         let refuse = |name: &str, message: String| HostCallFailure {
@@ -532,7 +554,8 @@ impl ReplyAction {
                             return Err(refuse(
                                 "ToolError",
                                 format!("'{name}' was not run: {reason} ({access} {path})"),
-                            ));
+                            )
+                            .into());
                         }
                         Reach::Granted(root) => {
                             context = context.with_allowed_path(root);
@@ -558,7 +581,7 @@ impl ReplyAction {
                                     format!(
                                         "'{name}' was not run: its access to {path} could not be recorded"
                                     ),
-                                ));
+                                ).into());
                             }
                             context = context.with_allowed_path(root);
                             continue;
@@ -611,14 +634,18 @@ impl ReplyAction {
                     None => tool_allowed = true,
                 },
                 ActionAnswer::Refused(reason) | ActionAnswer::Expired(reason) => {
-                    return Err(refuse(
-                        "ToolError",
-                        format!("'{name}' was not run: {reason}"),
-                    ));
+                    return Err(
+                        refuse("ToolError", format!("'{name}' was not run: {reason}")).into(),
+                    );
                 }
             }
         };
-        dispatched.map_err(|error| refuse("ToolError", error.to_string()))
+        // The dispatcher's error says how far the call got: refused before
+        // it ran, or handed to execution and failed there.
+        dispatched.map_err(|error| DispatchFailure {
+            execution: error.execution(),
+            failure: refuse("ToolError", error.to_string()),
+        })
     }
 
     fn question_timer(
@@ -974,7 +1001,8 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                             message: format!(
                                 "'{tool_name}' was not run: the conversation's questions cannot be reached"
                             ),
-                        });
+                        }
+                        .into());
                     };
                     self.action
                         .dispatch_asking(

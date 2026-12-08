@@ -743,7 +743,7 @@ impl ReplyControlHost {
         admission: swage_tool::admission::Admission,
         name: &str,
         arguments: &Value,
-    ) -> Result<swage_tool::output::ToolOutput, HostCallFailure> {
+    ) -> Result<swage_tool::output::ToolOutput, action::DispatchFailure> {
         let refuse = |name: &str, message: String| HostCallFailure {
             name: name.to_owned(),
             message,
@@ -754,13 +754,14 @@ impl ReplyControlHost {
                 format!(
                     "'{name}' is a plugin's tool; a plugin's tools are the model's to call, not another plugin's"
                 ),
-            ));
+            ).into());
         }
         if !self.calls_tools {
             return Err(refuse(
                 "HostCapabilityError",
                 "this plugin was not granted 'tools'".to_owned(),
-            ));
+            )
+            .into());
         }
         let mut tools = self.session_tools.lock().await;
         if tools.is_none() {

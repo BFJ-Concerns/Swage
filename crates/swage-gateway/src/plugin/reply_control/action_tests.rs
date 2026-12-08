@@ -1530,3 +1530,74 @@ async fn shutdown_ends_an_action_waiting_on_an_untimed_question() {
         "the stopped handler reaches nothing more"
     );
 }
+
+/// A control's call handed to execution as a replacement that then fails
+/// there keeps the replacement in its settlement and the action's account:
+/// it ran, so it is not settled as a call refused before it ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_call_that_fails_in_execution_keeps_what_it_ran_as() {
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", 1, Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        "Save to notes",
+        place,
+        swage_config::model::HitlConfig::default(),
+    );
+    let storage = Arc::clone(&fixture.state.storage);
+    let ran_as = json!({ "tool": "file_read", "arguments": { "path": "b" } });
+    let failed = action
+        .call(
+            &storage,
+            None,
+            "file_read",
+            &json!({ "path": "a", "unread": true }),
+            |_, admission| async move {
+                admission
+                    .hand_over("file_read", &json!({ "path": "b" }))
+                    .await;
+                Err(action::DispatchFailure {
+                    failure: swage_plugin::HostCallFailure {
+                        name: "ToolError".into(),
+                        message: "the read failed".into(),
+                    },
+                    execution: ToolExecution::failed(),
+                })
+            },
+        )
+        .await;
+    assert!(failed.is_err());
+
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let settled = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_call_settled")
+        .expect("the call's settlement");
+    assert_eq!(settled.metadata["status"], "error");
+    assert_eq!(settled.metadata["admitted_as"], ran_as);
+    let account = action.take_calls();
+    assert_eq!(
+        serde_json::to_value(&account).unwrap()[0]["admitted_as"],
+        ran_as
+    );
+}
