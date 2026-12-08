@@ -224,14 +224,15 @@ describe("RecentSessions", () => {
 
       hidden = true;
       document.dispatchEvent(new Event("visibilitychange"));
-      load.mockResolvedValue(entry({ latest_turn_state: "completed", has_running_turn: false }));
-      channel.emit(signal);
+      load.mockResolvedValue(entry({ latest_turn_state: "completed", has_running_turn: false, topic_name: "Fieldwork" }));
+      channel.emit({ type: "settings_changed" });
       await vi.runOnlyPendingTimersAsync();
       expect(load).toHaveBeenCalledTimes(before + 1);
       hidden = false;
       document.dispatchEvent(new Event("visibilitychange"));
       await vi.runOnlyPendingTimersAsync();
       expect(document.querySelector(".row.source .preview")?.textContent).toBe(preview);
+      expect(document.querySelector(".row.source .topic-label")?.textContent).toBe("Fieldwork");
       expect(document.querySelector(".row.source .interrupted")).toBeNull();
 
       load.mockResolvedValue(entry({ latest_turn_state: "interrupted", has_running_turn: false }));

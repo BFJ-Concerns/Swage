@@ -191,3 +191,42 @@ schemars = { version = "1.2", features = ["uuid1", "chrono04"] }
 
 # Testing
 tempfile = "3"
+
+# Debug and test builds keep file and line information, which is what panics
+# and backtraces print, and leave out the variable and type information only
+# an interactive debugger reads. That information more than doubles what
+# the build writes and links: the gateway's test binary is 1.4 GB with it
+# and 0.6 GB without.
+[profile.dev]
+debug = "line-tables-only"
+
+# Three pieces of start-up work run in most tests and are slow unoptimised:
+# the token counter decoding its vocabulary and compiling its pattern, the
+# first time a process counts (400 ms for cl100k, 850 ms for o200k); each
+# HTTP client loading the platform's certificate store (58 ms a client); and
+# SQLite, whose bundled C source is compiled at the same level, building the
+# store's schema (31 ms) and its masking triggers for every store a test
+# opens. Optimising the crates that work runs in cuts these to 90 ms,
+# 210 ms, 7 ms and 10 ms.
+[profile.dev.package.tiktoken-rs]
+opt-level = 3
+[profile.dev.package.fancy-regex]
+opt-level = 3
+[profile.dev.package.regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.regex-syntax]
+opt-level = 3
+[profile.dev.package.base64]
+opt-level = 3
+[profile.dev.package.bstr]
+opt-level = 3
+[profile.dev.package.rustc-hash]
+opt-level = 3
+[profile.dev.package.rustls-pki-types]
+opt-level = 3
+[profile.dev.package.rustls-native-certs]
+opt-level = 3
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3

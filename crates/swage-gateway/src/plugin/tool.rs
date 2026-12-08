@@ -199,6 +199,7 @@ impl Tool for PluginTool {
             agent_id: ctx.agent_id().to_owned(),
             call_id: Some(call_id.clone()),
             working_directory: ctx.working_directory().display().to_string(),
+            reply_request: None,
         };
         let outcome = match &self.execution {
             super::Execution::Isolate(runtime) => {

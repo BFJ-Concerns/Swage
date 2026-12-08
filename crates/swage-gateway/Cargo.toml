@@ -54,6 +54,8 @@ base64 = { workspace = true }
 rand = { workspace = true }
 tokio-util = { workspace = true }
 reqwest = { version = "0.13", features = ["json", "query"] }
+encoding_rs = "0.8"
+mime = "0.3"
 url = { workspace = true }
 html2text = "0.17"
 glob = "0.3"

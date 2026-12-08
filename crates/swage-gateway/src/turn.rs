@@ -34,7 +34,7 @@ use swage_agent::{
     TurnRequest,
 };
 use swage_safety::LeakDetector;
-use swage_sandbox::{Sandbox, llm_handler::HostLlmHandler};
+use swage_sandbox::Sandbox;
 use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::permission::PermissionConfig;
 use swage_tool::permission::RequireApprovalEntry as ToolRequireApprovalEntry;
@@ -103,8 +103,13 @@ pub(crate) use workspace::*;
 
 pub(crate) use swage_core::DispatchContextComposition;
 
-/// Internal workflow-only witness that an agent reported a provider failure.
-pub(crate) type ProviderFailureObserver = Arc<StdMutex<Option<String>>>;
+#[derive(Default)]
+pub(crate) struct WorkflowTurnObservations {
+    pub(crate) provider_failure: Option<String>,
+    pub(crate) schema_exhaustion: Option<String>,
+}
+
+pub(crate) type WorkflowTurnObserver = Arc<StdMutex<WorkflowTurnObservations>>;
 
 // Gateway messaging spans three surfaces: REST endpoints for durable messages
 // and turn submission, session-scoped WebSocket events for live approval and
@@ -150,7 +155,7 @@ pub(crate) use swage_tool::session_policy::TurnAttendance;
 // Turn record exists.
 #[tracing::instrument(
     name = "turn",
-    skip(state, input, ws_tx, subscription, authority, composition, compaction_focus, admitted_workflow_model),
+    skip(state, input, ws_tx, subscription, authority, composition, compaction_focus, admitted_workflow_model, workflow_observer),
     fields(turn_id = tracing::field::Empty),
 )]
 #[allow(clippy::too_many_arguments)]
@@ -171,7 +176,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     compaction_focus: Option<String>,
     requested_model: Option<String>,
     admitted_workflow_model: Option<Box<crate::turn::WorkflowTurnModel>>,
-    provider_failure_observer: Option<ProviderFailureObserver>,
+    workflow_observer: Option<WorkflowTurnObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
 ) -> Result<(), GatewayError> {
@@ -207,7 +212,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         compaction_focus,
         requested_model,
         admitted_workflow_model,
-        provider_failure_observer,
+        workflow_observer,
         workflow_run_id,
         reuse_persisted_input,
         &mut prepared_turn_id,
@@ -244,13 +249,6 @@ pub(super) async fn process_turn_with_composition_and_focus(
     result
 }
 
-/// The turn itself, from admission to settlement. `prepared_turn_id` is
-/// filled in once the turn's record exists, and `held` once the turn holds
-/// its session (from the start for a caller's own turn), so the caller can
-/// settle and hand on a turn that fails after that point. A turn that ends
-/// on its own publishes its ending, clears `prepared_turn_id` and takes
-/// `held` to hand its session on.
-#[allow(clippy::too_many_arguments)]
 /// The graph revision a turn serves under: the active one, less the step a
 /// workflow worker's run serves when the turn is that worker's.
 async fn served_graph(
@@ -272,6 +270,13 @@ async fn served_graph(
     })
 }
 
+/// The turn itself, from admission to settlement. `prepared_turn_slot` is
+/// filled in once the turn's record exists, and `held` once the turn holds
+/// its session (from the start for a caller's own turn), so the caller can
+/// settle and hand on a turn that fails after that point. A turn that ends
+/// on its own publishes its ending, clears `prepared_turn_slot` and takes
+/// `held` to hand its session on.
+#[allow(clippy::too_many_arguments)]
 async fn coordinate_turn(
     state: &AppState,
     session_id: Uuid,
@@ -290,7 +295,7 @@ async fn coordinate_turn(
     compaction_focus: Option<String>,
     requested_model: Option<String>,
     admitted_workflow_model: Option<Box<crate::turn::WorkflowTurnModel>>,
-    provider_failure_observer: Option<ProviderFailureObserver>,
+    workflow_observer: Option<WorkflowTurnObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
     prepared_turn_slot: &mut Option<Uuid>,
@@ -305,6 +310,7 @@ async fn coordinate_turn(
         attachments,
         origin,
         client_id,
+        reply_request,
     } = input;
 
     let cancel_token = match &authority {
@@ -360,6 +366,26 @@ async fn coordinate_turn(
             .storage
             .set_session_metadata(session.id, session.metadata.clone())
             .await?;
+    }
+
+    // Every workflow call takes the dispatching conversation's current
+    // preset, including calls that continue a worker it already created.
+    if let Some(run_id) = workflow_run_id
+        && let Some(run) = state.storage.get_workflow_run(run_id).await?
+        && let Some(dispatching_id) = crate::workflow::dispatching_session(state, &run).await?
+    {
+        let dispatching = state
+            .storage
+            .get_session(dispatching_id)
+            .await?
+            .ok_or(GatewayError::ConversationNotFound { id: dispatching_id })?;
+        let preset = crate::permission_preset::session_preset(state, &dispatching).await?;
+        if session.permission_preset != Some(preset) {
+            session = state
+                .storage
+                .set_session_permission_preset(session_id, preset)
+                .await?;
+        }
     }
 
     // Step 3: Resolve the topic for this session so we can load per-topic config
@@ -601,8 +627,10 @@ async fn coordinate_turn(
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
     let active_graph = served_graph(state, workflow_run_id).await?;
-    let slot_context =
-        crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
+    let slot_context = swage_plugin::InvocationContext {
+        reply_request,
+        ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
+    };
     let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
     let hook_turn = crate::plugin::slot::HookTurn {
         topic_id: Some(topic_id),
@@ -1244,8 +1272,10 @@ async fn coordinate_turn(
     let dispatcher = dispatcher_build.dispatcher;
     // What the turn's tools may do, as its dispatcher decides their calls,
     // in both the stored report and the one the live event carries.
-    let effective_tool_permissions =
-        effective_tool_permissions_record(&config, &dispatcher.enforced_approvals());
+    let effective_tool_permissions = effective_tool_permissions_record(
+        dispatcher.permissions(),
+        &dispatcher.enforced_approvals(),
+    );
     report_json["effective_tool_permissions"] =
         serde_json::to_value(&effective_tool_permissions)
             .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
@@ -1326,7 +1356,7 @@ async fn coordinate_turn(
             pricing_config: &pricing_config,
             model_name: &model_name,
             provider_route: provider_route.as_deref(),
-            provider_failure_observer: provider_failure_observer.as_ref(),
+            workflow_observer: workflow_observer.as_ref(),
         },
         event_rx,
     )
@@ -1403,7 +1433,13 @@ async fn coordinate_turn(
                 message,
             });
         }
-        Ok(Err(AgentError::OutputSchemaFailed { .. })) => {
+        Ok(Err(AgentError::OutputSchemaFailed { final_reply, .. })) => {
+            if let Some(observer) = workflow_observer {
+                observer
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .schema_exhaustion = Some(final_reply);
+            }
             // The agent already emitted AgentEvent::OutputSchemaFailed through
             // the event channel (forwarded above). Log for server visibility but
             // do not send an additional error to the client.

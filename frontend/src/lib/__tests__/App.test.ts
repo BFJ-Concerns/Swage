@@ -9,12 +9,12 @@
  * handlers, so these tests mount App itself and exercise the real controls,
  * with the HTTP and WebSocket boundaries mocked.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import * as workSurface from "../api/work-surface";
 import type { ServerEvent } from "../types";
 import App from "../../App.svelte";
-import { createConversation, getConversation, listConversations } from "../api/conversations";
+import { createConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
 import { listTopics } from "../api/topics";
 import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
@@ -367,6 +367,169 @@ describe("ambient channel control path", () => {
       }
     },
   );
+
+  it.each(["socket announcement", "queue read", "transcript read", "delivery failure"])(
+    "updates a waiting message from a %s while a reply is live",
+    async (source) => {
+      await mountAppOnConversation();
+      const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+      const receive = wsClient.onEvent.mock.lastCall![0];
+      setStatus("connected");
+      await sendDraft();
+      const first = wsClient.send.mock.lastCall![0].client_id;
+      receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first });
+      receive({ type: "token", content: "Working on it." });
+      await tick();
+
+      const draft = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      flushSync(() => {
+        draft.value = "A follow-up";
+        draft.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      flushSync(() => draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      await tick();
+      const followUp = wsClient.send.mock.lastCall![0];
+      expect(followUp).toMatchObject({ type: "send_message", content: "A follow-up" });
+      const waiting = () => document.querySelector('[aria-label="Waiting message"]');
+      expect(waiting()?.textContent).toContain("A follow-up");
+      expect(waiting()?.textContent).toContain("waiting");
+
+      if (source === "delivery failure") {
+        const message = "Not connected to the conversation — the message was not sent.";
+        receive({ type: "error", code: "not_connected", message, deliveryClientId: followUp.client_id });
+        receive({ type: "token", content: " Still answering." });
+        await tick();
+        expect(waiting()?.textContent).toContain(message);
+        expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain("Still answering.");
+        expect(document.body.textContent).not.toContain("Provider settings");
+        return;
+      }
+
+      const queued = {
+        id: "queued-1", client_id: followUp.client_id, thread_id: "root-1", origin: "user" as const,
+        content: "A follow-up", queued_at: "2026-12-08T00:00:00Z",
+      };
+      if (source === "socket announcement") {
+        receive({ type: "message_queued", session_id: "conv-1", queued });
+      } else {
+        const getDetail = vi.mocked(getConversation);
+        getDetail.mockImplementation(async (id: string) => {
+          const record = detail(id);
+          if (id !== "conv-1") return record;
+          return {
+            ...record,
+            root_thread_id: "root-1",
+            ...(source === "queue read" ? { queued: [queued] } : {
+              messages: [...record.messages, {
+                id: "request-2", client_id: followUp.client_id, thread_id: "root-1",
+                role: "user", origin: "user", content: "A follow-up", timestamp: "2026-12-08T00:00:00Z",
+                turn_id: "turn-2", turn_state: "completed",
+              }],
+            }),
+          };
+        });
+        onTestFinished(() => { getDetail.mockImplementation(async (id: string) => detail(id)); });
+        function select(id: string): void {
+          const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
+          selector.value = id;
+          selector.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        select("conv-2");
+        await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+        select("conv-1");
+      }
+      await vi.waitFor(() => {
+        const confirmed = document.querySelectorAll(source === "transcript read"
+          ? '[aria-label="Your message"]' : '[aria-label="Queued message"]');
+        expect([...confirmed].map((row) => row.textContent)).toEqual(
+          expect.arrayContaining([expect.stringContaining("A follow-up")]),
+        );
+        expect(waiting()).toBeNull();
+      });
+    },
+  );
+
+  it("shows a branch's reply once when returning after its ending was missed off-screen", async () => {
+    const session = { ...detail("conv-1"), root_thread_id: "root-1" };
+    const getDetail = vi.mocked(getConversation);
+    const branchThread = vi.mocked(getThread);
+    vi.mocked(listBranches).mockResolvedValue([{
+      child_thread_id: "branch-1", parent_thread_id: "root-1", branched_from_message_id: "m-0",
+      branched_from_preview: "History of conv-1", state: "idle", created_at: "2026-08-29T10:00:01Z",
+    }]);
+    getDetail.mockImplementation(async (id: string) => id === "conv-1" ? session : detail(id));
+    onTestFinished(() => {
+      getDetail.mockImplementation(async (id: string) => detail(id));
+      vi.mocked(listBranches).mockResolvedValue([]);
+      branchThread.mockReset();
+    });
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    setStatus("connected");
+
+    const history = { ...session.messages[0], thread_id: "branch-1" };
+    branchThread.mockResolvedValue({ messages: [history] } as never);
+    const threads = () => document.querySelector<HTMLSelectElement>('select[aria-label="Active thread"]')!;
+    await vi.waitFor(() => expect(threads()).not.toBeNull());
+    threads().value = "branch-1";
+    threads().dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(branchThread).toHaveBeenCalledWith("branch-1"));
+    await tick();
+
+    await sendDraft();
+    const clientId = wsClient.send.mock.lastCall![0].client_id;
+    expect(wsClient.send.mock.lastCall![0].thread_id).toBe("branch-1");
+    receive({ type: "turn_started", turn_id: "turn-1", thread_id: "branch-1", client_id: clientId });
+    const reply = "The branch reply finished off-screen.";
+    receive({ type: "token", content: reply });
+    await tick();
+
+    function select(id: string): void {
+      const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
+      selector.value = id;
+      selector.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    select("conv-2");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+
+    const request = {
+      id: "request-1", role: "user" as const, content: "First message", thread_id: "branch-1",
+      turn_id: "turn-1", client_id: clientId, timestamp: "2026-08-29T10:00:02Z",
+    };
+    branchThread.mockResolvedValue({ messages: [history, { ...request, turn_state: "processing" }] } as never);
+    setStatus("reconnecting");
+    setStatus("connected");
+    await vi.waitFor(() => expect(branchThread).toHaveBeenCalledTimes(2));
+    await tick();
+
+    // The return reads the branch's record, which holds the ending the socket missed.
+    branchThread.mockResolvedValue({
+      messages: [
+        history,
+        { ...request, turn_state: "completed" },
+        {
+          id: "reply-1", role: "assistant" as const, content: reply, thread_id: "branch-1",
+          turn_id: "turn-1", turn_state: "completed", timestamp: "2026-08-29T10:00:03Z",
+        },
+      ],
+    } as never);
+    select("conv-1");
+    await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-1"));
+    await vi.waitFor(() => expect(document.querySelector(".action.send")).not.toBeNull());
+
+    receive({ type: "token", content: "A late token from the finished reply." });
+    await vi.waitFor(() => expect(threads()).not.toBeNull());
+    threads().value = "branch-1";
+    threads().dispatchEvent(new Event("change", { bubbles: true }));
+    const replies = () => document.querySelectorAll('[aria-label="Assistant message"]');
+    await vi.waitFor(() => expect(replies()).toHaveLength(1));
+    await tick();
+    expect(replies()).toHaveLength(1);
+    expect(replies()[0].textContent).toContain(reply);
+    expect(replies()[0].classList.contains("streaming")).toBe(false);
+    expect(document.querySelector(".action.send")).not.toBeNull();
+  });
 
   function mockSessionSignal() {
     const listeners: Array<(event: ServerEvent) => void> = [];

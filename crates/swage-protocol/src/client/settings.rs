@@ -85,6 +85,41 @@ pub enum EffortCapability {
 }
 
 impl EffortCapability {
+    /// The levels a model serves as asked, lowest first: a level outside the
+    /// list is clamped to another, and an empty list means the model takes no
+    /// effort setting at all. `off` is in the list where the model can switch
+    /// reasoning off. The effort resolver never clamps other levels to it.
+    pub fn levels_served_as_asked(&self) -> Vec<Effort> {
+        let (mut levels, can_disable) = match self {
+            Self::None => return Vec::new(),
+            Self::Levels {
+                levels,
+                can_disable,
+            } => (
+                levels
+                    .iter()
+                    .copied()
+                    .filter(|level| *level != Effort::Off)
+                    .collect::<Vec<_>>(),
+                *can_disable,
+            ),
+            // A budget expresses every level as a distinct token count.
+            Self::Budget { can_disable, .. } => (
+                Effort::ALL
+                    .into_iter()
+                    .filter(|level| *level != Effort::Off)
+                    .collect(),
+                *can_disable,
+            ),
+        };
+        if can_disable {
+            levels.push(Effort::Off);
+        }
+        levels.sort();
+        levels.dedup();
+        levels
+    }
+
     /// A declaration that could not be honoured as written, named so the
     /// catalogue can refuse it at load rather than resolve nonsense.
     pub fn validate(&self) -> Result<(), String> {
@@ -498,6 +533,8 @@ pub struct SettingsResponse {
     pub providers: BTreeMap<String, ProviderSettings>,
     pub default_provider: String,
     pub models: BTreeMap<String, ModelSettings>,
+    /// Effort levels the configured provider serves for each catalogue entry.
+    pub model_effort_levels: BTreeMap<String, Vec<Effort>>,
     pub default_model: String,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
     pub sandbox: SandboxConfig,
@@ -507,10 +544,12 @@ pub struct SettingsResponse {
     pub can_restart: bool,
 }
 
-/// Model catalogue the Settings page read before making its edits.
+/// Providers, models and defaults the Settings page read before editing.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCatalogueBaseline {
+    pub default_provider: String,
+    pub providers: HashMap<String, SaveProviderSettings>,
     pub default_model: String,
     pub models: HashMap<String, ModelSettings>,
 }

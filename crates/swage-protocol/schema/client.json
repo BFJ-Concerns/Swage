@@ -3820,9 +3820,12 @@
     },
     "ModelCatalogueBaseline": {
       "additionalProperties": false,
-      "description": "Model catalogue the Settings page read before making its edits.",
+      "description": "Providers, models and defaults the Settings page read before editing.",
       "properties": {
         "default_model": {
+          "type": "string"
+        },
+        "default_provider": {
           "type": "string"
         },
         "models": {
@@ -3830,9 +3833,17 @@
             "$ref": "#/$defs/ModelSettings"
           },
           "type": "object"
+        },
+        "providers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SaveProviderSettings"
+          },
+          "type": "object"
         }
       },
       "required": [
+        "default_provider",
+        "providers",
         "default_model",
         "models"
       ],
@@ -6095,12 +6106,21 @@
       ],
       "type": "object"
     },
-    "ReplyControlResult": {
-      "additionalProperties": false,
-      "description": "Plain-text feedback from the control's handler after its action finishes.",
+    "ReplyControlOutcome": {
+      "description": "What a person's use of a reply control came to: the handler's feedback,\nand the reply it started where it asked for one.",
       "properties": {
         "message": {
           "type": "string"
+        },
+        "started_reply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StartedReply"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -8820,6 +8840,16 @@
         "memory": {
           "$ref": "#/$defs/MemoryConfig"
         },
+        "model_effort_levels": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/Effort"
+            },
+            "type": "array"
+          },
+          "description": "Effort levels the configured provider serves for each catalogue entry.",
+          "type": "object"
+        },
         "models": {
           "additionalProperties": {
             "$ref": "#/$defs/ModelSettings"
@@ -8858,6 +8888,7 @@
         "providers",
         "default_provider",
         "models",
+        "model_effort_levels",
         "default_model",
         "generation_presets",
         "sandbox",
@@ -9119,6 +9150,23 @@
       },
       "required": [
         "args"
+      ],
+      "type": "object"
+    },
+    "StartedReply": {
+      "description": "A fresh reply a reply control started: the branch it runs on and its turn.",
+      "properties": {
+        "branch": {
+          "$ref": "#/$defs/ConversationBranchResponse"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "branch",
+        "turn_id"
       ],
       "type": "object"
     },
@@ -10001,7 +10049,7 @@
       "type": "string"
     },
     "ToolInvocation": {
-      "description": "A tool call by its content: the tool named and the arguments given.\n\nIt carries no call ID. A call is identified by the ID the model raised it\nunder, which stays the call's own through every rewrite and approval, so\nan invocation is always read beside the record or event holding that ID.\n\nA carrier of a call — its stored record, its view, the event that ends it\n— holds one in a field named `admitted_as`: the invocation the dispatcher\nhanded to execution in place of the raised call, where a hook replaced\nthe call's tool or arguments and the replacement passed every gate. The\nfield is absent where the call was handed over as raised, where nothing\nwas handed over, and where the call was refused after it was handed over\n(a location it then asked for was refused, so it ran nothing);\n[`ToolExecution`] says which, and how far the work got. The arguments are the ones the gates checked, before any secret\nthey refer to is resolved, and a carrier masks them as it masks the\nraised call's arguments; nothing bounds the size of either.",
+      "description": "A tool call by its content: the tool named and the arguments given.\n\nIt carries no call ID. A call is identified by the ID the model raised it\nunder, which stays the call's own through every rewrite and approval, so\nan invocation is always read beside the record or event holding that ID.\n\nA carrier of a call — its stored record, its view, the event that ends it\n— holds one in a field named `admitted_as`: the invocation the dispatcher\nhanded to execution in place of the raised call, where a hook replaced\nthe call's tool or arguments and the replacement passed every gate. The\nfield is absent where the call was handed over as raised, where nothing\nwas handed over, and where the call was refused after it was handed over\n(a location it then asked for was refused or left unanswered, so it ran\nnothing). Read beside the call's [`ToolExecution`], the record tells\napart a replacement that ran (its stage started, finished or unknown),\none handed over and stopped before its execution began (stage\n`not_started`, the field still present), and a call that ran nothing\nbecause it was refused (outcome `refused`, the field absent). The\narguments are the ones the gates checked, before any secret they refer\nto is resolved, and a carrier masks them as it masks the raised call's\narguments; nothing bounds the size of either.",
       "properties": {
         "arguments": true,
         "tool": {
@@ -14278,8 +14326,8 @@
     "reply_control_offers": {
       "$ref": "#/$defs/ReplyControlOffers"
     },
-    "reply_control_result": {
-      "$ref": "#/$defs/ReplyControlResult"
+    "reply_control_outcome": {
+      "$ref": "#/$defs/ReplyControlOutcome"
     },
     "restart_status": {
       "$ref": "#/$defs/RestartStatusResponse"
@@ -14555,7 +14603,7 @@
     "reply_control_offers",
     "invoke_offered_reply_control",
     "invoke_reply_control",
-    "reply_control_result",
+    "reply_control_outcome",
     "turn_graph",
     "propose_turn_graph_request",
     "turn_graph_diff",

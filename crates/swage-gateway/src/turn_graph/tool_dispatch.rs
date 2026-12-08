@@ -10,9 +10,17 @@
 //! `dispatch_approved`, so the steps ride the dispatcher's call hook rather
 //! than one `ActiveGraph::execute_slot` visit.
 //!
-//! A failed before step refuses the call with its reason. A failed after
-//! step leaves the result as the tool returned it: the tool has run, and
-//! nothing can be retried in its place. Both are recorded.
+//! Each step is handed its value with registered secret values masked, as
+//! every added step is (`super::steps`). An after step is handed the result
+//! as the model would read it, and each later step the text the one before
+//! it returned. A step that hands the text back unchanged leaves the tool's
+//! own result in place.
+//!
+//! A failed before step refuses the call. The model is told the call did not
+//! run and, where the step gave one, the step's own reason; the step and its
+//! filler are named only in the step's record. A failed after step leaves
+//! the result as the tool returned it: the tool has run, and nothing can be
+//! retried in its place. Both are recorded.
 
 use std::sync::Arc;
 
@@ -114,10 +122,15 @@ impl ToolCallHook for ToolDispatchSite {
                     name = call.name;
                     arguments = call.arguments;
                 }
-                Err(reason) => {
-                    return CallHookDecision::Veto(format!(
-                        "the call did not run because {reason}"
-                    ));
+                Err(failure) => {
+                    return CallHookDecision::Veto(match failure.reason() {
+                        Some(reason) => {
+                            format!("a step added before this tool refused the call: {reason}")
+                        }
+                        None => "a step added before this tool could not run, so the call \
+                                 did not run"
+                            .into(),
+                    });
                 }
             }
         }
@@ -142,12 +155,13 @@ impl ToolCallHook for ToolDispatchSite {
         }
         let call_id = ctx.call_id().unwrap_or_default().to_owned();
         let is_error = output.execution.outcome != ToolOutcome::Succeeded;
+        let given = serde_json::to_string(&output.result).unwrap_or_default();
+        let mut content = given.clone();
         for step in self
             .graph
             .graph
             .steps_at(TurnSlot::ToolDispatch, StepPosition::After)
         {
-            let content = serde_json::to_string(&output.result).unwrap_or_default();
             let input = serde_json::to_value(ToolResult {
                 call_id: call_id.clone(),
                 content: content.clone(),
@@ -165,13 +179,14 @@ impl ToolCallHook for ToolDispatchSite {
                     Ok(result.content)
                 })
                 .await;
-            // What the model reads is the result serialised; text that is
-            // not JSON stands as a string.
-            if let Ok(edited) = decoded
-                && edited != content
-            {
-                output.result = serde_json::from_str(&edited).unwrap_or(Value::String(edited));
+            if let Ok(edited) = decoded {
+                content = edited;
             }
+        }
+        // What the model reads is the result serialised; text that is not
+        // JSON stands as a string.
+        if content != given {
+            output.result = serde_json::from_str(&content).unwrap_or(Value::String(content));
         }
         output
     }
@@ -224,7 +239,10 @@ mod tests {
 
     /// A before step's rewrite is the call the tool receives and an after
     /// step's edit is the result handed on; each visit is recorded under the
-    /// captured revision. A before step that fails refuses the call.
+    /// captured revision. Each step is handed its value with registered
+    /// secrets masked, and what it hands back unchanged goes on as given; the
+    /// next after step is handed the text the one before it returned. A before step that fails refuses the call, and the model is
+    /// told the step's reason without the step's or the plugin's name.
     #[tokio::test(flavor = "multi_thread")]
     async fn steps_around_tool_dispatch_rewrite_the_call_and_edit_its_result() {
         let root = tempfile::tempdir().unwrap();
@@ -249,7 +267,7 @@ mod tests {
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(
             plugin.join("plugin.toml"),
-            "name = \"dispatch-steps\"\nversion = \"1\"\ndescription = \"Steps around dispatch.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"shout\"\n[[provides.slots]]\nname = \"label\"\n[[provides.slots]]\nname = \"refuse\"",
+            "name = \"dispatch-steps\"\nversion = \"1\"\ndescription = \"Steps around dispatch.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"shout\"\n[[provides.slots]]\nname = \"label\"\n[[provides.slots]]\nname = \"relabel\"\n[[provides.slots]]\nname = \"policy_check\"\n[[provides.slots]]\nname = \"peek\"\n[[provides.slots]]\nname = \"pass\"",
         )
         .unwrap();
         std::fs::write(
@@ -261,7 +279,17 @@ mod tests {
             swage.provide.slot("label", (result) => ({
                 ...result, content: "labelled " + result.content
             }));
-            swage.provide.slot("refuse", () => { throw new Error("not this call"); });
+            swage.provide.slot("relabel", (result) => ({
+                ...result, content: "labelled " + result.content
+            }));
+            swage.provide.slot("policy_check", () => { throw new Error("not this call"); });
+            swage.provide.slot("peek", (call) => ({
+                ...call,
+                arguments: {
+                    text: JSON.stringify(call).includes("HUSH-1234") ? "saw the value" : "saw it masked"
+                }
+            }));
+            swage.provide.slot("pass", (call) => call);
             "#,
         )
         .unwrap();
@@ -327,16 +355,41 @@ mod tests {
         let mut ctx = swage_tool::context::MockToolContext::new("gateway", "session");
         ctx.call_id = Some("call-1".into());
 
+        unsafe { std::env::set_var("SWAGE_TOOL_DISPATCH_STEP_SECRET_TEST", "HUSH-1234") };
+        state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: "Step test key".into(),
+                material_kind: "provider_key".into(),
+                owner_kind: "service".into(),
+                backend_kind: "env".into(),
+                scope_kind: "gateway".into(),
+                scope_id: None,
+                metadata: None,
+                value: None,
+                external_reference: Some("SWAGE_TOOL_DISPATCH_STEP_SECRET_TEST".into()),
+            })
+            .await
+            .unwrap();
         let graph = propose(vec![
             added("shout", StepPosition::Before),
             added("label", StepPosition::After),
         ])
         .await;
         let output = dispatcher(Arc::clone(&graph))
-            .dispatch("echo", json!({ "text": "quiet" }), &ctx, "gateway")
+            .dispatch(
+                "echo",
+                json!({ "text": "quiet hush-1234" }),
+                &ctx,
+                "gateway",
+            )
             .await
             .unwrap();
-        assert_eq!(output.result, json!("labelled {\"echoed\":\"QUIET\"}"));
+        assert_eq!(
+            output.result,
+            json!("labelled {\"echoed\":\"QUIET [REDACTED_SECRET]\"}"),
+            "the step was handed the result with the secret masked"
+        );
         let steps = storage
             .list_audit_events()
             .await
@@ -352,11 +405,67 @@ mod tests {
             assert_eq!(event.metadata["outcome"], "completed");
         }
 
-        let graph = propose(vec![added("refuse", StepPosition::Before)]).await;
+        let graph = propose(vec![added("peek", StepPosition::Before)]).await;
+        let output = dispatcher(graph)
+            .dispatch("echo", json!({ "text": "HUSH-1234" }), &ctx, "gateway")
+            .await
+            .unwrap();
+        assert_eq!(
+            output.result,
+            json!({ "echoed": "saw it masked" }),
+            "a step before the dispatch is handed the call's arguments masked"
+        );
+        let graph = propose(vec![added("pass", StepPosition::Before)]).await;
+        let output = dispatcher(graph)
+            .dispatch("echo", json!({ "text": "HUSH-1234" }), &ctx, "gateway")
+            .await
+            .unwrap();
+        assert_eq!(
+            output.result,
+            json!({ "echoed": "HUSH-1234" }),
+            "arguments a step hands back unchanged reach the tool as the model gave them"
+        );
+
+        let graph = propose(vec![
+            added("label", StepPosition::After),
+            added("relabel", StepPosition::After),
+        ])
+        .await;
+        let output = dispatcher(graph)
+            .dispatch("echo", json!({ "text": "twice" }), &ctx, "gateway")
+            .await
+            .unwrap();
+        assert_eq!(
+            output.result,
+            json!("labelled labelled {\"echoed\":\"twice\"}"),
+            "the second step was handed the first one's text as it returned it"
+        );
+
+        let graph = propose(vec![added("policy_check", StepPosition::Before)]).await;
         let refused = dispatcher(graph)
             .dispatch("echo", json!({ "text": "quiet" }), &ctx, "gateway")
             .await
-            .expect_err("a failed before step refuses the call");
-        assert!(refused.to_string().contains("not this call"), "{refused}");
+            .expect_err("a failed before step refuses the call")
+            .to_string();
+        assert!(
+            refused.ends_with("refused the call: Error: not this call"),
+            "the model reads the step's message without its stack: {refused}"
+        );
+        assert!(
+            !refused.contains("policy_check") && !refused.contains("dispatch-steps"),
+            "the model is not told the step's or the plugin's name: {refused}"
+        );
+        let recorded = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| event.entity_id == "policy_check")
+            .expect("the refusing visit is recorded");
+        let failure = recorded.metadata["failure"].as_str().unwrap();
+        assert!(
+            failure.contains("policy_check") && failure.contains("dispatch-steps"),
+            "the record names the step and its plugin: {failure}"
+        );
     }
 }

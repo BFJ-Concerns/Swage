@@ -252,6 +252,28 @@ impl ToolCallStore for SqliteStorage {
         .await
     }
 
+    async fn record_tool_call_handover(
+        &self,
+        id: Uuid,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
+    ) -> Result<(), StorageError> {
+        let id = id.to_string();
+        let (mut admitted_tool, mut admitted_arguments) = admitted_as
+            .map(|call| (Some(call.tool), Some(call.arguments.to_string())))
+            .unwrap_or_default();
+        self.mask_option(&mut admitted_tool);
+        self.mask_option(&mut admitted_arguments);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE tool_calls SET admitted_tool=?1, admitted_arguments=?2
+                 WHERE id=?3 AND status IS NULL",
+                params![&admitted_tool, &admitted_arguments, &id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn list_tool_calls_by_turn(
         &self,
         turn_id: Uuid,
@@ -843,6 +865,47 @@ mod tests {
             event.metadata["admitted_as"]["arguments"],
             serde_json::json!({"path": "/srv/notes"}).to_string()
         );
+    }
+
+    /// A replacement handed over and then stopped before its execution
+    /// began ran nothing: the event keeps what it was handed over as without
+    /// saying it ran as that tool.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_stopped_before_it_started_is_not_said_to_have_run() {
+        use swage_protocol::client::conversation::{ToolExecution, ToolInvocation};
+
+        let (storage, turn_id) = make_turn().await;
+        let raised = storage
+            .create_tool_call(new_call(turn_id, "rewritten", 0))
+            .await
+            .unwrap();
+        storage
+            .update_tool_call_result(
+                raised.id,
+                "cancelled",
+                "cancelled",
+                "cancelled",
+                1,
+                false,
+                None,
+                Some(ToolExecution::cancelled(false)),
+                Some(ToolInvocation {
+                    tool: "file_read".into(),
+                    arguments: serde_json::json!({"path": "/srv/notes"}),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let events = tool_call_events(&storage).await;
+        let [event] = events.as_slice() else {
+            panic!("one settled event: {events:?}");
+        };
+        assert_eq!(
+            event.summary,
+            "tool shell handed over as file_read cancelled"
+        );
+        assert_eq!(event.metadata["admitted_as"]["tool"], "file_read");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -30,7 +30,7 @@ use crate::config::AgentConfig;
 use crate::context::{AgentToolContext, TurnExecutionContext};
 use crate::error::AgentError;
 use crate::event::{AgentEvent, ProviderRoundOutcome, SchemaValidationError};
-use crate::extraction::extract_json_values;
+use crate::extraction::{extract_json_values, mask_reply_secrets};
 use crate::message::{OutboundMessage, TurnRequest};
 use crate::model_call::{ModelReply, ReplyCalls};
 
@@ -1918,10 +1918,10 @@ impl Agent {
         let secrets = self.storage.registered_secret_values();
         let has_registered_secrets = !secrets.current().is_empty();
         // Whole-reply hooks and pattern scans can rewrite any earlier text.
-        // When masking structured output, wait for the accepted attempt.
+        // Schema-bound replies also wait for an accepted attempt.
         let reply_text = if self.hook_registry.is_some()
             || self.leak_detector.is_some()
-            || (self.config.output_schema.is_some() && has_registered_secrets)
+            || self.config.output_schema.is_some()
         {
             ReplyText::Held
         } else if has_registered_secrets {
@@ -2479,8 +2479,8 @@ impl Agent {
                     let errors: Vec<SchemaValidationError> = validator
                         .iter_errors(&extracted)
                         .map(|e| SchemaValidationError {
-                            path: e.instance_path().to_string(),
-                            message: e.to_string(),
+                            path: self.scan_output(&e.instance_path().to_string()),
+                            message: self.scan_schema_reply(&e.to_string()),
                         })
                         .collect();
                     if errors.is_empty() {
@@ -2507,9 +2507,14 @@ impl Agent {
                     .take()
                     .and_then(|notice| accumulated.strip_suffix(&notice))
                     .unwrap_or(&accumulated);
-                prior_attempts.push_str(attempt_text);
+                let safe_attempt = self.scan_schema_reply(attempt_text);
+                prior_attempts.push_str(&safe_attempt);
 
                 if attempt > max_retries {
+                    let exhausted = AgentError::OutputSchemaFailed {
+                        attempts: attempt,
+                        final_reply: safe_attempt,
+                    };
                     self.record_failed_reply(
                         &execution,
                         &prior_attempts,
@@ -2518,11 +2523,11 @@ impl Agent {
                             attempts: attempt,
                             errors: validation_errors,
                         },
-                        &AgentError::OutputSchemaFailed { attempts: attempt }.to_string(),
+                        &exhausted.to_string(),
                         &mut reply_events,
                     )
                     .await;
-                    return Err(AgentError::OutputSchemaFailed { attempts: attempt });
+                    return Err(exhausted);
                 }
 
                 // Step 4: retries remain — emit retry event and loop.
@@ -2600,7 +2605,7 @@ impl Agent {
                     .as_deref()
                     .and_then(|notice| accumulated.strip_suffix(notice))
                     .unwrap_or(&accumulated);
-                prior_attempts.push_str(attempt_text);
+                prior_attempts.push_str(&self.scan_schema_reply(attempt_text));
                 self.record_failed_reply(
                     &execution,
                     &prior_attempts,
@@ -2617,7 +2622,11 @@ impl Agent {
         };
 
         // 9. Leak detection — redact credentials from the assistant response.
-        let safe_content = self.scan_output(&response_content);
+        let safe_content = if self.config.output_schema.is_some() {
+            self.scan_schema_reply(&response_content)
+        } else {
+            self.scan_output(&response_content)
+        };
 
         // 10. Persist assistant message.
         self.storage
@@ -2774,12 +2783,23 @@ impl Agent {
         let mut incomplete_reason = None;
         // The provider's own account of why it stopped, as its response witness reports it.
         let mut provider_stop_reason = None;
+        let mut latest_witness: Option<swage_core::ProviderResponseWitness> = None;
+        let record_witness = |latest: &mut Option<swage_core::ProviderResponseWitness>| {
+            if let Some(witness) = latest.take() {
+                let _ = event_tx.send(AgentEvent::ProviderResponseCaptured {
+                    turn_id: execution.turn_id,
+                    round,
+                    witness,
+                });
+            }
+        };
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
 
         loop {
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
+                    record_witness(&mut latest_witness);
                     if let Some(mut record) = active_attempt.take() {
                         record.ended_at_ms = Some(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default());
                         record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
@@ -2801,6 +2821,7 @@ impl Agent {
                 chunk = stream.next() => {
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
+                            record_witness(&mut latest_witness);
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             self.storage.update_turn_state(execution.turn_id, TurnState::Refused).await?;
                             self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
@@ -2854,16 +2875,13 @@ impl Agent {
                         }
                         Some(StreamChunk::ProviderResponseWitness(witness)) => {
                             provider_stop_reason = witness.stop_reason.clone();
-                            let _ = event_tx.send(AgentEvent::ProviderResponseCaptured {
-                                turn_id: execution.turn_id,
-                                round,
-                                witness,
-                            });
+                            latest_witness = Some(witness);
                         }
                         Some(StreamChunk::ProviderAttempt(mut record)) => {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    record_witness(&mut latest_witness);
                                     provider_stop_reason = None;
                                 }
                                 Some(record.clone())
@@ -2899,6 +2917,7 @@ impl Agent {
                             });
                         }
                         Some(StreamChunk::Error { message }) => {
+                            record_witness(&mut latest_witness);
                             let persisted = self.persist_terminal_response(
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
@@ -2928,6 +2947,7 @@ impl Agent {
                             return Err(failure);
                         }
                         Some(StreamChunk::ProviderAnomaly { message }) => {
+                            record_witness(&mut latest_witness);
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
@@ -2955,6 +2975,7 @@ impl Agent {
             }
         }
 
+        record_witness(&mut latest_witness);
         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
             turn_id: execution.turn_id,
             round,
@@ -3026,8 +3047,8 @@ impl Agent {
 enum ReplyText {
     Held,
     Plain,
-    // A leading object or array may need JSON-aware masking. Keep any
-    // leading whitespace until we know how the reply starts.
+    // Keep a possible JSON object or array until it can be masked as a
+    // document or identified as prose.
     Start(String),
     Masked(StreamMasking),
 }
@@ -3051,7 +3072,10 @@ impl ReplyEvents<'_> {
                 start.push_str(text);
                 match start.trim_start().as_bytes().first() {
                     None => {}
-                    Some(b'{' | b'[') => self.text = ReplyText::Held,
+                    Some(b'{' | b'[')
+                        if serde_json::from_str::<serde_json::Value>(start)
+                            .err()
+                            .is_none_or(|error| error.is_eof()) => {}
                     Some(_) => {
                         let mut masking = StreamMasking::default();
                         let safe = masking.push(start, &self.secrets.current());
@@ -3089,6 +3113,65 @@ impl ReplyEvents<'_> {
                 content: text.to_owned(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_event_tests {
+    use super::*;
+
+    #[test]
+    fn bracket_led_prose_streams_and_still_masks_split_secrets() {
+        for opening in ["[", "{"] {
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let secrets = RegisteredSecretValues::default();
+            secrets.replace(vec!["hidden-value".into()]);
+            let mut reply = ReplyEvents {
+                sender: &sender,
+                text: ReplyText::Start(String::new()),
+                secrets,
+            };
+            reply.push(opening);
+            assert!(events.try_recv().is_err());
+            reply.push("Plain prose] with hidden-");
+            let Ok(AgentEvent::Token { content: prefix }) = events.try_recv() else {
+                panic!("prose should stream before the reply finishes");
+            };
+            reply.push("value at the end");
+            reply.finish("", None);
+            let suffix: String = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    AgentEvent::Token { content } => Some(content),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                format!("{prefix}{suffix}"),
+                format!("{opening}Plain prose] with [REDACTED_SECRET] at the end"),
+            );
+        }
+    }
+
+    #[test]
+    fn possible_json_waits_for_document_masking() {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let secrets = RegisteredSecretValues::default();
+        secrets.replace(vec!["hidden".into()]);
+        let mut reply = ReplyEvents {
+            sender: &sender,
+            text: ReplyText::Start(String::new()),
+            secrets: secrets.clone(),
+        };
+        let mut text = r#"["hi\u0064den"]"#.to_owned();
+        reply.push(&text[..5]);
+        reply.push(&text[5..]);
+        assert!(events.try_recv().is_err());
+        assert!(secrets.mask(&mut text));
+        reply.finish(&text, None);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(AgentEvent::Token { content }) if content == r#"["[REDACTED_SECRET]"]"#
+        ));
     }
 }
 
@@ -4972,6 +5055,11 @@ impl Agent {
             );
         }
         reply_events.finish(&safe_content, None);
+    }
+
+    fn scan_schema_reply(&self, text: &str) -> String {
+        let values = self.storage.registered_secret_values().current();
+        self.scan_output(&mask_reply_secrets(text, &values))
     }
 
     /// Mask registered secret values before scanning for credential patterns.

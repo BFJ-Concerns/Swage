@@ -767,6 +767,265 @@ async fn a_step_after_the_model_call_edits_the_reply_the_turn_keeps() {
     assert_eq!(steps[0].metadata["input"]["text"], "answer");
 }
 
+/// A step after the model call is handed the reply with each registered
+/// secret value masked, as the person and the record see it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_after_the_model_call_is_handed_the_reply_masked() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, _captured_requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks()]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("reply-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"reply-steps\"\nversion = \"1\"\ndescription = \"Marks the reply as checked.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"mark_checked\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("mark_checked", (reply) => ({ ...reply, text: reply.text.includes("answer") ? "saw the value" : "saw it masked" }));"#,
+    )
+    .unwrap();
+    unsafe { std::env::set_var("SWAGE_MODEL_CALL_STEP_SECRET_TEST", "answer") };
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Reply step key".into(),
+            material_kind: "provider_key".into(),
+            owner_kind: "service".into(),
+            backend_kind: "env".into(),
+            scope_kind: "gateway".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some("SWAGE_MODEL_CALL_STEP_SECRET_TEST".into()),
+        })
+        .await
+        .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("reply-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        body + 1,
+        TurnStep {
+            id: "mark_checked".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::After,
+            filler: StepFiller::Plugin {
+                name: "reply-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let thread = storage.list_by_session(session.id).await.unwrap()[0].clone();
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(
+        turns[0].assistant_response.as_deref(),
+        Some("saw it masked")
+    );
+}
+
+/// A step before the model call is handed each round's messages with
+/// registered secret values masked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_the_model_call_is_handed_the_rounds_messages_masked() {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured_requests) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "echo-1".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({"text": "probe-HUSH"}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ],
+        provider_witness_chunks(),
+    ]);
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+        root.path().to_owned(),
+    );
+    let plugin = root.path().join("request-steps");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"request-steps\"\nversion = \"1\"\ndescription = \"Reminds the model of the brief.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"remind\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("remind", ({ messages }) => ({
+            messages: [...messages, {
+                role: "user",
+                content: JSON.stringify(messages).includes("probe-HUSH") ? "saw the value" : "saw it masked"
+            }]
+        }));"#,
+    )
+    .unwrap();
+    unsafe { std::env::set_var("SWAGE_MODEL_CALL_BEFORE_SECRET_TEST", "probe-HUSH") };
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Request step key".into(),
+            material_kind: "provider_key".into(),
+            owner_kind: "service".into(),
+            backend_kind: "env".into(),
+            scope_kind: "gateway".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some("SWAGE_MODEL_CALL_BEFORE_SECRET_TEST".into()),
+        })
+        .await
+        .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("request-steps", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "remind".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "request-steps".into(),
+            },
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // The second round carries the model's call, whose arguments hold the
+    // value: the step is handed them masked, and the round still sends the
+    // call as the model made it.
+    let requests = captured_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]
+            .messages
+            .last()
+            .expect("a message")
+            .text_content(),
+        "saw it masked"
+    );
+    assert!(
+        serde_json::to_string(&requests[1].messages)
+            .unwrap()
+            .contains("probe-HUSH"),
+        "the call the step left alone is sent as the model made it"
+    );
+}
+
 /// A step before the model call edits the messages each round sends, and
 /// its visit records the messages it was given.
 #[tokio::test(flavor = "multi_thread")]

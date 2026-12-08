@@ -7,6 +7,8 @@
 //! revision's steps on each side in order through the shared step runner,
 //! checks each return with [`accept_request`] or [`accept_reply`], and
 //! records each visit with what the step was given beside what it returned.
+//! A step on either side is handed its value with registered secret values
+//! masked, as every added step is (`super::steps`).
 
 use std::sync::Arc;
 

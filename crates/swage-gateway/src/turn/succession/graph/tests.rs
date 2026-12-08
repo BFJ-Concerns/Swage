@@ -167,7 +167,15 @@ async fn assert_succession(
         final_step.metadata["result"]["summary"],
         "prepared → summarised → titled → finished"
     );
+    assert_eq!(
+        final_step.metadata["input"]["summary"], "prepared → summarised → titled",
+        "an after step's visit records the summary it was handed"
+    );
     for event in completed {
+        assert!(
+            event.metadata["input"].is_object(),
+            "every visit records what it was given: {event:?}"
+        );
         assert_eq!(event.metadata["outcome"], "completed");
         assert_eq!(event.metadata["revision"], revision);
         assert_eq!(event.metadata["turn_id"], json!(turn.id));

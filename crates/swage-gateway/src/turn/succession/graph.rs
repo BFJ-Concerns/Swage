@@ -289,6 +289,7 @@ impl SummaryVisit {
         call: StepInvocation<'_>,
         implementation: Option<&str>,
         fallback: Option<&str>,
+        input: &Value,
         result: Result<Value, &SuccessionError>,
     ) {
         crate::turn_graph::steps::record_step(
@@ -300,7 +301,7 @@ impl SummaryVisit {
                 site: self.site.as_str(),
                 implementation,
                 fallback,
-                input: None,
+                input: Some(input),
             },
             result.map_err(ToString::to_string),
         )
@@ -343,6 +344,9 @@ impl SummaryExecutor<'_> {
         let visit = self.visit;
         let mut implementation = None;
         let mut fallback = None;
+        let secrets = crate::turn_graph::steps::StepSecrets::mask(&visit.state, input);
+        let given = secrets.masked().clone();
+        let input = given.clone();
         let value = match &call.step.filler {
             StepFiller::Plugin { name } => {
                 let draw = slot_variant(
@@ -393,14 +397,18 @@ impl SummaryExecutor<'_> {
                 "there is no built-in succession transform".into(),
             )),
         };
-        let result = value.and_then(decode).map_err(|error| {
-            SuccessionError::Summariser(format!("step '{}': {error}", call.step.id))
-        });
+        let result = value
+            .map(|value| secrets.restore(value))
+            .and_then(decode)
+            .map_err(|error| {
+                SuccessionError::Summariser(format!("step '{}': {error}", call.step.id))
+            });
         self.visit
             .record_step(
                 call,
                 implementation.as_deref(),
                 fallback.as_deref(),
+                &given,
                 result.as_ref().map(account),
             )
             .await;
@@ -465,6 +473,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
         input: Self::Input,
     ) -> Result<Self::Output, Self::Error> {
         let visit = self.visit;
+        let given = succession::summary_request_record(&input);
         let result = visit
             .summariser
             .complete(
@@ -479,6 +488,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
                 call,
                 Some(&visit.summariser.describe()),
                 visit.fallback.as_deref(),
+                &given,
                 result.as_ref().map(|summary| json!({ "summary": summary })),
             )
             .await;

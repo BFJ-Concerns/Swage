@@ -334,6 +334,44 @@ async fn subscribed_client_receives_assembly_report_before_tokens() {
     );
 }
 
+/// A turn a socket starts without a client id is announced before its output,
+/// so a view that settled the turn before it from the record shows this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn uncorrelated_socket_turn_is_announced_before_its_output() {
+    let provider = UsageTrackingProvider::new("Hello!", 150, 20);
+    let (router, addr, _storage) = start_test_server(provider).await;
+    let (status, body) = http(&router, "POST", "/api/conversations").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conv_id = body["id"].as_str().unwrap();
+
+    let (mut sink, mut stream) = connect_ws(addr, conv_id).await;
+    ws_send(
+        &mut sink,
+        json!({"type": "send_message", "content": "hello"}),
+    )
+    .await;
+    let events = ws_collect_until(&mut stream, "turn_complete", Duration::from_secs(5)).await;
+
+    let started = events
+        .iter()
+        .position(|event| event["type"] == "turn_started")
+        .unwrap_or_else(|| panic!("expected a turn_started event; got events: {events:?}"));
+    let first_token = events
+        .iter()
+        .position(|event| event["type"] == "token")
+        .unwrap();
+    assert!(
+        started < first_token,
+        "turn_started must precede output: {events:?}"
+    );
+    assert!(events[started].get("client_id").is_none());
+    assert_eq!(
+        events[started]["turn_id"],
+        events.last().unwrap()["turn_id"]
+    );
+    assert!(events[started]["thread_id"].is_string());
+}
+
 /// Journey: Execution Visibility — negative case
 /// Spans: subscription + tool gating + WS handling
 ///

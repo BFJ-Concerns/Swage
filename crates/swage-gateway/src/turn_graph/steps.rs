@@ -3,9 +3,17 @@
 //! Each visit is recorded as a `turn_graph_step` audit event under the
 //! captured revision, whichever site it ran at.
 //!
-//! A transform's output goes on to a tool, a model or another step, so its
-//! host withholds the secrets a filler may read: a value it returns cannot
-//! carry a credential out.
+//! A step runs under its plugin's own grants, so it may read a secret its
+//! serving revision is granted. What it returns goes on to a tool, a model
+//! or another step, so a step that read one may not change which tool calls
+//! run, and the record of every visit masks registered secret values.
+//!
+//! A step is handed a site's value with each registered secret value masked,
+//! as the person and the record see it, whatever the site ([`StepSecrets`]).
+//! What the step hands back unchanged is the site's own value: a part of its
+//! return equal to the masked part it was handed goes on unmasked, so masking
+//! changes nothing a step left alone. Where a step changed a list, a secret
+//! goes back only into the item it came from (`restore_unchanged`).
 
 use std::sync::Arc;
 
@@ -92,6 +100,171 @@ pub(crate) async fn record_step(
     }
 }
 
+/// Why a step failed: the whole account its record keeps, and, where the
+/// failure is the step's own word on the value it was given (a plugin's
+/// thrown error, a return the site refused), that word alone. A site that
+/// tells the model why a step stopped something says the word and never the
+/// account, which names the step and its filler.
+#[derive(Debug, Clone)]
+pub(crate) struct StepFailure {
+    recorded: String,
+    told: Option<String>,
+}
+
+impl StepFailure {
+    /// A failure of the machinery around the step, which says nothing the
+    /// model can act on.
+    pub(crate) fn host(recorded: impl Into<String>) -> Self {
+        Self {
+            recorded: recorded.into(),
+            told: None,
+        }
+    }
+
+    /// A failure in the step's own words, kept under `recorded`.
+    pub(crate) fn told(recorded: impl Into<String>, told: impl Into<String>) -> Self {
+        Self {
+            recorded: recorded.into(),
+            told: Some(told.into()),
+        }
+    }
+
+    /// The step's own word on why it failed, where it gave one.
+    pub(crate) fn reason(&self) -> Option<&str> {
+        self.told.as_deref()
+    }
+
+    fn for_step(self, step: &str) -> Self {
+        Self {
+            recorded: format!("step '{step}': {}", self.recorded),
+            told: self.told,
+        }
+    }
+}
+
+impl std::fmt::Display for StepFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.recorded)
+    }
+}
+
+/// A site's value as a step is handed it, each registered secret value
+/// masked, beside the value itself, to which [`Self::restore`] returns what
+/// the step left alone.
+pub(crate) struct StepSecrets {
+    original: Value,
+    masked: Value,
+}
+
+impl StepSecrets {
+    pub(crate) fn mask(state: &AppState, original: Value) -> Self {
+        let mut masked = original.clone();
+        let secrets = state.storage.registered_secret_values().current();
+        swage_core::secret_masking::mask_json_strings(&mut masked, &secrets);
+        Self { original, masked }
+    }
+
+    /// What the step is handed.
+    pub(crate) fn masked(&self) -> &Value {
+        &self.masked
+    }
+
+    /// `returned` with each part the step handed back as it was given put
+    /// back as the site's own.
+    pub(crate) fn restore(&self, returned: Value) -> Value {
+        restore_unchanged(returned, &self.masked, &self.original)
+    }
+}
+
+/// `returned` with each part the step left as it was given put back as the
+/// site's own: the parts of `masked` a step's return was taken from, beside
+/// the same parts of `original`.
+///
+/// An object's fields are matched by name. An array's items carry no name, so
+/// a returned item equal to one it was handed is that item, wherever the step
+/// moved it; an item the step changed could have come from any item, and a
+/// part of it goes back only where every item it could have come from held
+/// the same value there. A secret therefore never lands in an item other than
+/// its own: an item a step removed, reordered or changed does not lend its
+/// secret to the item now in its place.
+fn restore_unchanged(returned: Value, masked: &Value, original: &Value) -> Value {
+    restore_from(returned, &[(masked, original)])
+}
+
+/// `returned` restored against every part it could have come from, as
+/// `(masked, original)` pairs.
+fn restore_from(returned: Value, sources: &[(&Value, &Value)]) -> Value {
+    if sources.is_empty() {
+        return returned;
+    }
+    if sources.iter().all(|(masked, _)| **masked == returned) {
+        return agreed_original(sources).cloned().unwrap_or(returned);
+    }
+    match returned {
+        Value::Object(fields) => {
+            let objects: Option<Vec<_>> = sources
+                .iter()
+                .map(|(masked, original)| Some((masked.as_object()?, original.as_object()?)))
+                .collect();
+            let Some(objects) = objects else {
+                return Value::Object(fields);
+            };
+            fields
+                .into_iter()
+                .map(|(key, value)| {
+                    let at: Option<Vec<_>> = objects
+                        .iter()
+                        .map(|(masked, original)| Some((masked.get(&key)?, original.get(&key)?)))
+                        .collect();
+                    let value = match at {
+                        Some(at) => restore_from(value, &at),
+                        None => value,
+                    };
+                    (key, value)
+                })
+                .collect()
+        }
+        Value::Array(items) => {
+            let arrays: Option<Vec<_>> = sources
+                .iter()
+                .map(|(masked, original)| Some((masked.as_array()?, original.as_array()?)))
+                .collect();
+            let Some(arrays) = arrays else {
+                return Value::Array(items);
+            };
+            let given: Vec<(&Value, &Value)> = arrays
+                .iter()
+                .flat_map(|(masked, original)| masked.iter().zip(original.iter()))
+                .collect();
+            items
+                .into_iter()
+                .map(|item| {
+                    let same: Vec<_> = given
+                        .iter()
+                        .copied()
+                        .filter(|(masked, _)| **masked == item)
+                        .collect();
+                    if same.is_empty() {
+                        restore_from(item, &given)
+                    } else {
+                        agreed_original(&same).cloned().unwrap_or(item)
+                    }
+                })
+                .collect()
+        }
+        other => other,
+    }
+}
+
+/// The original every source agrees on, if they agree.
+fn agreed_original<'a>(sources: &[(&Value, &'a Value)]) -> Option<&'a Value> {
+    let (_, first) = sources.first()?;
+    sources
+        .iter()
+        .all(|(_, original)| original == first)
+        .then_some(*first)
+}
+
 /// Whether a step's `returned` value changes which tool calls run: the call
 /// a step before a dispatch hands on, or the calls a step after the model
 /// call leaves in its reply. A step that read a secret may not, as a
@@ -159,18 +332,22 @@ impl StepRunner {
         }
     }
 
-    /// Run `call`'s filler over `input`, decode what it returned and record
-    /// the visit. A failed filler, or a value `decode` refuses, is the
-    /// step's failure.
+    /// Run `call`'s filler over `input`, masked ([`StepSecrets`]), decode
+    /// what it returned with what it left alone restored, and record the
+    /// visit. A failed filler, or a value `decode` refuses, is the
+    /// step's failure; what `decode` refuses with is told as the step's own
+    /// word.
     pub(crate) async fn transform<T>(
         &self,
         call: StepInvocation<'_>,
         input: Value,
         decode: impl FnOnce(Value) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, StepFailure> {
         let mut implementation = None;
         let mut fallback = None;
-        let given = input.clone();
+        let secrets = StepSecrets::mask(&self.state, input);
+        let given = secrets.masked().clone();
+        let input = given.clone();
         let value = match &call.step.filler {
             StepFiller::Plugin { name } => {
                 let draw = slot_variant(
@@ -200,15 +377,15 @@ impl StepRunner {
                                         &returned.value,
                                     )
                                 {
-                                    Err("a step that reads a secret cannot change which tool \
-                                         calls run"
-                                        .into())
+                                    let reason = "a step that reads a secret cannot change \
+                                                  which tool calls run";
+                                    Err(StepFailure::told(reason, reason))
                                 } else {
                                     Ok(returned.value)
                                 }
                             })
                     }
-                    Err(reason) => Err(reason),
+                    Err(reason) => Err(StepFailure::host(reason)),
                 }
             }
             StepFiller::Workflow { name } => {
@@ -227,19 +404,22 @@ impl StepRunner {
                 match &self.serving.stop {
                     Some(stop) => tokio::select! {
                         result = run => result,
-                        () = stop.cancelled() => Err("the turn was stopped".into()),
+                        () = stop.cancelled() => Err(StepFailure::host("the turn was stopped")),
                     },
                     None => run.await,
                 }
             }
-            StepFiller::Builtin => Err("the kernel has no added step of its own".into()),
+            StepFiller::Builtin => {
+                Err(StepFailure::host("the kernel has no added step of its own"))
+            }
         };
         let mut recorded = None;
         let result = value.and_then(|value| {
             recorded = Some(value.clone());
-            decode(value)
+            decode(secrets.restore(value))
+                .map_err(|refusal| StepFailure::told(refusal.clone(), refusal))
         });
-        let result = result.map_err(|error| format!("step '{}': {error}", call.step.id));
+        let result = result.map_err(|failure| failure.for_step(&call.step.id));
         record_step(
             &self.state,
             call,
@@ -253,7 +433,7 @@ impl StepRunner {
             },
             match &result {
                 Ok(_) => Ok(recorded.unwrap_or(Value::Null)),
-                Err(error) => Err(error.clone()),
+                Err(failure) => Err(failure.to_string()),
             },
         )
         .await;
@@ -264,6 +444,127 @@ impl StepRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a step hands back as it was given is the site's own; what it
+    /// changed is the step's: a call kept whole, one field of a call's
+    /// arguments, and an item added.
+    #[test]
+    fn what_a_step_left_alone_goes_on_as_the_site_gave_it() {
+        let original = json!({
+            "text": "the key is HUSH",
+            "tool_calls": [
+                { "call_id": "a", "arguments": { "key": "HUSH" } },
+                { "call_id": "b", "arguments": { "key": "HUSH", "path": "x" } }
+            ]
+        });
+        let masked = json!({
+            "text": "the key is [REDACTED_SECRET]",
+            "tool_calls": [
+                { "call_id": "a", "arguments": { "key": "[REDACTED_SECRET]" } },
+                { "call_id": "b", "arguments": { "key": "[REDACTED_SECRET]", "path": "x" } }
+            ]
+        });
+        assert_eq!(
+            restore_unchanged(masked.clone(), &masked, &original),
+            original
+        );
+
+        let returned = json!({
+            "text": "edited",
+            "tool_calls": [
+                { "call_id": "a", "arguments": { "key": "[REDACTED_SECRET]" } },
+                { "call_id": "b", "arguments": { "key": "[REDACTED_SECRET]", "path": "y" } },
+                { "call_id": "c", "arguments": { "path": "z" } }
+            ]
+        });
+        assert_eq!(
+            restore_unchanged(returned, &masked, &original),
+            json!({
+                "text": "edited",
+                "tool_calls": [
+                    { "call_id": "a", "arguments": { "key": "HUSH" } },
+                    { "call_id": "b", "arguments": { "key": "HUSH", "path": "y" } },
+                    { "call_id": "c", "arguments": { "path": "z" } }
+                ]
+            })
+        );
+    }
+
+    /// A secret goes back only into the list item it came from: an item kept
+    /// whole is itself wherever it moves, and an item the step changed takes
+    /// back only what every item it could have come from agreed on.
+    #[test]
+    fn a_secret_never_goes_back_into_another_items_place() {
+        let masked_key = json!(swage_core::secret_masking::REDACTED_SECRET);
+        let original = json!([
+            { "label": "A", "key": "secret-A" },
+            { "label": "B", "key": "secret-B" }
+        ]);
+        let masked = json!([
+            { "label": "A", "key": masked_key },
+            { "label": "B", "key": masked_key }
+        ]);
+
+        // The first item removed, the second kept whole.
+        let kept_second = json!([{ "label": "B", "key": masked_key }]);
+        assert_eq!(
+            restore_unchanged(kept_second, &masked, &original),
+            json!([{ "label": "B", "key": "secret-B" }])
+        );
+        // A reply's calls: the first dropped, the second handed back as given.
+        let reply = |calls: Value| json!({ "text": "", "tool_calls": calls });
+        assert_eq!(
+            restore_unchanged(
+                reply(json!([{ "label": "B", "key": masked_key }])),
+                &reply(masked.clone()),
+                &reply(original.clone())
+            ),
+            reply(json!([{ "label": "B", "key": "secret-B" }]))
+        );
+        // Swapped, each kept whole.
+        assert_eq!(
+            restore_unchanged(
+                json!([masked[1].clone(), masked[0].clone()]),
+                &masked,
+                &original
+            ),
+            json!([original[1].clone(), original[0].clone()])
+        );
+        // Changed in place or swapped and changed: either item could be the
+        // source, and they hold different secrets, so none goes back.
+        let edited = json!([
+            { "label": "B", "key": masked_key, "note": 1 },
+            { "label": "A", "key": masked_key, "note": 2 }
+        ]);
+        assert_eq!(
+            restore_unchanged(edited.clone(), &masked, &original),
+            edited
+        );
+        // The first removed and the second changed.
+        let second_changed = json!([{ "label": "B", "key": masked_key, "note": 1 }]);
+        assert_eq!(
+            restore_unchanged(second_changed.clone(), &masked, &original),
+            second_changed
+        );
+
+        // Two items that look alike once masked are told apart by nothing.
+        let alike = json!([{ "key": "secret-A" }, { "key": "secret-B" }]);
+        let alike_masked = json!([{ "key": masked_key }, { "key": masked_key }]);
+        let one = json!([{ "key": masked_key }]);
+        assert_eq!(restore_unchanged(one.clone(), &alike_masked, &alike), one);
+
+        // A single item changed in place has only itself to come from.
+        let single = json!([{ "label": "A", "key": "secret-A" }]);
+        let single_masked = json!([{ "label": "A", "key": masked_key }]);
+        assert_eq!(
+            restore_unchanged(
+                json!([{ "label": "A2", "key": masked_key }]),
+                &single_masked,
+                &single
+            ),
+            json!([{ "label": "A2", "key": "secret-A" }])
+        );
+    }
 
     /// Only a step that chooses a tool call is held to it: the call a step
     /// before a dispatch hands on and the calls a reply keeps. Text, results
