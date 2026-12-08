@@ -44,6 +44,7 @@ pub(crate) struct MockStorage {
     fail_skill_activations: AtomicBool,
     pub(crate) fail_audit_writes: AtomicBool,
     pub(crate) fail_audit_reads: AtomicBool,
+    fail_audit_writes_of_kind: std::sync::Mutex<Option<&'static str>>,
     fail_snapshot_writes: AtomicBool,
     fail_tool_call_settlement: AtomicBool,
     fail_tool_call_creates: AtomicBool,
@@ -641,6 +642,7 @@ impl MockStorage {
             fail_skill_activations: AtomicBool::new(false),
             fail_audit_writes: AtomicBool::new(false),
             fail_audit_reads: AtomicBool::new(false),
+            fail_audit_writes_of_kind: std::sync::Mutex::new(None),
             fail_snapshot_writes: AtomicBool::new(false),
             fail_tool_call_settlement: AtomicBool::new(false),
             fail_tool_call_creates: AtomicBool::new(false),
@@ -706,6 +708,12 @@ impl MockStorage {
 
     pub(crate) fn fail_audit_writes(&self) {
         self.fail_audit_writes.store(true, Ordering::SeqCst);
+    }
+
+    /// Fail only the audit writes of one event kind, so a test can lose a
+    /// record while the trail stays writable for what reports the loss.
+    pub(crate) fn fail_audit_writes_of(&self, event_kind: &'static str) {
+        *self.fail_audit_writes_of_kind.lock().unwrap() = Some(event_kind);
     }
 
     pub(crate) fn fail_workflow_attempt_writes(&self) {
@@ -3841,7 +3849,9 @@ impl swage_storage::store::AuditStore for MockStorage {
         &self,
         event: swage_storage::NewAuditEvent,
     ) -> Result<swage_storage::AuditEvent, StorageError> {
-        if self.fail_audit_writes.load(Ordering::SeqCst) {
+        if self.fail_audit_writes.load(Ordering::SeqCst)
+            || *self.fail_audit_writes_of_kind.lock().unwrap() == Some(event.event_kind.as_str())
+        {
             return Err(StorageError::QueryFailed(
                 "injected audit write failure".into(),
             ));
