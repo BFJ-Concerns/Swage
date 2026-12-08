@@ -504,7 +504,7 @@
   // turn's account: the request itself when no reply came, or — under a
   // partial reply — the request that partial reply answered.
   function retryRequest(message: (typeof messages)[number]): ReturnType<typeof turnRequest> {
-    if (message.turn_state !== "failed" || !isLastTurnMessage(message)) return null;
+    if (threadAbandoned || message.turn_state !== "failed" || !isLastTurnMessage(message)) return null;
     if (endedWithoutReply(message) && !message.turn_id) return message;
     return turnRequest(message);
   }
@@ -677,7 +677,7 @@
             {/if}
           </div>
         {/if}
-        {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore}
+        {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore && !threadAbandoned}
           {@const input = turnRequest(message)}
           {#if input !== null}
             <button class="branch-link" disabled={isStreaming} onclick={() => retry(input)}>Retry request</button>

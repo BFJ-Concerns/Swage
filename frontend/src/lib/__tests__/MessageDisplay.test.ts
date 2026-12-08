@@ -402,6 +402,25 @@ describe("turn context inspector trigger", () => {
     }
   });
 
+  it("keeps refusal and failure accounts visible without offering Retry on an abandoned branch", () => {
+    const messages: MessageView[] = [
+      { role: "user", origin: "user", content: "Read the document.", timestamp: "2026-10-05T12:00:00Z", turn_id: "refused-turn" },
+      { role: "user", origin: "platform", content: "The model refused this request.", timestamp: "2026-10-05T12:00:01Z", turn_id: "refused-turn", turn_state: "refused" },
+      { role: "user", origin: "user", content: "Summarise the document.", timestamp: "2026-10-05T12:00:02Z", turn_id: "failed-turn", turn_state: "failed", failure_message: "Provider disconnected" },
+      { role: "user", origin: "user", content: "Review the document.", timestamp: "2026-10-05T12:00:03Z", turn_id: "no-reply-turn", turn_state: "failed" },
+    ];
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore(messages), streamingStore: makeStreamingStore(), threadAbandoned: true },
+    });
+    expect(document.body.textContent).toContain("The model refused this request.");
+    expect(document.body.textContent).toContain("Provider disconnected");
+    expect(document.body.textContent).toContain("No reply");
+    const buttons = Array.from(document.querySelectorAll("button"), button => button.textContent?.trim());
+    expect(buttons).not.toContain("Retry");
+    expect(buttons).not.toContain("Retry request");
+  });
+
   it("retries every person input in a drained refused turn in recorded order", async () => {
     const messages: MessageView[] = [
       { role: "user", origin: "user", content: "Unrelated request", timestamp: "2026-10-04T19:00:00Z", turn_id: "older-turn" },
