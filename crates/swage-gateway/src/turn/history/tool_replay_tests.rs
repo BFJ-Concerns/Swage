@@ -240,6 +240,31 @@ async fn a_saved_tool_image_reaches_the_first_request_of_a_later_turn() {
     );
 }
 
+/// Every saved image the replayed text leaves out is named, including one
+/// whose path the text holds only as the start of a longer path.
+#[test]
+fn a_replay_names_each_saved_path_its_text_leaves_out() {
+    let image = |path: &str| swage_core::ToolResultImage {
+        path: path.into(),
+        media_type: "image/png".into(),
+        width: None,
+        height: None,
+        data: None,
+    };
+    let images = [
+        image("/out/shot.png"),
+        image("/out/second.png"),
+        image("/out/kept.png"),
+    ];
+    let text = r#"{"images":[{"path":"/out/shot.png.backup"},{"path":"/out/kept.png"}"#;
+
+    assert_eq!(
+        with_image_paths(text.into(), &images),
+        format!("Images this result saved: /out/shot.png, /out/second.png\n{text}")
+    );
+    assert_eq!(with_image_paths(text.into(), &images[2..]), text);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() {
     let _guard = crate::secret::tests::with_secret_env().await;
