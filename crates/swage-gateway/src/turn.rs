@@ -310,6 +310,7 @@ async fn coordinate_turn(
         attachments,
         origin,
         client_id,
+        instructions,
     } = input;
 
     let cancel_token = match &authority {
@@ -406,7 +407,7 @@ async fn coordinate_turn(
     let (mut config, task_defines_output_retries, browser) = {
         let _settings = state.config_updates.lock().await;
         let (config, output_retries) =
-            resolve_turn_admission_config(state, &scope, &session).await?;
+            resolve_turn_admission_config(state, &scope, &session, instructions.as_deref()).await?;
         let browser = state
             .browser_runtime
             .for_turn(session_id.to_string(), &config)

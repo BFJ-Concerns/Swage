@@ -1133,9 +1133,10 @@ async fn resolve_agent_call_config(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config = crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id)
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut config =
+        crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id, None)
+            .await
+            .map_err(|error| error.to_string())?;
     if let Some(scope) = catalogue_scope {
         let scoped = super::staffing::scoped_catalogue_config(state, scope)
             .await

@@ -381,6 +381,7 @@ async fn drain_claimed(
         // rebuilt from, and the turn admits each row's against its provider.
         let input = TurnInput {
             client_id: None,
+            instructions: None,
             text: turn.user_input.clone().unwrap_or_default(),
             attachments: Vec::new(),
             origin: drained
