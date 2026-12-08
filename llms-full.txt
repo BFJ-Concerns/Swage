@@ -1719,9 +1719,12 @@ accepts:
 Vision is claimed only where the adapter's message conversion maps
 `ContentPart::ImageUrl` to the wire body (`Protocol::carries_images`). Turn admission resolves the
 capability per turn from the selected model's provider (see *Intake check*).
-The copy resolved at startup from the default model (`for_config`) and held
-in `AppState.workflow_capabilities` serves the capabilities route and
-material-attachment classification (`attachment.rs`), not image admission.
+The copy resolved at startup from the default provider's protocol
+(`for_protocol`, the adapter's ceiling, never narrowed by one model's
+answer) and held in `AppState.workflow_capabilities` serves the
+capabilities route and material-attachment classification
+(`attachment.rs`), not image admission: an upload is kept for whichever
+model a session uses.
 
 ### Models that read images
 
@@ -3023,28 +3026,43 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
 - `GatewayExecutionStrategy::execute` (`tool_executor.rs`) calls
   `save_inline_result_images` (`tool/result_images.rs`) after every call,
   built-in or plugin: each `{data}` entry is decoded, sniffed and written
-  through `create_tool_output_artifact` as `image-<n>.<ext>` in the call's
-  tool-output directory, and the entry becomes `{path}`.
+  through `create_pending_tool_output_artifact` as `image-<n>.<ext>` in the
+  call's tool-output directory (removed unless the write completes), and
+  the entry becomes `{path}`.
 - The agent loop (`swage-agent/src/agent.rs`, `take_result_images`)
-  resolves each path against the call's working directory, allowed paths
-  and tool-output directory (`ImageReach`), canonicalises it, sniffs the
+  resolves each path against the turn's reach (`Agent::image_reach` →
+  `ImageReach`): the working directory, `allowed_paths` and
+  `<tool_output_directory>/.swage/tool-output` (`TOOL_OUTPUT_ROOT`), less
+  `AgentConfig.private_places` — the sandbox's masked paths
+  (`tool::workspace::private_place_paths`, set in `runtime_launch.rs`),
+  open only through a root at or beneath them. It canonicalises it, sniffs the
   bytes (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB) and
   rewrites the entry to `{path, media_type, width?, height?}`; a refused
   entry gains `not_attached: <reason>`. The rewritten result is the stored
-  record and the `ToolEnd` content. Each accepted image becomes a
+  record and the `ToolEnd` content; a record that cannot be settled drops
+  the call's images with its result. Each accepted image becomes a
   `ToolResultImage` on the round's `ToolReplayPart::ToolResult` (`images`,
   `data: None`), attached by `ChatMessage::with_result_images`.
 - History rebuild (`turn/history.rs`, `record_result_images`) recovers the
-  same entries from each stored record's result.
-- Before every provider round, `carry_recent_result_images`
-  (`swage-core/src/model_images.rs`) loads the newest
-  `AgentConfig.recent_result_images` images (`load_result_image`:
-  `O_NOFOLLOW`, size cap, re-sniff) as base64 `data` and clears `data` on
-  the rest. The count is `turn_recent_result_images`: zero where the
-  session model reads none, else `[tools] recent_result_images`, else the
-  session's draw at `turn.recent_result_images`
-  (`LOCATION_RECENT_RESULT_IMAGES`, authored variant
-  `AUTHORED_RECENT_RESULT_IMAGES` = 3).
+  same entries from each stored record's result, and `with_image_paths`
+  names on a line before the replay any path its stored preview cut off.
+- In the main agent loop only (not turn-graph tool steps or plugin slot
+  calls), `Agent::carry_recent_result_images` runs on the assembled context
+  before the compaction threshold check, and in `consume_provider_stream`
+  on the messages each request sends, after the before-model steps. It
+  calls `swage_core::carry_recent_result_images`, which loads the newest
+  `AgentConfig.recent_result_images` images (`ImageReach::load`: re-resolved
+  through the turn's reach, opened component by component without
+  following links and with `O_NONBLOCK`, size cap, re-sniff) as base64
+  `data` and clears `data` on the rest. The count is
+  `turn_recent_result_images`: zero where the session model reads none,
+  else `[tools] recent_result_images`, else the session's draw at
+  `turn.recent_result_images` (`LOCATION_RECENT_RESULT_IMAGES`, only the
+  authored variant `AUTHORED_RECENT_RESULT_IMAGES` = 3 registered), drawn
+  only where `recent_result_images_drawn` says the count is open.
+- `ProviderConfig::messages_for_model` gives a model that reads no images
+  `ChatMessage::without_images`: attached `ImageUrl` parts become the
+  `IMAGE_NOT_SENT` note and result images lose their `data`.
 - Adapters emit only images with `data`: Anthropic image blocks after a
   text block in `tool_result.content`; Responses `FunctionOutput::Parts`
   (`input_text` then `input_image`); Gemini `functionResponse.parts`
