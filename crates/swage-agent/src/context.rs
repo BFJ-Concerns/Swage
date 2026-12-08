@@ -78,6 +78,10 @@ pub struct AgentToolContext {
     pub call_id: Option<String>,
     /// The turn_id for the currently executing turn.
     pub turn_id: Option<uuid::Uuid>,
+    /// The roots the turn's calls were granted beyond their configured
+    /// paths, shared with the turn that reads its tool-result images
+    /// through them.
+    pub granted_roots: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
 }
 
 impl AgentToolContext {
@@ -104,6 +108,7 @@ impl AgentToolContext {
             user_info: None,
             call_id: None,
             turn_id: None,
+            granted_roots: Default::default(),
         }
     }
 
@@ -126,6 +131,23 @@ impl AgentToolContext {
     }
 }
 
+/// Add to `granted` each of `roots` that neither `configured` nor `granted`
+/// already holds.
+pub(crate) fn grant_roots_beyond(
+    granted: &std::sync::Mutex<Vec<PathBuf>>,
+    configured: &[PathBuf],
+    roots: &[PathBuf],
+) {
+    let Ok(mut granted) = granted.lock() else {
+        return;
+    };
+    for root in roots {
+        if !configured.contains(root) && !granted.contains(root) {
+            granted.push(root.clone());
+        }
+    }
+}
+
 impl ToolContext for AgentToolContext {
     fn questions(&self) -> Option<std::sync::Arc<dyn swage_tool::question::AskQuestion>> {
         self.questions.clone()
@@ -138,6 +160,10 @@ impl ToolContext for AgentToolContext {
     fn mark_execution_started(&self) {
         self.execution_started
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn grant_roots(&self, roots: &[PathBuf]) {
+        grant_roots_beyond(&self.granted_roots, &self.allowed_paths, roots);
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -197,6 +223,21 @@ mod tests {
     fn new_defaults_to_empty_allowed_paths() {
         let ctx = AgentToolContext::new("a", "s", "/w");
         assert!(ctx.allowed_paths.is_empty());
+    }
+
+    #[test]
+    fn roots_granted_through_a_clone_reach_the_turn_once_each() {
+        let ctx = AgentToolContext {
+            allowed_paths: vec![PathBuf::from("/work")],
+            ..AgentToolContext::new("a", "s", "/w")
+        };
+        let call: &dyn ToolContext = &ctx.clone();
+        call.grant_roots(&["/work".into(), "/attached".into()]);
+        call.grant_roots(&["/attached".into()]);
+        assert_eq!(
+            *ctx.granted_roots.lock().unwrap(),
+            [PathBuf::from("/attached")]
+        );
     }
 
     #[test]

@@ -531,6 +531,7 @@ impl GatewayExecutionStrategy {
             &mut gateway_ctx.base.allowed_paths,
         )
         .await;
+        ctx.grant_roots(&gateway_ctx.base.allowed_paths);
 
         if let Some(device) = self
             .device
@@ -1051,8 +1052,9 @@ mod tests {
     }
 
     /// A folder attached to the session's topic after the turn fixed its
-    /// roots is the turn's to read at its next call. A location the person
-    /// allowed that is also an untrusted attachment's folder stays allowed.
+    /// roots is the turn's to read at its next call, and to read the
+    /// call's images from. A location the person allowed that is also an
+    /// untrusted attachment's folder stays allowed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_tool_follows_the_attachments_as_they_stand_at_each_call() {
         use swage_storage::store::TopicStore;
@@ -1078,13 +1080,16 @@ mod tests {
         let attached = tempfile::tempdir().unwrap();
         let folder = attached.path().canonicalize().unwrap();
         std::fs::write(folder.join("notes.txt"), "attached mid-turn").unwrap();
-        let mut ctx = MockToolContext::new("agent", session.id.to_string());
-        ctx.working_directory = scratch.path().to_path_buf();
+        let mut ctx = swage_agent::context::AgentToolContext::new(
+            "agent",
+            session.id.to_string(),
+            scratch.path(),
+        );
         let tool = crate::tool::file_read::FileReadTool {
             max_output_bytes: 1_000,
         };
         let path = folder.join("notes.txt").to_string_lossy().into_owned();
-        let read = async |ctx: &MockToolContext| {
+        let read = async |ctx: &swage_agent::context::AgentToolContext| {
             executor
                 .execute(&tool, "file_read", &json!({ "path": path }), ctx)
                 .await
@@ -1102,6 +1107,11 @@ mod tests {
             .unwrap();
         let output = read(&ctx).await.expect("the attached folder is readable");
         assert_eq!(output["output"], "attached mid-turn");
+        assert_eq!(
+            ctx.granted_roots.lock().unwrap().as_slice(),
+            std::slice::from_ref(&folder),
+            "the turn reads the call's images from the attached folder"
+        );
 
         storage
             .set_workspace_trust(attachment.id, false)

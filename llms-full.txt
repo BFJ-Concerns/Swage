@@ -3037,7 +3037,9 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   `ImageReach`): the working directory, `allowed_paths`, the session's
   remembered location answers, the roots this turn's calls were granted
   (`Agent::grant_image_roots`, kept as each granted call is dispatched in
-  `dispatch_into_locations`) and `<tool_output_directory>/.swage/tool-output`
+  `dispatch_into_locations`, and `ToolContext::grant_roots`, through which
+  the gateway's `run_call` reports the folders `refresh_attachment_roots`
+  added while the turn runs) and `<tool_output_directory>/.swage/tool-output`
   (`TOOL_OUTPUT_ROOT`, resolved through `tool_output_directory` alone, so a
   link in its place reaches nothing), less `AgentConfig.private_places` —
   the sandbox's masked paths (`tool::workspace::private_place_paths`, set in

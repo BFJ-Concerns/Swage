@@ -1838,7 +1838,7 @@ pub struct Agent {
     pub(crate) records_failure_explanation: bool,
     /// The locations this turn's calls were granted beyond the configured
     /// paths, through which the turn also reads its tool-result images.
-    pub(crate) granted_image_roots: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    pub(crate) granted_image_roots: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4210,14 +4210,11 @@ impl Agent {
     /// beyond the configured paths, so the images it returns from them are
     /// read for the rest of the turn.
     fn grant_image_roots(&self, reached: &[std::path::PathBuf]) {
-        let Ok(mut granted) = self.granted_image_roots.lock() else {
-            return;
-        };
-        for root in reached {
-            if !self.config.allowed_paths.contains(root) && !granted.contains(root) {
-                granted.push(root.clone());
-            }
-        }
+        crate::context::grant_roots_beyond(
+            &self.granted_image_roots,
+            &self.config.allowed_paths,
+            reached,
+        );
     }
 
     /// Dispatch a single tool call through the dispatcher, handling the
@@ -4271,6 +4268,7 @@ impl Agent {
             admission: admission.clone(),
             allowed_paths: self.config.allowed_paths.clone(),
             tool_output_directory: self.config.tool_output_directory.clone(),
+            granted_roots: Arc::clone(&self.granted_image_roots),
             ..ctx
         };
         let dispatch_started_at = std::time::Instant::now();
