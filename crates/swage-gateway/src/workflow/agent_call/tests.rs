@@ -1636,7 +1636,7 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let source = r#"return await agent("slow work", {
-        effort: "high", timeoutMs: 10000, maxAttempts: 1
+        effort: "high", timeoutMs: 1000, maxAttempts: 1
     });"#;
     let run = storage
         .create_workflow_run(NewWorkflowRun {
@@ -1680,7 +1680,7 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
         .expect("timed-out agent call");
     assert_eq!(agent_call.status, "failed");
     assert_eq!(agent_call.request["effort"], "high");
-    assert_eq!(agent_call.request["timeout_ms"], 10000);
+    assert_eq!(agent_call.request["timeout_ms"], 1000);
     assert!(
         agent_call
             .error_message

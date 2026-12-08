@@ -4,7 +4,7 @@
 //! The trait is extensible for provider-specific counting in future.
 
 use swage_core::{message::ChatMessage, render_message_for_model_context};
-use tiktoken_rs::{CoreBPE, cl100k_base, o200k_base};
+use tiktoken_rs::{CoreBPE, cl100k_base_singleton, o200k_base_singleton};
 
 /// Synchronous token counting over text and message sequences.
 ///
@@ -28,8 +28,12 @@ pub trait Tokeniser: Send + Sync {
 /// (GPT-4o / o1 / o3 series) based on the model name supplied at
 /// construction. Accepts ~5–15% estimation error for non-OpenAI models —
 /// a reasonable trade-off for a synchronous, offline counter.
+///
+/// Each encoding is built once per process and shared: building one decodes
+/// its whole vocabulary and compiles its pattern, which costs more than the
+/// counting a turn does with it.
 pub struct TiktokenTokeniser {
-    bpe: CoreBPE,
+    bpe: &'static CoreBPE,
 }
 
 impl TiktokenTokeniser {
@@ -40,10 +44,10 @@ impl TiktokenTokeniser {
     /// unknown model string.
     pub fn new(model: &str) -> Self {
         let bpe = if is_o200k_model(model) {
-            o200k_base().expect("o200k_base tokeniser failed to initialise")
+            o200k_base_singleton()
         } else {
             // cl100k_base is used for GPT-4, Claude, and unknown models.
-            cl100k_base().expect("cl100k_base tokeniser failed to initialise")
+            cl100k_base_singleton()
         };
         Self { bpe }
     }

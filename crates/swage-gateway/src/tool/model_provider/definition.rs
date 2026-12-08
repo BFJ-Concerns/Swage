@@ -3,37 +3,40 @@ use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "List the model providers this installation is configured with and the models each \
      serves, or change one model's settings: its default reasoning effort, how far its \
-     earlier reasoning is sent back to it, and whether it is the default model. `list` \
-     returns every provider under its id with its display name, protocol, endpoint and \
-     whether a credential is stored for it, and under each provider its models: each \
-     model's id in the catalogue, the provider's own name for it, its aliases, context \
-     window and default reasoning effort. Each model also carries `reasoning_replay`, how \
-     far its earlier reasoning is sent back as things stand, in the values the argument of \
-     that name takes, and `reasoning_replay_source`, which is `model` where that value was \
-     set for the model and `provider_default` where the model sets none and its provider's \
-     default applies. Reasoning cannot be sent back through a provider whose `protocol` is \
-     `codex` or `plugin`: every model on one is listed as `off` from `provider_default`, \
-     and no call changes that. `list` also names the default model, which a session uses \
-     when neither the person nor its agent definition picks another. That is the one \
-     default model there is: such a session is served by the provider the default model \
-     belongs to, and no provider is a default apart from it. `update` changes one model's \
-     default effort, changes how far its earlier reasoning is sent back, makes it the \
-     default model, or does any of these in one call, and returns the model's default \
-     effort, its `reasoning_replay` with its source, and the default model, as they then \
-     stand. An `update` that carries `reasoning_replay` for a model on a `codex` or \
+     earlier reasoning is sent back to it, and whether it is the installation's default \
+     model. `list` returns every provider under its id with its display name, protocol, \
+     endpoint and whether a credential is stored for it, and under each provider its \
+     models: each model's id in the catalogue, the provider's own name for it, its \
+     aliases, context window and default reasoning effort. Each model also carries \
+     `reasoning_replay`, how far its earlier reasoning is sent back as things stand, in the \
+     values the argument of that name takes, and `reasoning_replay_source`, which is \
+     `model` where that value was set for the model and `provider_default` where the model \
+     sets none and its provider's default applies. Reasoning cannot be sent back through a \
+     provider whose `protocol` is `codex` or `plugin`: every model on one is listed as \
+     `off` from `provider_default`, and no call changes that. `list` also names, as \
+     `default_model`, the installation's default model: the one a session uses unless the \
+     person or its agent definition picks another. A topic whose own configuration names a model overrides this default for its \
+     sessions; this tool neither shows nor changes a topic's own model, and `topic` lists \
+     the model each topic's sessions use by default. No provider is a default in its own \
+     right: a session on the installation's default model is served by the provider that \
+     model belongs to. `update` changes one model's default effort, changes how far its \
+     earlier reasoning is sent back, makes it the installation's default model, or does \
+     any of these in one call, and returns the model's default effort, its \
+     `reasoning_replay` with its source, and the installation's default model, as they \
+     then stand. An `update` that carries `reasoning_replay` for a model on a `codex` or \
      `plugin` provider is refused whatever value it gives, null included, and changes \
-     nothing it named; that model's default effort and its place as the default model are \
-     changed by an `update` that leaves `reasoning_replay` out.\n\n\
+     nothing it named; that model's default effort and its place as the installation's \
+     default model are changed by an `update` that leaves `reasoning_replay` out.\n\n\
      It applies when the person asks which providers or models are configured, or asks for \
      one of these settings to be changed. A request to make a provider the default is a \
-     request for one of its models to become the default model; where the provider serves \
-     more than one and the person has not said which, ask them. Whether a model reasons, \
-     and how hard, is `default_effort`. `reasoning_replay` governs only what is done with \
-     reasoning the model has already produced, and is the one to change when a provider \
-     refuses or mishandles requests that carry that reasoning, or when a model that reasons \
-     is not getting its reasoning back. For the model ids an agent definition or a workflow \
-     call may name, and the effort levels each model is served at, use `model_list`; to \
-     give one agent its own model, use `agent_definition`.\n\n\
+     request for one of its models to become the installation's default model; where the \
+     provider serves more than one and the person has not said which, ask them. Whether a \
+     model reasons, and how hard, is `default_effort`. `reasoning_replay` governs only \
+     what is done with reasoning the model has already produced, and is the one to change \
+     when a provider refuses or mishandles requests that carry that reasoning, or when a \
+     model that reasons is not getting its reasoning back. For the model ids an agent \
+     definition or a workflow call may name, and the effort levels each model is served \
+     at, use `model_list`; to give one agent its own model, use `agent_definition`.\n\n\
      An `update` changes Settings for the whole installation, not only this session. It \
      is in force for turns that start after it: a session whose model or effort was chosen \
      when it started keeps that choice, while a change to `reasoning_replay` reaches every \
@@ -61,7 +64,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider with its models and the default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay` and `make_default`, and is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`."
+                "description": "Use list alone to read every provider with its models and the installation's default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay` and `make_default`, and is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`."
             },
             "provider": {
                 "type": "string",
@@ -83,7 +86,7 @@ pub(super) fn parameters() -> Value {
             },
             "make_default": {
                 "const": true,
-                "description": "For update: makes the model the default model, so a session that picks no model runs on it, served by its provider. The model that was the default stops being it. To move the default, call update on the model that should become it."
+                "description": "For update: makes the model the installation's default model, so a session that picks no model runs on it, served by its provider, except in a topic whose own configuration names a model. The model that was the default stops being it. To move the default, call update on the model that should become it."
             }
         },
         "required": ["action"],

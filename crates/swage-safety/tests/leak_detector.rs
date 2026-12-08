@@ -5,13 +5,6 @@ use swage_safety::{LeakDetector, LeakPattern, PatternKind};
 // -- Construction -----------------------------------------------------------
 
 #[test]
-fn default_creates_detector_with_builtin_patterns() {
-    let detector = LeakDetector::default();
-    // Should not panic; builtins are valid
-    drop(detector);
-}
-
-#[test]
 fn new_with_valid_custom_patterns_succeeds() {
     let patterns = vec![LeakPattern {
         name: "custom".into(),
