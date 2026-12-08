@@ -20,6 +20,12 @@
 //! reply text. Tool status and the curator's page references come from the
 //! host's execution record. A failure after an effect starts cannot retry
 //! that effect through a fallback.
+//!
+//! A body whose work is an agent turn asks the host to run it
+//! ([`PluginHost::run_turn`](swage_plugin::PluginHost::run_turn), under the
+//! `run_turn` grant) and builds the site's output from the turn the host
+//! recorded. The shipped curator, `shipped/plugins/memory-curator`, is the
+//! example: it maps a `PluginTurnReply` to a `CuratorOutput`.
 
 use async_trait::async_trait;
 use swage_protocol::client::turn_graph::{StepPosition, TurnSlot, TurnStep};
