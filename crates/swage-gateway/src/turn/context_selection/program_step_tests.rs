@@ -965,6 +965,11 @@ async fn supplied_reasoning_is_sent_or_recorded_as_left_out_from_every_step_site
             StepPosition::After,
             "async ({ messages }) => ({ messages: [...messages, ...(await written())] })",
         ),
+        (
+            TurnSlot::ContextProgram,
+            StepPosition::Body,
+            "async () => ({ messages: await written() })",
+        ),
     ];
     for (slot, position, handler) in sites {
         for accepted in [true, false] {
@@ -1003,14 +1008,21 @@ async fn supplied_reasoning_is_sent_or_recorded_as_left_out_from_every_step_site
             state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
             let plugin = root.path().join("reasoning-steps");
             std::fs::create_dir_all(&plugin).unwrap();
+            // A body is served by the plugin's slot named for the turn
+            // slot; a step by the slot named for the step.
+            let provided = if position == StepPosition::Body {
+                "context_program"
+            } else {
+                "reason"
+            };
             std::fs::write(
                 plugin.join("plugin.toml"),
-                "name = \"reasoning-steps\"\nversion = \"1\"\ndescription = \"Supplies reasoning.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"reason\"\n",
+                format!("name = \"reasoning-steps\"\nversion = \"1\"\ndescription = \"Supplies reasoning.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"{provided}\"\n"),
             )
             .unwrap();
             std::fs::write(
                 plugin.join("plugin.js"),
-                format!("{WRITE}\nswage.provide.slot(\"reason\", {handler});"),
+                format!("{WRITE}\nswage.provide.slot(\"{provided}\", {handler});"),
             )
             .unwrap();
             state.plugins.install(&plugin, &[], None).await.unwrap();
@@ -1028,22 +1040,21 @@ async fn supplied_reasoning_is_sent_or_recorded_as_left_out_from_every_step_site
                 .iter()
                 .position(|step| step.slot == slot)
                 .unwrap();
-            let at = if position == StepPosition::Before {
-                body
-            } else {
-                body + 1
+            let filler = StepFiller::Plugin {
+                name: "reasoning-steps".into(),
             };
-            graph.steps.insert(
-                at,
-                TurnStep {
-                    id: "reason".into(),
-                    slot,
-                    position,
-                    filler: StepFiller::Plugin {
-                        name: "reasoning-steps".into(),
+            match position {
+                StepPosition::Body => graph.steps[body].filler = filler,
+                StepPosition::Before | StepPosition::After => graph.steps.insert(
+                    body + usize::from(position == StepPosition::After),
+                    TurnStep {
+                        id: "reason".into(),
+                        slot,
+                        position,
+                        filler,
                     },
-                },
-            );
+                ),
+            }
             let revision = state.turn_graph.propose(graph, None).await.unwrap();
             assert_eq!(
                 revision.activation,
