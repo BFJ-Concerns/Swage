@@ -24,6 +24,8 @@ type RecordRefresh = {
   reportFailure?: boolean;
   /** A branch switch reads its transcript and keeps the conversation's shared queue. */
   refreshQueue?: boolean;
+  /** Only these waiting sends predate the read and can be reported missing. */
+  checkMissing?: ReadonlySet<string>;
   /** Local rows present when this ending was first observed, including on retries. */
   before?: MessageView[];
 };
@@ -161,7 +163,7 @@ function sortByRecency(list: ConversationSummary[]): ConversationSummary[] {
 const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "awaiting_approval", "delegating"]);
 
 export function createConversationStore(
-  onRecordRead?: (record: ConversationDetail, threadId: string | null) => void,
+  onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: ReadonlySet<string>) => void,
 ): ConversationStore & {
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
@@ -330,7 +332,7 @@ export function createConversationStore(
     threadId: string | null,
     {
       isCurrent = () => true, accepts = () => true, reportFailure = false,
-      refreshQueue = true, before,
+      refreshQueue = true, before, checkMissing,
     }: RecordRefresh = {},
   ): Promise<ConversationDetail | undefined> {
     const read = ++nextRecordRead;
@@ -368,7 +370,7 @@ export function createConversationStore(
     }
 
     // Waiting sends can use the record even when a newer read installed the view.
-    onRecordRead?.(record, branchId);
+    onRecordRead?.(record, branchId, checkMissing);
     if (!canInstall(key)) return;
     installedTranscriptReads.set(key, read);
     markIncomplete(key, false);

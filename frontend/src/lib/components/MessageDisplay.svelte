@@ -822,6 +822,13 @@
         <div class="message-content user-content queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
         {#if send.unconfirmed}
           <p class="waiting-note" role="status">{send.unconfirmed}</p>
+          <div class="error-actions">
+            <button type="button" class="branch-link" onclick={() => {
+              if (streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
+            }}>Send again</button>
+            <button type="button" class="branch-link"
+              onclick={() => streamingStore?.clearUnconfirmedSend?.(send.client_id)}>Clear</button>
+          </div>
         {/if}
       </div>
     {/each}
