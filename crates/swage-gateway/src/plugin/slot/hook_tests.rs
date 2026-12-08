@@ -112,7 +112,7 @@ async fn captured_direct_and_shared_hooks_keep_their_veto_until_disabled() {
             .before_dispatch("sample", json!({}), &tool_context)
             .await;
         assert!(
-            matches!(result, CallHookDecision::Veto(reason) if reason.contains("captured veto") && !reason.contains(name))
+            matches!(&result, CallHookDecision::Veto(Some(reason)) if reason == "captured veto")
         );
 
         state

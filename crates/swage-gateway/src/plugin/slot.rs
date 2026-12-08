@@ -300,7 +300,8 @@ pub(crate) struct ServingTurn {
 pub enum HookAction {
     Continue,
     Rewrite(Value),
-    Veto(String),
+    /// The event does not go on; the hook's reason, where it gave one.
+    Veto(Option<String>),
 }
 
 impl PluginSlot {
@@ -489,11 +490,10 @@ impl PluginSlot {
                 self.note_failure(function, &error);
                 let recorded = format!("{}: {error}", self.plugin);
                 match error {
-                    // What the script threw is its message's first line;
-                    // the stack beneath it stays in the record.
+                    // What the script threw is its message, every line of
+                    // it; the stack beneath it stays in the record.
                     swage_plugin::PluginError::Script(thrown) => {
-                        let message = thrown.lines().next().unwrap_or_default().to_owned();
-                        StepFailure::told(recorded, message)
+                        StepFailure::told(recorded, thrown_reason(&thrown))
                     }
                     _ => StepFailure::host(recorded),
                 }
@@ -866,8 +866,7 @@ fn read_hook_answer(point: &str, mode: HookMode, answer: &Value) -> Result<HookA
             answer
                 .get("reason")
                 .and_then(Value::as_str)
-                .unwrap_or("vetoed")
-                .to_owned(),
+                .map(str::to_owned),
         ));
     }
     let Some(event) = answer.get("event") else {
@@ -889,6 +888,25 @@ fn read_hook_answer(point: &str, mode: HookMode, answer: &Value) -> Result<HookA
         Some(problem) => Err(problem.to_owned()),
         None => Ok(HookAction::Rewrite(event.clone())),
     }
+}
+
+/// What a script threw, as its own words: the message's lines down to the
+/// stack the engine appends (indented `at …` frames), without the `Error: `
+/// an untyped `new Error(…)` is printed with, which names the mechanism and
+/// says nothing of the reason.
+fn thrown_reason(thrown: &str) -> String {
+    let message: Vec<&str> = thrown
+        .lines()
+        .take_while(|line| {
+            !(line.starts_with(char::is_whitespace) && line.trim_start().starts_with("at "))
+        })
+        .collect();
+    let message = message.join("\n");
+    let message = message.trim();
+    message
+        .strip_prefix("Error: ")
+        .unwrap_or(message)
+        .to_owned()
 }
 
 /// Messages as the JSON the plugin saw and answered with, for comparing a
@@ -982,12 +1000,9 @@ impl ToolCallHook for PluginCallHook {
                     name = to_name;
                     params = to_arguments;
                 }
-                HookAction::Veto(reason) => {
-                    return CallHookDecision::Veto(format!(
-                        "{}: {reason}",
-                        slot.hook_label("tool_call")
-                    ));
-                }
+                // The model is told the plugin's reason and nothing of the
+                // hook that gave it.
+                HookAction::Veto(reason) => return CallHookDecision::Veto(reason),
             }
         }
         if name == tool_name {
@@ -1061,7 +1076,11 @@ pub async fn inbound_hooks(
                 }
             }
             HookAction::Veto(reason) => {
-                return Err(format!("{}: {reason}", slot.hook_label("message_inbound")));
+                return Err(format!(
+                    "{}: {}",
+                    slot.hook_label("message_inbound"),
+                    reason.as_deref().unwrap_or("vetoed")
+                ));
             }
         }
     }
@@ -2365,6 +2384,21 @@ mod tests {
             .await
             .expect("an observer cannot veto");
         assert_eq!(ran.result, json!({ "ran": "probe_shell", "with": {} }));
+    }
+
+    #[test]
+    fn a_thrown_reason_keeps_every_line_of_its_message_and_none_of_its_stack() {
+        assert_eq!(
+            thrown_reason(
+                "Error: Cannot proceed\nAccepted: commands under /srv/app\n    at check (swage:plugin:3:11)\n    at run (swage:plugin-host:75:24)"
+            ),
+            "Cannot proceed\nAccepted: commands under /srv/app"
+        );
+        assert_eq!(
+            thrown_reason("TypeError: x is undefined\n    at f (swage:plugin:1:1)"),
+            "TypeError: x is undefined"
+        );
+        assert_eq!(thrown_reason("plain words"), "plain words");
     }
 
     #[tokio::test(flavor = "multi_thread")]

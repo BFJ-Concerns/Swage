@@ -38,8 +38,9 @@ pub enum CallHookDecision {
     Continue(Value),
     /// The call is replaced by this one, which the gates check afresh.
     Rewrite { name: String, params: Value },
-    /// The call does not happen; the reason reaches the model.
-    Veto(String),
+    /// The call does not happen; the refuser's reason, where it gave one,
+    /// reaches the model whole.
+    Veto(Option<String>),
 }
 
 /// A hook over the model's tool calls, consulted before the dispatcher's
@@ -444,11 +445,10 @@ impl ToolDispatcher {
                 CallHookDecision::Continue(params) => (tool_name.to_owned(), params),
                 CallHookDecision::Rewrite { name, params } => (name, params),
                 CallHookDecision::Veto(reason) => {
-                    return Err(ToolError::ExecutionFailed {
+                    return Err(ToolError::Refused {
                         name: tool_name.to_owned(),
-                        message: format!("the call was vetoed by a hook: {reason}"),
-                    }
-                    .before_execution());
+                        reason,
+                    });
                 }
             },
             None => (tool_name.to_owned(), params),
@@ -1456,7 +1456,7 @@ mod tests {
                     name: "hook_denied".into(),
                     params: json!({ "from": "hook" }),
                 },
-                "hook_vetoed" => CallHookDecision::Veto("not today".into()),
+                "hook_vetoed" => CallHookDecision::Veto(Some("not today".into())),
                 "hook_to_gated" => CallHookDecision::Rewrite {
                     name: "hook_gated".into(),
                     params: json!({ "from": "hook" }),
