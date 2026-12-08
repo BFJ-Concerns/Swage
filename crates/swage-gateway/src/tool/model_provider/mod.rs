@@ -306,7 +306,7 @@ impl super::Tool for ModelProviderTool {
                             entry.capabilities.reasoning_replay = replay;
                             summary.push(match replay {
                                 Some(reach) => format!("Earlier reasoning of model {model} set to {reach}"),
-                                None => format!("Earlier reasoning of model {model} returned to the provider default"),
+                                None => format!("Earlier reasoning of model {model} returned to its listing or provider default"),
                             });
                             actions.push("set_model_reasoning_replay");
                         }
@@ -336,7 +336,7 @@ impl super::Tool for ModelProviderTool {
                             summary.push(match answer {
                                 Some(true) => format!("Reads images of model {model} set to yes"),
                                 Some(false) => format!("Reads images of model {model} set to no"),
-                                None => format!("Reads images of model {model} returned to the protocol default"),
+                                None => format!("Reads images of model {model} returned to its listing or protocol default"),
                             });
                             actions.push("set_model_reads_images");
                         }

@@ -389,7 +389,7 @@ Settings discovery and a plugin adapter's `models()` both return.
   (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
   what cannot be honoured. A new format is a new entry in `READERS`.
 - Storage: `ModelEndpointConfig.listed` and `.missing_from_listing`
-  (`models.<id>.listed`, in `config.toml`), mirrored on `ModelSettings`.
+  (`models.entries.<id>.listed`, in `config.toml`), mirrored on `ModelSettings`.
   `ModelSettings` ↔ `ModelEndpointConfig` convert with `From`.
 - Precedence: `ModelEndpointConfig` resolves each value as own setting →
   `listed` → protocol default and reports the source (`Sourced<T>`,
@@ -529,15 +529,18 @@ reasoning** on rows for providers that support replay.
 
 | Value | Settings choice | Sent back |
 |---|---|---|
-| absent | Provider default | `every_request` for protocols `openai`, `openai-responses`, `anthropic`, `google`, `openrouter`; `off` for `codex` and `plugin` (`Protocol::default_reasoning_replay`) |
+| absent | Provider default | The listing's `reasoning_replay` where it declares one; otherwise `every_request` for protocols `openai`, `openai-responses`, `anthropic`, `google`, `openrouter`; `off` for `codex` and `plugin` (`Protocol::default_reasoning_replay`) |
 | `every_request` | Sent back | On requests after a tool result and on every later turn |
 | `tool_rounds` | Within a turn only | Only within the producing turn, on requests after its tool results |
 | `off` | Not sent back | Never |
 
 - Resolution per turn (`turn_reasoning_replay` in
   `turn/configuration.rs`): `off` for Codex, plugin and missing providers.
-  For the other providers, use the model's own value, then the session's
-  draw at `turn.reasoning_replay_default`, then the protocol default.
+  For the other providers, use the model's own value, then its listing's
+  (`listed.reasoning_replay`), then the session's draw at
+  `turn.reasoning_replay_default`, then the protocol default.
+  `ModelEndpointConfig::declared_reasoning_replay` (own, then listing)
+  is also what the provider adapter is built with.
 - Reasoning is kept as `NativeReasoning` (`format`, `provider`, `model`,
   `item`) and goes back only where all three match the turn's model entry's
   provider id, upstream `model_id` and protocol form. Another model's

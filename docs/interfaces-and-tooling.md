@@ -441,7 +441,7 @@ reasoning back through them.
 
 | Choice | `reasoning_replay` | What is sent back |
 |---|---|---|
-| Provider default | (unset) | The reasoning on the requests that follow a tool result, and on every later turn |
+| Provider default | (unset) | What the provider's model listing declares, if it declares a value; otherwise the reasoning on the requests that follow a tool result, and on every later turn |
 | Sent back | `every_request` | The reasoning on the requests that follow a tool result, and on every later turn |
 | Within a turn only | `tool_rounds` | The reasoning only within the turn that produced it, on the requests that follow its tool results |
 | Not sent back | `off` | Nothing |

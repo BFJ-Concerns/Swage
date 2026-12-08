@@ -210,8 +210,9 @@ pub(crate) fn build_agent_config_with_workspace(
 }
 
 /// How far `model`'s earlier reasoning is sent back on a turn `config` runs:
-/// its own setting; where it sets none, the reach a session's draw names in
-/// place of the default (`drawn`); otherwise its provider's default. A model
+/// its own setting, else what its provider's listing declares; where
+/// neither sets one, the reach a session's draw names in place of the
+/// default (`drawn`); otherwise its provider's default. A model
 /// whose provider is missing or cannot replay reasoning is sent none.
 pub(crate) fn turn_reasoning_replay(
     config: &swage_config::ResolvedConfig,
