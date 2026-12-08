@@ -59,7 +59,16 @@ pub(super) fn insert_audit_event(
     conn: &rusqlite::Connection,
     event: NewAuditEvent,
 ) -> rusqlite::Result<AuditEvent> {
-    let created_at = Utc::now();
+    insert_audit_event_at(conn, event, Utc::now())
+}
+
+/// [`insert_audit_event`] stamped `created_at`, for an event recording a
+/// change whose own record carries that time.
+pub(super) fn insert_audit_event_at(
+    conn: &rusqlite::Connection,
+    event: NewAuditEvent,
+    created_at: DateTime<Utc>,
+) -> rusqlite::Result<AuditEvent> {
     let packed = super::audit_payloads::pack(conn, &event.metadata)?;
     conn.execute(
         "INSERT INTO audit_events (
