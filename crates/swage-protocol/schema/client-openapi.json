@@ -6094,12 +6094,21 @@
         ],
         "type": "object"
       },
-      "ReplyControlResult": {
-        "additionalProperties": false,
-        "description": "Plain-text feedback from the control's handler after its action finishes.",
+      "ReplyControlOutcome": {
+        "description": "What a person's use of a reply control came to: the handler's feedback,\nand the reply it started where it asked for one.",
         "properties": {
           "message": {
             "type": "string"
+          },
+          "started_reply": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StartedReply"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -9118,6 +9127,23 @@
         },
         "required": [
           "args"
+        ],
+        "type": "object"
+      },
+      "StartedReply": {
+        "description": "A fresh reply a reply control started: the branch it runs on and its turn.",
+        "properties": {
+          "branch": {
+            "$ref": "#/components/schemas/ConversationBranchResponse"
+          },
+          "turn_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "branch",
+          "turn_id"
         ],
         "type": "object"
       },
@@ -14347,7 +14373,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ReplyControlResult"
+                  "$ref": "#/components/schemas/ReplyControlOutcome"
                 }
               }
             },
@@ -14414,7 +14440,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ReplyControlResult"
+                  "$ref": "#/components/schemas/ReplyControlOutcome"
                 }
               }
             },

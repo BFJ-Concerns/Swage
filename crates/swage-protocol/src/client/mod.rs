@@ -129,7 +129,7 @@ pub struct ClientSurface {
     reply_control_offers: plugin::ReplyControlOffers,
     invoke_offered_reply_control: plugin::InvokeOfferedReplyControlRequest,
     invoke_reply_control: plugin::InvokeReplyControlRequest,
-    reply_control_result: plugin::ReplyControlResult,
+    reply_control_outcome: plugin::ReplyControlOutcome,
     turn_graph: turn_graph::TurnGraphResponse,
     propose_turn_graph_request: turn_graph::ProposeTurnGraphRequest,
     turn_graph_diff: turn_graph::TurnGraphDiff,

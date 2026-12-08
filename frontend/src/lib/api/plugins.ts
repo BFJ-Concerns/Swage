@@ -1,7 +1,7 @@
 import type { OfferedReplyControl } from "../protocol/OfferedReplyControl";
 import type { PluginSettingsSectionValues } from "../protocol/PluginSettingsSectionValues";
 import type { PluginSummary } from "../protocol/PluginSummary";
-import type { ReplyControlResult } from "../protocol/ReplyControlResult";
+import type { ReplyControlOutcome } from "../protocol/ReplyControlOutcome";
 import * as generated from "../protocol/client";
 
 /** The installed plugins with what each provides and where it is enabled. */
@@ -63,7 +63,7 @@ export async function invokeReplyControl(
   messageId: string,
   available: AvailableReplyControl,
   text: string | null,
-): Promise<ReplyControlResult> {
+): Promise<ReplyControlOutcome> {
   return generated.invokeOfferedReplyControl(conversationId, messageId, available.function, {
     binding: available.binding,
     text,

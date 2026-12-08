@@ -305,6 +305,7 @@ async fn coordinate_turn(
         attachments,
         origin,
         client_id,
+        reply_request,
     } = input;
 
     let cancel_token = match &authority {
@@ -601,8 +602,10 @@ async fn coordinate_turn(
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
     let active_graph = served_graph(state, workflow_run_id).await?;
-    let slot_context =
-        crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
+    let slot_context = swage_plugin::InvocationContext {
+        reply_request,
+        ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
+    };
     let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
     let hook_turn = crate::plugin::slot::HookTurn {
         topic_id: Some(topic_id),
