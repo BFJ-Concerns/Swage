@@ -288,6 +288,7 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
         allowed_paths,
     );
     agent_config.remembered_answers = answers.subjects();
+    agent_config.private_places = crate::tool::workspace::private_place_paths(state);
     agent_config.tool_output_directory = Some(managed_scratch_workspace(
         &state.config_root,
         &topic.location(),

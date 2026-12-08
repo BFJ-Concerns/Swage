@@ -244,6 +244,45 @@ mod approval_tests {
         }
     }
 
+    /// A turn reads tool images through the locations its calls were
+    /// granted and the session's remembered location answers, beside its
+    /// configured paths.
+    #[test]
+    fn a_turn_reads_images_through_the_locations_it_was_granted() {
+        let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
+        config.remembered_answers = vec![
+            location_question("/remembered", LocationAccess::Read),
+            shell_question(),
+        ];
+        let agent = Agent {
+            config,
+            provider: Arc::new(swage_provider::UnsupportedLlmProvider::new("not called")),
+            storage: Arc::new(SqliteStorage::in_memory().expect("in-memory storage")),
+            tool_dispatcher: None,
+            hook_registry: None,
+            leak_detector: None,
+            approval_registrar: None,
+            request_judge: None,
+            model_call_steps: None,
+            delegation_handler: None,
+            context_transfer_config: swage_config::ContextTransferConfig::default(),
+            compaction_summariser: None,
+            records_failure_explanation: false,
+            granted_image_roots: Default::default(),
+        };
+
+        agent.grant_image_roots(&["/work".into(), "/granted".into()]);
+        agent.grant_image_roots(&["/granted".into()]);
+        assert_eq!(
+            agent.image_reach().readable,
+            [
+                std::path::PathBuf::from("/work"),
+                "/remembered".into(),
+                "/granted".into()
+            ]
+        );
+    }
+
     #[test]
     fn an_answer_remembered_in_the_turn_passes_only_the_gates_it_covers() {
         let mut scope = TurnApprovalScope::default();
@@ -651,6 +690,7 @@ mod approval_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
+            granted_image_roots: Default::default(),
         };
         let execution = TurnExecutionContext {
             session_id: session.id,
@@ -1205,6 +1245,7 @@ mod approval_tests {
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
                 records_failure_explanation: false,
+                granted_image_roots: Default::default(),
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
             let running = agent.process_turn_streaming(
@@ -1514,6 +1555,7 @@ mod compaction_caller_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
+            granted_image_roots: Default::default(),
         };
         let messages = ["a", "b", "c", "d"]
             .into_iter()
@@ -1742,6 +1784,9 @@ pub struct Agent {
     /// the gateway records the explanation it shows the person, and a turn
     /// keeps the first explanation recorded.
     pub(crate) records_failure_explanation: bool,
+    /// The locations this turn's calls were granted beyond the configured
+    /// paths, through which the turn also reads its tool-result images.
+    pub(crate) granted_image_roots: std::sync::Mutex<Vec<std::path::PathBuf>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3891,6 +3936,7 @@ impl Agent {
         reached_ctx: &AgentToolContext,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
+        self.grant_image_roots(&reached_ctx.allowed_paths);
         let result = self
             .race_tool_dispatch(
                 dispatcher,
@@ -4070,11 +4116,19 @@ impl Agent {
     /// directory, its granted paths and its tool output, short of the
     /// private places none of them opens.
     fn image_reach(&self) -> swage_tool::result_images::ImageReach {
-        let tool_output = self
+        let remembered = self
             .config
-            .tool_output_directory
-            .as_ref()
-            .map(|directory| directory.join(swage_tool::context::TOOL_OUTPUT_ROOT));
+            .remembered_answers
+            .iter()
+            .filter_map(|answer| match answer {
+                QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
+                _ => None,
+            });
+        let granted = self
+            .granted_image_roots
+            .lock()
+            .map(|roots| roots.clone())
+            .unwrap_or_default();
         swage_tool::result_images::ImageReach {
             working_directory: self.config.working_directory.clone(),
             readable: self
@@ -4082,9 +4136,25 @@ impl Agent {
                 .allowed_paths
                 .iter()
                 .cloned()
-                .chain(tool_output)
+                .chain(remembered)
+                .chain(granted)
                 .collect(),
+            tool_output: self.config.tool_output_directory.clone(),
             private: self.config.private_places.clone(),
+        }
+    }
+
+    /// Keep the roots in `reached` that a call of this turn was granted
+    /// beyond the configured paths, so the images it returns from them are
+    /// read for the rest of the turn.
+    fn grant_image_roots(&self, reached: &[std::path::PathBuf]) {
+        let Ok(mut granted) = self.granted_image_roots.lock() else {
+            return;
+        };
+        for root in reached {
+            if !self.config.allowed_paths.contains(root) && !granted.contains(root) {
+                granted.push(root.clone());
+            }
         }
     }
 
@@ -5432,6 +5502,7 @@ mod judge_seam_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
+            granted_image_roots: Default::default(),
         };
         let execution = TurnExecutionContext {
             session_id: session.id,

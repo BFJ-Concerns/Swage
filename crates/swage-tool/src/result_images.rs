@@ -105,6 +105,10 @@ pub fn settle_inline_result_image(
 pub struct ImageReach {
     pub working_directory: PathBuf,
     pub readable: Vec<PathBuf>,
+    /// The directory holding the call's tool output, read only within its
+    /// [`TOOL_OUTPUT_ROOT`](crate::context::TOOL_OUTPUT_ROOT) subtree, and
+    /// only where that subtree is not a link to somewhere else.
+    pub tool_output: Option<PathBuf>,
     /// Places read only through a root at or beneath them, never through a
     /// broader one that contains them: the gateway's data root and the
     /// operator's stores of keys and credentials.
@@ -112,6 +116,31 @@ pub struct ImageReach {
 }
 
 impl ImageReach {
+    /// Each root as configured, beside the place it names with every link
+    /// in it resolved. The tool-output root is resolved through its base
+    /// directory alone, so a link put in its place reaches nothing.
+    fn roots(&self) -> Vec<(PathBuf, PathBuf)> {
+        let tool_output = self.tool_output.as_ref().and_then(|base| {
+            let canonical = base.canonicalize().ok()?;
+            Some((
+                base.join(crate::context::TOOL_OUTPUT_ROOT),
+                canonical.join(crate::context::TOOL_OUTPUT_ROOT),
+            ))
+        });
+        std::iter::once(&self.working_directory)
+            .chain(&self.readable)
+            .filter_map(|root| {
+                let canonical = root.canonicalize().ok()?;
+                Some((root.clone(), canonical))
+            })
+            .chain(tool_output)
+            .collect()
+    }
+
+    /// The path `path` names beneath the resolved root that holds it, with
+    /// nothing below that root resolved: the file is then opened without
+    /// following a link, so a link anywhere below the root is refused
+    /// rather than followed.
     fn resolve(&self, path: &str) -> Result<PathBuf, &'static str> {
         let path = Path::new(path);
         let joined = if path.is_absolute() {
@@ -119,24 +148,25 @@ impl ImageReach {
         } else {
             self.working_directory.join(path)
         };
-        let resolved = joined
-            .canonicalize()
-            .map_err(|_| "no file is there to read")?;
+        let named = lexically_normal(&joined).ok_or("no file is there to read")?;
         let private: Vec<PathBuf> = self
             .private
             .iter()
             .map(|place| place.canonicalize().unwrap_or_else(|_| place.clone()))
             .collect();
         let mut within = false;
-        for root in std::iter::once(&self.working_directory)
-            .chain(&self.readable)
-            .filter_map(|root| root.canonicalize().ok())
-            .filter(|root| resolved.starts_with(root))
-        {
+        for (root, canonical) in self.roots() {
+            let below = named
+                .strip_prefix(&root)
+                .or_else(|_| named.strip_prefix(&canonical));
+            let Ok(below) = below else {
+                continue;
+            };
             within = true;
+            let resolved = canonical.join(below);
             if !private
                 .iter()
-                .any(|place| resolved.starts_with(place) && !root.starts_with(place))
+                .any(|place| resolved.starts_with(place) && !canonical.starts_with(place))
             {
                 return Ok(resolved);
             }
@@ -162,6 +192,7 @@ impl ImageReach {
             return false;
         };
         image.media_type = kind.media_type.into();
+        (image.width, image.height) = kind.dimensions.unzip();
         image.data = Some(BASE64.encode(bytes));
         true
     }
@@ -245,7 +276,10 @@ pub fn recorded_result_images(result: &Value) -> Vec<ToolResultImage> {
 /// without waiting on a writer, and it is refused when it is not a regular
 /// file or is larger than an image may be.
 fn read_image(path: &Path, limit: Option<u64>) -> Result<Vec<u8>, &'static str> {
-    let file = open_without_links(path).map_err(|_| "it could not be opened")?;
+    let file = open_without_links(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => "no file is there to read",
+        _ => "it could not be opened",
+    })?;
     let metadata = file.metadata().map_err(|_| "it could not be read")?;
     if !metadata.is_file() {
         return Err("it is not a file");
@@ -261,6 +295,25 @@ fn read_image(path: &Path, limit: Option<u64>) -> Result<Vec<u8>, &'static str> 
         return Err("it is larger than 5 MiB");
     }
     Ok(bytes)
+}
+
+/// `path` with each `.` dropped and each `..` taking back the name before
+/// it, judged on the names alone; `None` where a `..` climbs above the root.
+fn lexically_normal(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normal.pop() || normal.as_os_str().is_empty() {
+                    return None;
+                }
+            }
+            other => normal.push(other),
+        }
+    }
+    Some(normal)
 }
 
 /// The file at the absolute `path`, opened from the root one component at a
@@ -365,6 +418,7 @@ mod tests {
         ImageReach {
             working_directory: root.to_owned(),
             readable: Vec::new(),
+            tool_output: None,
             private: Vec::new(),
         }
     }
@@ -507,10 +561,24 @@ mod tests {
         .unwrap();
         assert!(!reach.load(&mut images[0]));
         assert_eq!(images[0].data, None);
+
+        // Nor is a link to another image inside the working directory.
+        std::fs::remove_file(dir.path().join("shots/shot.png")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("moved/shot.png"),
+            dir.path().join("shots/shot.png"),
+        )
+        .unwrap();
+        assert!(!reach.load(&mut images[0]));
+        std::fs::remove_file(dir.path().join("shots/shot.png")).unwrap();
+        std::fs::remove_dir(dir.path().join("shots")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("moved"), dir.path().join("shots")).unwrap();
+        assert!(!reach.load(&mut images[0]));
+        assert_eq!(images[0].data, None);
     }
 
-    /// A relative path that climbs out of the working directory, or follows
-    /// a link inside it to somewhere outside, is judged by where it ends.
+    /// A relative path that climbs out of the working directory is judged by
+    /// where it ends, and one through a link inside it is not followed.
     #[cfg(unix)]
     #[test]
     fn a_relative_path_is_judged_by_where_it_leads() {
@@ -522,12 +590,73 @@ mod tests {
         let mut result = json!({"images": [{"path": "../shot.png"}, {"path": "up/shot.png"}]});
 
         assert!(take_result_images(&mut result, &reach(&workspace)).is_empty());
-        for entry in result["images"].as_array().unwrap() {
-            assert_eq!(
-                entry["not_attached"],
-                "it lies outside the call's working directory, tool output and granted paths"
-            );
-        }
+        assert_eq!(
+            result["images"][0]["not_attached"],
+            "it lies outside the call's working directory, tool output and granted paths"
+        );
+        assert_eq!(
+            result["images"][1]["not_attached"],
+            "it could not be opened"
+        );
+    }
+
+    /// The opener refuses a link at the file and at any directory on its
+    /// path, whatever the link points at.
+    #[cfg(unix)]
+    #[test]
+    fn the_opener_follows_no_link_on_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("shots")).unwrap();
+        std::fs::write(root.join("shots/shot.png"), png(1, 1)).unwrap();
+        std::os::unix::fs::symlink(root.join("shots/shot.png"), root.join("shots/link.png"))
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("shots"), root.join("linked")).unwrap();
+
+        assert!(open_without_links(&root.join("shots/shot.png")).is_ok());
+        assert!(open_without_links(&root.join("shots/link.png")).is_err());
+        assert!(open_without_links(&root.join("linked/shot.png")).is_err());
+    }
+
+    /// A tool-output directory replaced by a link opens nothing: the subtree
+    /// is reached through its base directory, never through the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_tool_output_directory_reaches_nothing() {
+        let workspace = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("shot.png"), png(1, 1)).unwrap();
+        let output = base.path().join(crate::context::TOOL_OUTPUT_ROOT);
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &output).unwrap();
+        let mut reach = reach(workspace.path());
+        reach.tool_output = Some(base.path().to_owned());
+        let named = output.join("shot.png");
+        let mut result = json!({"images": [{"path": named.to_string_lossy()}]});
+
+        assert!(take_result_images(&mut result, &reach).is_empty());
+
+        std::fs::remove_file(&output).unwrap();
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(output.join("shot.png"), png(1, 1)).unwrap();
+        let mut result = json!({"images": [{"path": named.to_string_lossy()}]});
+        assert_eq!(take_result_images(&mut result, &reach).len(), 1);
+    }
+
+    /// An image whose file was replaced since it was taken is carried with
+    /// the size of the file it now reads.
+    #[test]
+    fn a_reloaded_image_takes_the_size_of_its_current_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot.png"), png(4, 4)).unwrap();
+        let reach = reach(dir.path());
+        let mut result = json!({"images": [{"path": "shot.png"}]});
+        let mut images = take_result_images(&mut result, &reach);
+
+        std::fs::write(dir.path().join("shot.png"), png(800, 600)).unwrap();
+        assert!(reach.load(&mut images[0]));
+        assert_eq!((images[0].width, images[0].height), (Some(800), Some(600)));
     }
 
     /// An image in a private place is read only through a root at or

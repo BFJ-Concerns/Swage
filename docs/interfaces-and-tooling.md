@@ -1415,7 +1415,9 @@ an object whose `images` field lists them. Each entry is one of
 
 An image is PNG, JPEG, GIF or WebP, judged by its own bytes whatever its
 name or `media_type` says, and at most 5 MiB. A path is read only where the
-call's working directory, tool output or granted paths reach, and never in
+call's working directory, tool output or granted paths reach — a location
+approved for a call during the turn, or remembered for the session, among
+them — and never in
 a private place — the gateway's data root or the operator's stores of keys
 and credentials — unless a grant names that place itself. The file is
 opened without following a symbolic link anywhere on its path. Once the call

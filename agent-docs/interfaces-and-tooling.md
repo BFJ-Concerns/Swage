@@ -1648,12 +1648,18 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   the entry becomes `{path}`.
 - The agent loop (`swage-agent/src/agent.rs`, `take_result_images`)
   resolves each path against the turn's reach (`Agent::image_reach` →
-  `ImageReach`): the working directory, `allowed_paths` and
-  `<tool_output_directory>/.swage/tool-output` (`TOOL_OUTPUT_ROOT`), less
-  `AgentConfig.private_places` — the sandbox's masked paths
-  (`tool::workspace::private_place_paths`, set in `runtime_launch.rs`),
-  open only through a root at or beneath them. It canonicalises it, sniffs the
-  bytes (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB) and
+  `ImageReach`): the working directory, `allowed_paths`, the session's
+  remembered location answers, the roots this turn's calls were granted
+  (`Agent::grant_image_roots`, kept as each granted call is dispatched in
+  `dispatch_into_locations`) and `<tool_output_directory>/.swage/tool-output`
+  (`TOOL_OUTPUT_ROOT`, resolved through `tool_output_directory` alone, so a
+  link in its place reaches nothing), less `AgentConfig.private_places` —
+  the sandbox's masked paths (`tool::workspace::private_place_paths`, set in
+  `runtime_launch.rs` and `build_agent_config_for_topic_workspace`), open
+  only through a root at or beneath them. The path is normalised by name
+  and placed beneath the root's canonical path with nothing below the root
+  resolved, so the component-by-component open refuses a link anywhere
+  below it. It sniffs the bytes (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB) and
   rewrites the entry to `{path, media_type, width?, height?}`; a refused
   entry gains `not_attached: <reason>`. The rewritten result is the stored
   record and the `ToolEnd` content; a record that cannot be settled drops
