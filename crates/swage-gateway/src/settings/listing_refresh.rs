@@ -426,6 +426,43 @@ mod tests {
         assert!(listing_changes(&state).await.is_empty());
     }
 
+    /// What a listing declared stays with the endpoint it was read from: a
+    /// provider saved with another address drops it from its models.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_provider_moved_to_another_endpoint_drops_what_was_listed() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        let queried = state.active_config().providers.entries["local"].clone();
+        let listing = vec![DiscoveredModel {
+            id: "vision".into(),
+            listed: listed("Vision"),
+        }];
+        assert!(
+            follow_listing(&state, "local", &queried, &listing)
+                .await
+                .unwrap()
+        );
+
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            |document| {
+                document.providers.get_mut("local").unwrap().base_url =
+                    Some("http://127.0.0.1:10/v1".into());
+                Ok(super::super::SettingsEdit {
+                    action: "update_provider",
+                    summary: "moved".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        let row = &state.active_config().models.entries["local:vision"];
+        assert!(row.listed.is_empty(), "{:?}", row.listed);
+        assert!(!row.missing_from_listing);
+    }
+
     fn listed(name: &str) -> ListedCapabilities {
         ListedCapabilities {
             name: Some(name.into()),
