@@ -44,7 +44,7 @@ pub(super) fn parameters() -> Value {
             "name": {
                 "type": "string",
                 "minLength": 1,
-                "description": "For update, the topic's new name, as people will see it wherever topics are listed. It must contain a letter or a digit, and no other topic may already have it. The topic keeps its directory and everything in it; only the name changes."
+                "description": "For update, the topic's new name, as people will see it wherever topics are listed. A rename takes any name that is not blank and that no other topic already has; a name of white space alone counts as blank. The topic keeps its directory and everything in it; only the name changes."
             },
             "description": {
                 "type": "string",
