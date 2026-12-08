@@ -894,6 +894,26 @@ swage.provide.tool("summarise", async (input) => {{
 /// settles failed with nothing sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_curator_whose_turn_would_reach_its_own_adapter_is_refused_not_left_waiting() {
+    curator_on_its_own_adapter("const turn = await swage.runTurn({ message: input.brief });").await;
+}
+
+/// As above, with the handler asking for a second turn while the first
+/// runs: refusing the second leaves the first still marked as awaited.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_second_turn_leaves_the_first_refused_its_own_adapter() {
+    curator_on_its_own_adapter(
+        r#"const settled = await Promise.allSettled([
+        swage.runTurn({ message: input.brief }),
+        swage.runTurn({ message: input.brief }),
+    ]);
+    const ran = settled.find((each) => each.status === "fulfilled");
+    if (!ran) throw settled[0].reason;
+    const turn = ran.value;"#,
+    )
+    .await;
+}
+
+async fn curator_on_its_own_adapter(asks: &str) {
     use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
     let seen = Arc::new(Mutex::new(Seen::default()));
     let base_url = spawn_endpoint(Arc::clone(&seen), true, "echo").await;
@@ -908,7 +928,7 @@ async fn a_curator_whose_turn_would_reach_its_own_adapter_is_refused_not_left_wa
     let script = format!(
         r#"{SCRIPT}
 swage.provide.slot("curator", async (input) => {{
-    const turn = await swage.runTurn({{ message: input.brief }});
+    {asks}
     return {{
         curator_session_id: turn.session_id,
         turn_id: turn.turn_id,

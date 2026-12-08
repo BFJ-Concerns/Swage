@@ -709,6 +709,12 @@ impl CuratorPassTurn {
                 "a curation pass is one turn, and it has already run".into(),
             ));
         }
+        // The asking plugin's invocation waits on this turn, so a round its
+        // own provider adapter would serve is refused rather than queued
+        // behind it. Marked only once the turn is admitted: a refused second
+        // request must not clear the running turn's mark.
+        let _awaited =
+            asking.map(|plugin| state.plugin_invocations.awaiting_turn(plugin, self.turn_id));
         let input = crate::turn::TurnInput::text(message)
             .with_origin(MessageOrigin::Platform)
             .with_instructions(instructions);
@@ -756,19 +762,14 @@ impl crate::plugin::curation::PassTurn for CuratorPassTurn {
             name: "TurnError".into(),
             message: error.to_string(),
         };
-        let pass = self.run_pass(
-            request.message,
-            request.instructions,
-            self.plugin.as_deref(),
-        );
-        // The plugin's invocation waits on this turn, so a round its own
-        // provider adapter would serve is refused rather than queued behind it.
-        let _awaited = self.plugin.as_deref().map(|plugin| {
-            self.state
-                .plugin_invocations
-                .awaiting_turn(plugin, self.turn_id)
-        });
-        let reply = pass.await.map_err(failure)?;
+        let reply = self
+            .run_pass(
+                request.message,
+                request.instructions,
+                self.plugin.as_deref(),
+            )
+            .await
+            .map_err(failure)?;
         let tool_calls = self
             .state
             .storage
