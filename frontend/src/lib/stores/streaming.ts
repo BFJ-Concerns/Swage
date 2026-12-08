@@ -688,6 +688,7 @@ export function createStreamingStore(
         case "error":
         case "shutdown": {
           if (event.type === "shutdown" && !get(stream.isStreamingStore)) break;
+          if (event.type === "error" && event.code === "frame_not_sent") break;
           if (event.type === "error" && event.code === "not_connected" && event.deliveryClientId) {
             const { deliveryClientId, message } = event;
             if (get(stream.waitingSendsStore).some((send) => send.client_id === deliveryClientId)) {
