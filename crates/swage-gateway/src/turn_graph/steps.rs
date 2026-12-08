@@ -162,10 +162,7 @@ impl StepSecrets {
     }
 
     /// As [`Self::mask`], against the values `secrets` holds now.
-    pub(crate) fn mask_with(
-        secrets: &swage_core::RegisteredSecretValues,
-        original: Value,
-    ) -> Self {
+    pub(crate) fn mask_with(secrets: &swage_core::RegisteredSecretValues, original: Value) -> Self {
         let mut masked = original.clone();
         swage_core::secret_masking::mask_json_strings(&mut masked, &secrets.current());
         Self { original, masked }
