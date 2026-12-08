@@ -575,3 +575,47 @@ async fn a_turn_follows_what_the_models_listing_declares() {
     assert_eq!(request.tool_definitions.len(), 1);
     assert!(report["provider_visible"].get("tools_withheld").is_none());
 }
+
+/// A delegated child starts at its model's default effort as an ordinary
+/// turn would: the listing's default where the model sets none, carried in
+/// the fields the listing names.
+#[test]
+fn a_delegated_child_starts_at_its_models_listed_default_effort() {
+    use swage_protocol::client::settings::{
+        EffortParameters, ListedCapabilities, ParameterPlacement, RequestParameter,
+    };
+
+    let parameters = EffortParameters {
+        level: Some(RequestParameter {
+            key: "reasoning_strength".into(),
+            placement: ParameterPlacement::ChatTemplateKwargs,
+        }),
+        switch: None,
+    };
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "local".into();
+    config.models.entries.insert(
+        "local".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "local".into(),
+            model_id: "local-model".into(),
+            listed: ListedCapabilities {
+                effort: Some(swage_core::EffortCapability::Levels {
+                    levels: vec![swage_core::Effort::Low, swage_core::Effort::Medium],
+                    can_disable: true,
+                }),
+                default_effort: Some(swage_core::Effort::Medium),
+                effort_parameters: Some(parameters.clone()),
+                ..ListedCapabilities::default()
+            },
+            ..Default::default()
+        },
+    );
+    let config = crate::test_support::with_mock_provider_entries(config);
+
+    let effort = crate::turn::default_delegated_effort(&config, &MockProvider::new(vec![]))
+        .expect("the listing declares a default effort");
+
+    assert_eq!(effort.requested, swage_core::Effort::Medium);
+    assert_eq!(effort.parameters.as_deref(), Some(&parameters));
+}
