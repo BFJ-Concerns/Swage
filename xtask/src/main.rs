@@ -7,8 +7,9 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
+    sync::Mutex,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use estate_leakage::{check_configured_estate_leakage, check_estate_leakage};
@@ -31,11 +32,47 @@ const TARGET_MAX_SIZE_BYTES: u64 = 50_000 * 1024 * 1024;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
-    if let Err(error) = run() {
+    let started = Instant::now();
+    let result = run();
+    print_stage_timings(started.elapsed());
+    if let Err(error) = result {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// How long each command the run started took, in the order they ran, so a
+/// gate's log says where its time went.
+static STAGE_TIMINGS: Mutex<Vec<(String, Duration, bool)>> = Mutex::new(Vec::new());
+
+fn record_stage_timing(label: &str, elapsed: Duration, succeeded: bool) {
+    let mut timings = STAGE_TIMINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    timings.push((label.to_owned(), elapsed, succeeded));
+}
+
+/// Prints the timings once a run has started more than one command; a single
+/// command's time is already on its own closing line.
+fn print_stage_timings(total: Duration) {
+    let timings = STAGE_TIMINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if timings.len() < 2 {
+        return;
+    }
+    println!("==> Time taken");
+    for (label, elapsed, succeeded) in timings.iter() {
+        let outcome = if *succeeded { "" } else { "  (failed)" };
+        println!("    {:>8}  {label}{outcome}", format_elapsed(*elapsed));
+    }
+    println!("    {:>8}  total", format_elapsed(total));
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{}m{:02}s", seconds / 60, seconds % 60)
 }
 
 fn run() -> Result<()> {
@@ -504,7 +541,13 @@ fn record_stage_result(failures: &mut Vec<String>, label: &str, command: Command
 
 fn run_command(label: &str, mut command: Command) -> Result<()> {
     println!("==> {label}");
-    let status = command.status()?;
+    let started = Instant::now();
+    let status = command.status();
+    let elapsed = started.elapsed();
+    let succeeded = status.as_ref().is_ok_and(|status| status.success());
+    record_stage_timing(label, elapsed, succeeded);
+    println!("<== {label}: {}", format_elapsed(elapsed));
+    let status = status?;
     if !status.success() {
         return Err(format!("{label} failed with {status}").into());
     }
