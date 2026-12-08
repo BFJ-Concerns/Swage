@@ -867,6 +867,17 @@ pub trait ToolCallStore: Send + Sync {
         admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError>;
 
+    /// Record what a started call that has not settled was handed to
+    /// execution as, in place of the call raised (`admitted_as` on its
+    /// record). A call settled by whoever never heard from it — a stopped or
+    /// interrupted turn's [`settle_started_tool_calls`](Self::settle_started_tool_calls)
+    /// — then keeps it. A settled call is left as it is.
+    async fn record_tool_call_handover(
+        &self,
+        id: Uuid,
+        admitted_as: swage_protocol::client::conversation::ToolInvocation,
+    ) -> Result<(), StorageError>;
+
     /// Fetch all tool calls for a turn, ordered by position ascending.
     async fn list_tool_calls_by_turn(
         &self,
@@ -3259,6 +3270,13 @@ mod tests {
             _total_bytes: Option<i64>,
             _execution: Option<swage_protocol::client::conversation::ToolExecution>,
             _admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn record_tool_call_handover(
+            &self,
+            _: Uuid,
+            _: swage_protocol::client::conversation::ToolInvocation,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }

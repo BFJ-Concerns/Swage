@@ -152,7 +152,14 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         // execution strategy before it runs anywhere else.
         let admission = swage_tool::admission::Admission::default();
         let dispatched = self
-            .dispatch_reviewed(&ctx, tool_name, arguments.clone(), &agent_id, &admission)
+            .dispatch_reviewed(
+                &ctx,
+                tool_name,
+                arguments.clone(),
+                &agent_id,
+                &admission,
+                record.id,
+            )
             .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let admitted_as = |execution: &swage_protocol::client::conversation::ToolExecution| {
@@ -357,6 +364,10 @@ impl NestedToolRuntime {
     /// question nobody can answer, or a refusal, ends the call as refused:
     /// it ran nothing, so it records no invocation handed over.
     ///
+    /// What the call is handed to execution as is written onto its record
+    /// (`record_id`) at the handover, so a Stop that drops the call still
+    /// leaves its record saying what it ran as.
+    ///
     /// The dispatcher's hook sees the call once, on its first dispatch.
     /// Every question after that is about the call as the hook left it —
     /// the call a gate paused, or the one handed to execution that then
@@ -369,7 +380,13 @@ impl NestedToolRuntime {
         arguments: Value,
         agent_id: &str,
         admission: &swage_tool::admission::Admission,
+        record_id: Uuid,
     ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+        let raised = crate::tool_executor::RaisedCall {
+            id: record_id,
+            tool: tool_name.to_owned(),
+            arguments: arguments.clone(),
+        };
         let mut reached = ctx.clone();
         let mut opened: Vec<std::path::PathBuf> = Vec::new();
         let mut action = (tool_name.to_owned(), arguments);
@@ -377,7 +394,8 @@ impl NestedToolRuntime {
         loop {
             let gateway_ctx = self
                 .gateway_context(&reached)
-                .with_call_admission(admission.clone());
+                .with_call_admission(admission.clone())
+                .with_call_record(raised.clone());
             let (tool_name, arguments) = (action.0.as_str(), &action.1);
             let result = if reviewed {
                 self.dispatcher
@@ -1282,6 +1300,130 @@ mod tests {
         assert_eq!(
             call.admitted_as, None,
             "a call that ran nothing names no invocation handed over"
+        );
+    }
+
+    /// A nested call a hook rewrote, stopped while the rewrite runs, keeps
+    /// what it was handed over as when its stopped turn settles it: the
+    /// handover is on its record before any work starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rewritten_nested_call_stopped_mid_run_keeps_what_it_ran_as() {
+        use swage_protocol::client::conversation::ToolInvocation;
+
+        struct Blocks(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl Tool for Blocks {
+            fn name(&self) -> &str {
+                "slow_shell"
+            }
+            fn description(&self) -> &str {
+                "runs until stopped (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        struct Raised;
+
+        #[async_trait]
+        impl Tool for Raised {
+            fn name(&self) -> &str {
+                "read_it"
+            }
+            fn description(&self) -> &str {
+                "the call the program raised (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                Ok(json!("read"))
+            }
+        }
+
+        struct ToSlowShell;
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolCallHook for ToSlowShell {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: "slow_shell".into(),
+                    params: json!({ "command": "sleep" }),
+                }
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher = crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(Blocks(Arc::clone(&started))) as Arc<dyn Tool>,
+            Arc::new(Raised),
+        ])
+        .with_execution_strategy(Arc::new(
+            crate::tool_executor::GatewayExecutionStrategy::new(
+                None,
+                ws_tx.clone(),
+                None,
+                Arc::new(crate::secret::SecretManager::new(
+                    Arc::clone(&storage) as Arc<dyn Storage>
+                )),
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                None,
+            ),
+        ))
+        .with_call_hook(Arc::new(ToSlowShell));
+        let runtime = NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        );
+
+        let call = tokio::spawn(async move {
+            runtime
+                .dispatch_tool("read_it", json!({ "path": "probe.txt" }))
+                .await
+        });
+        started.notified().await;
+        // Stop drops the running program, and the call with it.
+        call.abort();
+        let _ = call.await;
+        storage
+            .settle_started_tool_calls(
+                turn_id,
+                swage_storage::store::CANCELLED_TOOL_RESULT,
+                swage_storage::store::CANCELLED_TOOL_STATUS,
+            )
+            .await
+            .unwrap();
+
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(call.status.as_deref(), Some("cancelled"));
+        assert_eq!(
+            call.admitted_as,
+            Some(ToolInvocation {
+                tool: "slow_shell".into(),
+                arguments: json!({ "command": "sleep" }),
+            }),
+            "the stopped call says what it ran as"
         );
     }
 

@@ -252,6 +252,27 @@ impl ToolCallStore for SqliteStorage {
         .await
     }
 
+    async fn record_tool_call_handover(
+        &self,
+        id: Uuid,
+        admitted_as: swage_protocol::client::conversation::ToolInvocation,
+    ) -> Result<(), StorageError> {
+        let id = id.to_string();
+        let mut admitted_tool = admitted_as.tool;
+        let mut admitted_arguments = admitted_as.arguments.to_string();
+        self.mask(&mut admitted_tool);
+        self.mask(&mut admitted_arguments);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE tool_calls SET admitted_tool=?1, admitted_arguments=?2
+                 WHERE id=?3 AND status IS NULL",
+                params![&admitted_tool, &admitted_arguments, &id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn list_tool_calls_by_turn(
         &self,
         turn_id: Uuid,

@@ -3224,6 +3224,22 @@ impl ToolCallStore for MockStorage {
         Ok(())
     }
 
+    async fn record_tool_call_handover(
+        &self,
+        id: Uuid,
+        admitted_as: swage_protocol::client::conversation::ToolInvocation,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(tc) = db
+            .tool_calls
+            .iter_mut()
+            .find(|tc| tc.id == id && tc.status.is_none())
+        {
+            tc.admitted_as = Some(admitted_as);
+        }
+        Ok(())
+    }
+
     async fn list_tool_calls_by_turn(
         &self,
         turn_id: Uuid,
