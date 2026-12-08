@@ -3583,6 +3583,10 @@ impl Agent {
         timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
+        // The call came back from execution having done nothing and waits
+        // on the location: a call cut short now ran nothing, so its record
+        // holds no handover until it is handed over again.
+        ctx.admission.withdraw().await;
         let timer = self.question_timer(
             swage_protocol::client::question::QuestionKind::Location,
             timeout_secs.map(std::time::Duration::from_secs),
@@ -5827,7 +5831,27 @@ mod judge_seam_tests {
             name: "outside_read".into(),
             arguments: json!({ "path": "/srv/elsewhere.md" }),
         };
-        let admission = swage_tool::admission::Admission::default();
+        #[derive(Default)]
+        struct Written(
+            std::sync::Mutex<Vec<Option<swage_protocol::client::conversation::ToolInvocation>>>,
+        );
+
+        #[async_trait]
+        impl swage_tool::admission::HandoverRecord for Written {
+            async fn write(
+                &self,
+                admitted: Option<swage_protocol::client::conversation::ToolInvocation>,
+            ) {
+                self.0.lock().unwrap().push(admitted);
+            }
+        }
+
+        let record = Arc::new(Written::default());
+        let admission = swage_tool::admission::Admission::recorded(
+            &raised.name,
+            &raised.arguments,
+            Arc::clone(&record) as Arc<dyn swage_tool::admission::HandoverRecord>,
+        );
         let result = agent
             .dispatch_tool_call(
                 &raised,
@@ -5851,6 +5875,17 @@ mod judge_seam_tests {
             admission.admitted_as(&raised.name, &raised.arguments, &result.execution),
             None,
             "a call refused its location was handed to no execution"
+        );
+        assert_eq!(
+            *record.0.lock().unwrap(),
+            [
+                Some(swage_protocol::client::conversation::ToolInvocation {
+                    tool: "outside_read".into(),
+                    arguments: json!({ "path": OUTSIDE, "justification": "the rewrite" }),
+                }),
+                None,
+            ],
+            "the rewrite is on the record while it runs, and withdrawn while its location is asked about"
         );
     }
 
