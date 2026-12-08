@@ -235,6 +235,27 @@ describe("SettingsPage", () => {
     },
   );
 
+  it("saves a new generation preset once when the gateway answers its fields in another order", async () => {
+    const save = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
+    vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload) => {
+      const answer = await save(payload);
+      // The gateway serialises a preset's fields in its own declared order.
+      answer.generation_presets = Object.fromEntries(Object.entries(answer.generation_presets).map(([id, preset]) => [id, {
+        max_tokens: preset.max_tokens ?? null,
+        temperature: preset.temperature ?? null,
+        stop_sequences: preset.stop_sequences ?? [],
+        ...(preset.metadata === undefined ? {} : { metadata: preset.metadata }),
+      }]));
+      return answer;
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    vi.useFakeTimers();
+    flushSync(() => buttonNamed("+ New").click());
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
   it("takes up an externally added provider and its default model before the next save", async () => {
     const initial = emptySettings();
     vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial);
