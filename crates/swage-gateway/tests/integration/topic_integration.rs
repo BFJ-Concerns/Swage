@@ -890,7 +890,10 @@ async fn topic_rename_keeps_its_storage_and_allows_reusing_its_old_name() {
     // A rename refuses a name of white space alone and one another topic has.
     let (status, blank) = http_json(&router, "PUT", &path, Some(json!({"name": "   "}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{blank}");
-    assert!(blank.to_string().contains("name must not be empty"), "{blank}");
+    assert!(
+        blank.to_string().contains("name must not be empty"),
+        "{blank}"
+    );
     let (status, taken) =
         http_json(&router, "PUT", &path, Some(json!({"name": "Garden Notes"}))).await;
     assert!(status.is_client_error(), "{status} {taken}");
