@@ -3806,9 +3806,12 @@
     },
     "ModelCatalogueBaseline": {
       "additionalProperties": false,
-      "description": "Model catalogue the Settings page read before making its edits.",
+      "description": "Providers, models and defaults the Settings page read before editing.",
       "properties": {
         "default_model": {
+          "type": "string"
+        },
+        "default_provider": {
           "type": "string"
         },
         "models": {
@@ -3816,9 +3819,17 @@
             "$ref": "#/$defs/ModelSettings"
           },
           "type": "object"
+        },
+        "providers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SaveProviderSettings"
+          },
+          "type": "object"
         }
       },
       "required": [
+        "default_provider",
+        "providers",
         "default_model",
         "models"
       ],

@@ -410,8 +410,8 @@ fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
     }
 }
 
-/// Save the install's settings as the Settings page sends them: the whole
-/// document, replacing the one that stands.
+/// Save the install's settings. A catalogue baseline lets a page apply its
+/// provider, model and default edits over the configuration under the write lock.
 pub async fn save_settings(
     state: &AppState,
     request: SaveSettingsRequest,
@@ -423,14 +423,26 @@ pub async fn save_settings(
         |document| {
             let mut request = request;
             if let Some(baseline) = request.model_baseline.take() {
-                if request.default_model == baseline.default_model {
+                if request.default_model == baseline.default_model
+                    && request.default_provider == baseline.default_provider
+                {
                     request.default_model.clone_from(&document.default_model);
                     request
                         .default_provider
                         .clone_from(&document.default_provider);
                 }
-                request.models =
-                    apply_model_edits(baseline.models, request.models, &document.models)?;
+                request.providers = apply_catalogue_edits(
+                    "Provider",
+                    baseline.providers,
+                    request.providers,
+                    &document.providers,
+                )?;
+                request.models = apply_catalogue_edits(
+                    "Model",
+                    baseline.models,
+                    request.models,
+                    &document.models,
+                )?;
                 if let Some(model) = request.models.get(&request.default_model) {
                     request.default_provider.clone_from(&model.provider_id);
                 }
@@ -445,32 +457,33 @@ pub async fn save_settings(
     .await
 }
 
-fn apply_model_edits(
-    baseline: HashMap<String, ModelSettings>,
-    draft: HashMap<String, ModelSettings>,
-    live: &HashMap<String, ModelSettings>,
-) -> Result<HashMap<String, ModelSettings>, ApiError> {
+fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
+    entity: &str,
+    baseline: HashMap<String, Row>,
+    draft: HashMap<String, Row>,
+    live: &HashMap<String, Row>,
+) -> Result<HashMap<String, Row>, ApiError> {
     let mut merged = live.clone();
     for (id, original) in &baseline {
         if !draft.contains_key(id) {
             merged.remove(id);
             continue;
         }
-        let edited = &draft[id];
-        if original == edited {
+        let (before, after) = (json!(original), json!(&draft[id]));
+        if before == after {
             continue;
         }
         let Some(current) = merged.get_mut(id) else {
             return Err(ApiError::validation(format!(
-                "Model '{id}' was removed while Settings was open. Reopen Settings to edit the current catalogue."
+                "{entity} '{id}' was removed while Settings was open. Reopen Settings to edit the current catalogue."
             )));
         };
         let (Value::Object(before), Value::Object(after), Value::Object(mut fields)) =
-            (json!(original), json!(edited), json!(current))
+            (before, after, json!(current))
         else {
-            return Err(ApiError::validation(
-                "Model settings must serialise as an object".into(),
-            ));
+            return Err(ApiError::validation(format!(
+                "{entity} settings must serialise as an object"
+            )));
         };
         for key in before.keys().chain(after.keys()) {
             if before.get(key) != after.get(key) {
@@ -487,9 +500,14 @@ fn apply_model_edits(
         *current = serde_json::from_value(Value::Object(fields))
             .map_err(|error| ApiError::validation(error.to_string()))?;
     }
-    for (id, model) in draft {
+    for (id, row) in draft {
         if !baseline.contains_key(&id) {
-            merged.insert(id, model);
+            if merged.contains_key(&id) {
+                return Err(ApiError::validation(format!(
+                    "{entity} '{id}' was added while Settings was open. Reopen Settings to edit the current catalogue."
+                )));
+            }
+            merged.insert(id, row);
         }
     }
     Ok(merged)
@@ -1776,6 +1794,86 @@ mod tests {
         serde_json::from_value(value).expect("settings request")
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_keeps_a_concurrently_added_default_provider() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut initial = succession_settings_request(None);
+        initial.models.clear();
+        initial.default_model.clear();
+        let initial = save_settings(&state, initial).await.unwrap();
+        assert_eq!(initial.default_provider, "local");
+
+        let mut stale = saved_document(&initial);
+        stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            default_provider: stale.default_provider.clone(),
+            providers: stale.providers.clone(),
+            default_model: stale.default_model.clone(),
+            models: stale.models.clone(),
+        });
+        stale.providers.get_mut("local").unwrap().display_name = Some("Local gateway".into());
+
+        let mut concurrent = succession_settings_request(None);
+        concurrent
+            .providers
+            .insert("remote".into(), concurrent.providers["local"].clone());
+        concurrent.models.get_mut("kept").unwrap().provider_id = "remote".into();
+        concurrent.default_provider = "remote".into();
+        save_settings(&state, concurrent).await.unwrap();
+
+        let saved = save_settings(&state, stale).await.unwrap();
+        assert_eq!(saved.default_provider, "remote");
+        assert_eq!(saved.default_model, "kept");
+        assert_eq!(saved.models["kept"].provider_id, "remote");
+        assert!(saved.providers.contains_key("remote"));
+        assert_eq!(
+            saved.providers["local"].display_name.as_deref(),
+            Some("Local gateway")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_removes_the_default_provider_when_there_are_no_models() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut initial = succession_settings_request(None);
+        initial.models.clear();
+        initial.default_model.clear();
+        let initial = save_settings(&state, initial).await.unwrap();
+        assert_eq!(initial.default_provider, "local");
+
+        let mut removal = saved_document(&initial);
+        removal.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            default_provider: removal.default_provider.clone(),
+            providers: removal.providers.clone(),
+            default_model: removal.default_model.clone(),
+            models: removal.models.clone(),
+        });
+        removal.default_provider.clear();
+        removal.providers.clear();
+        let saved = save_settings(&state, removal).await.unwrap();
+        assert!(saved.default_provider.is_empty());
+        assert!(saved.providers.is_empty());
+    }
+
     /// The configuration is written before any credential, so a key that
     /// cannot be stored leaves the rest of the save in place and names the
     /// provider whose key it was.
@@ -2738,7 +2836,7 @@ mod tests {
             .aliases
             .push("fast".into());
 
-        let merged = apply_model_edits(baseline, draft, &live).unwrap();
+        let merged = apply_catalogue_edits("Model", baseline, draft, &live).unwrap();
         assert_eq!(
             merged["local:fast"].default_effort,
             Some(swage_core::Effort::High)

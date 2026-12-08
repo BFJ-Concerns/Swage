@@ -230,6 +230,36 @@ describe("SettingsPage", () => {
     },
   );
 
+  it("takes up an externally added provider and its default model before the next save", async () => {
+    const initial = emptySettings();
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial);
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { get settingsRevision() { return revisionValue.current; } },
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Add provider"));
+    const live = emptySettings();
+    live.providers.remote = {
+      display_name: "Remote gateway", protocol: "openai", base_url: "https://example.test/v1",
+      has_credential: false,
+    };
+    live.models.remote = { provider_id: "remote", model_id: "fast", aliases: [], generation_preset: null };
+    live.default_provider = "remote";
+    live.default_model = "remote";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Remote gateway"));
+    expect(vi.mocked(settingsApi.saveSettings)).not.toHaveBeenCalled();
+
+    document.querySelector<HTMLButtonElement>('[aria-label="Remove provider Remote gateway"]')!.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0]![0];
+    expect(sent.model_baseline?.providers.remote?.base_url).toBe("https://example.test/v1");
+    expect(sent.default_provider).toBe("");
+    expect(sent.providers.remote).toBeUndefined();
+  });
+
   it("saves a cleared approval timeout as no timer", async () => {
     const settings = configuredProvider();
     settings.hitl = { timeout: 1, timeout_policy: "reject" };
