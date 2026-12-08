@@ -489,7 +489,16 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         if ctx.as_any().is::<GatewayToolContext>() {
             return tool.approval_note(params, ctx).await;
         }
-        tool.approval_note(params, &self.gateway_context(ctx)).await
+        // The note reads the places the call would run with, folders
+        // attached during the turn included, as `execute` does.
+        let mut gateway_ctx = self.gateway_context(ctx);
+        crate::turn::refresh_attachment_roots(
+            &self.storage,
+            ctx.session_id(),
+            &mut gateway_ctx.base.allowed_paths,
+        )
+        .await;
+        tool.approval_note(params, &gateway_ctx).await
     }
 
     fn check_admission(&self, tool_name: &str) -> Result<(), ToolError> {
