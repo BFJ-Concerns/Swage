@@ -351,6 +351,7 @@ async fn invoke_control(
         session: session.clone(),
         scope,
         action: Arc::clone(&action),
+        conversation_position,
         session_tools: tokio::sync::Mutex::new(None),
     });
     let input = ReplyControlInput {
@@ -659,6 +660,9 @@ struct ReplyControlHost {
     session: swage_storage::model::Session,
     scope: SessionScope,
     action: Arc<ReplyAction>,
+    /// The target reply's position, which the plugin tools the control
+    /// calls see as well.
+    conversation_position: Option<swage_protocol::plugin::ConversationPosition>,
     session_tools: tokio::sync::Mutex<Option<SessionTools>>,
 }
 
@@ -695,6 +699,7 @@ impl ReplyControlHost {
                 // turn. Call ownership travels on the gateway tool context.
                 turn_id: None,
                 call_hook: None,
+                conversation_position: self.conversation_position,
             },
         )
         .await

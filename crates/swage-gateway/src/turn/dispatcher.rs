@@ -184,6 +184,10 @@ pub(crate) struct GatewayDispatcherRequest<'a> {
     /// `tool_call`, resolved by the turn from the revision it took at its
     /// start; none when the revision attaches nothing there.
     pub(crate) call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
+    /// Where the conversation stands for the plugin tools of a surface this
+    /// build assembles itself. A `tool_surface` passed in was bound with its
+    /// own position, so this applies only when that field is `None`.
+    pub(crate) conversation_position: Option<ConversationPosition>,
 }
 
 pub(super) struct TurnSandboxBuild {
@@ -1486,6 +1490,7 @@ pub(crate) async fn build_gateway_dispatcher(
         session_id,
         turn_id,
         call_hook,
+        conversation_position,
     } = request;
     #[cfg(test)]
     if state.take_dispatcher_build_failure() {
@@ -1516,7 +1521,7 @@ pub(crate) async fn build_gateway_dispatcher(
                     session_id,
                     turn_id,
                 }),
-                None,
+                conversation_position,
                 &remembered_answers,
                 browser,
             )
@@ -2272,6 +2277,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
+                conversation_position: None,
             },
         )
         .await
@@ -2380,6 +2386,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(turn_id),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), turn_id),
@@ -2466,6 +2473,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
+                conversation_position: None,
             },
         )
         .await
@@ -2667,6 +2675,7 @@ mod tests {
                     session_id: Some(session_id),
                     turn_id: Some(turn_id),
                     call_hook: None,
+                    conversation_position: None,
                 },
             )
             .await
@@ -2981,6 +2990,7 @@ mod tests {
                 session_id: None,
                 turn_id: Some(sender_turn),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), sender_turn),
@@ -3032,6 +3042,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), Uuid::new_v4()),

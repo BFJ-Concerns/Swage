@@ -127,6 +127,7 @@ async fn dispatch(fixture: &Fixture, tool: &str) -> (Uuid, Value) {
             session_id: Some(session.id),
             turn_id: Some(turn.id),
             call_hook: None,
+            conversation_position: None,
         },
     )
     .await

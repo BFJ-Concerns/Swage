@@ -1489,6 +1489,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 session_id: None,
                 turn_id: Some(sender_turn_id),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             // The child executes without a session; its build's audit belongs

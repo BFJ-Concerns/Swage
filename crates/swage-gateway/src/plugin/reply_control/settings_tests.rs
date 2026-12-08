@@ -48,6 +48,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
                     session_id: Some(session.id),
                     turn_id: None,
                     call_hook: None,
+                    conversation_position: None,
                 },
             )
             .await
