@@ -1475,10 +1475,13 @@ CREATE TABLE plugin_secret_grants (
 CREATE TABLE plugin_settings (
     plugin_name    TEXT    NOT NULL,
     section        TEXT    NOT NULL,
+    dimension      TEXT    NOT NULL,
+    target_key     TEXT    NOT NULL,
     revision       INTEGER NOT NULL,
     setting_values TEXT    NOT NULL,
     changed_at     TEXT    NOT NULL,
-    PRIMARY KEY (plugin_name, section)
+    CHECK ((dimension = '') = (target_key = '')),
+    PRIMARY KEY (plugin_name, section, dimension, target_key)
 );
 
 CREATE TABLE turn_graph_revisions (

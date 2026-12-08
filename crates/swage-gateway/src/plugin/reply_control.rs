@@ -857,7 +857,9 @@ mod tests {
     use crate::config_change::ConfigChangeCaller;
     use crate::tool::ToolDispatcher;
     use swage_protocol::client::conversation::MessageOrigin;
-    use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSectionValues};
+    use swage_protocol::client::plugin::{
+        PluginSettingValue, PluginSettingsEdit::Set, SavePluginSettingsSection,
+    };
     use swage_protocol::client::question::QuestionSubject;
     use swage_storage::SqliteStorage;
     use swage_storage::model::{NewMessage, NewThread};
@@ -1312,12 +1314,13 @@ mod tests {
             .save_settings_section(
                 "reply-notes",
                 "notes",
-                PluginSettingsSectionValues {
+                None,
+                SavePluginSettingsSection {
                     revision: 1,
-                    values: BTreeMap::from([(
+                    values: Set(BTreeMap::from([(
                         "destination".to_owned(),
                         PluginSettingValue::Text(destination.to_owned()),
-                    )]),
+                    )])),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1378,12 +1381,13 @@ mod tests {
             .save_settings_section(
                 "reply-notes",
                 "notes",
-                PluginSettingsSectionValues {
+                None,
+                SavePluginSettingsSection {
                     revision: 1,
-                    values: BTreeMap::from([(
+                    values: Set(BTreeMap::from([(
                         "destination".to_owned(),
                         PluginSettingValue::Text("kept.md".to_owned()),
-                    )]),
+                    )])),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )

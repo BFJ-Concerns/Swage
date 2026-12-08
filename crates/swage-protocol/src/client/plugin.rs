@@ -52,31 +52,55 @@ pub struct PluginSettingField {
     pub default: PluginSettingValue,
 }
 
+/// A catalogue whose keys can each have their own section values.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSettingsDimension {
+    Model,
+}
+
+impl PluginSettingsDimension {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+        }
+    }
+}
+
 /// A section in this plugin's settings, with fields keyed by stable name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
 pub struct PluginSettingsSection {
     pub name: String,
     pub label: String,
+    /// Omit for a single shared section. Otherwise, values can vary by catalogue key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varies_by: Option<PluginSettingsDimension>,
     pub fields: BTreeMap<String, PluginSettingField>,
 }
 
 impl PluginSettingsSection {
     /// Each declared field takes its matching saved value or its current default.
-    pub fn resolved_values(
+    pub fn resolved_values<'a>(
         &self,
-        saved: Option<&BTreeMap<String, PluginSettingValue>>,
+        layers: impl IntoIterator<Item = &'a BTreeMap<String, PluginSettingValue>>,
     ) -> BTreeMap<String, PluginSettingValue> {
-        self.fields
+        let mut values: BTreeMap<_, _> = self
+            .fields
             .iter()
-            .map(|(name, field)| {
-                let value = saved
-                    .and_then(|saved| saved.get(name))
-                    .filter(|value| value.kind() == field.default.kind())
-                    .unwrap_or(&field.default);
-                (name.clone(), value.clone())
-            })
-            .collect()
+            .map(|(name, field)| (name.clone(), field.default.clone()))
+            .collect();
+        for layer in layers {
+            for (name, value) in &mut values {
+                if let Some(saved) = layer.get(name).filter(|saved| saved.kind() == value.kind()) {
+                    *value = saved.clone();
+                }
+            }
+        }
+        values
     }
 
     /// Check a whole section before saving it. A missing saved section uses
@@ -105,13 +129,41 @@ impl PluginSettingsSection {
     }
 }
 
-/// The complete values read or written for a named section. Writes apply to
-/// the revision the person edited.
+/// The key within the section's declared dimension. Omit to address the default.
+#[derive(Debug, Default, Deserialize, Serialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct PluginSettingsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// The effective values for the addressed section and the revision serving.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
 pub struct PluginSettingsSectionValues {
     pub revision: u32,
     pub values: BTreeMap<String, PluginSettingValue>,
+    /// For a catalogue key, whether it has saved values of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overridden: Option<bool>,
+}
+
+/// All declared fields, or null to return a catalogue key to its default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(untagged)]
+pub enum PluginSettingsEdit {
+    Set(BTreeMap<String, PluginSettingValue>),
+    Inherit(()),
+}
+
+/// Change the addressed section's values against the named revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SavePluginSettingsSection {
+    pub revision: u32,
+    pub values: PluginSettingsEdit,
 }
 
 /// A reply control offered to a conversation, with an opaque binding to its serving revision.

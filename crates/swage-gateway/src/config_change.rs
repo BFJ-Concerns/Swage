@@ -261,7 +261,7 @@ fn security_change_states(
     (before, after)
 }
 
-fn config_change_event(change: ConfigChange<'_>) -> swage_storage::NewAuditEvent {
+pub(crate) fn config_change_event(change: ConfigChange<'_>) -> swage_storage::NewAuditEvent {
     let labels = labels_for(change.entity_kind);
     let changes = if change.entity_kind == swage_tool::configuration::SECURITY_SETTINGS.kind()
         && let (Some(prior), Some(new)) = (&change.prior_state, &change.new_state)

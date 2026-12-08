@@ -2,14 +2,15 @@
 //! enabling one for the install or a topic and keeping its settings; and a
 //! plugin's control invoked on a conversation's reply.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 
 use swage_core::GatewayError;
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
     InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-    PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
-    ReplyControlOffers, ReplyControlOutcome, SetPluginSecretBinding,
+    PluginEnablementRequest, PluginListResponse, PluginSettingsQuery, PluginSettingsSectionValues,
+    PluginSummary, ReplyControlOffers, ReplyControlOutcome, SavePluginSettingsSection,
+    SetPluginSecretBinding,
 };
 use uuid::Uuid;
 
@@ -87,33 +88,36 @@ pub async fn set_plugin_secret_binding(
         .map_err(plugin_service_error)
 }
 
-/// `GET /api/plugins/{name}/settings/{section}` — a settings section's
-/// values as the serving revision reads them, with that revision.
+/// Read the section defaults or the effective values for a catalogue key.
 pub async fn get_plugin_settings_section(
     State(state): State<AppState>,
     Path((name, section)): Path<(String, String)>,
+    Query(query): Query<PluginSettingsQuery>,
 ) -> Result<Json<PluginSettingsSectionValues>, ApiError> {
-    state
-        .plugins
-        .settings_section_values(&name, &section)
+    crate::plugin::settings::read(&state, &name, &section, query.key.as_deref())
         .await
         .map(Json)
         .map_err(plugin_service_error)
 }
 
-/// `PUT /api/plugins/{name}/settings/{section}` — replace a settings
-/// section's values, edited against the revision the body names.
+/// Replace the section defaults or change an override against the named revision.
 pub async fn save_plugin_settings_section(
     State(state): State<AppState>,
     Path((name, section)): Path<(String, String)>,
-    Json(values): Json<PluginSettingsSectionValues>,
+    Query(query): Query<PluginSettingsQuery>,
+    Json(values): Json<SavePluginSettingsSection>,
 ) -> Result<Json<PluginSettingsSectionValues>, ApiError> {
-    state
-        .plugins
-        .save_settings_section(&name, &section, values, ConfigChangeCaller::OPERATOR_HTTP)
-        .await
-        .map(Json)
-        .map_err(plugin_service_error)
+    crate::plugin::settings::save(
+        &state,
+        &name,
+        &section,
+        query.key.as_deref(),
+        values,
+        ConfigChangeCaller::OPERATOR_HTTP,
+    )
+    .await
+    .map(Json)
+    .map_err(plugin_service_error)
 }
 
 pub async fn list_reply_controls(

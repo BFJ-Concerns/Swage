@@ -7,16 +7,19 @@
 <script lang="ts">
   import { ApiError } from "../api/error";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
+  import type { SettingsResponse } from "../protocol/SettingsResponse";
   import type { PluginSummary } from "../protocol/PluginSummary";
   import type { SetPluginSecretBinding } from "../protocol/SetPluginSecretBinding";
   import PluginSecretBindings from "./PluginSecretBindings.svelte";
+  import ScopedPluginSettings from "./ScopedPluginSettings.svelte";
   import PluginSettingsSectionForm from "./PluginSettingsSectionForm.svelte";
 
   interface Props {
     topicId: string | null;
+    models?: SettingsResponse["models"];
   }
 
-  let { topicId }: Props = $props();
+  let { topicId, models = {} }: Props = $props();
   let plugins = $state<PluginSummary[]>([]);
   let selectedName = $state("");
   let loading = $state(false);
@@ -234,7 +237,11 @@
           </div>
 
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
-            <PluginSettingsSectionForm plugin={selected.name} {section} />
+            {#if section.varies_by === "model"}
+              <ScopedPluginSettings plugin={selected.name} {section} keys={Object.keys(models).sort()} />
+            {:else}
+              <PluginSettingsSectionForm plugin={selected.name} {section} />
+            {/if}
           {/each}
 
           <dl>

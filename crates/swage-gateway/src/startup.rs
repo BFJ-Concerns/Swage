@@ -199,6 +199,14 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     }
     // Installed plugins come up from their records. Each session selects
     // from their tools when its dispatcher is built.
+    if let Err(error) = state
+        .plugins
+        .prune_model_settings(&state.active_config().models)
+        .await
+    {
+        eprintln!("Failed to discard settings for removed models: {error}");
+        std::process::exit(1);
+    }
     if let Err(error) = state.plugins.load().await {
         eprintln!("Failed to load installed plugins: {error}");
         std::process::exit(1);

@@ -1599,23 +1599,45 @@ Omit `text_label` for a button alone; with it, the button opens a short form
 for optional text first. The web client draws the controls of every plugin
 serving and enabled in the conversation's topic on each assistant reply.
 
-Settings fields take their type and initial value from `default`, which can
-be text, a boolean or a 32-bit signed integer; the plugin's entry in
-Settings draws a text box, a checkbox or a whole-number box to match.
-`GET /api/plugins/{name}/settings/{section}` reads a section as the serving
-revision sees it, and `PUT` to the same path replaces it whole. The gateway
-refuses a save made against a revision that no longer serves (409), and one
-whose keys or value types do not match the declaration (422), naming the
-field. Each accepted save is a `configuration_change` audit event for
-`plugin_settings` `{name}/{section}`. Its prior and new states give the
-revision and section label, and each field's label and value, the prior state
-saying whether its values were saved or the defaults. A later revision keeps each saved value
-whose field it still declares with the same type, and reads its declared
-default for the rest. Each isolate handler receives these values in its
-second argument as `context.settings[section][field]`, a provider
-adapter's functions included, whose context carries the settings alone
-since they serve no session. A queued invocation keeps the values it
-received.
+Each settings field gets its type and initial value from its manifest
+`default`. Settings draws a text box, checkbox or whole-number box for text,
+booleans and signed 32-bit integers respectively.
+
+A section has shared values unless it declares `varies_by`. Set
+`varies_by = "model"` in `[[provides.settings_sections]]` to give each model
+in the installation's catalogue its own values. Settings → Plugins shows
+the section default and each catalogue key with its effective values and
+whether it overrides the default. **Save override** saves that model's
+whole section. **Use default** clears its override. Removing a model
+discards its overrides, including when the gateway starts with the key absent
+from the catalogue. Adding the key again starts it on the section default.
+
+`GET /api/plugins/{name}/settings/{section}` reads the section defaults and
+the plugin revision serving. Add `?key=<catalogue-key>` to read one
+entry's effective values and its `overridden` status. Use the exact
+catalogue key from Settings → Providers. The gateway refuses a key on a
+shared section. `PUT`
+at the same address takes `revision` and a `values` object with all
+declared fields. With a catalogue key, `"values": null` clears the
+override. The gateway refuses a stale plugin revision with 409 and an
+invalid target or value with 422. The `plugin_settings` tool lists the
+same keys and accepts the same selection in its optional `key` argument
+on `read` and `save`.
+
+Every accepted save or reset records a `configuration_change` for
+`plugin_settings`. Its entity ID is `{name}/{section}` for the default
+and `{name}/{section}/{dimension}/{key}` for an override. The audit event
+holds the plugin revision, the labels and values before and after, and
+their sources. A later plugin revision keeps saved field values that
+match its declaration. A field with no compatible override takes a
+compatible saved default or the manifest default.
+
+Isolate handlers get the resolved scalar values in
+`context.settings[section][field]`. For a turn, the model is the catalogue
+entry selected for that turn, as reported by `swage.model()`. A delegated
+turn uses its own model. A handler with no single catalogue model, such
+as a provider adapter's functions, receives the section defaults. A queued
+invocation keeps the values it received.
 
 This package appends the selected reply and an optional note to a file
 chosen in settings.

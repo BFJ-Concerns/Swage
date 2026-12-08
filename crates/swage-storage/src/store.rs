@@ -1144,15 +1144,24 @@ pub trait PluginStore: Send + Sync {
         event: NewAuditEvent,
     ) -> Result<bool, StorageError>;
 
-    /// Replace the saved values of `plugin_name`'s settings section
-    /// `section`, checked against `revision`'s declaration.
+    /// Replace or remove a section's saved values and commit its audit event
+    /// in the same transaction. An absent target addresses the defaults.
     async fn save_plugin_settings(
         &self,
         plugin_name: &str,
         section: &str,
+        target: Option<(&str, &str)>,
         revision: u32,
-        values: serde_json::Value,
-    ) -> Result<PluginSettingsRecord, StorageError>;
+        values: Option<serde_json::Value>,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError>;
+
+    /// Discard overrides whose keys are absent from this dimension's catalogue.
+    async fn prune_plugin_settings(
+        &self,
+        dimension: &str,
+        keys: Vec<String>,
+    ) -> Result<(), StorageError>;
 
     /// Every saved settings section of every plugin, by plugin then section.
     async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError>;
@@ -3367,9 +3376,14 @@ mod tests {
             &self,
             _: &str,
             _: &str,
+            _: Option<(&str, &str)>,
             _: u32,
-            _: serde_json::Value,
-        ) -> Result<PluginSettingsRecord, StorageError> {
+            _: Option<serde_json::Value>,
+            _: NewAuditEvent,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn prune_plugin_settings(&self, _: &str, _: Vec<String>) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {

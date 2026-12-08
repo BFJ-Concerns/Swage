@@ -619,6 +619,27 @@ mod tests {
     "#;
 
     #[test]
+    fn plugin_settings_refuse_an_unknown_dimension() {
+        let error = PluginManifest::parse(
+            r#"
+            name = "probe"
+            version = "1"
+            description = "A probe."
+            script = "plugin.js"
+            [[provides.settings_sections]]
+            name = "editing"
+            label = "Editing"
+            varies_by = "provider"
+            [provides.settings_sections.fields.enabled]
+            label = "Enabled"
+            default = false
+        "#,
+        )
+        .expect_err("unknown dimensions cannot address settings");
+        assert!(error.to_string().contains("unknown variant"), "{error}");
+    }
+
+    #[test]
     fn a_slot_variant_provides_the_slot_it_stands_in_for() {
         let as_variant = ECHO.replace(
             r#"variant_of = ["tools.echo"]"#,
