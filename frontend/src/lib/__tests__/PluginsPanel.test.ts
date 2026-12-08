@@ -487,4 +487,103 @@ describe("PluginsPanel", () => {
       expect.objectContaining({ method: "PUT" }));
   });
 
+  it("ends a model's form on the gateway's values when a save overlaps a refresh", async () => {
+    const tuned = plugin("tuned", { provides: { tools: [], settings_sections: [{
+      name: "editing", label: "Editing", varies_by: "model",
+      fields: { mode: { label: "Mode", default: "normal" }, width: { label: "Width", default: "narrow" } },
+    }] } });
+    const defaults = { mode: "normal", width: "narrow" };
+    let override: Record<string, string> = { mode: "thorough" };
+    let saveRefusal: string | null = null;
+    let readRefusal: string | null = null;
+    let holdReads = false;
+    const held: Array<() => void> = [];
+    const refused = (message: string, status: number) => new Response(
+      JSON.stringify({ code: "refused", message }), { status, headers: { "Content-Type": "application/json" } });
+    const resolved = () => jsonResponse({ revision: 1, values: { ...defaults, ...override }, overridden: true });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://gateway.test");
+      if (url.pathname === "/api/plugins") return jsonResponse({ plugins: [tuned] });
+      const key = url.searchParams.get("key");
+      if (init?.method === "PUT") {
+        const { values } = JSON.parse(String(init.body));
+        if (key === null) Object.assign(defaults, values);
+        else if (saveRefusal) return refused(saveRefusal, 422);
+        else override = values;
+        return key === null ? jsonResponse({ revision: 1, values: defaults }) : resolved();
+      }
+      if (key === null) return jsonResponse({ revision: 1, values: defaults });
+      // A model read answers with the values as they stood when it was made.
+      const answer = readRefusal ? refused(readRefusal, 500) : resolved();
+      return holdReads ? new Promise<Response>((resolve) => held.push(() => resolve(answer))) : answer;
+    });
+    component = mount(PluginsPanel, {
+      target: document.body,
+      props: { topicId: null, models: { "slow+route": { provider_id: "local", model_id: "m", aliases: [] } } },
+    });
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="slow+route"]')!;
+    const input = (label: string, field: string) => {
+      const labels = [...document.querySelectorAll<HTMLLabelElement>(`form[aria-label="${label}"] label`)];
+      return labels.find((each) => each.textContent?.includes(field))?.querySelector("input") ?? null;
+    };
+    const type = (label: string, field: string, value: string) => {
+      input(label, field)!.value = value;
+      input(label, field)!.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const submit = (label: string) =>
+      document.querySelector<HTMLButtonElement>(`form[aria-label="${label}"] button[type="submit"]`)!.click();
+    const alerts = () => [...form().querySelectorAll('[role="alert"]')].map((each) => each.textContent);
+    /** Save a new default and hold the model read it starts. */
+    const holdRefresh = async (width: string) => {
+      holdReads = true;
+      type("Default", "Width", width);
+      submit("Default");
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+      holdReads = false;
+    };
+    const release = async () => {
+      held.shift()!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    await vi.waitFor(() => expect(input("slow+route", "Mode")?.value).toBe("thorough"));
+
+    // A read the save overtook does not replace what the save stored.
+    await holdRefresh("wide");
+    type("slow+route", "Mode", "careful");
+    submit("slow+route");
+    await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision 1"));
+    override = { mode: "thorough" };
+    await release();
+    expect(input("slow+route", "Mode")!.value).toBe("careful");
+
+    // A refused save reads again, so an untouched field shows the new default
+    // beside the edit and the reason.
+    override = { mode: "careful" };
+    await holdRefresh("wider");
+    saveRefusal = "mode is not one of the declared choices";
+    type("slow+route", "Mode", "unknown");
+    submit("slow+route");
+    await vi.waitFor(() => expect(input("slow+route", "Width")!.value).toBe("wider"));
+    await release();
+    expect(input("slow+route", "Width")!.value).toBe("wider");
+    expect(input("slow+route", "Mode")!.value).toBe("unknown");
+    expect(alerts()).toEqual([expect.stringContaining("mode is not one of the declared choices")]);
+
+    // A failed read keeps its own alert beside the refusal, until a save succeeds.
+    await holdRefresh("widest");
+    readRefusal = "the gateway could not read the settings";
+    submit("slow+route");
+    await vi.waitFor(() => expect(alerts()).toEqual([
+      expect.stringContaining("the gateway could not read the settings"),
+      expect.stringContaining("mode is not one of the declared choices"),
+    ]));
+    await release();
+    saveRefusal = null;
+    type("slow+route", "Mode", "brief");
+    submit("slow+route");
+    await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision 1"));
+    expect(alerts()).toEqual([]);
+    expect(override).toEqual({ mode: "brief", width: "wider" });
+  });
+
 });

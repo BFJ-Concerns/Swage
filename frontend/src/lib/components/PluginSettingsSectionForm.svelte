@@ -37,6 +37,8 @@
   let error = $state<string | null>(null);
   let saved = $state(false);
   let loadGeneration = 0;
+  // The read still in flight, if any.
+  let readGeneration: number | null = null;
   // Counts the person's edits, so a save's answer knows whether the form
   // still shows what it sent.
   let edits = 0;
@@ -52,6 +54,7 @@
   /** Read the values; a fresh load also drops any edits in progress. */
   function load(name: string, requested: string, key: string | undefined, fresh: boolean) {
     const generation = ++loadGeneration;
+    readGeneration = generation;
     if (fresh) {
       loading = true;
       error = null;
@@ -74,6 +77,7 @@
       })
       .finally(() => {
         if (generation === loadGeneration) loading = false;
+        if (generation === readGeneration) readGeneration = null;
       });
   }
 
@@ -108,12 +112,19 @@
     error = null;
     saved = false;
     const submitted = edits;
-    // A read still in flight predates this save and must not replace its answer.
-    loadGeneration += 1;
+    // A read still in flight predates this save and must not replace its
+    // answer; one started while it runs may be answered on either side of it.
+    // Either is read again once the save settles, so the form ends on the
+    // values the gateway now resolves.
+    const overtaken = readGeneration !== null;
+    const generation = ++loadGeneration;
+    let reread = overtaken;
     try {
       const stored = await savePluginSettingsSection(
         plugin, section.name, { revision, values: inherit ? null : values }, catalogueKey,
       );
+      reread = loadGeneration !== generation;
+      loadError = null;
       revision = stored.revision;
       storedValues = { ...stored.values };
       overridden = stored.overridden ?? undefined;
@@ -124,9 +135,11 @@
       }
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Failed to save the plugin's settings.";
+      reread &&= loadGeneration === generation;
     } finally {
       saving = false;
     }
+    if (reread) load(pluginName, sectionName, catalogueKey, false);
   }
 </script>
 
