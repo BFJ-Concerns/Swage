@@ -451,6 +451,7 @@ fn clippy() -> Result<()> {
 fn check_gate() -> Result<()> {
     check_tracked_local_state()?;
     check_tracker_tags()?;
+    check_documentation_indexes()?;
     fmt_check()?;
     check_frontend_types()?;
     check_frontend_design_tokens()?;
@@ -828,6 +829,22 @@ fn check_tracked_local_state() -> Result<()> {
     check_configured_estate_leakage()
 }
 
+/// The indexes generated from the documentation pages (`llms-full.txt` and
+/// the index regions inside the pages) must match their pages. Needs no test
+/// run, so it belongs with the static checks.
+fn check_documentation_indexes() -> Result<()> {
+    run_command(
+        "Checking documentation indexes are current",
+        command(
+            "bash",
+            [
+                "shipped/skills/project-docs/scripts/doc-indexes.sh",
+                "--check",
+            ],
+        ),
+    )
+}
+
 /// Where swage-protocol's projection test writes the contract it projects.
 const PROJECTION_DIRECTORIES: [&str; 2] =
     ["crates/swage-protocol/schema", "frontend/src/lib/protocol"];
@@ -839,16 +856,6 @@ const PROJECTION_DIRECTORIES: [&str; 2] =
 /// not track means a type the commit projects was never committed. Runs last,
 /// once the tests that regenerate them are done.
 fn check_projections_are_current() -> Result<()> {
-    run_command(
-        "Checking documentation indexes are current",
-        command(
-            "bash",
-            [
-                "shipped/skills/project-docs/scripts/doc-indexes.sh",
-                "--check",
-            ],
-        ),
-    )?;
     run_command("Checking protocol projections are current", {
         let mut diff = command("git", ["diff", "--exit-code", "--"]);
         diff.args(PROJECTION_DIRECTORIES);
@@ -1624,6 +1631,7 @@ mod tests {
         match call {
             "check_tracked_local_state" => "Tracked-local-state check",
             "check_tracker_tags" => "Tracker-tag check",
+            "check_documentation_indexes" => "Documentation-index check",
             "fmt_check" => "Format check",
             "check_frontend_types" => "Frontend type check",
             "check_frontend_design_tokens" => "Frontend design-token check",

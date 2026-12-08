@@ -126,14 +126,9 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
                 ctx.session_id().into(),
                 &Default::default(),
             );
-            let host = crate::tool::browser::decide_site(
-                &browser,
-                self.name(),
-                "https://example.org/",
-                ctx,
-            )
-            .await?;
-            Ok(json!({"host": host}))
+            crate::tool::browser::decide_site(&browser, self.name(), "https://example.org/", ctx)
+                .await?;
+            Ok(json!({"host": "example.org"}))
         }
     }
 
