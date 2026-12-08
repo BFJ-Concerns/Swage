@@ -99,7 +99,6 @@
 
   const topicId = $derived(topic?.id);
   let workspaceLoad = 0;
-  let surfaceLoad = 0;
   $effect(() => {
     const selected = topicId;
     untrack(() => {
@@ -109,14 +108,6 @@
       sessionCount = 0;
       relinkDrafts = {};
       isLoading = false;
-      // The page stays mounted from topic to topic: the surfaces tab reads
-      // the newly open topic's defaults and tags afresh.
-      surfaceLoad += 1;
-      surfacesLoaded = false;
-      isLoadingSurfaces = false;
-      defaultSurfaces = [];
-      tagsDraft = "";
-      surfaceError = null;
       if (selected) void loadTopicSettings();
     });
     return () => { workspaceLoad += 1; };
@@ -166,25 +157,21 @@
 
   async function loadSurfaceSettings(): Promise<void> {
     if (!topic) return;
-    const load = ++surfaceLoad;
-    const loading = topic;
     isLoadingSurfaces = true;
     surfaceError = null;
     try {
       const [catalogue, defaults] = await Promise.all([
         listLibrary(),
-        listTopicDefaultSurfaces(loading.id),
+        listTopicDefaultSurfaces(topic.id),
       ]);
-      if (load !== surfaceLoad) return;
       library = catalogue.entries;
       defaultSurfaces = defaults.entries;
-      tagsDraft = (loading.tags ?? []).join(", ");
+      tagsDraft = (topic.tags ?? []).join(", ");
       surfacesLoaded = true;
     } catch (err) {
-      if (load !== surfaceLoad) return;
       surfaceError = err instanceof Error ? err.message : "Failed to load the surface library.";
     } finally {
-      if (load === surfaceLoad) isLoadingSurfaces = false;
+      isLoadingSurfaces = false;
     }
   }
 
