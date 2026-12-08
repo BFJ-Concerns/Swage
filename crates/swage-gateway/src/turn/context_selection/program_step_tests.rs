@@ -1030,6 +1030,8 @@ async fn a_step_before_the_model_call_is_handed_the_rounds_messages_masked() {
 /// its visit records the messages it was given.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_step_before_the_model_call_edits_what_each_round_sends() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use swage_protocol::client::turn::MessageAttachment;
     use swage_protocol::client::turn_graph::{
         RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
     };
@@ -1119,17 +1121,41 @@ async fn a_step_before_the_model_call_edits_what_each_round_sends() {
     .await
     .unwrap();
     let (tx, _rx) = mpsc::unbounded_channel();
+    let encoded = STANDARD.encode(vec![42; 8192]);
+    let image = format!("data:image/png;base64,{encoded}");
     process_turn(
         &state,
         session.id,
         None,
-        TurnInput::from("Hello"),
+        TurnInput::with_attachments(
+            "Hello",
+            vec![MessageAttachment::ImageUrl { url: image.clone() }],
+        ),
         tx,
         Arc::new(Mutex::new(SubscriptionState::new(true))),
         None,
     )
     .await
     .unwrap();
+
+    let (inline_copies, stored_payloads) = storage
+        .with_conn(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT metadata_json FROM audit_events WHERE event_kind = 'turn_graph_step'",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            let mut copies = 0;
+            for row in rows {
+                copies += row?.matches(encoded.trim_end_matches('=')).count();
+            }
+            let stored_payloads: i64 =
+                conn.query_row("SELECT count(*) FROM audit_payloads", [], |row| row.get(0))?;
+            Ok((copies, stored_payloads))
+        })
+        .await
+        .unwrap();
+    assert_eq!(inline_copies, 0, "full image copies in step audit rows");
+    assert_eq!(stored_payloads, 1);
 
     // Each round, the one after the tool round included, sends the
     // messages the step returned.
@@ -1161,6 +1187,24 @@ async fn a_step_before_the_model_call_edits_what_each_round_sends() {
         assert_eq!(step.metadata["site"], "model_call");
         assert_eq!(step.metadata["revision"], revision.revision);
         assert_eq!(step.metadata["outcome"], "completed");
+    }
+    let audit = crate::audit::list_audit_events(
+        &state,
+        crate::audit::AuditEventQuery {
+            session_id: Some(session.id),
+            event_kind: Some("turn_graph_step".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(audit.events.len(), 2);
+    for listed in &audit.events {
+        let stored = steps.iter().find(|stored| stored.id == listed.id).unwrap();
+        assert_eq!(listed.metadata, stored.metadata);
+        for key in ["input", "result"] {
+            assert!(listed.metadata[key].to_string().contains(&image));
+        }
     }
     // The record keeps the messages each visit was given: the first
     // before any reminder, the second with the tool result in it.

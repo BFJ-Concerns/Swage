@@ -3,6 +3,7 @@ pub mod agent_message;
 pub mod approval;
 pub mod attachment;
 pub mod audit;
+mod audit_payloads;
 pub mod channel_link;
 pub mod channel_queue;
 pub mod citation;
@@ -108,7 +109,8 @@ impl SqliteStorage {
 
         ensure_schema(&conn)?;
         let secret_values = swage_core::RegisteredSecretValues::default();
-        record_masking::install(&conn, &secret_values)
+        audit_payloads::install(&conn, &secret_values)
+            .and_then(|()| record_masking::install(&conn, &secret_values))
             .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
 
         Ok(Self {

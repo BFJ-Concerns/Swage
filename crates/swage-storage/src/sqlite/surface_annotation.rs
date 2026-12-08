@@ -213,7 +213,7 @@ impl SurfaceAnnotationStore for SqliteStorage {
             let metadata_json = serde_json::to_string(&audit_event.metadata)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             tx.execute(
-                "INSERT INTO audit_events (
+                "INSERT INTO audit_event_writes (
                     id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![

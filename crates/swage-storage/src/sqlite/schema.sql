@@ -308,6 +308,63 @@ CREATE INDEX idx_audit_events_entity
 CREATE INDEX idx_audit_events_created_at
         ON audit_events(created_at);
 
+CREATE TABLE audit_payloads (
+    digest TEXT NOT NULL PRIMARY KEY,
+    base64 TEXT NOT NULL,
+    size   INTEGER NOT NULL CHECK (size >= 0)
+);
+
+CREATE TABLE audit_payload_refs (
+    event_id    TEXT NOT NULL REFERENCES audit_events(id) ON DELETE CASCADE,
+    pointer     TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
+    digest      TEXT NOT NULL REFERENCES audit_payloads(digest),
+    media_type  TEXT NOT NULL,
+    padding     INTEGER NOT NULL CHECK (padding BETWEEN 0 AND 2),
+    PRIMARY KEY (event_id, pointer, byte_offset)
+);
+
+CREATE INDEX idx_audit_payload_refs_digest ON audit_payload_refs(digest);
+
+CREATE TRIGGER trg_audit_payload_released
+    AFTER DELETE ON audit_payload_refs
+    BEGIN
+        DELETE FROM audit_payloads WHERE digest = OLD.digest
+            AND NOT EXISTS (SELECT 1 FROM audit_payload_refs WHERE digest = OLD.digest);
+    END;
+
+-- The insert-only views pass the masked, packed metadata between statements
+-- without writing the incoming JSON or an intermediate envelope to a table.
+CREATE VIEW audit_event_writes AS SELECT * FROM audit_events WHERE 0;
+CREATE VIEW packed_audit_event_writes AS SELECT * FROM audit_events WHERE 0;
+
+CREATE TRIGGER trg_audit_event_pack
+    INSTEAD OF INSERT ON audit_event_writes
+    BEGIN
+        INSERT INTO packed_audit_event_writes VALUES (
+            NEW.id, NEW.session_id, NEW.entity_kind, NEW.entity_id, NEW.event_kind,
+            NEW.summary, swage_pack_audit_metadata(NEW.metadata_json), NEW.created_at
+        );
+    END;
+
+CREATE TRIGGER trg_audit_event_store
+    INSTEAD OF INSERT ON packed_audit_event_writes
+    BEGIN
+        INSERT INTO audit_events VALUES (
+            NEW.id, NEW.session_id, NEW.entity_kind, NEW.entity_id, NEW.event_kind,
+            NEW.summary, NEW.metadata_json -> '$.metadata', NEW.created_at
+        );
+        INSERT INTO audit_payloads (digest, base64, size)
+        SELECT key, value ->> '$.base64', value ->> '$.size'
+        FROM json_each(NEW.metadata_json, '$.payloads')
+        WHERE 1
+        ON CONFLICT(digest) DO NOTHING;
+        INSERT INTO audit_payload_refs (event_id, pointer, byte_offset, digest, media_type, padding)
+        SELECT NEW.id, value ->> '$.pointer', value ->> '$.offset',
+            value ->> '$.digest', value ->> '$.media_type', value ->> '$.padding'
+        FROM json_each(NEW.metadata_json, '$.references');
+    END;
+
 CREATE TABLE messages (
     id           TEXT    NOT NULL PRIMARY KEY,
     client_id    TEXT,
@@ -527,7 +584,7 @@ CREATE TRIGGER trg_turns_state_audit
     AFTER UPDATE OF state ON turns
     WHEN OLD.state <> NEW.state
     BEGIN
-        INSERT INTO audit_events (
+        INSERT INTO audit_event_writes (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
@@ -552,7 +609,7 @@ CREATE TRIGGER trg_turns_state_audit
 CREATE TRIGGER trg_approval_asked_audit
     AFTER INSERT ON approval_requests
     BEGIN
-        INSERT INTO audit_events (
+        INSERT INTO audit_event_writes (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
@@ -588,7 +645,7 @@ CREATE TRIGGER trg_approval_state_audit
     AFTER UPDATE OF state ON approval_requests
     WHEN OLD.state <> NEW.state
     BEGIN
-        INSERT INTO audit_events (
+        INSERT INTO audit_event_writes (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
@@ -617,7 +674,7 @@ CREATE TRIGGER trg_approval_state_audit
 CREATE TRIGGER trg_remembered_answer_audit
     AFTER INSERT ON remembered_answers
     BEGIN
-        INSERT INTO audit_events (
+        INSERT INTO audit_event_writes (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
@@ -655,7 +712,7 @@ CREATE TRIGGER trg_schedule_runs_state_audit
     AFTER UPDATE OF state ON schedule_runs
     WHEN OLD.state <> NEW.state
     BEGIN
-        INSERT INTO audit_events (
+        INSERT INTO audit_event_writes (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
@@ -681,7 +738,7 @@ CREATE TRIGGER trg_schedule_runs_state_audit
 CREATE TRIGGER trg_delivery_record_audit
     AFTER INSERT ON delivery_records
     BEGIN
-        INSERT INTO audit_events (
+        INSERT INTO audit_event_writes (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
@@ -704,7 +761,7 @@ CREATE TRIGGER trg_channel_inbound_state_audit
     AFTER UPDATE OF state ON channel_inbound_messages
     WHEN OLD.state <> NEW.state
     BEGIN
-        INSERT INTO audit_events (
+        INSERT INTO audit_event_writes (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
@@ -1360,7 +1417,7 @@ CREATE TRIGGER trg_tool_calls_settled_audit
     AFTER UPDATE OF status ON tool_calls
     WHEN NEW.status IS NOT NULL AND (OLD.status IS NULL OR OLD.status <> NEW.status)
     BEGIN
-        INSERT INTO audit_events (
+        INSERT INTO audit_event_writes (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
@@ -1407,7 +1464,7 @@ CREATE TRIGGER trg_tool_calls_inserted_settled_audit
         AND (SELECT state FROM turns WHERE id = NEW.turn_id)
             IN ('pending', 'processing', 'awaiting_approval', 'delegating')
     BEGIN
-        INSERT INTO audit_events (
+        INSERT INTO audit_event_writes (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),

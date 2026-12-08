@@ -6,6 +6,10 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- The local audit store shares large inline base64 payloads across events,
+  preserves their contents in the audit API, and removes a payload when its
+  last event is deleted.
+
 - Plugins can choose a model by catalogue key or unique alias in
   `swage.complete`. Swage uses that entry's provider, credential and upstream
   model ID, and records the catalogue key and provider in the audit trail.

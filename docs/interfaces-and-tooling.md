@@ -170,6 +170,14 @@ ran in. An entry with returned content shows it under **What it returned**.
 The configuration, variant selection and assembly sections follow the audit
 record.
 
+The local audit store keeps a single copy of each base64 data URL payload
+of at least 4 KiB, measured before base64 encoding. This applies across
+event kinds and conversations. Swage masks registered secrets in the
+metadata before storing it and restores the URLs when it serves the audit
+record. Deleting a conversation removes its audit events and any payloads
+those events held exclusively. Archived conversations retain their audit
+records.
+
 Each configuration change entry names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting
 of one provider or model appears under it — for example,
