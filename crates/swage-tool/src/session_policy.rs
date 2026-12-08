@@ -35,6 +35,11 @@ pub enum CallEffect {
     /// session asks for the sandbox and nothing confines the call, a session
     /// that asks reviews each call.
     Run,
+    /// Admits code that will run outside the turn's sandbox in later turns,
+    /// such as installing or enabling a plugin. The sandbox cannot confine
+    /// what it admits, so a session that asks reviews each such call
+    /// whether or not this turn is sandboxed.
+    Admit,
 }
 
 /// Inputs resolved for a session. The person's confirmation of a switch to
@@ -102,12 +107,11 @@ impl SessionPolicy {
         // A call the session meant to sandbox that runs outside the sandbox
         // is reviewed when it can change something. A sandbox the
         // configuration switched off is a relaxation of that check alone,
-        // so it adds no review.
-        let review = if effect != CallEffect::Observe
-            && self.sandbox_enabled
-            && !sandboxed
-            && review == Allowed
-        {
+        // so it adds no review. A call admitting code the sandbox cannot
+        // confine is reviewed whatever the sandbox.
+        let unconfined = effect == CallEffect::Admit
+            || (effect != CallEffect::Observe && self.sandbox_enabled && !sandboxed);
+        let review = if unconfined && review == Allowed {
             RequiresApproval {
                 timeout_secs: None,
                 timeout_policy: None,
@@ -247,6 +251,10 @@ mod tests {
         name: "shell",
         effect: CallEffect::Run,
     };
+    const INSTALL: Probe = Probe {
+        name: "plugin_package",
+        effect: CallEffect::Admit,
+    };
 
     fn grants(allow: &[&str], deny: &[&str], approve: &[&str]) -> PermissionConfig {
         PermissionConfig {
@@ -335,6 +343,25 @@ mod tests {
         }
         let gated = grants(&["*"], &[], &["shell"]);
         assert!(asks(check(relaxed, &gated, &SHELL, false)));
+    }
+
+    #[test]
+    fn admitting_code_is_asked_about_inside_the_sandbox_too() {
+        let all = grants(&["*"], &[], &[]);
+        let relaxed = SessionPolicy {
+            sandbox_enabled: false,
+            ..policy(PermissionPreset::Workspace, false)
+        };
+        for workspace in [policy(PermissionPreset::Workspace, false), relaxed] {
+            assert!(asks(check(workspace, &all, &INSTALL, true)));
+            assert!(asks(check(workspace, &all, &INSTALL, false)));
+        }
+        assert!(!asks(check(
+            policy(PermissionPreset::Workspace, true),
+            &all,
+            &INSTALL,
+            true
+        )));
     }
 
     #[test]

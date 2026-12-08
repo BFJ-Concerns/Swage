@@ -149,10 +149,12 @@ See [Reply controls and settings sections](interfaces-and-tooling.md#reply-contr
 
 `plugin_package`, also outside the bundle, lists the installed plugins,
 installs a package from a path on the gateway host and enables or disables
-a plugin, by default where the conversation is. A plugin runs code in every
-turn where it is enabled, so in a session that reviews actions the person
-is asked before each install, enablement or disablement, with the plugin's
-grants, tools, hooks and placements in the question. Its changes are
+a plugin, by default where the conversation is. A plugin runs code outside
+the sandbox in every turn where it is enabled, so in a session that reviews
+actions the person is asked before each install or enablement, even in a
+sandboxed turn, with how the plugin runs, its grants, tools, hooks,
+placements and secrets in the question. A disablement is reviewed like any
+other action. Its changes are
 recorded as plugin events against the session rather than in configuration
 history. See
 [Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).

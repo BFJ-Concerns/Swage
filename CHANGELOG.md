@@ -28,9 +28,11 @@ All notable changes to Swage are documented in this file.
   installs a package from a path on the gateway host and enables it (by
   default in the conversation's topic), and enables or disables a plugin for
   the install or a topic. It shares the service the HTTP routes use, so each
-  change is the same audit event, attributed to the calling session. Each
-  change waits for the session's approval, and the approval question shows
-  what the plugin would bring in: its grants, tools, hooks and placements.
+  change is the same audit event, attributed to the calling session. In a
+  session that reviews calls, an install or enablement waits for the
+  person's approval even inside the sandbox, since the plugin's code runs
+  outside it, and the question shows what the plugin would bring in: how it
+  runs, its grants, tools, hooks, placements and the secrets it asks for.
   Any tool can now put such a note beneath its approval question
   (`Tool::approval_note`).
 - Plugins can choose a model by catalogue key or unique alias in

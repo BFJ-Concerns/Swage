@@ -100,6 +100,14 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    /// A calling context whose working place holds the packages.
+    fn context(&self, session: Uuid) -> MockToolContext {
+        MockToolContext {
+            working_directory: self.root.path().to_owned(),
+            ..MockToolContext::new("gateway", session.to_string())
+        }
+    }
+
     fn package(&self) -> PathBuf {
         let dir = self.root.path().join("packages").join("greeter");
         std::fs::create_dir_all(&dir).unwrap();
@@ -108,8 +116,8 @@ impl Fixture {
         dir
     }
 
-    /// A dispatcher holding the tool under a session that reviews every
-    /// call able to change something, with a person there to answer.
+    /// A dispatcher holding the tool in a sandboxed turn of a session that
+    /// reviews calls, with a person there to answer.
     fn reviewed(&self) -> ToolDispatcher {
         ToolDispatcher::allow_all([Arc::new(PluginPackageTool) as Arc<dyn Tool>]).with_call_policy(
             TurnCallPolicy {
@@ -120,14 +128,14 @@ impl Fixture {
                     allow_unanswered_unattended: false,
                 },
                 attendance: TurnAttendance::Attended,
-                sandboxed: false,
+                sandboxed: true,
             },
         )
     }
 
     async fn call(&self, session: Uuid, params: Value) -> Result<Value, ToolError> {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let base = MockToolContext::new("gateway", session.to_string());
+        let base = self.context(session);
         let ctx = GatewayToolContext::new(&base, tx, self.storage.clone())
             .with_app_state(Some(self.state.clone()));
         let dispatcher = self.reviewed();
@@ -174,7 +182,7 @@ async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
     let fixture = fixture().await;
     let source = fixture.package();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let base = MockToolContext::new("gateway", fixture.in_topic.to_string());
+    let base = fixture.context(fixture.in_topic);
     let ctx = GatewayToolContext::new(&base, tx, fixture.storage.clone())
         .with_app_state(Some(fixture.state.clone()));
     let dispatcher = fixture.reviewed();
@@ -224,22 +232,20 @@ async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
         .expect("a list runs without a question");
     assert_eq!(listed.result, json!({"plugins": []}));
 
-    // Enabling and disabling an installed plugin are held as well.
+    // Enabling an installed plugin is held as well.
     fixture.call(fixture.in_topic, install).await.unwrap();
-    for action in ["enable", "disable"] {
-        let held = dispatcher
-            .dispatch(
-                NAME,
-                json!({"action": action, "plugin": "greeter", "scope": "install"}),
-                &ctx,
-                "gateway",
-            )
-            .await;
-        assert!(
-            matches!(held, Err(ToolError::RequiresApproval { .. })),
-            "{action} asks the person first: {held:?}"
-        );
-    }
+    let held = dispatcher
+        .dispatch(
+            NAME,
+            json!({"action": "enable", "plugin": "greeter", "scope": "install"}),
+            &ctx,
+            "gateway",
+        )
+        .await;
+    assert!(
+        matches!(held, Err(ToolError::RequiresApproval { .. })),
+        "an enable asks the person first: {held:?}"
+    );
     let enable_prompt = dispatcher
         .approval_prompt(
             NAME,
@@ -255,6 +261,52 @@ async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
     assert!(
         !fixture.state.plugins.list().await.unwrap().plugins[0].enabled_for_install,
         "a held enable changes nothing"
+    );
+}
+
+/// A package outside the places the session may read is asked about as a
+/// place before the tool reads or installs anything from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_outside_the_session_s_places_is_asked_about_first() {
+    let fixture = fixture().await;
+    let source = fixture.package();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let base = MockToolContext {
+        working_directory: elsewhere.path().to_owned(),
+        ..MockToolContext::new("gateway", fixture.in_topic.to_string())
+    };
+    let ctx = GatewayToolContext::new(&base, tx, fixture.storage.clone())
+        .with_app_state(Some(fixture.state.clone()));
+    let install = json!({"action": "install", "source_path": source.display().to_string()});
+
+    let prompt = fixture
+        .reviewed()
+        .approval_prompt(NAME, None, &install, &ctx)
+        .await;
+    assert!(
+        prompt.contains("outside the places this session may read")
+            && !prompt.contains("greeter 1.0.0"),
+        "{prompt}"
+    );
+    let refused = fixture
+        .reviewed()
+        .dispatch_approved(NAME, install, &ctx, "gateway")
+        .await;
+    assert!(
+        matches!(refused, Err(ToolError::RequiresLocationApproval { .. })),
+        "{refused:?}"
+    );
+    assert!(
+        fixture
+            .state
+            .plugins
+            .list()
+            .await
+            .unwrap()
+            .plugins
+            .is_empty(),
+        "nothing is installed from a place the session was not given"
     );
 }
 
@@ -370,6 +422,13 @@ async fn scope_none_installs_without_enabling_and_lists_the_placement_inactive()
     assert_eq!(
         fixture.plugin_event_kinds(fixture.in_topic).await,
         ["plugin_installed"]
+    );
+    let events = fixture.plugin_events(fixture.in_topic).await;
+    // A plugin serving nowhere leaves no placement event, so the install
+    // records what it declares.
+    assert_eq!(
+        events["plugin_installed"]["graph"]["steps"][0]["id"],
+        "greeting"
     );
 }
 

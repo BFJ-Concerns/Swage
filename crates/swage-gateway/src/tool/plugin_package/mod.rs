@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::plugin::{PluginInstallEnablement, PluginServiceState, PluginSummary};
+use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::turn_graph::GraphPlacement;
 use swage_tool::{
     context::ToolContext, normalisation::without_ignored_arguments, session_policy::CallEffect,
@@ -27,6 +28,7 @@ use uuid::Uuid;
 
 use crate::plugin::{PluginServiceError, installation};
 use crate::state::AppState;
+use crate::tool::workspace::{location_approval_error, resolve_context_path};
 
 pub struct PluginPackageTool;
 
@@ -98,10 +100,10 @@ impl super::Tool for PluginPackageTool {
     }
 
     fn effect(&self, params: &Value) -> CallEffect {
-        if params["action"] == "list" {
-            CallEffect::Observe
-        } else {
-            CallEffect::Act
+        match params["action"].as_str() {
+            Some("list") => CallEffect::Observe,
+            Some("disable") => CallEffect::Act,
+            _ => CallEffect::Admit,
         }
     }
 
@@ -112,7 +114,14 @@ impl super::Tool for PluginPackageTool {
             Request::List => None,
             Request::Install { source_path, scope } => {
                 let target = resolve(state, context, scope, true).await.ok()?;
-                Some(install_note(state, &source_path, &target).await)
+                Some(match readable_source(context, &source_path) {
+                    Ok(source) => install_note(state, &source, &target).await,
+                    Err(_) => format!(
+                        "The package at {} is outside the places this session may read; \
+                         the session asks about that place before anything is read.",
+                        source_path.trim()
+                    ),
+                })
             }
             Request::Enable { plugin, scope } => {
                 let target = resolve(state, context, scope, false).await.ok()?;
@@ -138,11 +147,16 @@ impl super::Tool for PluginPackageTool {
                 }))
             }
             Request::Install { source_path, scope } => {
+                let source = readable_source(context, &source_path)?;
                 let target = resolve(state, context, scope, true).await?;
-                let summary =
-                    installation::install(state, &source_path, target.clone(), session_id)
-                        .await
-                        .map_err(service_error)?;
+                let summary = installation::install(
+                    state,
+                    &source.display().to_string(),
+                    target.clone(),
+                    session_id,
+                )
+                .await
+                .map_err(service_error)?;
                 let changed = match target {
                     PluginInstallEnablement::Unchanged => format!(
                         "Installed plugin {} revision {}; its enablement is unchanged.",
@@ -340,14 +354,26 @@ async fn scope_line(state: &AppState, target: &PluginInstallEnablement) -> Strin
     }
 }
 
-/// What installing the package at `source_path` would bring in, read from
-/// the package as it is now.
+/// The package directory `source_path` names, where the session may read
+/// it; otherwise the error that asks the person about that place, as for
+/// any other read.
+fn readable_source(
+    context: &dyn ToolContext,
+    source_path: &str,
+) -> Result<std::path::PathBuf, ToolError> {
+    let requested = source_path.trim();
+    resolve_context_path(context, requested)
+        .map(|resolved| resolved.path)
+        .map_err(|_| location_approval_error(NAME, context, requested, LocationAccess::Read, true))
+}
+
+/// What installing the package at `path` would bring in, read from the
+/// package as it is now.
 async fn install_note(
     state: &AppState,
-    source_path: &str,
+    path: &std::path::Path,
     target: &PluginInstallEnablement,
 ) -> String {
-    let path = std::path::Path::new(source_path.trim());
     let package = match swage_plugin::read_package(path) {
         Ok(package) => package,
         Err(error) => {
@@ -358,12 +384,6 @@ async fn install_note(
         }
     };
     let manifest = &package.manifest;
-    let installed = state.plugins.list().await.ok().and_then(|listed| {
-        listed
-            .plugins
-            .into_iter()
-            .find(|plugin| plugin.name == manifest.name)
-    });
     let mut lines = vec![format!(
         "Install plugin {} {} from {}: {}",
         manifest.name,
@@ -371,12 +391,15 @@ async fn install_note(
         path.display(),
         manifest.description
     )];
-    lines.push(match installed {
-        Some(plugin) => format!(
-            "It replaces the serving revision {} (version {}) of the installed plugin.",
+    lines.push(match installed_plugin(state, &manifest.name).await {
+        Ok(Some(plugin)) => format!(
+            "It replaces the serving revision {} (version {}) of the installed plugin, and serves wherever that plugin is enabled already.",
             plugin.revision, plugin.version
         ),
-        None => "It is a new plugin.".to_owned(),
+        Ok(None) => "It is a new plugin.".to_owned(),
+        Err(error) => format!(
+            "Whether it replaces an installed plugin could not be checked ({error})."
+        ),
     });
     lines.push(format!("Runs as: {}", manifest.profile().as_str()));
     lines.push(format!(
@@ -441,6 +464,22 @@ async fn install_note(
     lines.join("\n")
 }
 
+/// The installed plugin named `name`, as the plugin service holds it. This
+/// reads the installed set without composing the turn graph, so preparing a
+/// question records nothing.
+async fn installed_plugin(
+    state: &AppState,
+    name: &str,
+) -> Result<Option<PluginSummary>, PluginServiceError> {
+    Ok(state
+        .plugins
+        .list()
+        .await?
+        .plugins
+        .into_iter()
+        .find(|plugin| plugin.name == name))
+}
+
 /// What enabling or disabling the installed plugin `name` would switch on
 /// or off.
 async fn enablement_note(
@@ -450,25 +489,37 @@ async fn enablement_note(
     enabled: bool,
 ) -> String {
     let scope = scope_line(state, target).await;
-    let Some(plugin) = installation::list(state).await.ok().and_then(|listed| {
-        listed
-            .plugins
-            .into_iter()
-            .find(|plugin| plugin.name == name)
-    }) else {
-        return format!("No plugin named {name} is installed; the call will be refused.");
+    let plugin = match installed_plugin(state, name).await {
+        Ok(Some(plugin)) => plugin,
+        Ok(None) => {
+            return format!("No plugin named {name} is installed; the call will be refused.");
+        }
+        Err(error) => {
+            return format!(
+                "{} plugin {name} for {scope}. The installed plugin could not be read ({error}).",
+                if enabled { "Enable" } else { "Disable" }
+            );
+        }
     };
     if !enabled {
+        let kept = if matches!(target, PluginInstallEnablement::Install)
+            && !plugin.enabled_topics.is_empty()
+        {
+            " Topics that enable it themselves keep it."
+        } else {
+            ""
+        };
         return format!(
-            "Disable plugin {} for {scope}: its tools, steps and hooks stop serving there.",
+            "Disable plugin {} for {scope}: its tools, steps and hooks stop serving there.{kept}",
             plugin.name
         );
     }
-    [
+    let mut lines = vec![
         format!(
             "Enable plugin {} {} (revision {}) for {scope}: {}",
             plugin.name, plugin.version, plugin.revision, plugin.description
         ),
+        format!("Runs as: {}", plugin.profile),
         format!("Grants: {}", list_or_none(plugin.grants.clone())),
         format!(
             "Tools: {}",
@@ -502,6 +553,18 @@ async fn enablement_note(
                     .collect()
             )
         ),
-    ]
-    .join("\n")
+    ];
+    if !plugin.secrets.is_empty() {
+        lines.push(format!(
+            "Secrets it asks for: {}",
+            list_or_none(
+                plugin
+                    .secrets
+                    .iter()
+                    .map(|secret| secret.name.clone())
+                    .collect()
+            )
+        ));
+    }
+    lines.join("\n")
 }

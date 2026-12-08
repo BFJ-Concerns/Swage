@@ -1696,11 +1696,17 @@ graph's composition reached for it (`installation::with_placements` pairs
 them in order), or none while the plugin is enabled nowhere or does not
 load.
 
-`plugin_package` changes are `CallEffect::Act`, so the session's review
-holds them for approval; `Tool::approval_note` reads the package at
-`source_path` (or the installed plugin) and puts its name, version, grants,
-tools, hooks, placements, secrets and target scope beneath the approval
-question. `ToolDispatcher::approval_prompt` builds that question for the
+`plugin_package` installs and enablements are `CallEffect::Admit`: they
+bring in code the turn's sandbox cannot confine, so a session that reviews
+calls holds them for approval even in a sandboxed turn. A disablement is
+`CallEffect::Act`, reviewed like any other change. Unattended turns and
+sessions that skip questions hold none of them. `source_path` resolves
+through `resolve_context_path`, so a place the session may not read raises
+`RequiresLocationApproval` before the note or the install reads it.
+`Tool::approval_note` reads the package there (or the installed plugin,
+without composing the turn graph) and puts its name, version, profile,
+grants, tools, hooks, placements, secrets and target scope beneath an
+install or enable question. `ToolDispatcher::approval_prompt` builds that question for the
 agent loop and the nested tool runtime alike, through the execution
 strategy, so a gateway tool's note reads `AppState`. The script's `swage.callTool` runs through the
 turn's own dispatcher as a nested call, so a plugin's effects meet the same

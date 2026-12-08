@@ -1308,8 +1308,8 @@ install's settings from a conversation; see
 **Plugins** — `plugin_package` lists the installed plugins with where each
 is enabled and where it places itself in the turn, installs a package from
 a path on the gateway host and enables it, and enables or disables an
-installed plugin. Each change is an action, so a session that reviews
-actions asks the person first, with what the plugin would bring in. See
+installed plugin. A session that reviews actions asks the person before
+each install or enablement, with what the plugin would bring in. See
 [Installing from a conversation](#installing-from-a-conversation).
 
 **Session and memory** — `session_values`, `tool_result_read`,
@@ -1492,7 +1492,7 @@ when the person asks it to. It has four actions:
 | Action | Arguments | Does |
 |---|---|---|
 | `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
-| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it |
+| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may read is asked about as a place first, as for any other read |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 
 `scope` is `topic`, `install`, or for `install` only `none`, which installs
@@ -1504,13 +1504,17 @@ the plugin as `list` shows it, with a sentence saying what changed.
 The tool calls the service the HTTP routes call, so its installs meet the
 same checks and leave the same `plugin_installed`, `plugin_enabled` and
 `plugin_disabled` audit events, attributed to the calling session. `list`
-is an observation; `install`, `enable` and `disable` are actions, so in a
-session that reviews actions the person is asked before each one runs.
-The question names what the call would bring in, read from the package or
-the installed plugin at that moment: the plugin's name, version and
-description, whether it is new or replaces a serving revision, how it
-runs, its grants, tools and hooks, the steps and hooks it places in the
-turn, the secrets it asks for, and the scope it would be enabled for. A
+is an observation. `install` and `enable` bring in code that runs outside
+the sandbox, so in a session that reviews actions the person is asked
+before each one runs, even in a sandboxed turn; `disable` is reviewed like
+any other action. An unattended turn, or a session that skips questions,
+asks nothing. The question names what the call would bring in, read from
+the package or the installed plugin at that moment: the plugin's name,
+version and description, whether it is new or replaces a serving
+revision, how it runs, its grants, tools and hooks, the steps and hooks it
+places in the turn, the secrets it asks for, and the scope it would be
+enabled for. A disable question names the scope, and says so where topics
+that enable the plugin themselves keep it. A
 person who rejects the call leaves nothing changed. The tool is outside
 the `configuration` bundle, so an agent granted that bundle does not
 receive it.
