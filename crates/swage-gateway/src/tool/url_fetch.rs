@@ -468,10 +468,67 @@ fn fetch_html_output_value(
     value
 }
 
+fn content_type_encoding(content_type: &str) -> Option<&'static Encoding> {
+    let media_type = content_type.trim().parse::<mime::Mime>().ok()?;
+    Encoding::for_label_no_replacement(media_type.get_param(mime::CHARSET)?.as_str().as_bytes())
+}
+
+// HTML charset declarations belong in the first 1024 bytes. Parse that
+// prefix with the same HTML parser used to render the page so comments,
+// script text and quoted attribute values cannot masquerade as meta tags.
+const HTML_CHARSET_PREFIX_BYTES: usize = 1024;
+
+fn html_meta_encoding(prefix: &[u8]) -> Option<&'static Encoding> {
+    fn child(parent: &html2text::Handle, tag: &str) -> Option<html2text::Handle> {
+        parent.children.borrow().iter().find(|node| {
+            matches!(&node.data, html2text::Element { name, .. } if name.local.as_ref() == tag)
+        }).cloned()
+    }
+
+    let dom = html2text::config::plain().parse_html(prefix).ok()?;
+    let head = child(&child(&dom.document, "html")?, "head")?;
+    for node in head.children.borrow().iter() {
+        let html2text::Element { name, attrs, .. } = &node.data else {
+            continue;
+        };
+        if name.local.as_ref() != "meta" {
+            continue;
+        }
+        let attrs = attrs.borrow();
+        let attr = |name| {
+            attrs
+                .iter()
+                .find(|attr| attr.name.local.as_ref() == name)
+                .map(|attr| attr.value.as_ref())
+        };
+        let encoding = if let Some(charset) = attr("charset") {
+            Encoding::for_label_no_replacement(charset.as_bytes())
+        } else if attr("http-equiv").is_some_and(|value| value.eq_ignore_ascii_case("content-type"))
+        {
+            attr("content").and_then(content_type_encoding)
+        } else {
+            None
+        };
+        if let Some(encoding) = encoding {
+            return Some(
+                if encoding == encoding_rs::UTF_16BE || encoding == encoding_rs::UTF_16LE {
+                    UTF_8
+                } else if encoding == encoding_rs::X_USER_DEFINED {
+                    encoding_rs::WINDOWS_1252
+                } else {
+                    encoding
+                },
+            );
+        }
+    }
+    None
+}
+
 /// Decode the response incrementally, retaining a bounded UTF-8 prefix
 /// and counting the bytes a caller can address across continuations.
 struct CapturedBody {
-    decoder: Decoder,
+    decoder: Option<Decoder>,
+    prefix: Vec<u8>,
     buffer: String,
     text: String,
     limit: usize,
@@ -480,15 +537,12 @@ struct CapturedBody {
 
 impl CapturedBody {
     fn new(content_type: &str, limit: usize) -> Self {
-        let encoding = content_type
-            .parse::<mime::Mime>()
-            .ok()
-            .and_then(|media_type| {
-                Encoding::for_label(media_type.get_param(mime::CHARSET)?.as_str().as_bytes())
-            })
-            .unwrap_or(UTF_8);
+        let decoder = content_type_encoding(content_type)
+            .or_else(|| (text_content_type(content_type) != Some(true)).then_some(UTF_8))
+            .map(Encoding::new_decoder);
         Self {
-            decoder: encoding.new_decoder(),
+            decoder,
+            prefix: Vec::new(),
             buffer: String::with_capacity(8192),
             text: String::new(),
             limit,
@@ -496,10 +550,35 @@ impl CapturedBody {
         }
     }
 
-    fn decode(&mut self, mut bytes: &[u8], last: bool) {
+    fn decode(&mut self, bytes: &[u8], last: bool) {
+        if self.decoder.is_some() {
+            self.decode_bytes(bytes, last);
+            return;
+        }
+
+        let take = bytes
+            .len()
+            .min(HTML_CHARSET_PREFIX_BYTES - self.prefix.len());
+        let (prefix, rest) = bytes.split_at(take);
+        self.prefix.extend_from_slice(prefix);
+        if self.prefix.len() < HTML_CHARSET_PREFIX_BYTES && !last {
+            return;
+        }
+        let prefix = std::mem::take(&mut self.prefix);
+        let encoding = Encoding::for_bom(&prefix)
+            .map(|(encoding, _)| encoding)
+            .or_else(|| html_meta_encoding(&prefix))
+            .unwrap_or(UTF_8);
+        self.decoder = Some(encoding.new_decoder());
+        self.decode_bytes(&prefix, false);
+        self.decode_bytes(rest, last);
+    }
+
+    fn decode_bytes(&mut self, mut bytes: &[u8], last: bool) {
+        let decoder = self.decoder.as_mut().expect("body encoding is selected");
         loop {
             self.buffer.clear();
-            let (result, read, _) = self.decoder.decode_to_string(bytes, &mut self.buffer, last);
+            let (result, read, _) = decoder.decode_to_string(bytes, &mut self.buffer, last);
             // Once a character crosses the limit, any later text is outside
             // the prefix too, even if a subsequent character is shorter.
             if self.total_bytes < self.limit {
@@ -515,6 +594,13 @@ impl CapturedBody {
             bytes = &bytes[read..];
         }
     }
+}
+
+/// Decode the original bytes retained by a fetch for later extraction.
+pub(super) fn decode_retained_body(content_type: &str, bytes: &[u8]) -> String {
+    let mut body = CapturedBody::new(content_type, usize::MAX);
+    body.decode(bytes, true);
+    body.text
 }
 
 fn fetch_text_output_value(
@@ -1093,6 +1179,79 @@ mod tests {
             }
             assert_eq!(read, "café déjà €");
         }
+    }
+
+    fn read_html(content_type: &str, chunks: &[&[u8]]) -> String {
+        let mut body = CapturedBody::new(content_type, 4096);
+        for chunk in chunks {
+            body.decode(chunk, false);
+        }
+        body.decode(&[], true);
+        html_to_text(body.text.as_bytes()).trim().to_owned()
+    }
+
+    #[test]
+    fn html_meta_decodes_legacy_bytes_with_no_header_charset() {
+        for declaration in [
+            r#"<meta charset="iso-8859-1">"#,
+            r#"<META CONTENT='text/html; charset="Windows-1252"' HTTP-EQUIV=Content-Type>"#,
+        ] {
+            let page = [
+                b"<html><head>".as_slice(),
+                declaration.as_bytes(),
+                b"</head><body>caf\xe9 \x80</body></html>",
+            ]
+            .concat();
+            for split in [0, b"<html><head><meta char".len()] {
+                assert_eq!(
+                    read_html("text/html", &[&page[..split], &page[split..]]),
+                    "café €",
+                    "{declaration}, split at {split}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn html_charset_probe_replays_the_prefix_and_the_rest_of_the_same_chunk() {
+        let prefix = b"<meta charset=windows-1252><p>";
+        let padding = vec![b' '; HTML_CHARSET_PREFIX_BYTES];
+        assert_eq!(
+            read_html("text/html", &[prefix, &padding, b"caf\xe9</p>"]),
+            "café"
+        );
+        let tail = [padding.as_slice(), b"caf\xe9</p>"].concat();
+        assert_eq!(read_html("text/html", &[prefix, &tail]), "café");
+    }
+
+    #[test]
+    fn html_charset_uses_bom_then_http_then_meta_then_utf8() {
+        let page = "<meta charset=windows-1252><p>café</p>";
+        assert_eq!(
+            read_html("text/html; charset=utf-8", &[page.as_bytes()]),
+            "café"
+        );
+        assert_eq!(
+            read_html(
+                "text/html; charset=windows-1252",
+                &[b"\xef", b"\xbb\xbf", page.as_bytes()]
+            ),
+            "café"
+        );
+        assert_eq!(
+            read_html(
+                "text/html; charset=unknown",
+                &[b"<meta charset=windows-1252><p>caf\xe9</p>"]
+            ),
+            "café"
+        );
+        assert_eq!(
+            read_html("text/html", &["<!-- <meta charset=windows-1252> --><script>\"<meta charset=windows-1252>\"</script><meta content='text/html; charset=windows-1252'><p>café</p>".as_bytes()]),
+            "café"
+        );
+        let mut text = CapturedBody::new("text/plain", 4096);
+        text.decode(b"<meta charset=windows-1252>caf\xe9", true);
+        assert_eq!(text.text, "<meta charset=windows-1252>caf�");
     }
 
     /// A text body whose capture limit falls inside a character is read to
