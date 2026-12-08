@@ -75,6 +75,7 @@ function rootRoute(pathname = "/", notFound = false): Route {
 
 export interface Router {
   readonly currentRoute: Route;
+  replaceConversationThread(conversationId: string, branchId: string | null): void;
   navigate(path: string, options?: { keepPreviousOnMissing?: boolean; replace?: boolean }): Promise<void>;
   // Parse the initial URL, attach popstate listener, and select any
   // conversation referenced by the URL. Returns a Promise so callers
@@ -188,6 +189,12 @@ export function messageAnchor(position: number, branchId?: string | null): strin
   return branchId ? `branch-${branchId}-message-${position}` : `message-${position}`;
 }
 
+/** The address of a conversation transcript on the main thread or a branch. */
+export function conversationThreadPath(conversationId: string, branchId: string | null): string {
+  const path = conversationPath(conversationId);
+  return branchId === null ? path : `${path}?branch=${encodeURIComponent(branchId)}`;
+}
+
 /** The address of a conversation, or of one of its surfaces. */
 export function conversationPath(conversationId: string, surfaceId?: string | null): string {
   const base = `/conversations/${encodeURIComponent(conversationId)}`;
@@ -220,13 +227,15 @@ export function createRouter(options?: RouterOptions): Router {
   async function applyLocation(generation: number, keepPreviousOnMissing = false): Promise<void> {
     const location = currentLocation();
     const route = parseRoute(location);
+    const returningToMainThread = currentRoute.conversationId === route.conversationId &&
+      currentRoute.branchId !== null && route.branchId === null && route.surfaceId === null;
     updateRoute(route);
 
     if (route.conversationId && options?.conversationStore) {
       const isActiveConversation =
         route.conversationId === options.conversationStore.activeConversationId;
       try {
-        if (namesTranscriptSource(route, location)) {
+        if (namesTranscriptSource(route, location) || returningToMainThread) {
           await options.conversationStore.selectConversation(
             route.conversationId, () => generation === navigationGeneration, route.branchId,
           );
@@ -285,6 +294,21 @@ export function createRouter(options?: RouterOptions): Router {
   return {
     get currentRoute() {
       return currentRoute;
+    },
+
+    replaceConversationThread(conversationId, branchId) {
+      const { conversationId: addressedId, surfaceId, branchId: addressedBranch } = currentRoute;
+      if (addressedId !== conversationId || surfaceId !== null || addressedBranch === branchId) return;
+      const oldURL = window.location.href;
+      const hadFragment = window.location.hash !== "";
+      const path = conversationThreadPath(conversationId, branchId);
+      navigationGeneration += 1;
+      window.history.replaceState(null, "", path);
+      updateRoute(parseRoute(path));
+      // replaceState does not notify the transcript's fragment listener.
+      if (hadFragment) {
+        window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL, newURL: window.location.href }));
+      }
     },
 
     async navigate(path, { keepPreviousOnMissing = false, replace = false } = {}): Promise<void> {

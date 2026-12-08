@@ -376,6 +376,13 @@
     await router.navigate(next ? conversationPath(next.id) : "/", { replace: true });
   }
 
+  function publishThreadSwitch(conversationId: string | undefined, previous: string | null) {
+    const thread = conversationStore.activeThreadId ?? null;
+    if (conversationId && conversationStore.activeConversation?.id === conversationId && thread !== previous) {
+      router.replaceConversationThread(conversationId, thread);
+    }
+  }
+
   // Child components use the same navigation path as conversation links.
   const routerAwareStore: ConversationStore = {
     get conversations() {
@@ -421,17 +428,31 @@
       conversationStore.refreshActiveConversation(shouldInstall),
     async selectThread(threadId) {
       const id = conversationStore.activeConversation?.id;
-      if (id && threadId === (conversationStore.activeThreadId ?? null)) {
+      const previous = conversationStore.activeThreadId ?? null;
+      if (id && threadId === previous) {
         const recovery = recoveringTurn(id);
         if (recovery && conversationStore.branchIdFor(id, recovery.threadId) === threadId) {
           await refreshRecoveringTurn(id, recovery);
           return;
         }
       }
-      await conversationStore.selectThread!(threadId);
+      const reading = conversationStore.selectThread!(threadId);
+      publishThreadSwitch(id, previous);
+      await reading;
     },
-    branchFrom: (messageId, before, signal) => conversationStore.branchFrom!(messageId, before, signal),
-    openBranch: (conversationId, branch) => conversationStore.openBranch!(conversationId, branch),
+    async branchFrom(messageId, before, signal) {
+      const id = conversationStore.activeConversation?.id;
+      const previous = conversationStore.activeThreadId ?? null;
+      const child = await conversationStore.branchFrom!(messageId, before, signal);
+      if (child) publishThreadSwitch(id, previous);
+      return child;
+    },
+    async openBranch(conversationId, branch) {
+      const previous = conversationStore.activeThreadId ?? null;
+      const reading = conversationStore.openBranch!(conversationId, branch);
+      publishThreadSwitch(conversationId, previous);
+      await reading;
+    },
     abandonActiveBranch: () => conversationStore.abandonActiveBranch!(),
   };
 

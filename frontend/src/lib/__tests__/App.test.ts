@@ -505,10 +505,11 @@ describe("ambient channel control path", () => {
       state: "abandoned", created_at: "2026-08-29T10:00:01Z",
     }]);
     const readBranch = vi.mocked(getThread);
-    readBranch.mockResolvedValueOnce({
+    const branchRecord = {
       id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "abandoned",
       messages: [{ ...message, content: "Cited statement", thread_id: "branch-1" }],
-    });
+    };
+    readBranch.mockResolvedValueOnce(branchRecord).mockResolvedValueOnce(branchRecord);
     onTestFinished(() => {
       vi.mocked(getConversation).mockImplementation(async id => detail(id));
       vi.mocked(listBranches).mockResolvedValue([]);
@@ -534,6 +535,27 @@ describe("ambient channel control path", () => {
       expect(document.body.textContent).toContain("This branch is abandoned");
     });
     expect(document.getElementById("message-12")).toBeNull();
+
+    const threads = document.querySelector<HTMLSelectElement>('select[aria-label="Active thread"]')!;
+    function selectThread(threadId: string) {
+      threads.value = threadId;
+      threads.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    const historyLength = window.history.length;
+    selectThread("");
+    await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
+      .toContain("History of conv-1"));
+    expect(window.location.pathname + window.location.search + window.location.hash)
+      .toBe("/conversations/conv-1");
+
+    selectThread("branch-1");
+    await vi.waitFor(() => expect(document.getElementById("branch-branch-1-message-12")?.textContent)
+      .toContain("Cited statement"));
+    expect(window.location.search).toBe("?branch=branch-1");
+    expect(window.location.hash).toBe("");
+    expect(document.querySelector(".source-target")).toBeNull();
+    expect(window.history.length).toBe(historyLength);
   });
 
   it("shows a branch's reply once when returning after its ending was missed off-screen", async () => {

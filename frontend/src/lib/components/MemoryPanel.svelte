@@ -4,7 +4,7 @@
   import type { MemoryInstructionResponse } from "../protocol/MemoryInstructionResponse";
   import type { MemoryPageResponse } from "../protocol/MemoryPageResponse";
   import type { MemoryPageSummary } from "../protocol/MemoryPageSummary";
-  import { conversationPath, messageAnchor, type MemoryPageAddress } from "../router";
+  import { conversationThreadPath, messageAnchor, type MemoryPageAddress } from "../router";
   import type { Topic } from "../types";
 
   interface Props {
@@ -155,9 +155,8 @@
   type Source = { conversationId: string; branchId: string | null; position: number };
 
   function sourcePath(source: Source): string {
-    const conversation = conversationPath(source.conversationId);
-    const branch = source.branchId ? `?branch=${source.branchId}` : "";
-    return `${conversation}${branch}#${messageAnchor(source.position, source.branchId)}`;
+    const thread = conversationThreadPath(source.conversationId, source.branchId);
+    return `${thread}#${messageAnchor(source.position, source.branchId)}`;
   }
   type BodyPart = { text: string; source?: Source };
 
