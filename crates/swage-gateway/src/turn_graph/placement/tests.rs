@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_protocol::client::turn_graph::{
     DeclaredPlacement, GraphPlacement, HookAttachment, HookMode, HookPoint, PlacementOutcome,
-    PlacementSource, RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnGraphDiff,
-    TurnSlot, TurnStep,
+    PlacementSource, RevisionActivation, StepFiller, StepPosition, TurnBranch, TurnGraph,
+    TurnGraphDiff, TurnSlot, TurnStep,
 };
 use swage_provider::LlmProvider;
 use swage_storage::model::AuditEvent;
@@ -363,11 +363,17 @@ async fn a_placement_serves_only_where_its_package_serves() {
     let package = fixture.package(
         "topic-step",
         "1",
-        "[[provides.slots]]\nname = \"topic_step\"\n[[graph.steps]]\nid = \"topic_step\"\nslot = \"model_call\"\nposition = \"after\"\n",
-        "swage.provide.slot(\"topic_step\", (reply) => reply);",
+        "[[provides.slots]]\nname = \"topic_step\"\n[[provides.hooks]]\npoint = \"tool_call\"\nmode = \"observe\"\n[[graph.steps]]\nid = \"topic_step\"\nslot = \"model_call\"\nposition = \"after\"\n[[graph.hooks]]\npoint = \"tool_call\"\nmode = \"observe\"\n",
+        "swage.provide.slot(\"topic_step\", (reply) => reply); swage.provide.hook(\"tool_call\", () => ({ action: \"continue\" }));",
     );
     let name = fixture.install(&package, Some(fixture.other.id)).await;
-    let placed = |graph: &TurnGraph| graph.steps.iter().any(|step| step.id == "topic_step");
+    // Both the step and the hook serve only where the package does.
+    let placed = |graph: &TurnGraph| {
+        let step = graph.steps.iter().any(|step| step.id == "topic_step");
+        let hook = graph.hooks.iter().any(|hook| hook.plugin == "topic-step");
+        assert_eq!(step, hook, "the step and hook serve together");
+        step
+    };
     assert!(placed(
         &fixture
             .state
@@ -411,7 +417,7 @@ async fn a_placement_serves_only_where_its_package_serves() {
         last.metadata["withdrawn"][0]["source"]["plugin"],
         "topic-step"
     );
-    assert!(last.summary.contains("1 withdrawn"), "{}", last.summary);
+    assert!(last.summary.contains("2 withdrawn"), "{}", last.summary);
 }
 
 /// Packages compose by name, after the revision's own steps on the same
@@ -430,15 +436,15 @@ async fn packages_compose_in_name_order_after_the_revisions_own_steps() {
     let alpha = fixture.package(
         "alpha-steps",
         "1",
-        "[[provides.slots]]\nname = \"alpha_step\"\n[[provides.slots]]\nname = \"alpha_after\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"observe\"\n[[graph.steps]]\nid = \"alpha_after\"\nslot = \"tool_dispatch\"\nposition = \"after\"\n[[graph.steps]]\nid = \"alpha_step\"\nslot = \"tool_dispatch\"\nposition = \"before\"\n[[graph.hooks]]\npoint = \"message_inbound\"\nmode = \"observe\"\n",
-        "swage.provide.slot(\"alpha_step\", (v) => v); swage.provide.slot(\"alpha_after\", (v) => v); swage.provide.hook(\"message_inbound\", () => ({ action: \"continue\" }));",
+        "[[provides.slots]]\nname = \"alpha_step\"\n[[provides.slots]]\nname = \"alpha_after\"\n[[provides.slots]]\nname = \"alpha_last\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"observe\"\n[[graph.steps]]\nid = \"alpha_last\"\nslot = \"tool_dispatch\"\nposition = \"after\"\n[[graph.steps]]\nid = \"alpha_step\"\nslot = \"tool_dispatch\"\nposition = \"before\"\n[[graph.steps]]\nid = \"alpha_after\"\nslot = \"tool_dispatch\"\nposition = \"after\"\n[[graph.hooks]]\npoint = \"message_inbound\"\nmode = \"observe\"\n",
+        "swage.provide.slot(\"alpha_step\", (v) => v); swage.provide.slot(\"alpha_after\", (v) => v); swage.provide.slot(\"alpha_last\", (v) => v); swage.provide.hook(\"message_inbound\", () => ({ action: \"continue\" }));",
     );
     fixture.install(&alpha, None).await;
     let owner = fixture.package(
         "owner-steps",
         "1",
-        "[[provides.slots]]\nname = \"owner_step\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"observe\"\n",
-        "swage.provide.slot(\"owner_step\", (v) => v); swage.provide.hook(\"message_inbound\", () => ({ action: \"continue\" }));",
+        "[[provides.slots]]\nname = \"owner_step\"\n[[provides.slots]]\nname = \"owner_after\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"observe\"\n",
+        "swage.provide.slot(\"owner_step\", (v) => v); swage.provide.slot(\"owner_after\", (v) => v); swage.provide.hook(\"message_inbound\", () => ({ action: \"continue\" }));",
     );
     fixture.install(&owner, None).await;
 
@@ -454,6 +460,18 @@ async fn packages_compose_in_name_order_after_the_revisions_own_steps() {
             id: "owner_step".into(),
             slot: TurnSlot::ToolDispatch,
             position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "owner-steps".into(),
+            },
+            placed_by: None,
+        },
+    );
+    graph.steps.insert(
+        at + 2,
+        TurnStep {
+            id: "owner_after".into(),
+            slot: TurnSlot::ToolDispatch,
+            position: StepPosition::After,
             filler: StepFiller::Plugin {
                 name: "owner-steps".into(),
             },
@@ -477,6 +495,8 @@ async fn packages_compose_in_name_order_after_the_revisions_own_steps() {
             ("alpha_step".into(), StepPosition::Before),
             ("zeta_step".into(), StepPosition::Before),
             ("tool_dispatch".into(), StepPosition::Body),
+            ("owner_after".into(), StepPosition::After),
+            ("alpha_last".into(), StepPosition::After),
             ("alpha_after".into(), StepPosition::After),
         ]
     );
@@ -532,14 +552,38 @@ async fn the_revisions_own_choices_win() {
         graph
     };
 
-    let mut taken = with_owned("call-guard");
-    taken.hooks.push(HookAttachment {
+    assert_eq!(
+        outcome_of(&fixture.placements().await, "call-guard"),
+        vec![&PlacementOutcome::Placed, &PlacementOutcome::Placed]
+    );
+    // The revision takes the hook alone: the event names only the hook.
+    let owner_hook = HookAttachment {
         point: HookPoint::ToolCall,
         plugin: "call-guard".into(),
         mode: HookMode::Rewrite,
         function: None,
         placed_by: None,
-    });
+    };
+    let mut hook_only = builtin_graph();
+    hook_only.hooks.push(owner_hook.clone());
+    fixture.serve(hook_only).await;
+    assert_eq!(
+        outcome_of(&fixture.placements().await, "call-guard"),
+        vec![
+            &PlacementOutcome::Placed,
+            &PlacementOutcome::TakenByRevision
+        ]
+    );
+    let changed = fixture.placement_events().await.pop().unwrap().metadata["changed"].clone();
+    assert_eq!(changed.as_array().unwrap().len(), 1, "{changed}");
+    assert_eq!(changed[0]["placement"]["kind"], "hook", "{changed}");
+    assert_eq!(
+        changed[0]["outcome"],
+        serde_json::to_value(PlacementOutcome::TakenByRevision).unwrap()
+    );
+
+    let mut taken = with_owned("call-guard");
+    taken.hooks.push(owner_hook);
     fixture.serve(taken.clone()).await;
     let placements = fixture.placements().await;
     assert_eq!(
@@ -594,6 +638,37 @@ async fn the_revisions_own_choices_win() {
         .diff(declining_revision, refused_revision)
         .unwrap();
     assert_eq!(back.placements_readmitted, vec!["call-guard".to_owned()]);
+}
+
+/// A step ID the revision gives only to a shadow branch is refused, not
+/// reported as taken over: a shadow's output never serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shadow_branch_step_takes_no_placement_over() {
+    let fixture = fixture().await;
+    fixture
+        .step_package("call-guard", "guard_calls", "tool_dispatch", "before")
+        .await;
+    let mut graph = builtin_graph();
+    graph.branches.push(TurnBranch {
+        id: "trial".into(),
+        from: "succession".into(),
+        steps: vec![TurnStep {
+            id: "guard_calls".into(),
+            slot: TurnSlot::Succession,
+            position: StepPosition::Body,
+            filler: StepFiller::Builtin,
+            placed_by: None,
+        }],
+    });
+    fixture.serve(graph).await;
+    let placements = fixture.placements().await;
+    let reason = refusal(&placements, "call-guard");
+    assert!(reason.contains("shadow branch 'trial'"), "{reason}");
+    assert!(
+        !site(&fixture.composed().await, TurnSlot::ToolDispatch)
+            .iter()
+            .any(|(id, _)| id == "guard_calls")
+    );
 }
 
 /// A placement the graph cannot take is refused with the validator's
@@ -758,10 +833,16 @@ async fn placements_follow_the_serving_revision_across_upgrades_and_restarts() {
     assert_eq!(placed[0].outcome, PlacementOutcome::Placed);
     let recorded = fixture.placement_events().await.len();
 
+    // A restart loads the plugins from storage before the graph.
+    let plugins = Arc::new(crate::plugin::PluginService::new(
+        fixture.storage.clone() as Arc<dyn Storage>,
+        fixture.state.plugins.plugins_root().to_path_buf(),
+    ));
+    plugins.load().await.unwrap();
     let restarted = TurnGraphService::new(
         fixture.storage.clone() as Arc<dyn Storage>,
         fixture.storage.clone() as Arc<dyn TopicStore>,
-        Arc::clone(&fixture.state.plugins),
+        plugins,
     );
     restarted.load().await.unwrap();
     assert_eq!(restarted.list().await.unwrap().placements, placed);

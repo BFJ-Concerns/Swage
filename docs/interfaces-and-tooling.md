@@ -2193,7 +2193,8 @@ other:
   revision's position and order serve, and the declaration adds nothing.
   The same holds for a revision that attaches the plugin at the declared
   point. This is also how you change the order of placed steps. A step ID
-  the revision uses for anything else refuses the declaration.
+  the revision uses for anything else, a shadow branch's step included,
+  refuses the declaration.
   `declined_placements` in a revision lists plugins whose placements that
   revision does not take, so their steps and hooks run only where the
   revision places them itself.

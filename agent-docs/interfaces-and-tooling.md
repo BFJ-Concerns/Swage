@@ -1409,10 +1409,10 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   active revision or `PluginService::generation()` moves. Plugins compose in
   name order, placements in manifest order; a placed step follows the
   revision's own steps on its side, a placed hook the hooks at its point.
-  A revision step with the declared ID and that plugin as filler, or a
+  A live revision step with the declared ID and that plugin as filler, or a
   revision hook attaching that plugin at the point, takes the placement
-  over (`taken_by_revision`); a step ID the revision uses otherwise refuses
-  it; `declined_placements` (plugin names) declines a plugin's placements.
+  over (`taken_by_revision`); a step ID the revision uses otherwise,
+  including in a shadow branch, refuses it; `declined_placements` (plugin names) declines a plugin's placements.
   Each placement is validated as the graph with it added, holding only
   placed steps and hooks to what is installed; a failure refuses that one
   placement with the reason. Placed elements carry `placed_by`

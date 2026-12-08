@@ -224,11 +224,21 @@ impl TurnGraphService {
         }
         let candidate = match placement {
             GraphPlacement::Step { id, slot, position } => {
-                let owned = revision
-                    .steps
+                // A shadow branch's step never serves, so it takes nothing
+                // over; its ID is still the revision's.
+                if let Some(branch) = revision
+                    .branches
                     .iter()
-                    .chain(revision.branches.iter().flat_map(|branch| &branch.steps))
-                    .find(|step| &step.id == id);
+                    .find(|branch| branch.steps.iter().any(|step| &step.id == id))
+                {
+                    return PlacementOutcome::Refused {
+                        reason: format!(
+                            "step id '{id}' is a step of the active revision's shadow branch '{}'; the revision's choice stands",
+                            branch.id
+                        ),
+                    };
+                }
+                let owned = revision.steps.iter().find(|step| &step.id == id);
                 if let Some(owned) = owned {
                     return match &owned.filler {
                         StepFiller::Plugin { name } if name == &source.plugin => {
