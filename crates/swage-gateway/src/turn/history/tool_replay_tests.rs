@@ -123,6 +123,123 @@ async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
     assert_eq!(envelope.is_error, Some(false));
 }
 
+/// A tool that returns a screenshot held in memory, after a field long
+/// enough that the stored preview of its result ends before the image.
+struct ScreenshotMockTool;
+
+#[async_trait]
+impl crate::tool::Tool for ScreenshotMockTool {
+    fn name(&self) -> &str {
+        "screenshot"
+    }
+    fn description(&self) -> &str {
+        "Take a screenshot"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}})
+    }
+    async fn execute(
+        &self,
+        _arguments: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        use base64::Engine as _;
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03".to_vec();
+        png.extend([0; 8]);
+        Ok(serde_json::json!({
+            "log": "page loaded ".repeat(400),
+            "images": [{
+                "data": base64::engine::general_purpose::STANDARD.encode(png),
+                "media_type": "image/png",
+            }],
+        }))
+    }
+}
+
+/// An image a tool saved on one turn reaches the first request of the next
+/// turn as an image, for a model that reads images, and the replayed result
+/// names where it is saved even though its stored preview ends before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_tool_image_reaches_the_first_request_of_a_later_turn() {
+    let (state, session_id) = start_result_turn("first".into(), Arc::new(ScreenshotMockTool)).await;
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.entries.insert(
+        "openai".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            ..Default::default()
+        },
+    );
+    config.models.default = "gpt".into();
+    config.models.entries.insert(
+        "gpt".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "openai".into(),
+            model_id: "gpt-4o".into(),
+            ..Default::default()
+        },
+    );
+    let (second_provider, captured) = CapturingProvider::new(vec![
+        StreamChunk::Delta {
+            content: "second complete".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    state.replace_runtime(
+        config,
+        Arc::new(second_provider) as Arc<dyn LlmProvider>,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(ScreenshotMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Continue".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("second turn should complete");
+
+    let captured = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("second provider request should be captured");
+    let (content, images) = captured
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_replay())
+        .flatten()
+        .find_map(|part| match part {
+            ToolReplayPart::ToolResult {
+                content, images, ..
+            } => Some((content.clone(), images.clone())),
+            _ => None,
+        })
+        .expect("the later turn replays the tool result");
+    assert_eq!(images.len(), 1, "{images:?}");
+    assert!(
+        images[0].path.ends_with("/c1/image-0.png"),
+        "{}",
+        images[0].path
+    );
+    assert_eq!(images[0].media_type, "image/png");
+    assert!(images[0].data.is_some(), "the image is sent with its bytes");
+    assert!(
+        content.starts_with(&format!("Images this result saved: {}\n", images[0].path)),
+        "{content}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() {
     let _guard = crate::secret::tests::with_secret_env().await;

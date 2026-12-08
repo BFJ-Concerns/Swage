@@ -407,8 +407,13 @@ fn compact_tool_replay_messages_with_retrieval(
         let mut result_images = Vec::new();
 
         for record in round_records {
-            let model_result =
-                model_facing_replay(replay_result(record, secret_values), retrieval, frame);
+            // The images the result named travel by reference; the turn
+            // decides which are read again and sent (`carry_recent_result_images`).
+            let images = record_result_images(record);
+            let model_result = with_image_paths(
+                model_facing_replay(replay_result(record, secret_values), retrieval, frame),
+                &images,
+            );
             tool_calls.push(ToolCall {
                 call_id: record.call_id.clone(),
                 name: record.tool.clone(),
@@ -422,9 +427,6 @@ fn compact_tool_replay_messages_with_retrieval(
                 content: model_result,
                 is_error: record.status.as_deref() != Some("success"),
             });
-            // The images the result named travel by reference; the turn
-            // decides which are read again and sent (`carry_recent_result_images`).
-            let images = record_result_images(record);
             if !images.is_empty() {
                 result_images.push((record.call_id.clone(), images));
             }
@@ -447,6 +449,22 @@ fn compact_tool_replay_messages_with_retrieval(
     }
 
     Ok(replay_messages)
+}
+
+/// `text` naming where each of `images` is saved: a path the stored
+/// preview left out is named on a line before it, as the account a replay
+/// may open with, so the result still says where each image can be read
+/// when the image itself is not sent.
+fn with_image_paths(text: String, images: &[swage_core::ToolResultImage]) -> String {
+    let missing: Vec<&str> = images
+        .iter()
+        .map(|image| image.path.as_str())
+        .filter(|path| !text.contains(path))
+        .collect();
+    if missing.is_empty() {
+        return text;
+    }
+    format!("Images this result saved: {}\n{text}", missing.join(", "))
 }
 
 /// The images a stored call's result names, as its turn took them.
