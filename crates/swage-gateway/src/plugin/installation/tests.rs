@@ -267,6 +267,19 @@ async fn an_upgrade_that_leaves_enablement_unchanged_keeps_every_answer() {
     assert_eq!(upgraded["placements"], placed());
     assert!(fixture.serves_greeting(None).await);
     assert!(!fixture.serves_greeting(Some(fixture.topic)).await);
+
+    // The topic's own opt-in serves the upgraded placement without the
+    // install's answer behind it.
+    let (status, install_off) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/enablement",
+            json!({"topic_id": null, "enabled": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{install_off}");
+    assert!(fixture.serves_greeting(Some(opted_in)).await);
+    assert!(!fixture.serves_greeting(None).await);
 }
 
 /// Each declaration answers with its own outcome, a refusal and its reason
