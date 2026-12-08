@@ -1984,8 +1984,8 @@ pub(crate) async fn record_sandbox_setup_failure(
 
 /// The dispatcher's call hook for a turn: the plugin hooks attached at
 /// `tool_call`, in the revision's order, each handed the call with
-/// registered secrets masked and each rewrite recorded to the audit trail
-/// under `session_id`, and the captured revision's steps around tool
+/// registered secrets masked and each rewrite or refusal recorded to the
+/// audit trail under `session_id`, and the captured revision's steps around tool
 /// dispatch, bound to `turn` when the turn is known.
 pub(crate) fn call_hook_for(
     state: &AppState,
@@ -2000,7 +2000,7 @@ pub(crate) fn call_hook_for(
     let hooks = (!hooks.is_empty()).then(|| {
         Arc::new(crate::plugin::slot::PluginCallHook::new(
             hooks,
-            Some(crate::plugin::slot::audit_rewrite_recorder(
+            Some(crate::plugin::slot::audit_call_hook_recorder(
                 state.clone(),
                 session_id,
             )),
