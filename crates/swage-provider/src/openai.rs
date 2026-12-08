@@ -451,7 +451,7 @@ impl OpenAiProvider {
             request: Self::request_document(body, false),
         });
         let response: ChatCompletionsResponse = self
-            .make_http_client(false)
+            .make_http_client(false)?
             .post_json(CHAT_COMPLETIONS_PATH, body)
             .await?;
         if let Some(model) = &response.model {
@@ -487,7 +487,7 @@ impl OpenAiProvider {
     }
 
     /// Construct the `HttpClient` for this provider.
-    fn make_http_client(&self, stream: bool) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> Result<HttpClient, ProviderError> {
         HttpClient::new(
             self.config.provider_id_or("openai"),
             self.config.base_url.clone(),
@@ -1181,6 +1181,15 @@ impl LlmProvider for OpenAiProvider {
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx.send(StreamChunk::Error {
+                        message: error.to_string(),
+                    });
+                    return;
+                }
+            };
             let (_metadata, sse_stream) = match client
                 .post_stream(CHAT_COMPLETIONS_PATH, &body, HeaderMap::new())
                 .await

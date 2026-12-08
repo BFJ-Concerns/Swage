@@ -24,7 +24,9 @@ use swage_core::{
 use swage_protocol::client::provider_account::TranslatedRequestEnvelope;
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
-use crate::http::{map_http_error, provider_client_builder, request_destination};
+use crate::http::{
+    build_provider_client, map_http_error, provider_client_builder, request_destination,
+};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
@@ -94,9 +96,8 @@ impl TranslatedProvider {
         url: &str,
         body: &Value,
     ) -> Result<Exchange, ProviderError> {
-        let client = provider_client_builder(true)
-            .build()
-            .map_err(|error| ProviderError::StreamError(error.to_string()))?;
+        let client =
+            build_provider_client(config.provider_id_or(label), provider_client_builder(true))?;
         let mut post = client.post(url).json(body);
         if let Some(key) = &config.api_key
             && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))
