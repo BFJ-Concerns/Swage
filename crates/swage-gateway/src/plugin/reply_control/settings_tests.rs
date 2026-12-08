@@ -537,6 +537,13 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
             .0,
         StatusCode::OK
     );
+    let retained = "editor/settings/format?key=base";
+    assert_eq!(
+        request("PUT", retained, section(1, markdown(false)))
+            .await
+            .0,
+        StatusCode::OK
+    );
     let edit = || SettingsEdit {
         action: "save_settings",
         summary: "Edit catalogue".into(),
@@ -558,8 +565,14 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
+        request("GET", retained, Value::Null).await.1,
+        json!({
+            "revision": 1, "values": markdown(false), "overridden": true
+        })
+    );
+    assert_eq!(
         fixture.storage.list_plugin_settings().await.unwrap().len(),
-        2
+        3
     );
     assert!(
         fixture
