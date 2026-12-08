@@ -59,7 +59,7 @@ pub struct RecordingProvider {
 
 /// The model behind a provider that does not accept supplied reasoning, by
 /// its catalogue name, and why it does not.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedReasoning {
     pub model: String,
     pub why: String,
