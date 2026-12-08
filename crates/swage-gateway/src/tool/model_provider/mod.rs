@@ -45,6 +45,10 @@ enum Request {
         #[serde(default)]
         reasoning_replay: Given<ReasoningReplay>,
         #[serde(default)]
+        accepts_supplied_reasoning: Given<bool>,
+        #[serde(default)]
+        drops_earlier_reasoning: Given<bool>,
+        #[serde(default)]
         make_default: bool,
     },
 }
@@ -62,6 +66,8 @@ struct ModelListing<'a> {
     settings: &'a ModelSettings,
     #[serde(flatten)]
     reasoning_replay: ReasoningReplayInForce,
+    #[serde(flatten)]
+    reasoning_answers: ReasoningAnswersInForce,
 }
 
 /// How far a model's earlier reasoning is sent back as Settings stand, and
@@ -104,6 +110,53 @@ impl ReasoningReplayInForce {
                     .unwrap_or(ReasoningReplay::Off),
                 reasoning_replay_source: ReasoningReplaySource::ProviderDefault,
             },
+        })
+    }
+}
+
+/// A model's two supplied-reasoning answers as Settings stand, each with
+/// whether the model's own setting decides it or its protocol's default.
+#[derive(Serialize)]
+struct ReasoningAnswersInForce {
+    accepts_supplied_reasoning: bool,
+    accepts_supplied_reasoning_source: AnswerSource,
+    drops_earlier_reasoning: bool,
+    drops_earlier_reasoning_source: AnswerSource,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AnswerSource {
+    Model,
+    ProtocolDefault,
+}
+
+impl ReasoningAnswersInForce {
+    fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
+        let provider = settings.providers.get(&model.provider_id).ok_or_else(|| {
+            ApiError::internal(format!(
+                "model's provider '{}' is not configured",
+                model.provider_id
+            ))
+        })?;
+        let protocol = configured_provider_protocol(&provider.protocol)?;
+        let settled = |own: Option<bool>, (default, _): (bool, &str)| match own {
+            Some(answer) => (answer, AnswerSource::Model),
+            None => (default, AnswerSource::ProtocolDefault),
+        };
+        let (accepts_supplied_reasoning, accepts_supplied_reasoning_source) = settled(
+            model.capabilities.accepts_supplied_reasoning,
+            protocol.accepts_supplied_reasoning(),
+        );
+        let (drops_earlier_reasoning, drops_earlier_reasoning_source) = settled(
+            model.capabilities.drops_earlier_reasoning,
+            protocol.drops_earlier_reasoning(),
+        );
+        Ok(Self {
+            accepts_supplied_reasoning,
+            accepts_supplied_reasoning_source,
+            drops_earlier_reasoning,
+            drops_earlier_reasoning_source,
         })
     }
 }
@@ -167,6 +220,9 @@ impl super::Tool for ModelProviderTool {
                                         reasoning_replay: ReasoningReplayInForce::of(
                                             &settings, model,
                                         )?,
+                                        reasoning_answers: ReasoningAnswersInForce::of(
+                                            &settings, model,
+                                        )?,
                                     },
                                 ))
                             })
@@ -191,11 +247,15 @@ impl super::Tool for ModelProviderTool {
                 model,
                 default_effort,
                 reasoning_replay,
+                accepts_supplied_reasoning,
+                drops_earlier_reasoning,
                 make_default,
             } => {
                 if !make_default
                     && default_effort == Given::Absent
                     && reasoning_replay == Given::Absent
+                    && accepts_supplied_reasoning == Given::Absent
+                    && drops_earlier_reasoning == Given::Absent
                 {
                     return Err(super::invalid_configuration_call(
                         NAME,
@@ -249,6 +309,26 @@ impl super::Tool for ModelProviderTool {
                             });
                             actions.push("set_model_reasoning_replay");
                         }
+                        if accepts_supplied_reasoning != Given::Absent {
+                            let answer = accepts_supplied_reasoning.into_option();
+                            entry.capabilities.accepts_supplied_reasoning = answer;
+                            summary.push(match answer {
+                                Some(true) => format!("Supplied reasoning of model {model} set to accepted"),
+                                Some(false) => format!("Supplied reasoning of model {model} set to not accepted"),
+                                None => format!("Supplied reasoning of model {model} returned to the protocol default"),
+                            });
+                            actions.push("set_model_accepts_supplied_reasoning");
+                        }
+                        if drops_earlier_reasoning != Given::Absent {
+                            let answer = drops_earlier_reasoning.into_option();
+                            entry.capabilities.drops_earlier_reasoning = answer;
+                            summary.push(match answer {
+                                Some(true) => format!("Reasoning before the last message of model {model} set to dropped"),
+                                Some(false) => format!("Reasoning before the last message of model {model} set to kept"),
+                                None => format!("Reasoning before the last message of model {model} returned to the protocol default"),
+                            });
+                            actions.push("set_model_drops_earlier_reasoning");
+                        }
                         if make_default {
                             document.default_model.clone_from(&model);
                             document.default_provider.clone_from(&provider);
@@ -272,12 +352,18 @@ impl super::Tool for ModelProviderTool {
                 })?;
                 let reasoning_replay = ReasoningReplayInForce::of(&settings, entry)
                     .map_err(|error| super::configuration_call_error(NAME, error))?;
+                let answers = ReasoningAnswersInForce::of(&settings, entry)
+                    .map_err(|error| super::configuration_call_error(NAME, error))?;
                 Ok(json!({
                     "provider": provider,
                     "model": model,
                     "default_effort": entry.default_effort,
                     "reasoning_replay": reasoning_replay.reasoning_replay,
                     "reasoning_replay_source": reasoning_replay.reasoning_replay_source,
+                    "accepts_supplied_reasoning": answers.accepts_supplied_reasoning,
+                    "accepts_supplied_reasoning_source": answers.accepts_supplied_reasoning_source,
+                    "drops_earlier_reasoning": answers.drops_earlier_reasoning,
+                    "drops_earlier_reasoning_source": answers.drops_earlier_reasoning_source,
                     "default_model": settings.default_model,
                 }))
             }
@@ -326,8 +412,9 @@ mod tests {
             },
             "default_model": "local:fast",
             "models": {
-                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": []},
-                "other:fast": {"provider_id": "other", "model_id": "other-wire", "aliases": []}
+                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}},
+                "local:plain": {"provider_id": "local", "model_id": "plain-wire", "aliases": []},
+                "other:fast": {"provider_id": "other", "model_id": "other-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}}
             },
             "generation_presets": {},
         }))
@@ -406,6 +493,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_effort_no_request_would_carry_is_refused() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let error = ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain", "default_effort": "high"
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("model 'local:plain'") && error.contains("remove the setting"),
+            "{error}"
+        );
+        assert_eq!(
+            state.active_config().models.entries["local:plain"].default_effort,
+            None
+        );
+        assert!(provider_changes(&state).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn provider_list_and_defaults_use_the_live_settings_catalogue() {
         let (context, state, session_id, _home) = configured_session().await;
 
@@ -427,7 +538,7 @@ mod tests {
         assert_eq!(before["providers"]["other"]["has_credential"], true);
         assert_eq!(
             before["providers"]["other"]["base_url"],
-            "https://127.0.0.1:65534/v1"
+            "https://127.0.0.1:65534"
         );
         assert!(!before.to_string().contains("SWAGE_TEST_OTHER_KEY"));
 
@@ -447,10 +558,21 @@ mod tests {
             "low"
         );
 
+        // The provider that gained the default and the one that lost it.
         let changes = provider_changes(&state).await;
-        assert_eq!(changes.len(), 1);
-        let provider_change = &changes[0];
+        assert_eq!(changes.len(), 2);
+        let provider_change = changes
+            .iter()
+            .find(|change| change.entity_id == "other")
+            .unwrap();
         assert_eq!(provider_change.session_id, Some(session_id));
+        let lost = changes
+            .iter()
+            .find(|change| change.entity_id == "local")
+            .unwrap();
+        assert_eq!(lost.session_id, Some(session_id));
+        assert_eq!(lost.metadata["prior_state"]["default_model"], "local:fast");
+        assert_eq!(lost.metadata["new_state"]["default_model"], "other:fast");
         assert_eq!(state.active_config().providers.default, "other");
         let record = provider_change.metadata.to_string();
         for credential in ["fixture-password", "fixture-token"] {
@@ -591,6 +713,100 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn supplied_reasoning_answers_are_listed_with_their_source_and_set_or_cleared() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let in_force = |listing: &Value| {
+            let model = &listing["providers"]["local"]["models"]["local:plain"];
+            [
+                "accepts_supplied_reasoning",
+                "accepts_supplied_reasoning_source",
+                "drops_earlier_reasoning",
+                "drops_earlier_reasoning_source",
+            ]
+            .map(|field| model[field].clone())
+        };
+        let list = || ModelProviderTool.execute(json!({"action": "list"}), &context);
+        let update = |arguments: Value| {
+            let mut call = json!({"action": "update", "provider": "local", "model": "local:plain"});
+            call.as_object_mut()
+                .unwrap()
+                .extend(arguments.as_object().unwrap().clone());
+            ModelProviderTool.execute(call, &context)
+        };
+
+        // The local provider speaks Chat Completions, whose defaults are
+        // that supplied reasoning is taken and earlier reasoning dropped.
+        assert_eq!(
+            in_force(&list().await.unwrap()),
+            [
+                json!(true),
+                json!("protocol_default"),
+                json!(true),
+                json!("protocol_default")
+            ]
+        );
+
+        let changed = update(json!({
+            "accepts_supplied_reasoning": false, "drops_earlier_reasoning": false
+        }))
+        .await
+        .unwrap();
+        assert_eq!(changed["accepts_supplied_reasoning"], false);
+        assert_eq!(changed["accepts_supplied_reasoning_source"], "model");
+        assert_eq!(changed["drops_earlier_reasoning"], false);
+        assert_eq!(changed["drops_earlier_reasoning_source"], "model");
+        let capabilities = state.active_config().models.entries["local:plain"]
+            .capabilities
+            .clone();
+        assert_eq!(capabilities.accepts_supplied_reasoning, Some(false));
+        assert_eq!(capabilities.drops_earlier_reasoning, Some(false));
+        assert_eq!(
+            in_force(&list().await.unwrap()),
+            [json!(false), json!("model"), json!(false), json!("model")]
+        );
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].metadata["action"], "update_model_settings");
+        for named in [
+            "Supplied reasoning of model local:plain set to not accepted",
+            "Reasoning before the last message of model local:plain set to kept",
+        ] {
+            assert!(
+                changes[0].summary.contains(named),
+                "{named} missing from {}",
+                changes[0].summary
+            );
+        }
+        let labels: Vec<_> = changes[0].metadata["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["label"].clone())
+            .collect();
+        assert!(labels.contains(&json!("Models › local:plain › Supplied reasoning")));
+        assert!(labels.contains(&json!(
+            "Models › local:plain › Reasoning before the last message"
+        )));
+
+        let cleared = update(json!({"accepts_supplied_reasoning": null}))
+            .await
+            .unwrap();
+        assert_eq!(cleared["accepts_supplied_reasoning"], true);
+        assert_eq!(
+            cleared["accepts_supplied_reasoning_source"],
+            "protocol_default"
+        );
+        assert_eq!(cleared["drops_earlier_reasoning_source"], "model");
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.metadata["action"] == "set_model_accepts_supplied_reasoning")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_update_changing_several_settings_is_recorded_as_one_change_naming_each() {
         let (context, state, _session_id, _home) = configured_session().await;
 
@@ -605,10 +821,17 @@ mod tests {
             .await
             .unwrap();
 
+        // One record for the provider addressed; the provider that lost the
+        // default model has its own.
         let changes = provider_changes(&state).await;
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].metadata["action"], "update_model_settings");
-        let summary = &changes[0].summary;
+        let addressed: Vec<_> = changes
+            .iter()
+            .filter(|change| change.entity_id == "other")
+            .collect();
+        assert_eq!(addressed.len(), 1);
+        assert!(changes.iter().any(|change| change.entity_id == "local"));
+        assert_eq!(addressed[0].metadata["action"], "update_model_settings");
+        let summary = &addressed[0].summary;
         for named in [
             "Default effort of model other:fast set to low",
             "Earlier reasoning of model other:fast set to off",

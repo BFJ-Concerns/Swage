@@ -69,8 +69,10 @@ pub struct ContextProgramElement {
     /// returns each in the shape it was given, changed or not, or as text
     /// it wrote under `system`, `user` or `assistant`
     /// (`{ role, content }`). A tool call returns with its result and a
-    /// result with its call.
-    #[ts(type = "unknown[]")]
+    /// result with its call. Each is read as a `StepMessage`, one at a
+    /// time, so that a refusal names the message.
+    #[schemars(with = "Vec<isolate::StepMessage>")]
+    #[ts(as = "Vec<isolate::StepMessage>")]
     pub rendered_messages: Vec<Value>,
     /// The host's account of the element as given. It is not read back from
     /// a step: the report of the assembly describes what the step returned.
@@ -103,7 +105,10 @@ pub struct ContextProgramInput {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ContextProgramOutput {
-    #[ts(type = "unknown[]")]
+    /// The messages the model is sent, in order, each read as a
+    /// `StepMessage` under the rules of an element's `rendered_messages`.
+    #[schemars(with = "Vec<isolate::StepMessage>")]
+    #[ts(as = "Vec<isolate::StepMessage>")]
     pub messages: Vec<Value>,
     #[serde(default)]
     pub report: Option<crate::client::context::AssemblyReport>,
@@ -137,6 +142,30 @@ impl PluginCallContext {
             .reply_request
             .take_if(|request| request.plugin != plugin);
         context
+    }
+}
+
+/// Where a tool call comes from, as a plugin's tool process is told it. A
+/// process serves tools alone, never a reply's hooks, slots or steps, so it
+/// is never handed a reply control's request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct PluginProcessCallContext {
+    pub session_id: String,
+    pub agent_id: String,
+    pub call_id: Option<String>,
+    pub working_directory: String,
+}
+
+impl From<&PluginCallContext> for PluginProcessCallContext {
+    fn from(context: &PluginCallContext) -> Self {
+        Self {
+            session_id: context.session_id.clone(),
+            agent_id: context.agent_id.clone(),
+            call_id: context.call_id.clone(),
+            working_directory: context.working_directory.clone(),
+        }
     }
 }
 
@@ -208,7 +237,7 @@ pub enum PluginProcessRequest {
         tool: String,
         #[ts(type = "unknown")]
         params: Value,
-        context: PluginCallContext,
+        context: PluginProcessCallContext,
     },
     /// The answer to a host call the process made, by the call's `id`.
     Reply { id: String, reply: PluginHostReply },

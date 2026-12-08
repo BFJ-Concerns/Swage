@@ -109,8 +109,10 @@ export function createWebSocketClient(
   function emitDeliveryFailure(frame: ClientEvent): void {
     const deliveryError: ServerEvent = {
       type: "error",
-      code: "not_connected",
-      message: "Not connected to the conversation — the message was not sent.",
+      code: frame.type === "send_message" ? "not_connected" : "frame_not_sent",
+      message: frame.type === "send_message"
+        ? "Not connected to the conversation — the message was not sent."
+        : "Not connected to the conversation — the action was not sent.",
       ...(frame.type === "send_message" && frame.client_id ? { deliveryClientId: frame.client_id } : {}),
     };
     for (const handler of eventHandlers) handler(deliveryError);
@@ -153,9 +155,10 @@ export function createWebSocketClient(
         // paired: the same as a socket that failed to open.
         if (thisAttempt !== attempt) return;
         readingAddress = false;
-        takePendingFrames().forEach(emitDeliveryFailure);
+        const frames = takePendingFrames();
         emitStatus("reconnecting");
-        scheduleReconnect();
+        frames.forEach(emitDeliveryFailure);
+        if (thisAttempt === attempt) scheduleReconnect();
       },
     );
   }
@@ -190,10 +193,11 @@ export function createWebSocketClient(
             ...parsed,
             message: "This conversation is open in another tab. Switch to that tab to continue, or close it and retry here.",
           };
-          takePendingFrames().forEach(emitDeliveryFailure);
+          const frames = takePendingFrames();
           ws = null;
           socket.close(1000, "connection refused");
           emitStatus("error", parsed.message);
+          frames.forEach(emitDeliveryFailure);
           // Ownership refusal describes this connection, not the running turn.
           return;
         }
@@ -225,9 +229,10 @@ export function createWebSocketClient(
       // After the upgrade the gateway may already have read these frames.
       // Reconnect to recover their state without reporting failure or resending.
       const frames = takePendingFrames();
-      if (!opened) frames.forEach(emitDeliveryFailure);
       emitStatus("reconnecting");
       if (!opened) {
+        frames.forEach(emitDeliveryFailure);
+        if (ws !== socket) return;
         // Browsers hide the HTTP upgrade response. Ask the detail endpoint
         // whether this conversation can still be opened; network/server
         // failures remain retryable, while a missing or invalid id does not.

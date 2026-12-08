@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { untrack } from "svelte";
+  import { describeProviderCapabilities } from "../../api/settings";
+  import type { ProviderCapabilitiesRequest } from "../../protocol/ProviderCapabilitiesRequest";
+  import type { ProviderCapabilitiesResponse } from "../../protocol/ProviderCapabilitiesResponse";
   import { settingsLabels } from "../../protocol/settings-labels";
   import { providerBaseUrlError } from "./provider-endpoint";
   import type { DiscoveredModel, ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
@@ -24,6 +28,35 @@
   let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, index, provider = $bindable(), displayName, kindLabel, models, modelEffortLevels, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
   let collapsed = $state(false);
   let manualModelId = $state("");
+
+  // The gateway answers what a turn does with this provider's rows as the
+  // page holds them, so a row just added or a protocol just changed shows
+  // its own effort levels and earlier-reasoning control before any save.
+  const capabilityRequest = $derived(JSON.stringify({
+    protocol: provider.protocol,
+    models: Object.fromEntries(models.map(([key, model]) => [key, { model_id: model.model_id, effort: model.capabilities?.effort ?? null }])),
+  } satisfies ProviderCapabilitiesRequest));
+  let capabilities = $state<{ request: string; answer: ProviderCapabilitiesResponse } | null>(null);
+  let capabilityAsk = 0;
+  $effect(() => {
+    const request = capabilityRequest;
+    const ask = ++capabilityAsk;
+    void describeProviderCapabilities(JSON.parse(request) as ProviderCapabilitiesRequest)
+      .then((answer) => { if (ask === capabilityAsk) capabilities = { request, answer }; })
+      .catch((err) => console.error("Failed to read the provider's model capabilities:", err));
+  });
+  const effortLevels = $derived({ ...modelEffortLevels, ...capabilities?.answer.effort_levels });
+  const sendsEarlierReasoning = $derived(capabilities?.answer.sends_earlier_reasoning ?? false);
+  // A provider that cannot be sent earlier reasoning has no setting for it:
+  // one its rows carried from another protocol is dropped, not saved.
+  $effect(() => {
+    if (!capabilities || capabilities.request !== capabilityRequest || capabilities.answer.sends_earlier_reasoning) return;
+    untrack(() => {
+      for (const [, model] of models) {
+        if (model.capabilities?.reasoning_replay) model.capabilities = { ...model.capabilities, reasoning_replay: null };
+      }
+    });
+  });
   // A base URL the page refuses is held as a draft (by the page, so the save
   // state counts it); the provider keeps its last accepted URL until then.
   const baseUrlText = $derived(baseUrlDraft ?? provider.base_url ?? "");
@@ -46,7 +79,7 @@
   }
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
   const credentialSource = $derived(provider.api_key_secret_ref
-    ? selectedSecret?.backend_kind === "managed" ? settingsLabels["providers.*.api_key_secret_ref"]
+    ? selectedSecret?.backend_kind === "managed" ? "Stored credential"
       : selectedSecret?.backend_kind === "env" ? "Environment credential"
       : selectedSecret?.backend_kind === "file" ? "File credential" : "Governed credential"
     : provider.api_key_env ? "Environment credential" : "No credential");
@@ -118,7 +151,7 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p role="status">Model discovery resumes after the provider changes are saved.</p>{/if}
-      <ProviderModelManagement providerId={id} providerName={displayName} {models} {modelEffortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={provider.protocol !== "plugin" && provider.protocol !== "codex"} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
+      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortLevels={effortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
     </div>
   {/if}
 </section>

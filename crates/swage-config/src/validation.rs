@@ -760,6 +760,52 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
+        let protocol = config
+            .providers
+            .entries
+            .get(&model.provider_id)
+            .map(|provider| &provider.protocol);
+        if let Some(protocol) = protocol
+            && model.capabilities.reasoning_replay.is_some()
+            && !protocol.supports_reasoning_replay()
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.capabilities.reasoning_replay")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "model '{model_id}' sets how far earlier reasoning is sent back, but its provider cannot send reasoning back; remove the setting"
+                    ),
+                },
+            ));
+        }
+        if let (Some(protocol), Some(effort)) = (protocol, model.capabilities.effort.as_ref())
+            && !protocol.carries_effort(effort)
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.capabilities.effort")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "model '{model_id}' declares an effort control its provider's requests cannot carry; declare named levels for an Anthropic or OpenAI provider, a thinking budget for a Google one, or leave it unset"
+                    ),
+                },
+            ));
+        }
+        if let (Some(protocol), Some(level)) = (protocol, model.default_effort)
+            && protocol.served_effort_capability(&model.model_id, model.capabilities.effort.clone())
+                == swage_core::EffortCapability::None
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.default_effort")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "model '{model_id}' sets a default effort of {level}, but it is served no effort control, so no request to it would carry one; remove the setting"
+                    ),
+                },
+            ));
+        }
         if let Some(preset) = model.generation_preset.as_deref()
             && !config.generation.presets.contains_key(preset)
         {
@@ -2552,6 +2598,8 @@ message_ttl_secs = 86400
                         can_disable: false,
                     }),
                     output_limit: None,
+                    accepts_supplied_reasoning: None,
+                    drops_earlier_reasoning: None,
                 },
                 ..Default::default()
             },
@@ -2567,6 +2615,190 @@ message_ttl_secs = 86400
                     && problem.to_string().contains("inverted")
             }),
             "{problems:?}"
+        );
+    }
+
+    fn problems_for_model_on(
+        protocol: crate::Protocol,
+        capabilities: crate::ModelCapabilitiesConfig,
+    ) -> Vec<String> {
+        let mut config = ResolvedConfig::default();
+        config.models.default = "m".into();
+        config.models.entries.insert(
+            "m".into(),
+            crate::ModelEndpointConfig {
+                provider_id: "p".into(),
+                model_id: "m".into(),
+                capabilities,
+                ..Default::default()
+            },
+        );
+        config.providers.entries.insert(
+            "p".into(),
+            crate::ProviderEndpointConfig {
+                protocol,
+                base_url: Some("https://plugin.example".into()),
+                adapter: Some("providers.example".into()),
+                ..Default::default()
+            },
+        );
+        validate_resolved_catalog_references(&config, Path::new("config.toml"))
+            .into_iter()
+            .filter_map(|problem| problem.field_path)
+            .collect()
+    }
+
+    #[test]
+    fn earlier_reasoning_is_refused_where_the_provider_cannot_send_it_back() {
+        let replay = || crate::ModelCapabilitiesConfig {
+            reasoning_replay: Some(crate::ReasoningReplay::ToolRounds),
+            ..Default::default()
+        };
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::Plugin, replay()),
+            ["models.entries.m.capabilities.reasoning_replay"]
+        );
+        assert!(problems_for_model_on(crate::Protocol::Anthropic, replay()).is_empty());
+    }
+
+    #[test]
+    fn an_effort_control_the_adapter_would_drop_is_refused() {
+        use swage_protocol::client::settings::{Effort, EffortCapability};
+        let budget = || crate::ModelCapabilitiesConfig {
+            effort: Some(EffortCapability::Budget {
+                min_tokens: 128,
+                max_tokens: 4096,
+                can_disable: true,
+            }),
+            ..Default::default()
+        };
+        let levels = || crate::ModelCapabilitiesConfig {
+            effort: Some(EffortCapability::Levels {
+                levels: vec![Effort::Low, Effort::High],
+                can_disable: false,
+            }),
+            ..Default::default()
+        };
+        let effort = ["models.entries.m.capabilities.effort"];
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::Anthropic, budget()),
+            effort
+        );
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::OpenAi, budget()),
+            effort
+        );
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::Google, levels()),
+            effort
+        );
+        assert!(problems_for_model_on(crate::Protocol::Anthropic, levels()).is_empty());
+        assert!(problems_for_model_on(crate::Protocol::Google, budget()).is_empty());
+        assert!(problems_for_model_on(crate::Protocol::Plugin, budget()).is_empty());
+    }
+
+    fn problems_for_default_effort(
+        protocol: crate::Protocol,
+        model_id: &str,
+        default_effort: swage_protocol::client::settings::Effort,
+        effort: Option<swage_protocol::client::settings::EffortCapability>,
+    ) -> Vec<ConfigProblem> {
+        let mut config = ResolvedConfig::default();
+        config.models.default = "m".into();
+        config.models.entries.insert(
+            "m".into(),
+            crate::ModelEndpointConfig {
+                provider_id: "p".into(),
+                model_id: model_id.into(),
+                default_effort: Some(default_effort),
+                capabilities: crate::ModelCapabilitiesConfig {
+                    effort,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.providers.entries.insert(
+            "p".into(),
+            crate::ProviderEndpointConfig {
+                protocol,
+                base_url: Some("https://plugin.example".into()),
+                adapter: Some("providers.example".into()),
+                ..Default::default()
+            },
+        );
+        validate_resolved_catalog_references(&config, Path::new("config.toml"))
+    }
+
+    #[test]
+    fn a_default_effort_no_request_would_carry_is_refused() {
+        use swage_protocol::client::settings::{Effort, EffortCapability};
+        let problems = problems_for_default_effort(
+            crate::Protocol::Anthropic,
+            "claude-haiku-4-5",
+            Effort::High,
+            None,
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(
+            problems[0].field_path.as_deref(),
+            Some("models.entries.m.default_effort")
+        );
+        let message = problems[0].to_string();
+        assert!(message.contains("model 'm'"), "{message}");
+        assert!(message.contains("remove the setting"), "{message}");
+
+        // A plugin's adapter is handed a declared control only.
+        assert_eq!(
+            problems_for_default_effort(crate::Protocol::Plugin, "any", Effort::Low, None).len(),
+            1
+        );
+        // A declared control the provider's requests cannot carry serves none.
+        let budget = EffortCapability::Budget {
+            min_tokens: 128,
+            max_tokens: 4096,
+            can_disable: true,
+        };
+        let problems = problems_for_default_effort(
+            crate::Protocol::Anthropic,
+            "claude-opus-4-5",
+            Effort::High,
+            Some(budget),
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.field_path.as_deref()
+                    == Some("models.entries.m.default_effort")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_default_effort_a_served_control_clamps_is_accepted() {
+        use swage_protocol::client::settings::{Effort, EffortCapability};
+        // Opus 4.5 is served low to high: max clamps, and is still sent.
+        assert!(
+            problems_for_default_effort(
+                crate::Protocol::Anthropic,
+                "claude-opus-4-5",
+                Effort::Max,
+                None
+            )
+            .is_empty()
+        );
+        // A model the adapter cannot vouch for is served what it declares.
+        assert!(
+            problems_for_default_effort(
+                crate::Protocol::OpenAi,
+                "local-reasoner",
+                Effort::Medium,
+                Some(EffortCapability::Levels {
+                    levels: vec![Effort::Low, Effort::High],
+                    can_disable: false,
+                }),
+            )
+            .is_empty()
         );
     }
 

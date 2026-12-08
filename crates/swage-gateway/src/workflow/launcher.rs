@@ -197,6 +197,7 @@ impl GatewayWorkflowLauncher {
             bounds.workflow_call_tools,
             bounds.worker_placement,
             None,
+            None,
         )
         .await
         .map_err(|error| error.message().to_owned())?;

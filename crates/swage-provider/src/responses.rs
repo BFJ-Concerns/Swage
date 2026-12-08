@@ -150,10 +150,15 @@ enum ResponseItem {
     /// A reasoning item the model returned earlier, sent back without its
     /// id: with nothing stored vendor-side the id names nothing, and the
     /// encrypted content carries the reasoning.
+    ///
+    /// Reasoning a step supplied goes as a reasoning item of its own, its
+    /// text a `reasoning_text` part of `content`.
     Reasoning {
         summary: Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         encrypted_content: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<Value>,
     },
 }
 
@@ -238,7 +243,7 @@ impl ResponsesProvider {
         headers
     }
 
-    fn make_http_client(&self, stream: bool) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> Result<HttpClient, ProviderError> {
         HttpClient::new(
             self.config.provider_id_or(ADAPTER),
             self.config.base_url.clone(),
@@ -249,9 +254,11 @@ impl ResponsesProvider {
 
     /// `messages` as the request to `model` sends them, carrying the
     /// reasoning items this provider's `model` produced, unless the model is
-    /// set to have none sent back.
+    /// set to have none sent back, and the reasoning a step supplied where
+    /// the model accepts it.
     fn wire_input(&self, messages: &[ChatMessage], model: &str) -> Vec<ResponseItem> {
-        Self::convert_messages(messages, &|kept| {
+        let messages = self.config.with_accepted_reasoning(messages);
+        Self::convert_messages(&messages, &|kept| {
             self.config
                 .sends_back(kept, NativeReasoningFormat::OpenaiResponses, ADAPTER, model)
         })
@@ -286,7 +293,19 @@ impl ResponsesProvider {
                     .cloned()
                     .unwrap_or_else(|| Value::Array(Vec::new())),
                 encrypted_content: kept.item.get("encrypted_content").cloned(),
+                content: None,
             })
+            .chain(
+                message
+                    .supplied_reasoning()
+                    .map(|text| ResponseItem::Reasoning {
+                        summary: Value::Array(Vec::new()),
+                        encrypted_content: None,
+                        content: Some(serde_json::json!([
+                            { "type": "reasoning_text", "text": text }
+                        ])),
+                    }),
+            )
             .collect();
         items.extend(Self::convert_message_body(message));
         items
@@ -827,14 +846,12 @@ impl ResponsesProvider {
         body: &ResponsesRequest,
         report: &CallReport<'_>,
     ) -> Result<ResponsesResponse, ProviderError> {
+        let client = self.make_http_client(false)?;
         report(CallObservation::RequestSent {
             model: body.model.clone(),
             request: Self::request_document(body, false),
         });
-        let response: ResponsesResponse = self
-            .make_http_client(false)
-            .post_json(RESPONSES_PATH, body)
-            .await?;
+        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, body).await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -975,6 +992,13 @@ impl LlmProvider for ResponsesProvider {
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx.send(crate::http::client_build_failure(error));
+                    return;
+                }
+            };
             let (metadata, sse_stream) = match client
                 .post_stream(RESPONSES_PATH, &body, HeaderMap::new())
                 .await
@@ -1252,8 +1276,8 @@ fn content_bytes(value: &Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::openai_effort_capability;
     use crate::test_support::{empty_completion_request, local_provider_config};
+    use swage_config::effort_control::openai_effort_capability;
     use swage_core::ReasoningReplay;
     use swage_core::{ChatMessage, Role, ToolCall};
 
@@ -1602,6 +1626,28 @@ mod tests {
         assert_eq!(include(Some(ReasoningReplay::ToolRounds), &unknown), asked);
         assert!(include(None, &unknown).is_null());
         assert!(include(Some(ReasoningReplay::Off), &known).is_null());
+    }
+
+    /// Reasoning a step supplied opens its assistant message as a reasoning
+    /// item of its own, its text a `reasoning_text` part, where the model
+    /// accepts supplied reasoning, in the request the inspector shows;
+    /// otherwise the message goes as it would with none.
+    #[test]
+    fn supplied_reasoning_goes_as_a_reasoning_text_item_where_accepted() {
+        use crate::test_support::{SUPPLIED, supplied_reasoning_body};
+        let accepted = supplied_reasoning_body(ResponsesProvider::from_config, true);
+        assert_eq!(
+            accepted["input"][1],
+            serde_json::json!({
+                "type": "reasoning",
+                "summary": [],
+                "content": [{ "type": "reasoning_text", "text": SUPPLIED }],
+            })
+        );
+        assert_eq!(accepted["input"][2]["role"], "assistant");
+        let refused = supplied_reasoning_body(ResponsesProvider::from_config, false);
+        assert_eq!(refused["input"][1]["role"], "assistant");
+        assert!(!refused.to_string().contains(SUPPLIED));
     }
 
     /// The model's own reasoning items go back ahead of the output they led

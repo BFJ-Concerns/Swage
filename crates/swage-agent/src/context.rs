@@ -8,6 +8,41 @@ use std::path::{Path, PathBuf};
 use swage_tool::context::{ToolContext, UserInfo};
 use uuid::Uuid;
 
+/// A tool call's stored record, as the place its admission writes what the
+/// call is handed over as (`swage_tool::admission`).
+pub struct ToolCallHandoverRecord {
+    pub storage: std::sync::Arc<dyn swage_storage::Storage>,
+    pub record_id: Uuid,
+}
+
+#[async_trait::async_trait]
+impl swage_tool::admission::HandoverRecord for ToolCallHandoverRecord {
+    async fn write(&self, admitted: Option<swage_protocol::client::conversation::ToolInvocation>) {
+        if let Err(error) = self
+            .storage
+            .record_tool_call_handover(self.record_id, admitted)
+            .await
+        {
+            tracing::warn!(%error, record_id = %self.record_id, "could not record what a call was handed over as");
+        }
+    }
+}
+
+/// The admission of the call raised as `tool` with `arguments` under the
+/// stored record `record_id`, which takes what the call is handed over as.
+pub fn recorded_admission(
+    storage: std::sync::Arc<dyn swage_storage::Storage>,
+    record_id: Uuid,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> swage_tool::admission::Admission {
+    swage_tool::admission::Admission::recorded(
+        tool,
+        arguments,
+        std::sync::Arc::new(ToolCallHandoverRecord { storage, record_id }),
+    )
+}
+
 /// Immutable execution metadata for a single turn.
 #[derive(Debug, Clone, Copy)]
 pub struct TurnExecutionContext {
@@ -96,8 +131,8 @@ impl ToolContext for AgentToolContext {
         self.questions.clone()
     }
 
-    fn admitted_to_execution(&self, tool: &str, arguments: &serde_json::Value) {
-        self.admission.admit(tool, arguments);
+    fn call_admission(&self) -> Option<&swage_tool::admission::Admission> {
+        Some(&self.admission)
     }
 
     fn mark_execution_started(&self) {

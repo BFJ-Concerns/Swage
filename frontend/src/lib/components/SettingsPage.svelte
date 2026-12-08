@@ -93,7 +93,16 @@
   const saveFailed = $derived(failedSave !== null);
 
   const refusals = $derived(settings && saved ? fieldRefusals(settings, saved) : {});
-  const pendingRequest = $derived(settings && saved ? JSON.stringify(saveRequest(settings, saved)) : "");
+  // A save request as a comparable string: the same values give the same
+  // string whatever order their fields arrived in, so an answer whose rows
+  // the gateway serialises in its own field order is not an unsaved edit.
+  function requestKey(value: unknown): string {
+    return JSON.stringify(value, (_key, field: unknown) => field && typeof field === "object" && !Array.isArray(field)
+      ? Object.fromEntries(Object.entries(field).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+      : field);
+  }
+
+  const pendingRequest = $derived(settings && saved ? requestKey(saveRequest(settings, saved)) : "");
   const editsPending = $derived(pendingRequest !== "" && pendingRequest !== savedRequest);
   // Tool bundles text that does not parse, held here so it outlives the
   // Automation page and counts toward what is not saved.
@@ -137,7 +146,7 @@
       const loaded = await fetchSettings();
       saved = structuredClone(loaded);
       settings = loaded;
-      savedRequest = JSON.stringify(saveRequest(loaded, loaded));
+      savedRequest = requestKey(saveRequest(loaded, loaded));
     } catch (err) {
       error = err instanceof Error ? err.message : "Failed to load settings.";
     }
@@ -298,10 +307,11 @@
     }
   }
 
-  type ModelCatalogue = Pick<SettingsResponse, "models" | "default_model" | "default_provider">;
+  type ModelCatalogue = Pick<SettingsResponse, "models" | "generation_presets" | "default_model" | "default_provider">;
 
   function adoptCatalogue(draft: ModelCatalogue, baseline: ModelCatalogue, live: ModelCatalogue): void {
     draft.models = adoptRows(draft.models, baseline.models, live.models);
+    draft.generation_presets = adoptRows(draft.generation_presets, baseline.generation_presets, live.generation_presets);
     if (draft.default_model === baseline.default_model && draft.default_provider === baseline.default_provider) {
       draft.default_model = live.default_model;
       draft.default_provider = live.default_provider;
@@ -324,7 +334,7 @@
         continue;
       }
       const fields = Object.entries(edited).filter(([key, value]) =>
-        JSON.stringify(value) !== JSON.stringify(original[key as keyof Row]));
+        requestKey(value) !== requestKey(original[key as keyof Row]));
       const removed = Object.keys(original).filter(key => !(key in edited));
       if (fields.length === 0 && removed.length === 0) continue;
       rows[id] = { ...(rows[id] ?? original), ...Object.fromEntries(fields) };
@@ -348,13 +358,14 @@
         providers: live.providers,
         models: live.models,
         model_effort_levels: live.model_effort_levels,
+        generation_presets: live.generation_presets,
         default_model: live.default_model,
         default_provider: live.default_provider,
       };
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
       previous.providers = providersForSave(live, live);
-      savedRequest = JSON.stringify(previous);
+      savedRequest = requestKey(previous);
     }).catch(err => console.error("Failed to refresh provider and model settings:", err));
   });
 
@@ -363,7 +374,7 @@
     normaliseDefaultModel();
     const request = saveRequest(settings, saved);
     const sentProviders = $state.snapshot(settings.providers);
-    const sentDraft = JSON.stringify(request);
+    const sentDraft = requestKey(request);
     const archiveDelay = request.sessions?.archive_after_days;
     const archiveDelayChanged = archiveDelay !== saved.sessions.archive_after_days;
     isPersisting = true;
@@ -379,6 +390,7 @@
           providers: providersForSave(saved, saved),
           default_model: saved.default_model,
           models: JSON.parse(JSON.stringify(saved.models)),
+          generation_presets: JSON.parse(JSON.stringify(saved.generation_presets)),
         },
       });
       const stored: SettingsPayload = structuredClone(request);
@@ -394,7 +406,7 @@
       settings.restart_required = answer.restart_required;
       settings.can_restart = answer.can_restart;
       saved = answer;
-      savedRequest = JSON.stringify(stored);
+      savedRequest = requestKey(stored);
       await onSettingsSaved?.();
       status = archiveDelayChanged
         ? `Archive delay saved as ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}. Changes apply to new turns.`

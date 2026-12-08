@@ -219,6 +219,8 @@ async fn process_turn_resolves_effort_against_the_declared_capability_and_record
                     can_disable: false,
                 }),
                 output_limit: None,
+                accepts_supplied_reasoning: None,
+                drops_earlier_reasoning: None,
             },
             ..Default::default()
         },

@@ -18,20 +18,29 @@
 //!   its own, so nothing here can name a call by any other.
 //! - **The dispatcher reports the handover, in one place.** Every dispatch
 //!   that gets as far as execution passes through
-//!   `ToolDispatcher::run_reviewed`, which calls
-//!   [`ToolContext::admitted_to_execution`](crate::context::ToolContext::admitted_to_execution)
-//!   with the tool and arguments it is about to execute. A call a hook
-//!   vetoed, a gate refused or a gate paused is never reported. The
+//!   `ToolDispatcher::run_reviewed`, which hands the tool and arguments it
+//!   is about to execute to the context's
+//!   [`ToolContext::call_admission`](crate::context::ToolContext::call_admission)
+//!   through [`Admission::hand_over`], before any of the work starts. A call
+//!   a hook vetoed, a gate refused or a gate paused is never reported. The
 //!   arguments are the ones the gates checked: an execution strategy
 //!   resolves secret references after this point, in its own copy, so a
 //!   resolved secret never reaches an admission.
-//! - **The context of a raised call carries one `Admission` for it** and
-//!   passes each report to [`Admission::admit`]. Clones of the context share
-//!   it, so the dispatch that follows an approval reports into the cell the
-//!   paused dispatch left empty. A call a running tool makes on the
-//!   session's behalf — from a Python program or a plugin — is raised under
-//!   its own ID, and the gateway gives its context an `Admission` of its
-//!   own; the running call's context does not hear of it.
+//! - **The context of a raised call carries one `Admission` for it.** Clones
+//!   of the context share it, so the dispatch that follows an approval
+//!   reports into the cell the paused dispatch left empty. A call a running
+//!   tool makes on the session's behalf — from a Python program or a
+//!   plugin — is raised under its own ID, and the gateway gives its context
+//!   an `Admission` of its own; the running call's context does not hear of
+//!   it.
+//! - **A call with a record has the handover written onto it, by the
+//!   admission.** Whoever opens the call's record makes its admission with
+//!   [`Admission::recorded`], naming the raised call and where its record
+//!   takes the handover ([`HandoverRecord`]). `hand_over` writes there what
+//!   the call is handed over as wherever it differs from the call raised, so
+//!   a call cut short — its turn stopped, its gateway gone — is settled from
+//!   the same evidence whoever made it: the model, a Python program or a
+//!   plugin.
 //! - **Whoever settles the call holds the raised call** and reads
 //!   [`Admission::admitted_as`] against it. The answer goes into the call's
 //!   record and its closing event beside the execution outcome, in a field
@@ -47,19 +56,110 @@
 //! and an execution that started. A call whose tool discarded some of its
 //! arguments reads as a rewrite of its arguments does.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use async_trait::async_trait;
 use serde_json::Value;
 use swage_protocol::client::conversation::{ToolExecution, ToolInvocation, ToolOutcome};
 
+/// Where a raised call's record takes what the call was handed over as.
+#[async_trait]
+pub trait HandoverRecord: Send + Sync {
+    /// Write `admitted` onto the call's record as what it is handed over as
+    /// in place of the call raised, or with `None` that nothing of it is in
+    /// execution now. A write that fails is the record's to report; the call
+    /// goes on either way.
+    async fn write(&self, admitted: Option<ToolInvocation>);
+}
+
+/// A raised call whose record takes its handover.
+struct RecordedCall {
+    raised: ToolInvocation,
+    record: Arc<dyn HandoverRecord>,
+    /// Whether the record holds a handover, so one the call no longer runs
+    /// as is cleared.
+    holds_handover: AtomicBool,
+}
+
 /// The invocation one raised call was handed to execution as, shared between
 /// the context the dispatcher reports to and the code that settles the call.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Admission {
     admitted: Arc<Mutex<Option<ToolInvocation>>>,
+    /// Whether the admitted invocation was withdrawn from execution: the
+    /// call came back to wait and is kept for its next dispatch, but nothing
+    /// of it runs until it is handed over again.
+    withdrawn: Arc<AtomicBool>,
+    recorded: Option<Arc<RecordedCall>>,
+}
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Admission")
+            .field("admitted", &self.admitted())
+            .field("withdrawn", &self.withdrawn.load(Ordering::SeqCst))
+            .field("recorded", &self.recorded.is_some())
+            .finish()
+    }
 }
 
 impl Admission {
+    /// The admission of a call raised as `raised_tool` with
+    /// `raised_arguments`, whose handover is written onto its `record`.
+    pub fn recorded(
+        raised_tool: &str,
+        raised_arguments: &Value,
+        record: Arc<dyn HandoverRecord>,
+    ) -> Self {
+        Self {
+            admitted: Arc::default(),
+            withdrawn: Arc::default(),
+            recorded: Some(Arc::new(RecordedCall {
+                raised: ToolInvocation {
+                    tool: raised_tool.to_owned(),
+                    arguments: raised_arguments.clone(),
+                },
+                record,
+                holds_handover: AtomicBool::new(false),
+            })),
+        }
+    }
+
+    /// Hand the call to execution as `tool` with `arguments`: admit it, and
+    /// write onto the call's record, where it has one, what it runs as in
+    /// place of the call raised, before any of the work starts.
+    pub async fn hand_over(&self, tool: &str, arguments: &Value) {
+        self.admit(tool, arguments);
+        self.withdrawn.store(false, Ordering::SeqCst);
+        let Some(recorded) = &self.recorded else {
+            return;
+        };
+        let replacement = self
+            .admitted()
+            .filter(|admitted| *admitted != recorded.raised);
+        let held = recorded
+            .holds_handover
+            .swap(replacement.is_some(), Ordering::SeqCst);
+        if replacement.is_some() || held {
+            recorded.record.write(replacement).await;
+        }
+    }
+
+    /// Withdraw the call from execution, and clear the handover from its
+    /// record: the call came back from execution having done nothing and
+    /// waits, so a call cut short now ran nothing and settles with no
+    /// replacement. What it was admitted as is kept for its next dispatch.
+    pub async fn withdraw(&self) {
+        self.withdrawn.store(true, Ordering::SeqCst);
+        if let Some(recorded) = &self.recorded
+            && recorded.holds_handover.swap(false, Ordering::SeqCst)
+        {
+            recorded.record.write(None).await;
+        }
+    }
+
     /// Record the invocation being handed to execution.
     ///
     /// A call can be admitted more than once: a tool that asks for a location
@@ -80,9 +180,10 @@ impl Admission {
     }
 
     /// The invocation handed to execution in place of the raised call, for a
-    /// call settled with `execution`: `Some` only where one was handed over,
-    /// its tool or arguments differ from the raised ones, and the call was
-    /// not refused. A refused call ran nothing — a tool that asks for a
+    /// call settled with `execution`: `Some` only where one was handed over
+    /// and not withdrawn since, its tool or arguments differ from the raised
+    /// ones, and the call was not refused. A withdrawn call waits having run
+    /// nothing, whatever ends it. A refused call ran nothing — a tool that asks for a
     /// location from inside its execution is handed over before the person
     /// or the judge refuses it — so it settles with no replacement. This is
     /// the value a settled call records as `admitted_as`.
@@ -92,7 +193,7 @@ impl Admission {
         raised_arguments: &Value,
         execution: &ToolExecution,
     ) -> Option<ToolInvocation> {
-        if execution.outcome == ToolOutcome::Refused {
+        if execution.outcome == ToolOutcome::Refused || self.withdrawn.load(Ordering::SeqCst) {
             return None;
         }
         self.admitted().filter(|admitted| {
@@ -191,6 +292,101 @@ mod tests {
                 )
                 .is_some(),
             "a call cancelled after it was handed over keeps what it was handed over as"
+        );
+    }
+
+    /// A record that keeps every handover written to it.
+    #[derive(Default)]
+    struct Written(Mutex<Vec<Option<ToolInvocation>>>);
+
+    #[async_trait]
+    impl HandoverRecord for Written {
+        async fn write(&self, admitted: Option<ToolInvocation>) {
+            self.0.lock().unwrap().push(admitted);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_call_has_what_it_runs_as_written_onto_its_record() {
+        let record = Arc::new(Written::default());
+        let admission = Admission::recorded("read", &json!({ "path": "a" }), record.clone());
+
+        admission.hand_over("read", &json!({ "path": "a" })).await;
+        assert!(
+            record.0.lock().unwrap().is_empty(),
+            "a call handed over as raised writes nothing"
+        );
+
+        admission.hand_over("read", &json!({ "path": "b" })).await;
+        admission.withdraw().await;
+        admission.withdraw().await;
+        admission.hand_over("list", &json!({ "path": "a" })).await;
+        admission.hand_over("read", &json!({ "path": "a" })).await;
+        let invocation = |tool: &str, path: &str| {
+            Some(ToolInvocation {
+                tool: tool.into(),
+                arguments: json!({ "path": path }),
+            })
+        };
+        assert_eq!(
+            *record.0.lock().unwrap(),
+            [invocation("read", "b"), None, invocation("list", "a"), None],
+            "a replacement is written, a withdrawal clears it once, and a later \
+             handover as raised clears the one before it"
+        );
+        assert_eq!(
+            admission.admitted(),
+            Some(ToolInvocation {
+                tool: "read".into(),
+                arguments: json!({ "path": "a" }),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_call_cut_short_settles_with_no_replacement() {
+        for admission in [
+            Admission::default(),
+            Admission::recorded(
+                "read",
+                &json!({ "path": "a" }),
+                Arc::new(Written::default()),
+            ),
+        ] {
+            admission.hand_over("read", &json!({ "path": "b" })).await;
+            admission.withdraw().await;
+            assert_eq!(
+                admission.admitted_as(
+                    "read",
+                    &json!({ "path": "a" }),
+                    &ToolExecution::cancelled(true)
+                ),
+                None,
+                "a call stopped while it waits ran nothing"
+            );
+            assert!(admission.admitted().is_some(), "kept for its next dispatch");
+            admission.hand_over("read", &json!({ "path": "b" })).await;
+            assert!(
+                admission
+                    .admitted_as(
+                        "read",
+                        &json!({ "path": "a" }),
+                        &ToolExecution::cancelled(true)
+                    )
+                    .is_some(),
+                "handed over again, it runs as the replacement"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_call_is_admitted_alone() {
+        let admission = Admission::default();
+        admission.hand_over("read", &json!({ "path": "b" })).await;
+        admission.withdraw().await;
+        assert_eq!(
+            admission.admitted().map(|admitted| admitted.tool),
+            Some("read".into())
         );
     }
 

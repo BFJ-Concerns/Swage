@@ -63,6 +63,7 @@ export function createConnectionStore(
   const serverEventHandlers: ((event: ServerEvent, conversationId: string) => void)[] = [];
   const clients = new Map<string, WebSocketClient>();
   const statuses = new Map<string, ConnectionStatus>();
+  const needsRecovery = new Set<string>();
   const streamingConversations = new Set<string>();
   let selectedConversationId: string | null = null;
 
@@ -85,13 +86,12 @@ export function createConnectionStore(
     client.onEvent((event) => {
       for (const handler of serverEventHandlers) handler(event, conversationId);
     });
-    let needsRecovery = false;
     client.onStatusChange((newStatus, message, sentPendingMessages) => {
-      if (newStatus === "reconnecting" || newStatus === "error") needsRecovery = true;
+      if (clients.get(conversationId) !== client) return;
+      if (newStatus === "reconnecting" || newStatus === "error") needsRecovery.add(conversationId);
       statuses.set(conversationId, newStatus);
       if (newStatus === "connected") options?.onConnected?.(conversationId);
-      if (needsRecovery && newStatus === "connected") {
-        needsRecovery = false;
+      if (newStatus === "connected" && needsRecovery.delete(conversationId)) {
         options?.onReconnect?.(conversationId, sentPendingMessages ?? false);
       }
       if (conversationId !== selectedConversationId) return;
@@ -122,7 +122,7 @@ export function createConnectionStore(
       selectedConversationId = conversationId;
       const status = statuses.get(conversationId);
       const existing = clients.get(conversationId);
-      if (status === "connected" || status === "reconnecting") {
+      if (existing && (status === "connected" || status === "reconnecting")) {
         statusStore.set(status);
         releaseInactiveClients();
         return;
@@ -160,6 +160,7 @@ export function createConnectionStore(
       for (const client of clients.values()) client.disconnect();
       clients.clear();
       statuses.clear();
+      needsRecovery.clear();
       streamingConversations.clear();
       selectedConversationId = null;
       errorMessageStore.set(null);

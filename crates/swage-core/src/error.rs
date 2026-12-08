@@ -111,6 +111,12 @@ pub enum ProviderError {
     #[error("authentication failed for provider {provider}")]
     Auth { provider: String },
 
+    /// This machine could not make the HTTP client that calls the provider —
+    /// no certificate store to verify it with, for instance (permanent: the
+    /// machine has to change before any call can be made).
+    #[error("could not make the HTTP client for provider {provider}: {message}")]
+    ClientUnavailable { provider: String, message: String },
+
     /// Invalid provider configuration (permanent).
     #[error("invalid provider configuration: {message}")]
     InvalidConfig { message: String },

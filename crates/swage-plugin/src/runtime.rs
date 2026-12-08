@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use swage_core::secret_masking::{mask_json_strings, mask_record_text};
 use swage_isolate::{HostCalls, IsolateError, Program, Termination};
 use swage_protocol::client::turn_graph::HookPoint;
-use swage_protocol::plugin::isolate::{PluginTurnReply, PluginTurnRequest};
+use swage_protocol::plugin::isolate::{PluginTurnReply, PluginTurnRequest, SessionModel};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -91,6 +91,15 @@ pub trait PluginHost: Send + Sync {
         Err(HostCallFailure {
             name: "HostCapabilityError".into(),
             message: "this host answers no context operations".into(),
+        })
+    }
+    /// The model the session's turns are served by, and what is known of
+    /// how it takes reasoning, as `swage.model()` answers it. A host that
+    /// serves no session's model refuses by name.
+    async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+        Err(HostCallFailure {
+            name: "HostCapabilityError".into(),
+            message: "this host serves no session's model".into(),
         })
     }
     /// Deliver a held secret as text to the calling isolate. The gateway
@@ -635,6 +644,9 @@ fn host_shim(manifest: &PluginManifest) -> String {
         log(message) {
             unwrap(door.callSync("log", JSON.stringify(String(message))));
         },
+        async model() {
+            return unwrap(await door.call("model", "null"));
+        },
     };
     if (__DECLARES_SECRETS__) {
         swage.readSecret = async (name) =>
@@ -835,6 +847,20 @@ fn settle_secret_result(
                     ));
                     return;
                 }
+                // A fresh reply's data reaches later invocations of the
+                // plugin that read no secret and may call a model; masking
+                // catches only the secret's literal value, so the request is
+                // refused rather than masked.
+                if kind == InvocationKind::ReplyControl
+                    && document
+                        .get("fresh_reply")
+                        .is_some_and(|fresh_reply| !fresh_reply.is_null())
+                {
+                    *result = Err(PluginError::Script(
+                        "A reply control that reads a secret cannot ask for a fresh reply.".into(),
+                    ));
+                    return;
+                }
                 if mask_json_strings(&mut document, values) {
                     *output = document.to_string();
                 }
@@ -876,9 +902,10 @@ fn ungranted(name: &str) -> String {
 }
 
 /// Answer one host call for a plugin under `grants`: `callTool` runs
-/// `host.call_tool` (only under the `tools` grant), `complete`, `context`
-/// and `runTurn` reach the host under theirs, `log` writes to the host's
-/// log, and any other name is refused. The reply is the envelope
+/// `host.call_tool` under the `tools` grant. `complete`, `context` and
+/// `runTurn` reach the host under their grants, `model` reads the session's
+/// model, and `log` writes to the host's log. Other names are refused.
+/// The reply is the envelope
 /// every door speaks — `{"ok": true, "value"}` or
 /// `{"ok": false, "error": {"name", "message"}}` — shared by the isolate's
 /// door and the brokered process's socket.
@@ -919,6 +946,10 @@ pub(crate) async fn answer_host_call(
                 Err(refusal) => failure(&refusal.name, refusal.message),
             }
         }
+        "model" => match host.model().await {
+            Ok(model) => ok(serde_json::to_value(model).expect("a session model serialises")),
+            Err(refusal) => failure(&refusal.name, refusal.message),
+        },
         "runTurn" if grants.contains(&HostGrant::RunTurn) => {
             let request: PluginTurnRequest = match serde_json::from_str(payload) {
                 Ok(request) => request,
@@ -1013,6 +1044,7 @@ impl HostCalls for PluginHostCalls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reply_control::ReplyControlInput;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use swage_protocol::plugin::isolate::PluginTurnToolCall;
@@ -1136,6 +1168,12 @@ mod tests {
                 models_path: "models".into(),
                 completion_path: "complete".into(),
             });
+        let control = swage_protocol::client::plugin::PluginReplyControl {
+            name: "probe".into(),
+            label: "Probe".into(),
+            text_label: Some("Mode".into()),
+        };
+        manifest.provides.reply_controls.push(control.clone());
         let runtime = PluginRuntime::start(
             manifest,
             r#"
@@ -1163,6 +1201,13 @@ mod tests {
             swage.provide.hook("tool_call", async ({ read, action }) => {
                 if (read) await swage.readSecret("held");
                 return { action, event: { name: "shell", arguments: { command: ":" } } };
+            });
+            swage.provide.replyControl("probe", async ({ text }) => {
+                const [read, fresh] = text.split(",");
+                if (read === "read") await swage.readSecret("held");
+                return fresh === "fresh"
+                    ? { message: "again", fresh_reply: { data: null } }
+                    : { message: "done" };
             });
             swage.provide.provider("probe", {
                 models: () => [],
@@ -1243,6 +1288,27 @@ mod tests {
                     if message.contains("cannot return a tool call or rewrite")));
             } else {
                 assert_eq!(reply.unwrap().output.len(), 1);
+            }
+        }
+
+        for (read, fresh) in [(false, true), (true, false), (true, true)] {
+            let input = ReplyControlInput {
+                message_id: uuid::Uuid::nil(),
+                content: "reply".into(),
+                text: Some(format!(
+                    "{},{}",
+                    if read { "read" } else { "skip" },
+                    if fresh { "fresh" } else { "stay" }
+                )),
+            };
+            let reply = runtime
+                .invoke_reply_control(&control, &input, &ctx, host.clone())
+                .await;
+            if read && fresh {
+                assert!(matches!(reply, Err(PluginError::Script(message))
+                    if message.contains("cannot ask for a fresh reply")));
+            } else {
+                assert_eq!(reply.unwrap().fresh_reply.is_some(), fresh);
             }
         }
     }
@@ -1988,6 +2054,76 @@ mod tests {
             "#
         ))
         .expect("manifest")
+    }
+
+    /// Every plugin may read the session's model, ungranted: the host
+    /// answers it, and a host that serves no session's model refuses by
+    /// name, which the script can catch.
+    #[tokio::test]
+    async fn a_step_reads_the_session_model_from_its_host() {
+        use swage_protocol::plugin::isolate::{ModelAnswer, SessionModel};
+
+        struct ServingHost(SessionModel);
+
+        #[async_trait]
+        impl PluginHost for ServingHost {
+            async fn call_tool(&self, _: &str, _: Value) -> Result<Value, HostCallFailure> {
+                unreachable!("the step calls no tool")
+            }
+
+            async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+                Ok(self.0.clone())
+            }
+
+            fn log(&self, _: &str) {}
+        }
+
+        let runtime = PluginRuntime::start(
+            manifest_providing("", "[[provides.slots]]\nname = \"model_call\""),
+            r#"swage.provide.slot("model_call", async (request) => {
+                try {
+                    const model = await swage.model();
+                    return { model: model.model, accepts: model.accepts_supplied_reasoning.answer };
+                } catch (error) {
+                    return { refused: error.name };
+                }
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let model = SessionModel {
+            model: "house".into(),
+            accepts_supplied_reasoning: ModelAnswer {
+                answer: true,
+                why: "This model's settings say so.".into(),
+            },
+            drops_earlier_reasoning: ModelAnswer {
+                answer: false,
+                why: "This model's settings say so.".into(),
+            },
+        };
+        let read = runtime
+            .invoke_slot(
+                "model_call",
+                &json!({}),
+                &context(),
+                Arc::new(ServingHost(model)),
+            )
+            .await
+            .expect("serves");
+        assert_eq!(read, json!({ "model": "house", "accepts": true }));
+
+        let refused = runtime
+            .invoke_slot(
+                "model_call",
+                &json!({}),
+                &context(),
+                Arc::new(RecordingHost::default()),
+            )
+            .await
+            .expect("serves");
+        assert_eq!(refused, json!({ "refused": "HostCapabilityError" }));
     }
 
     #[tokio::test]

@@ -106,7 +106,10 @@ impl SessionTurns {
 
     /// Stop wins until the owner has selected its terminal state. An
     /// acknowledged Stop keeps the queue standing even if admission then fails.
-    pub async fn stop(&self) -> Option<Uuid> {
+    /// `before_cancel` runs with the running turn's id before its token is
+    /// cancelled, so what it records about the stop is in place before the
+    /// turn wakes to it.
+    pub async fn stop(&self, before_cancel: impl AsyncFnOnce(Uuid)) -> Option<Uuid> {
         let mut slot = self.slot.lock().await;
         let Slot::Running {
             turn_id,
@@ -117,6 +120,7 @@ impl SessionTurns {
             return None;
         };
         *stop_requested = true;
+        before_cancel(*turn_id).await;
         token.cancel();
         Some(*turn_id)
     }

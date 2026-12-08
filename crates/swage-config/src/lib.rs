@@ -3,6 +3,7 @@
 
 pub mod agent_guidance;
 pub mod discovery;
+pub mod effort_control;
 pub mod error;
 pub mod instructions;
 mod masked_string;

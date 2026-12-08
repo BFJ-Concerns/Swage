@@ -137,7 +137,7 @@ tools can also be granted individually in **Settings → Automation**.
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
-| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, and control how far earlier reasoning is sent back on providers that support it. It refuses replay changes for Codex and plugin providers. |
+| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, and set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning. It refuses replay changes for Codex and plugin providers, and a default effort for a model that takes no effort setting. |
 | `topic` | The topics and their current settings. It can change a topic's name, description and tags. |
 | `security_settings` | The installation's or a topic's security checks and preset for new sessions. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
 | `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn; a switch to a looser one applies from the next turn. |
@@ -337,8 +337,9 @@ reviewed and confined.
   asks before the agent reaches a location outside its workspace or opens a
   site the browser has not been allowed, including one a page redirects
   to or a form submits to. The page's request proceeds once you allow it.
-  If you stop the turn while the question waits, the page stays on what it
-  had loaded.
+  If you stop the turn while the question waits, or the question runs out
+  of time, the page stays on what it had loaded, and the agent's next
+  browser step starts at once and is told what happened.
   Turning the sandbox off in Security changes only the sandbox: commands
   then run unconfined, and nothing more asks than with it on. A turn meant
   to run sandboxed that runs without it — the sandbox could not start —

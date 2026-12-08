@@ -40,7 +40,13 @@ trait HealthProbe {
 struct HttpHealthProbe;
 impl HealthProbe for HttpHealthProbe {
     async fn healthy(&self, address: &str) -> bool {
-        GatewayClient::new(address).health().await.is_ok()
+        match GatewayClient::from_local_address(address) {
+            Ok(client) => client.health().await.is_ok(),
+            Err(error) => {
+                eprintln!("Could not probe the local gateway: {error}");
+                false
+            }
+        }
     }
 }
 

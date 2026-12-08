@@ -430,6 +430,10 @@ impl LlmProvider for FailoverProvider {
                                 return;
                             }
                         }
+                        StreamChunk::ProviderClientUnavailable { .. } => {
+                            let _ = tx.send(chunk);
+                            return;
+                        }
                         StreamChunk::Error { message } if !output_started => {
                             retryable_error = Some((message, false));
                             break;
@@ -503,7 +507,7 @@ impl LlmProvider for FailoverProvider {
                     return;
                 };
 
-                // Treat all pre-output stream errors as transient for failover purposes.
+                // Treat pre-output response errors as transient for failover purposes.
                 cooldowns
                     .lock()
                     .expect("failover cooldown lock should not be poisoned")[idx] =

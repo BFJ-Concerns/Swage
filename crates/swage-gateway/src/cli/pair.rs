@@ -46,7 +46,7 @@ pub async fn run() -> Result<(), ClientError> {
     // loopback, or one arriving from the address it is bound to — and the
     // recorded address is reachable from here either way: a wildcard binding
     // over loopback, a specific address from itself.
-    let client = GatewayClient::new(&meta.address);
+    let client = GatewayClient::from_local_address(&meta.address)?;
     let issued = client.issue_pairing_code().await?;
     println!("Pairing code: {}", issued.pairing_code);
     println!(

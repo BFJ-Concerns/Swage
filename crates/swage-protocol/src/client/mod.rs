@@ -147,6 +147,8 @@ pub struct ClientSurface {
     page_token_query: page_token::PageTokenQuery,
     save_security_settings: security_settings::SaveSecuritySettingsRequest,
     model_discovery: settings::ModelDiscoveryResponse,
+    provider_capabilities_request: settings::ProviderCapabilitiesRequest,
+    provider_capabilities: settings::ProviderCapabilitiesResponse,
     save_provider_settings: settings::SaveProviderSettings,
     restart_status: settings::RestartStatusResponse,
     provider_sign_in_state: provider_signin::ProviderSignInState,

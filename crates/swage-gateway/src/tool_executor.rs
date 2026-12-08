@@ -62,14 +62,6 @@ pub(crate) enum ToolInvocation {
     ReplyAction(Arc<ReplyAction>),
 }
 
-/// A call's record and the call as raised under it.
-#[derive(Debug, Clone)]
-pub(crate) struct RaisedCall {
-    pub id: uuid::Uuid,
-    pub tool: String,
-    pub arguments: serde_json::Value,
-}
-
 #[derive(Clone)]
 pub struct GatewayToolContext {
     questions: Option<Arc<dyn swage_tool::question::AskQuestion>>,
@@ -103,11 +95,10 @@ pub struct GatewayToolContext {
     /// A context built around another call's context starts without one,
     /// so a wrapper never reports for the call it wraps.
     call_admission: Option<swage_tool::admission::Admission>,
-    /// The record of the call this context serves, as raised, where the
-    /// call settles its own record: what the call is handed to execution
-    /// as is written onto it at the handover ([`Self::record_handover`]).
-    /// Not carried into a context built around this one.
-    call_record: Option<RaisedCall>,
+    /// The values of registered secrets this call's parameters named by
+    /// reference, as resolved for it: a tool that shows its work, as a
+    /// browser does in screenshots, keeps them out of what it records.
+    resolved_secrets: Vec<String>,
     /// Whether this context serves a call a host-side tool makes on the
     /// session's behalf. Such a call's native file changes are checked
     /// against the gateway's attachments where it executes, on the call as
@@ -140,9 +131,15 @@ impl GatewayToolContext {
             process_placement: None,
             plugin_completion_config: None,
             call_admission: None,
-            call_record: None,
+            resolved_secrets: Vec::new(),
             on_session_behalf: false,
         }
+    }
+
+    /// Whether `value` is a registered secret's value that this call's
+    /// parameters named by reference.
+    pub(crate) fn is_resolved_secret(&self, value: &str) -> bool {
+        self.resolved_secrets.iter().any(|secret| secret == value)
     }
 
     /// Mark this context as serving a call made on the session's behalf.
@@ -159,35 +156,6 @@ impl GatewayToolContext {
     ) -> Self {
         self.call_admission = Some(admission);
         self
-    }
-
-    /// Write what this context's call is handed to execution as onto
-    /// `record`, the call's own record as raised.
-    pub(crate) fn with_call_record(mut self, record: RaisedCall) -> Self {
-        self.call_record = Some(record);
-        self
-    }
-
-    /// Write onto the call's record what the dispatcher handed to execution
-    /// in place of the call raised, so a settlement that never hears from
-    /// the call — its turn stopped while it ran — still says what it ran as.
-    /// A call handed over as raised has nothing to write.
-    pub(crate) async fn record_handover(&self) {
-        let (Some(admission), Some(raised)) = (&self.call_admission, &self.call_record) else {
-            return;
-        };
-        let Some(admitted) = admission.admitted().filter(|admitted| {
-            admitted.tool != raised.tool || admitted.arguments != raised.arguments
-        }) else {
-            return;
-        };
-        if let Err(error) = self
-            .storage
-            .record_tool_call_handover(raised.id, Some(admitted))
-            .await
-        {
-            tracing::warn!(%error, record_id = %raised.id, "could not record what a call was handed over as");
-        }
     }
 
     /// Decide this call's reach under the turn's call policy.
@@ -332,10 +300,8 @@ impl ToolContext for GatewayToolContext {
         self.base.turn_id()
     }
 
-    fn admitted_to_execution(&self, tool: &str, arguments: &serde_json::Value) {
-        if let Some(admission) = &self.call_admission {
-            admission.admit(tool, arguments);
-        }
+    fn call_admission(&self) -> Option<&swage_tool::admission::Admission> {
+        self.call_admission.as_ref()
     }
 }
 
@@ -520,8 +486,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
-        let resolved_params = if tool.device_secret_keys().is_empty() {
-            params.clone()
+        let (resolved_params, resolved_secrets) = if tool.device_secret_keys().is_empty() {
+            (params.clone(), Vec::new())
         } else {
             resolve_secret_params(
                 params,
@@ -539,6 +505,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
         gateway_ctx.admission = self.admission.clone();
+        gateway_ctx.resolved_secrets = resolved_secrets;
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
         crate::turn::refresh_attachment_roots(
@@ -547,13 +514,6 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             &mut gateway_ctx.base.allowed_paths,
         )
         .await;
-
-        // The call has passed every gate and is handed to execution here: a
-        // caller that settles its own record has the handover written onto
-        // it before any work starts.
-        if let Some(caller) = ctx.as_any().downcast_ref::<GatewayToolContext>() {
-            caller.record_handover().await;
-        }
 
         if let Some(device) = self
             .device
@@ -645,10 +605,11 @@ async fn resolve_secret_params(
     keys: &[&str],
     secret_manager: &SecretManager,
     session_id: Option<uuid::Uuid>,
-) -> Result<Value, ToolError> {
+) -> Result<(Value, Vec<String>), ToolError> {
     let mut resolved = params.clone();
+    let mut secrets = Vec::new();
     let Some(object) = resolved.as_object_mut() else {
-        return Ok(resolved);
+        return Ok((resolved, secrets));
     };
     for key in keys {
         let Some(value) = object.get_mut(*key) else {
@@ -667,9 +628,10 @@ async fn resolve_secret_params(
                 name: "secret_resolution".into(),
                 message: error.to_string(),
             })?;
+        secrets.push(secret.value.clone());
         *value = Value::String(secret.value);
     }
-    Ok(resolved)
+    Ok((resolved, secrets))
 }
 
 // ---------------------------------------------------------------------------

@@ -11,7 +11,7 @@ use futures::{Stream, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use swage_core::{
-    ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
+    ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
     EffortControl, FinishReason, NativeReasoning, NativeReasoningFormat,
     ProviderAttemptDestination, ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest,
     ToolCompletionResponse, ToolReplayPart,
@@ -21,6 +21,9 @@ use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
+};
+pub(crate) use swage_config::effort_control::{
+    is_openai_reasoning_model, openai_model_effort_capability as model_effort_capability,
 };
 
 /// The name this adapter's reasoning is kept under when its configuration
@@ -38,43 +41,6 @@ const OPENAI_REQUEST_DIVERGENCES: &[(&str, &str)] = &[(
 // ---------------------------------------------------------------------------
 // OpenAI wire types
 // ---------------------------------------------------------------------------
-
-/// The effort control OpenAI documents for its GPT reasoning models, shared
-/// by Chat Completions (`reasoning_effort`) and the Responses API
-/// (`reasoning.effort`): `none` through `xhigh`, where `none` is the
-/// model's own off. `max` is not a level the control accepts.
-pub(crate) fn openai_effort_capability() -> EffortCapability {
-    EffortCapability::Levels {
-        levels: vec![
-            Effort::Minimal,
-            Effort::Low,
-            Effort::Medium,
-            Effort::High,
-            Effort::Xhigh,
-        ],
-        can_disable: true,
-    }
-}
-
-/// Whether a model id names one of OpenAI's own reasoning models — the
-/// models the documented control is known to accept. The Chat Completions
-/// adapter also serves arbitrary OpenAI-compatible endpoints, whose models
-/// the adapter cannot vouch for: those answer `None`, and the catalogue's
-/// own declaration governs.
-pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase();
-    model.starts_with("gpt-5")
-        || model == "gpt-6"
-        || model.starts_with("gpt-6.")
-        || model.starts_with("gpt-6-")
-        || model.starts_with("o1")
-        || model.starts_with("o3")
-        || model.starts_with("o4")
-}
-
-pub(crate) fn model_effort_capability(model: &str) -> Option<EffortCapability> {
-    is_openai_reasoning_model(model).then(openai_effort_capability)
-}
 
 /// The `reasoning_effort` / `reasoning.effort` value for a resolved control.
 /// Expresses the control only — a level here is one the wire accepts.
@@ -446,14 +412,13 @@ impl OpenAiProvider {
         body: &ChatCompletionsRequest,
         report: &CallReport<'_>,
     ) -> Result<ChatCompletionsResponse, ProviderError> {
+        let client = self.make_http_client(false)?;
         report(CallObservation::RequestSent {
             model: body.model.clone(),
             request: Self::request_document(body, false),
         });
-        let response: ChatCompletionsResponse = self
-            .make_http_client(false)
-            .post_json(CHAT_COMPLETIONS_PATH, body)
-            .await?;
+        let response: ChatCompletionsResponse =
+            client.post_json(CHAT_COMPLETIONS_PATH, body).await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -487,7 +452,7 @@ impl OpenAiProvider {
     }
 
     /// Construct the `HttpClient` for this provider.
-    fn make_http_client(&self, stream: bool) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> Result<HttpClient, ProviderError> {
         HttpClient::new(
             self.config.provider_id_or("openai"),
             self.config.base_url.clone(),
@@ -498,16 +463,20 @@ impl OpenAiProvider {
 
     /// `messages` as the request to `model` sends them, each assistant
     /// message carrying the reasoning this provider's `model` returned for
-    /// it, unless the model is set to have none sent back.
+    /// it, unless the model is set to have none sent back, or the reasoning
+    /// a step supplied where the model accepts it.
     fn wire_messages(&self, messages: &[ChatMessage], model: &str) -> Vec<OpenAiMessage> {
-        Self::convert_messages(messages, &|kept| {
+        let messages = self.config.with_accepted_reasoning(messages);
+        Self::convert_messages(&messages, &|kept| {
             self.config
                 .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
         })
     }
 
     /// Convert `ChatMessage` list to OpenAI wire format, each message
-    /// carrying the kept reasoning `sends_back` accepts.
+    /// carrying the kept reasoning `sends_back` accepts, or else the
+    /// reasoning a step supplied, in `reasoning_content`, the field the
+    /// servers of open reasoning models read.
     fn convert_messages(
         messages: &[ChatMessage],
         sends_back: &dyn Fn(&NativeReasoning) -> bool,
@@ -515,9 +484,14 @@ impl OpenAiProvider {
         messages
             .iter()
             .flat_map(|message| {
-                let reasoning = ChatReasoning::sent_back(
+                let mut reasoning = ChatReasoning::sent_back(
                     message.reasoning().iter().filter(|kept| sends_back(kept)),
                 );
+                if let Some(text) = message.supplied_reasoning()
+                    && reasoning.is_empty()
+                {
+                    reasoning.reasoning_content = text.to_owned();
+                }
                 Self::convert_message(message, reasoning)
             })
             .collect()
@@ -1181,6 +1155,13 @@ impl LlmProvider for OpenAiProvider {
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx.send(crate::http::client_build_failure(error));
+                    return;
+                }
+            };
             let (_metadata, sse_stream) = match client
                 .post_stream(CHAT_COMPLETIONS_PATH, &body, HeaderMap::new())
                 .await
@@ -1271,8 +1252,9 @@ impl LlmProvider for OpenAiProvider {
 mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
-    use swage_core::ReasoningReplay;
+    use swage_config::effort_control::openai_effort_capability;
     use swage_core::{ChatMessage, Role, ToolCall};
+    use swage_core::{Effort, ReasoningReplay};
 
     #[tokio::test]
     async fn captured_proxy_stream_preserves_usage_before_completion() {
@@ -1694,6 +1676,21 @@ mod tests {
             model: model.into(),
             item,
         }
+    }
+
+    /// Reasoning a step supplied goes on its assistant message in
+    /// `reasoning_content` where the model accepts supplied reasoning, in
+    /// the request the inspector shows; otherwise the message goes as it
+    /// would with none.
+    #[test]
+    fn supplied_reasoning_goes_in_reasoning_content_where_accepted() {
+        use crate::test_support::{SUPPLIED, supplied_reasoning_body};
+        let accepted = supplied_reasoning_body(OpenAiProvider::from_config, true);
+        assert_eq!(accepted["messages"][1]["reasoning_content"], SUPPLIED);
+        assert_eq!(accepted["messages"][1]["content"], "Yes.");
+        let refused = supplied_reasoning_body(OpenAiProvider::from_config, false);
+        assert!(refused["messages"][1].get("reasoning_content").is_none());
+        assert!(!refused.to_string().contains(SUPPLIED));
     }
 
     /// A tool round's reasoning goes back on its assistant message in the

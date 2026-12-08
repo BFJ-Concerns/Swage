@@ -144,16 +144,17 @@ export interface StreamingStore {
   /**
    * Settle the messages sent on a thread while a turn ran against the
    * gateway's record of it: those it recorded or holds stop waiting, and
-   * with `reportMissing`, those it lacks once no turn runs are marked
-   * unconfirmed. `threadId` is null for the root thread.
+   * when the thread is idle, sends missing from the record that were
+   * pending before the read are marked unconfirmed.
    */
   reconcileWaitingSends?(
     conversationId: string,
     threadId: string | null,
     messages: MessageView[],
     queued: ConversationDetail["queued"],
-    reportMissing: boolean,
+    checkMissing?: ReadonlySet<string>,
   ): void;
+  clearUnconfirmedSend?(clientId: string): boolean;
 }
 
 const UNCONFIRMED_SEND = "The gateway has no record of this message after reconnecting.";
@@ -688,6 +689,7 @@ export function createStreamingStore(
         case "error":
         case "shutdown": {
           if (event.type === "shutdown" && !get(stream.isStreamingStore)) break;
+          if (event.type === "error" && event.code === "frame_not_sent") break;
           if (event.type === "error" && event.code === "not_connected" && event.deliveryClientId) {
             const { deliveryClientId, message } = event;
             if (get(stream.waitingSendsStore).some((send) => send.client_id === deliveryClientId)) {
@@ -1035,18 +1037,28 @@ export function createStreamingStore(
       }
     },
 
-    reconcileWaitingSends(conversationId, threadId, messages, queued, reportMissing): void {
+    reconcileWaitingSends(conversationId, threadId, messages, queued, checkMissing): void {
       const stream = streams.get(conversationId);
       if (!stream || get(stream.waitingSendsStore).length === 0) return;
       const recorded = new Set([...messages, ...(queued ?? [])].flatMap((row) => row.client_id ? [row.client_id] : []));
-      // A send the record lacks while a turn still runs may yet be queued or
-      // run; one the record lacks once nothing runs, the gateway never took.
-      const unconfirmed = reportMissing && !runningStates.has(messages.at(-1)?.turn_state ?? "");
+      // An active thread may still queue or run a send the record lacks.
+      // An idle record can mark an earlier send unconfirmed.
+      const idle = !runningStates.has(messages.at(-1)?.turn_state ?? "");
       stream.waitingSendsStore.update((waiting) => waiting.flatMap((send) => {
         if (recorded.has(send.client_id)) return [];
-        return [unconfirmed && send.thread_id === threadId && !send.unconfirmed
+        return [idle && checkMissing?.has(send.client_id) && send.thread_id === threadId && !send.unconfirmed
           ? { ...send, unconfirmed: UNCONFIRMED_SEND } : send];
       }));
+    },
+
+    clearUnconfirmedSend(clientId): boolean {
+      const stream = currentStreamState();
+      if (!stream) return false;
+      const threadId = options?.conversationStore?.activeThreadId ?? null;
+      const send = get(stream.waitingSendsStore).find((row) => row.client_id === clientId);
+      if (!send?.unconfirmed || send.thread_id !== threadId) return false;
+      takeWaitingSend(stream, clientId);
+      return true;
     },
 
     ensureConversation: async () => currentConversationId(),
@@ -1233,8 +1245,9 @@ export function withConversationAutoCreate(
     reconcileAfterReconnect: (turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest) =>
       base.reconcileAfterReconnect(turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest),
     cancelTurn: () => base.cancelTurn(),
-    reconcileWaitingSends: (conversationId, threadId, messages, queued, reportMissing) =>
-      base.reconcileWaitingSends?.(conversationId, threadId, messages, queued, reportMissing),
+    reconcileWaitingSends: (conversationId, threadId, messages, queued, checkMissing) =>
+      base.reconcileWaitingSends?.(conversationId, threadId, messages, queued, checkMissing),
+    clearUnconfirmedSend: (clientId) => base.clearUnconfirmedSend?.(clientId) ?? false,
 
     startTurn(
       content: string,

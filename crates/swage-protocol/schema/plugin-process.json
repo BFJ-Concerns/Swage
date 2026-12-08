@@ -246,6 +246,45 @@
       ],
       "type": "object"
     },
+    "ContentPart": {
+      "description": "A single piece of content within a message — text or image reference.",
+      "oneOf": [
+        {
+          "description": "Plain text content.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reference to an image by URL.\n\nAn empty URL is representable but semantically invalid — providers\nwill reject it. Callers should validate before sending.",
+          "properties": {
+            "type": {
+              "const": "image_url",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ContextCompactionOutput": {
       "description": "The result of compacting history through the context host function.",
       "properties": {
@@ -363,8 +402,10 @@
           "type": "integer"
         },
         "rendered_messages": {
-          "description": "The element's messages as the model would be shown them. A step\nreturns each in the shape it was given, changed or not, or as text\nit wrote under `system`, `user` or `assistant`\n(`{ role, content }`). A tool call returns with its result and a\nresult with its call.",
-          "items": true,
+          "description": "The element's messages as the model would be shown them. A step\nreturns each in the shape it was given, changed or not, or as text\nit wrote under `system`, `user` or `assistant`\n(`{ role, content }`). A tool call returns with its result and a\nresult with its call. Each is read as a `StepMessage`, one at a\ntime, so that a refusal names the message.",
+          "items": {
+            "$ref": "#/$defs/StepMessage"
+          },
           "type": "array"
         },
         "report": {
@@ -426,7 +467,10 @@
       "description": "A context program's composition and optional account of that composition.",
       "properties": {
         "messages": {
-          "items": true,
+          "description": "The messages the model is sent, in order, each read as a\n`StepMessage` under the rules of an element's `rendered_messages`.",
+          "items": {
+            "$ref": "#/$defs/StepMessage"
+          },
           "type": "array"
         },
         "report": {
@@ -802,6 +846,57 @@
       ],
       "type": "object"
     },
+    "NativeReasoning": {
+      "description": "A model's reasoning as its provider returned it, kept whole so that a\nlater request can send it back to the same model in the provider's own\nform: a signed thinking block, or a reasoning item with its encrypted\ncontent. An adapter sends it only where the format is its own and the\nrequest goes to the model that produced it, and leaves it out otherwise.",
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/NativeReasoningFormat"
+        },
+        "item": {
+          "description": "The provider's own block or item, unchanged."
+        },
+        "model": {
+          "description": "The model id the request that produced it named.",
+          "type": "string"
+        },
+        "provider": {
+          "description": "The configured provider whose model produced it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "format",
+        "provider",
+        "model",
+        "item"
+      ],
+      "type": "object"
+    },
+    "NativeReasoningFormat": {
+      "description": "The provider form a [`NativeReasoning`] item is in.",
+      "oneOf": [
+        {
+          "const": "anthropic_messages",
+          "description": "A `thinking` or `redacted_thinking` content block of the Anthropic\nMessages API.",
+          "type": "string"
+        },
+        {
+          "const": "openai_responses",
+          "description": "A `reasoning` output item of the OpenAI Responses API.",
+          "type": "string"
+        },
+        {
+          "const": "chat_completions",
+          "description": "The reasoning fields of a Chat Completions assistant message —\n`reasoning_content`, `reasoning` and `reasoning_details` — under the\nnames the provider returned them in.",
+          "type": "string"
+        },
+        {
+          "const": "google_generate_content",
+          "description": "A `thoughtSignature` of the Gemini API, with the function call it\ncame on (`call_id`), or, where it came on a text part, that part's\n`text` and `text_from_end`, how many bytes from the part's start to\nthe end of the response's text.",
+          "type": "string"
+        }
+      ]
+    },
     "OutputLimitSource": {
       "description": "Where a resolved output limit came from.",
       "oneOf": [
@@ -821,43 +916,6 @@
           "type": "string"
         }
       ]
-    },
-    "PluginCallContext": {
-      "description": "Where a tool call comes from, as the plugin's handler sees it.",
-      "properties": {
-        "agentId": {
-          "type": "string"
-        },
-        "callId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "replyRequest": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ReplyControlRequest"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Present only on this plugin's hooks, slots and steps in a reply one of\nits own reply controls started."
-        },
-        "sessionId": {
-          "type": "string"
-        },
-        "workingDirectory": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "sessionId",
-        "agentId",
-        "workingDirectory"
-      ],
-      "type": "object"
     },
     "PluginHostCallError": {
       "description": "A host call's refusal or failure, by name and message.",
@@ -895,6 +953,32 @@
       },
       "required": [
         "ok"
+      ],
+      "type": "object"
+    },
+    "PluginProcessCallContext": {
+      "description": "Where a tool call comes from, as a plugin's tool process is told it. A\nprocess serves tools alone, never a reply's hooks, slots or steps, so it\nis never handed a reply control's request.",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "callId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "workingDirectory": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "agentId",
+        "workingDirectory"
       ],
       "type": "object"
     },
@@ -1001,7 +1085,7 @@
           "description": "Run a tool the plugin provides; the process answers with a `result`\nor a `failure` carrying the same `id`.",
           "properties": {
             "context": {
-              "$ref": "#/$defs/PluginCallContext"
+              "$ref": "#/$defs/PluginProcessCallContext"
             },
             "id": {
               "type": "string"
@@ -1259,6 +1343,87 @@
       ],
       "type": "object"
     },
+    "ProviderMessage": {
+      "description": "A single message in a conversation, potentially containing multimodal content.\n\nThe `content` field holds structured `ContentPart`s for text and image input.\nTool replay is carried in a provider-neutral shape so adapters do not need\nto reverse-engineer another provider's wire blocks.",
+      "properties": {
+        "content": {
+          "description": "Content parts — may be empty for messages that only carry tool calls.",
+          "items": {
+            "$ref": "#/$defs/ContentPart"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "description": "When the message was created (UTC).",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "Provider-independent message identifier.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "name": {
+          "description": "Optional display name for the participant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoning": {
+          "description": "The reasoning that led to this assistant message, as its provider\nreturned it, to be sent back to the model that produced it.",
+          "items": {
+            "$ref": "#/$defs/NativeReasoning"
+          },
+          "type": "array"
+        },
+        "role": {
+          "$ref": "#/$defs/Role",
+          "description": "Who sent the message."
+        },
+        "supplied_reasoning": {
+          "description": "Reasoning a step before the model call supplied for this assistant\nmessage: text a plugin wrote, or that another model call produced.\nAn adapter sends it in its provider's own form where the model\naccepts supplied reasoning, and leaves it out otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_call_id": {
+          "description": "Identifies which tool call this message responds to (Role::Tool messages).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_calls": {
+          "description": "Tool calls requested by the assistant.",
+          "items": {
+            "$ref": "#/$defs/ToolCall"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "tool_replay": {
+          "description": "Provider-neutral replay of a tool-use round.",
+          "items": {
+            "$ref": "#/$defs/ToolReplayPart"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "content",
+        "created_at"
+      ],
+      "type": "object"
+    },
     "ProviderReasoningCapture": {
       "properties": {
         "content": {
@@ -1429,41 +1594,6 @@
       },
       "type": "object"
     },
-    "ReplyControlRequest": {
-      "description": "What a plugin's reply control asked of the reply it started.",
-      "properties": {
-        "control": {
-          "description": "The control's name, as the plugin declares it.",
-          "type": "string"
-        },
-        "data": {
-          "description": "What the control's handler handed on with `fresh_reply`; null when it\nhanded nothing."
-        },
-        "plugin": {
-          "description": "The plugin whose control started the reply, which is always the\nplugin reading it.",
-          "type": "string"
-        },
-        "reply": {
-          "description": "The assistant reply the control was used on.",
-          "format": "uuid",
-          "type": "string"
-        },
-        "text": {
-          "description": "What the person typed in the control's text field, if anything.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "plugin",
-        "control",
-        "reply",
-        "data"
-      ],
-      "type": "object"
-    },
     "RequireApprovalEntry": {
       "anyOf": [
         {
@@ -1558,6 +1688,24 @@
       ],
       "type": "object"
     },
+    "Role": {
+      "description": "Role of a participant in a conversation.",
+      "oneOf": [
+        {
+          "enum": [
+            "system",
+            "user",
+            "assistant"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "Tool result messages — produced by the execution layer after a tool invocation.",
+          "type": "string"
+        }
+      ]
+    },
     "StepFiller": {
       "description": "What runs in a slot's place.",
       "oneOf": [
@@ -1609,6 +1757,37 @@
           "type": "object"
         }
       ]
+    },
+    "StepMessage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProviderMessage",
+          "description": "A message in the conversation's own shape: one the step received,\nhanded back as it came or changed within that shape, such as a tool\nresult with its text shortened. A message that carries a tool call\nor a tool result always takes this shape."
+        },
+        {
+          "description": "Text the step wrote, under the role `system`, `user` or `assistant`.\nThe host makes it a message of the conversation, and a later step\nreceives it whole.",
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/TextRole"
+            },
+            "supplied_reasoning": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "role",
+            "content"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "One message of a context a step or a context program hands on.\n\nAn assistant message may carry `supplied_reasoning`, in either shape:\nreasoning the plugin wrote or another model call produced, which the\nmodel is sent as reasoning that led to the message, in its provider's own\nform, where it accepts supplied reasoning (`swage.model()` says whether\nit does). Where it does not, the reasoning is left out and the turn's\nrecord says why. A message that also carries the model's own `reasoning`\ncannot take supplied reasoning: clear `reasoning` to supply it in its\nplace."
     },
     "SuccessionAccount": {
       "anyOf": [
@@ -1751,6 +1930,15 @@
         }
       ]
     },
+    "TextRole": {
+      "description": "The roles a message written as text takes: in a request to\n`swage.complete`, and in what a step or a context program returns. A tool\nresult is never written as text, since it answers a call by the call's id.",
+      "enum": [
+        "system",
+        "user",
+        "assistant"
+      ],
+      "type": "string"
+    },
     "TokenUsage": {
       "description": "Token usage statistics.",
       "properties": {
@@ -1770,6 +1958,92 @@
         "output_tokens"
       ],
       "type": "object"
+    },
+    "ToolCall": {
+      "description": "A specific invocation of a tool by the model.\n\n`call_id` is assigned by the provider and used to correlate this call\nwith its `ToolResult` across async execution boundaries.",
+      "properties": {
+        "arguments": {
+          "description": "Arguments the model supplied, matching the tool's `input_schema`."
+        },
+        "call_id": {
+          "description": "Provider-assigned identifier; links this call to its result.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "name",
+        "arguments"
+      ],
+      "type": "object"
+    },
+    "ToolReplayPart": {
+      "oneOf": [
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "arguments": true,
+            "call_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "name",
+            "arguments"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "call_id": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "is_error": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "tool_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "content"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ToolScope": {
       "properties": {

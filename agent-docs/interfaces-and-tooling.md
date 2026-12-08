@@ -474,6 +474,47 @@ reasoning** on rows for providers that support replay.
   value (see
   [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
+### Supplied reasoning
+
+Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
+(`swage-protocol/src/client/settings.rs`), resolved by
+`ModelEndpointConfig::accepts_supplied_reasoning` and
+`::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
+`ModelAnswer { answer, why }`: the model's own value, else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`.
+
+| Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
+|---|---|---|---|
+| `openai` | true | `reasoning_content` on the assistant message, unless the message's own reasoning is sent | true |
+| `anthropic` | false | unsigned `{"type":"thinking","thinking"}` block after any sent-back thinking | false |
+| `openai-responses` | false | `{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text"}]}` item before the message | true |
+| `google` | false | `{"text","thought":true}` part opening the content | true |
+| `openrouter` | false | as `openai` | true |
+| `codex`, `plugin` | false | plugin adapter: the field stays on the handed message only when accepted | true |
+
+- Settings: `POST /api/settings/provider-capabilities`
+  (`describe_provider_capabilities`, `settings.rs`) answers each protocol's
+  two defaults as `ProtocolDefault { answer, grounds }`; the model row
+  (`ProviderModelManagement.svelte`) shows them as its **Protocol default**
+  choice and sets or clears the model's own value in
+  `capabilities`, which a save carries whole.
+- `ProviderConfig::with_supplied_reasoning` (set in `startup.rs` provider
+  construction) carries the resolved answer; `with_accepted_reasoning`
+  strips `ProviderMessage.supplied_reasoning` before each adapter builds
+  its body, so the request snapshot the inspector shows matches what was
+  sent.
+- `RecordingProvider` (`completion_record.rs`), which wraps each model's
+  adapter beneath retry and failover, is given the catalogue name and `why`
+  of a model that refuses supplied reasoning
+  (`refusing_supplied_reasoning`, set in `startup.rs`). Every request to it
+  whose messages carry `supplied_reasoning` writes a
+  `supplied_reasoning_left_out` event (entity: the `completion` event's id;
+  metadata `turn_id`, `completion_id`, `model`, `messages` positions,
+  `why`) beside that completion, whichever site supplied it: a
+  `model_call` step, a `context_program` step or body.
+- `ResolvedConfig::session_model()` gives the `SessionModel` that
+  `swage.model()` answers.
+
 ## Provider credentials
 
 A provider entry in `config.toml` has two credential fields
@@ -1280,7 +1321,14 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     returns in the shape given or as `{role, content}` text, never a tool
     result as text. At least one message is required, and every tool round
     must be whole. Later rounds build on the returned messages; the stored
-    record is unchanged. It runs every round, after the `context_program`
+    record is unchanged. An assistant message may carry
+    `supplied_reasoning` (`ProviderMessage` field, or on `{role, content}`
+    text); `swage_core::step_message` refuses it on another role or beside
+    non-empty `reasoning`, and treats blank as none. Where the model does
+    not accept it the adapter omits it and the messages keep it; see
+    [Supplied reasoning](#supplied-reasoning) for the record. A returned request is
+    read message by message (`accept_request_value`), so a refusal names
+    its position. It runs every round, after the `context_program`
     after steps. On Codex it runs once per turn, over the context the thread
     is handed. A failed or refused step leaves the messages unchanged.
   - `model_call`, after: receives each round's `ModelReply`
@@ -1568,7 +1616,17 @@ independently of attached workspace write permission:
 a non-truncated stream is reported inline and the artefact file is removed.
 `browser_click`, `browser_select`, and `browser_scroll` write a post-action
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. Every browser tool writes the full accessibility snapshot
+never captures. A registered secret `browser_type` entered (the executor
+reports the values it resolved, `GatewayToolContext::is_resolved_secret`)
+is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+capture is discarded when the browser's own DOM snapshot
+(`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
+in any string, before or after the capture. The snapshot covers in-process
+frames and shadow roots, open or closed; a frame rendered in another
+process (a cross-site `iframe`, `frame`, `object`, `embed` or
+`fencedframe` with no document in it) cannot be searched, so it discards
+the capture (`snapshot_may_hold`), as does a snapshot that cannot be
+taken. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
 returned snapshot was elided or cut; otherwise the result is inline with no
 artefact. `url_fetch` keeps every successfully fetched body
@@ -1627,6 +1685,22 @@ whose grant is absent is not defined:
 Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
 when the plugin has the `tools` grant.
 
+`swage.model()` needs no grant: `PluginHost::model` answers a
+`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
+in a slot, step or hook serving a turn (`ServingTurn::session_model`),
+including a context-program body (`CompositionHost` forwards to its slot
+host), and in a reply control or plugin tool (the conversation's
+`ResolvedConfig::session_model()`; a tool called with no conversation
+config refuses with `HostUnavailableError`). Every wrapping host forwards
+`model` to the host it wraps; the trait's default refuses, so a wrapper
+that omits it silently drops the call. Provider-adapter hosts
+(`SecretOnlyHost`) refuse with `HostCapabilityError`. `TextRole` (`system`, `user`,
+`assistant`) types the text form of `StepMessage` and
+`swage.complete` messages; `plugin-isolate.json` carries `StepMessage`,
+`SessionModel`, `ContextProgramInput` and `ContextProgramOutput`, whose
+`rendered_messages` and `messages` are typed as `StepMessage` and read one
+at a time through `swage_core::step_message_value`.
+
 Always present: `swage.log(message)` and the registration functions. Every
 declared item needs its handler, or loading fails naming it:
 
@@ -1675,7 +1749,7 @@ that plugin's own adapter and is refused.
 |---|---|---|
 | `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
 | `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
-| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
+| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
 
 A setting's type follows its `default` (`PluginSettingValue`: text,
 boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
@@ -1710,8 +1784,9 @@ the conversation store's `openBranch`. Audit events, all with the session:
 |---|---|---|
 | `plugin_reply_control_started` | before the handler runs | the handler does not run (500) |
 | `plugin_reply_control_call` | before each tool call | the call does not run; the handler gets the failure |
-| `plugin_reply_control_call_settled` | after each tool call | the call has run; the handler is told it failed (`HostUnavailableError`) |
-| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
+| `plugin_reply_control_call_handed_over` | when a call is handed to execution as other than it was raised (a hook's rewrite, normalised arguments), before its work starts, with `admitted_as`; `admitted_as: null` when it comes back to wait on a location question | logged; the call goes on |
+| `plugin_reply_control_call_settled` | after each tool call, with `admitted_as` where the call ran as other than raised | the call has run; the handler is told it failed (`HostUnavailableError`) |
+| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `fresh_reply_not_started` (the handler finished but the fresh reply it asked for was refused), `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
 
 A question timer running out under `interrupt`, or the gateway stopping,
 ends the action as `interrupted`.

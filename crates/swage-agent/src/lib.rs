@@ -50,6 +50,6 @@ pub use mailbox::{MailboxContents, check_mailbox};
 pub use message::{ErrorResponse, OutboundMessage, TurnRequest};
 pub use model_call::{
     ModelCallSteps, ModelReply, ModelRequest, ReplyCalls, StepMessage, accept_reply,
-    accept_request, model_request,
+    accept_request, accept_request_value, model_request,
 };
 pub use router::MessageRouter;

@@ -256,3 +256,82 @@ async fn an_installed_tool_can_call_granted_python_under_the_turn() {
     assert_eq!(calls[0].parent_call_id.as_deref(), Some("plugin-call"));
     assert_eq!(calls[0].status.as_deref(), Some("success"));
 }
+
+/// A reply control reads the model the conversation is served by — the
+/// session's own choice where it made one — with what is known of how it
+/// takes reasoning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_control_reads_the_conversation_s_model() {
+    let mut config = ResolvedConfig::default();
+    config.models.default = "install".into();
+    for (key, protocol) in [
+        ("install", swage_config::Protocol::Anthropic),
+        ("session", swage_config::Protocol::OpenAi),
+    ] {
+        config.providers.entries.insert(
+            key.into(),
+            swage_config::ProviderEndpointConfig {
+                protocol,
+                ..Default::default()
+            },
+        );
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: key.into(),
+                model_id: format!("{key}-model"),
+                ..Default::default()
+            },
+        );
+    }
+    let fixture = fixture_with_package(
+        FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "model-reader",
+            manifest: r#"
+                name = "model-reader"
+                version = "1"
+                description = "Reads the conversation's model."
+                script = "plugin.js"
+                [[provides.reply_controls]]
+                name = "read_model"
+                label = "Read model"
+            "#,
+            script: r#"
+                swage.provide.replyControl("read_model", async () => {
+                    const model = await swage.model();
+                    return { message: `${model.model} ${model.accepts_supplied_reasoning.answer}` };
+                });
+            "#,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    )
+    .await;
+    let state = &fixture.state;
+    fixture
+        .storage
+        .set_session_selected_model(fixture.session_id, Some("session".into()))
+        .await
+        .unwrap();
+
+    let offer = list_offered(state, fixture.session_id)
+        .await
+        .unwrap()
+        .controls
+        .remove(0);
+    let result = invoke_offered(
+        state,
+        fixture.session_id,
+        fixture.reply_id,
+        &offer.function,
+        InvokeOfferedReplyControlRequest {
+            binding: offer.binding,
+            text: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.message, "session true");
+}

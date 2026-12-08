@@ -6,6 +6,8 @@ import type {
   SettingsPayload,
   SettingsResponse,
 } from "../types";
+import type { ProviderCapabilitiesRequest } from "../protocol/ProviderCapabilitiesRequest";
+import type { ProviderCapabilitiesResponse } from "../protocol/ProviderCapabilitiesResponse";
 import type { ProviderSignInState } from "../protocol/ProviderSignInState";
 import type { SignInMethod } from "../protocol/SignInMethod";
 import type { StartProviderSignInResponse } from "../protocol/StartProviderSignInResponse";
@@ -35,6 +37,14 @@ export async function discoverModels(
       q || undefined,
     )
     : generated.discoverProviderModels(providerId, q || undefined);
+}
+
+// What a turn on a provider does with its model rows, saved or not: the
+// effort levels each is served at and whether earlier reasoning goes back.
+export async function describeProviderCapabilities(
+  request: ProviderCapabilitiesRequest,
+): Promise<ProviderCapabilitiesResponse> {
+  return generated.describeProviderCapabilities(request);
 }
 
 export async function fetchRestartStatus(): Promise<RestartStatusResponse> {
