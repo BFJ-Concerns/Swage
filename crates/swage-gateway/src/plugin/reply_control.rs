@@ -660,8 +660,9 @@ struct ReplyControlHost {
     session: swage_storage::model::Session,
     scope: SessionScope,
     action: Arc<ReplyAction>,
-    /// The target reply's position, which the plugin tools the control
-    /// calls see as well.
+    /// The target reply's position, which a plugin tool reached through a
+    /// tool the control calls (a `python_execute` program's nested call)
+    /// sees as well.
     conversation_position: Option<swage_protocol::plugin::ConversationPosition>,
     session_tools: tokio::sync::Mutex<Option<SessionTools>>,
 }

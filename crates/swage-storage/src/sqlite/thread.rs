@@ -598,8 +598,10 @@ impl ThreadStore for SqliteStorage {
                         ],
                     )?;
                     // A retained turn keeps its compaction fact whether or
-                    // not its reply survives the cut: its request is in the
-                    // prefix, and so is the history it compacted.
+                    // not its reply, or every input of a batched request,
+                    // survives the cut: the fact belongs to the turn record
+                    // copied here, and the history it compacted precedes
+                    // the turn's first input, so it is in the prefix.
                     tx.execute(
                         "UPDATE turns SET history_compacted =
                             (SELECT history_compacted FROM turns WHERE id = ?1)
