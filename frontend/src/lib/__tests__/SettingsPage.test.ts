@@ -481,6 +481,15 @@ describe("SettingsPage", () => {
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
     expect(sent.capabilities).toMatchObject({ supports_tools: true });
     expect(sent.listed).toMatchObject({ supports_tools: false });
+
+    // Choosing the inherited answer again clears the override, so the row
+    // goes on following the listing.
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    choose(tools, "");
+    await waitForSaveCall();
+    const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(cleared.capabilities?.supports_tools).toBeUndefined();
+    expect(cleared.listed).toMatchObject({ supports_tools: false });
   });
 
   it("adds a discovered model with what its listing declares and no settings of its own", async () => {

@@ -502,6 +502,30 @@ async fn settings_list_the_models_the_plugin_reads_from_the_endpoint() {
     );
 }
 
+/// What a plugin declares of a model is held to what Swage can honour, as
+/// a listing Swage reads itself is: a request field that would overwrite
+/// one the request carries for itself is dropped, and the rest kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_declaration_swage_cannot_honour_is_dropped() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_catalogue_endpoint(Arc::clone(&seen)).await;
+    let script = SCRIPT.replace(
+        "context_window: engine.window,",
+        "context_window: engine.window,\n            \
+         effort_parameters: { level: { key: \"messages\", placement: \"body\" } },",
+    );
+    assert_ne!(script, SCRIPT, "the declaration is added to the script");
+    let (state, _, _) = gateway_with_package(&base_url, MANIFEST, &script).await;
+
+    let listed = crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None)
+        .await
+        .unwrap();
+
+    let engine = &listed.models[0];
+    assert_eq!(engine.listed.context_window, Some(32768));
+    assert_eq!(engine.listed.effort_parameters, None);
+}
+
 /// How the person has answered for the plugin: at the install, and for
 /// the topic the turn's session runs in.
 #[derive(Clone, Copy)]

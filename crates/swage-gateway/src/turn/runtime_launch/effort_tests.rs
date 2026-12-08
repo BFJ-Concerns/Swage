@@ -554,8 +554,22 @@ async fn a_turn_follows_what_the_models_listing_declares() {
     let effort = request.effort.expect("the listing's default effort");
     assert_eq!(effort.requested, swage_core::Effort::Medium);
     assert_eq!(
-        effort.parameters.unwrap().level.unwrap().key,
-        "reasoning_strength"
+        effort.control,
+        swage_core::EffortControl::Level {
+            level: swage_core::Effort::Medium
+        }
+    );
+    let listed_field = RequestParameter {
+        key: "reasoning_strength".into(),
+        placement: ParameterPlacement::ChatTemplateKwargs,
+    };
+    assert_eq!(
+        effort.parameters.as_deref().and_then(|p| p.level.as_ref()),
+        Some(&listed_field)
+    );
+    assert_eq!(
+        report["provider_visible"]["effort"]["parameters"]["level"],
+        serde_json::json!({"key": "reasoning_strength", "placement": "chat_template_kwargs"})
     );
     assert_eq!(request.max_tokens, Some(32_768));
     assert_eq!(
