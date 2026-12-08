@@ -150,7 +150,9 @@ async fn conversation_with_failing_step(
             }}));
             swage.provide.slot("{FAILING_STEP}", () => {{ throw new Error("{FAILURE}"); }});
             swage.provide.replyControl("note", () => ({{ message: "Noted." }}));
-            swage.provide.hook("turn_end", () => ({{ action: "continue" }}));
+            // An answer no hook may give, so the audit trail keeps what
+            // the hook was handed.
+            swage.provide.hook("turn_end", (event) => ({{ action: `ended ${{event.turnId}} ${{event.state}}` }}));
             {}"#,
             tell_step("redo_tell")
         ),
@@ -633,21 +635,25 @@ async fn step_failure_stops_at_context_and_model_boundaries() {
         assert_eq!(detail.messages.len(), 1);
         assert_eq!(detail.messages[0].failure_message.as_deref(), Some(FAILURE));
 
-        // The hooks at `turn_end` run after the turn is published as ended.
+        // The hooks at `turn_end` are handed the turn and the state it
+        // settled in.
+        let seen = format!("ended {} failed", turn.id);
         let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
-                let admitted = conversation
+                let handed = conversation
                     .storage
                     .list_audit_events()
                     .await
                     .unwrap()
                     .into_iter()
                     .any(|event| {
-                        event.entity_id == "hooks.turn_end.end"
-                            && event.event_kind == "plugin_hook_admitted"
-                            && event.metadata["turn_id"] == json!(turn.id)
+                        event.event_kind == "plugin_hook_answer_unused"
+                            && event.metadata["point"] == "turn_end"
+                            && event.metadata["problem"]
+                                .as_str()
+                                .is_some_and(|problem| problem.contains(&seen))
                     });
-                if admitted {
+                if handed {
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;

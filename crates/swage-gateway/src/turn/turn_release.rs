@@ -94,49 +94,49 @@ pub(crate) async fn flush_turn_events(state: &AppState, turn_id: Uuid) -> bool {
     true
 }
 
-/// Record the turn's terminal state. While the turn holds its session, an
-/// acknowledged Stop makes the ending a cancellation (`ownership::conclude`).
+/// Record the turn's terminal state and return the state recorded. While the
+/// turn holds its session, an acknowledged Stop makes the ending a
+/// cancellation (`ownership::conclude`).
 /// The session itself is handed on by the turn's owner (`hand_off`).
 pub(crate) async fn record_terminal_state(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
     turn_state: TurnState,
-) -> Result<(), GatewayError> {
+) -> Result<TurnState, GatewayError> {
     let turn_state = state
         .turn_ownership
         .session(session_id)
         .conclude(turn_id, turn_state)
         .await;
-    state.storage.update_turn_state(turn_id, turn_state).await?;
-    Ok(())
+    state
+        .storage
+        .update_turn_state(turn_id, turn_state.clone())
+        .await?;
+    Ok(turn_state)
 }
 
-/// Finish a reply whose graph dependency failed before the runtime started.
+/// Settle a reply whose graph dependency failed before the runtime started,
+/// tell its session how it ended, and return the state it settled in: failed,
+/// or cancelled where a Stop was acknowledged first.
 pub(super) async fn end_on_required_step(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
     reason: &str,
     events: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
-) -> Result<(), GatewayError> {
-    record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
-    let event = match state
-        .storage
-        .get_turn(turn_id)
-        .await?
-        .map(|turn| turn.state)
-    {
-        Some(TurnState::Failed) => ServerEvent::TurnFailed {
+) -> Result<TurnState, GatewayError> {
+    let settled = record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
+    let event = match settled {
+        TurnState::Cancelled => ServerEvent::Cancelled { turn_id },
+        _ => ServerEvent::TurnFailed {
             turn_id,
             code: "required_step_failed".into(),
             message: reason.into(),
         },
-        Some(TurnState::Cancelled) => ServerEvent::Cancelled { turn_id },
-        _ => return Ok(()),
     };
     let _ = events.send(event);
-    Ok(())
+    Ok(settled)
 }
 
 /// What the conversation keeps of a message a plugin refused: the message
@@ -197,7 +197,8 @@ pub(super) async fn record_inbound_refusal(
         )
         .await;
     }
-    record_terminal_state(state, session_id, turn_id, ending).await
+    record_terminal_state(state, session_id, turn_id, ending).await?;
+    Ok(())
 }
 
 /// Settle one queued message refused at admission while the turn that
