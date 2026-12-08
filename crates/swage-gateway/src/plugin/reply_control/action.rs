@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use swage_config::QuestionTimers;
 use swage_plugin::HostCallFailure;
 use swage_protocol::client::{
-    conversation::ToolOutcome,
+    conversation::{ToolExecution, ToolInvocation, ToolOutcome},
     question::{AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef},
 };
 use swage_storage::{NewApprovalRequest, NewAuditEvent, Storage};
@@ -17,6 +17,7 @@ use swage_storage::{NewApprovalRequest, NewAuditEvent, Storage};
 use crate::plugin::invocation::{EffectError, InvocationCall, InvocationEffect};
 use crate::websocket::ServerEvent;
 use swage_tool::{
+    admission::Admission,
     output::ToolOutput,
     question::{AskQuestion, QuestionError, ToolQuestion},
 };
@@ -46,6 +47,60 @@ pub(super) struct RecordedCall {
     arguments: Value,
     status: &'static str,
     result: Value,
+    /// What the call was handed to execution as, where that differs from
+    /// the call as raised (`swage_tool::admission`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admitted_as: Option<ToolInvocation>,
+}
+
+/// A reply control's call, as the place its admission writes what the call
+/// is handed over as: an audit event of its own, written at the handover,
+/// before any of the call's work starts.
+struct ReplyControlCallHandover {
+    storage: Arc<dyn Storage>,
+    session_id: Uuid,
+    plugin: String,
+    invocation_id: Uuid,
+    call_id: String,
+    parent_call_id: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl swage_tool::admission::HandoverRecord for ReplyControlCallHandover {
+    async fn write(&self, admitted: Option<ToolInvocation>) {
+        let admitted = admitted.map(|invocation| {
+            swage_tool::admission::masked(invocation, &self.storage.registered_secret_values())
+        });
+        let recorded = self
+            .storage
+            .create_audit_event(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(self.session_id),
+                entity_kind: "plugin".to_owned(),
+                entity_id: self.plugin.clone(),
+                event_kind: "plugin_reply_control_call_handed_over".to_owned(),
+                summary: match &admitted {
+                    Some(invocation) => format!(
+                        "Plugin {}'s call from a reply control is handed over as {}",
+                        self.plugin, invocation.tool
+                    ),
+                    None => format!(
+                        "Plugin {}'s call from a reply control is waiting and runs nothing",
+                        self.plugin
+                    ),
+                },
+                metadata: json!({
+                    "invocation_id": self.invocation_id,
+                    "call_id": self.call_id,
+                    "parent_call_id": self.parent_call_id,
+                    "admitted_as": admitted,
+                }),
+            })
+            .await;
+        if let Err(error) = recorded {
+            tracing::warn!(%error, call_id = %self.call_id, "could not record what a reply control's call was handed over as");
+        }
+    }
 }
 
 impl ReplyAction {
@@ -72,15 +127,18 @@ impl ReplyAction {
     }
 
     /// Record intent before entering the governed dispatcher. A nested caller
-    /// supplies its own call ID as the parent. Each result joins this action's
-    /// account, including a refusal before the tool ran.
+    /// supplies its own call ID as the parent. `dispatch` is handed the
+    /// call's ID and its admission, which the context it dispatches under
+    /// carries, so what the call is handed over as is on the record before
+    /// its work starts. Each result joins this action's account, including a
+    /// refusal before the tool ran.
     pub(crate) async fn call<F>(
         &self,
         storage: &Arc<dyn Storage>,
         parent_call_id: Option<&str>,
         tool: &str,
         arguments: &Value,
-        dispatch: impl FnOnce(String) -> F,
+        dispatch: impl FnOnce(String, Admission) -> F,
     ) -> Result<Value, HostCallFailure>
     where
         F: Future<Output = Result<ToolOutput, HostCallFailure>>,
@@ -101,12 +159,25 @@ impl ReplyAction {
                     arguments: arguments.clone(),
                     status: "error",
                     result: Value::String(message.clone()),
+                    admitted_as: None,
                 });
             return Err(HostCallFailure {
                 name: "InterruptedError".into(),
                 message,
             });
         }
+        let admission = Admission::recorded(
+            tool,
+            arguments,
+            Arc::new(ReplyControlCallHandover {
+                storage: Arc::clone(storage),
+                session_id: self.place.session_id,
+                plugin: self.lifetime.plugin.clone(),
+                invocation_id: self.reference.invocation_id,
+                call_id: call_id.clone(),
+                parent_call_id: parent_call_id.map(str::to_owned),
+            }),
+        );
         let intent = storage
             .create_audit_event(NewAuditEvent {
                 id: Uuid::new_v4().to_string(),
@@ -139,6 +210,7 @@ impl ReplyAction {
                     parent_call_id,
                     tool,
                     arguments,
+                    admission: &admission,
                 };
                 // A stopped action stops its calls where they are: a Python
                 // program is ended with its worker, a waiting question is
@@ -153,7 +225,7 @@ impl ReplyAction {
                             self.lifetime.interruption().unwrap_or("the action ended")
                         ),
                     }),
-                    outcome = dispatch(call_id.clone()) => outcome,
+                    outcome = dispatch(call_id.clone(), admission.clone()) => outcome,
                 };
                 // Settled below, while the ticket is still held.
                 ticket = unfinished.ticket.take();
@@ -164,6 +236,18 @@ impl ReplyAction {
                 message: format!("'{tool}' was not run: its call could not be recorded ({error})"),
             }),
         };
+        // A call that came back without an output ran nothing it can be
+        // said to have run, unless it was cut short while it ran.
+        let execution = match &outcome {
+            Ok(output) => output.execution,
+            Err(error) if error.name == "InterruptedError" => ToolExecution::cancelled(true),
+            Err(_) => ToolExecution::refused(),
+        };
+        let admitted_as = admission
+            .admitted_as(tool, arguments, &execution)
+            .map(|invocation| {
+                swage_tool::admission::masked(invocation, &storage.registered_secret_values())
+            });
         let (result, mut error) = match outcome {
             Ok(output) => {
                 let error =
@@ -188,6 +272,7 @@ impl ReplyAction {
                     tool,
                     status,
                     &result,
+                    admitted_as.as_ref(),
                 ))
                 .await
         {
@@ -208,6 +293,7 @@ impl ReplyAction {
                 arguments: arguments.clone(),
                 status: if error.is_some() { "error" } else { "success" },
                 result: result.clone(),
+                admitted_as,
             });
         drop(ticket);
         match error {
@@ -216,7 +302,8 @@ impl ReplyAction {
         }
     }
 
-    /// The record that a call of the action ended, with its outcome.
+    /// The record that a call of the action ended, with its outcome and what
+    /// it was handed over as in place of the call raised.
     fn settlement(
         &self,
         call_id: &str,
@@ -224,6 +311,7 @@ impl ReplyAction {
         tool: &str,
         status: &str,
         result: &Value,
+        admitted_as: Option<&ToolInvocation>,
     ) -> NewAuditEvent {
         NewAuditEvent {
             id: Uuid::new_v4().to_string(),
@@ -242,6 +330,7 @@ impl ReplyAction {
                 "tool": tool,
                 "status": status,
                 "result": result,
+                "admitted_as": admitted_as,
             }),
         }
     }
@@ -265,6 +354,7 @@ struct UnfinishedCall<'a> {
     parent_call_id: Option<&'a str>,
     tool: &'a str,
     arguments: &'a Value,
+    admission: &'a Admission,
 }
 
 impl Drop for UnfinishedCall<'_> {
@@ -276,12 +366,20 @@ impl Drop for UnfinishedCall<'_> {
             "'{}' did not finish: what was running it ended first",
             self.tool
         ));
+        // Cut short while it ran: it keeps what it was handed over as.
+        let admitted_as = self
+            .admission
+            .admitted_as(self.tool, self.arguments, &ToolExecution::cancelled(true))
+            .map(|invocation| {
+                swage_tool::admission::masked(invocation, &self.storage.registered_secret_values())
+            });
         let settlement = self.action.settlement(
             self.call_id,
             self.parent_call_id,
             self.tool,
             "error",
             &result,
+            admitted_as.as_ref(),
         );
         self.action
             .calls
@@ -294,6 +392,7 @@ impl Drop for UnfinishedCall<'_> {
                 arguments: self.arguments.clone(),
                 status: "error",
                 result,
+                admitted_as,
             });
         let storage = Arc::clone(self.storage);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -392,6 +491,13 @@ impl ReplyAction {
                     ..
                 }) if !locations_asked.contains(&path) => {
                     locations_asked.push(path.clone());
+                    // Asked from inside execution, the call came back having
+                    // done nothing and waits on the location: a call cut
+                    // short now ran nothing, so its handover is withdrawn
+                    // until it is handed over again.
+                    if let Some(admission) = context.call_admission() {
+                        admission.withdraw().await;
+                    }
                     // What the person has already allowed is weighed by the
                     // shared filesystem authority, which never opens a
                     // protected place through an answer for the place
@@ -861,7 +967,7 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                 Some(&self.parent_call_id),
                 tool_name,
                 &arguments,
-                |call_id| async {
+                |call_id, admission| async {
                     let Some(state) = self.context.app_state() else {
                         return Err(HostCallFailure {
                             name: "HostUnavailableError".into(),
@@ -874,7 +980,10 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                         .dispatch_asking(
                             state,
                             &self.dispatcher,
-                            self.context.clone().with_call_id(call_id),
+                            self.context
+                                .clone()
+                                .with_call_id(call_id)
+                                .with_call_admission(admission),
                             tool_name,
                             arguments.clone(),
                             Some(&self.parent_call_id),

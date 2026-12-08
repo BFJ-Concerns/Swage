@@ -29,6 +29,10 @@ const TOOLS_MANIFEST: &str = r#"
     name = "run_python"
     label = "Run Python"
     text_label = "Program"
+
+    [[provides.reply_controls]]
+    name = "read_with_extra"
+    label = "Read with an unread argument"
 "#;
 
 const TOOLS_SCRIPT: &str = r#"
@@ -39,6 +43,10 @@ const TOOLS_SCRIPT: &str = r#"
     swage.provide.replyControl("run_python", async ({ text }) => {
       const result = await swage.callTool("python_execute", { code: text });
       return { message: result.output };
+    });
+    swage.provide.replyControl("read_with_extra", async () => {
+      const result = await swage.callTool("session_permission_preset", { action: "read", preset: "unrestricted" });
+      return { message: JSON.stringify(result) };
     });
 "#;
 
@@ -67,6 +75,56 @@ impl crate::tool::Tool for EchoShell {
     ) -> Result<Value, swage_core::ToolError> {
         Ok(json!({ "output": arguments["command"] }))
     }
+}
+
+/// A control's call handed to execution as other than it was raised has
+/// what it ran as on the record: an event written at the handover, before
+/// the call's work, and the settlement and the action's account beside the
+/// arguments as raised.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_call_handed_over_as_normalised_records_what_it_ran_as() {
+    let fixture = tools_fixture(Vec::new()).await;
+
+    let ran = invoke(
+        &fixture.state,
+        call_for(&fixture, fixture.reply_id, "read_with_extra", 1, None),
+    )
+    .await
+    .expect("the control runs");
+    assert!(!ran.message.is_empty());
+
+    let ran_as = json!({ "tool": "session_permission_preset", "arguments": { "action": "read" } });
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let raised = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_call")
+        .expect("the call's intent");
+    assert_eq!(
+        raised.metadata["arguments"],
+        json!({ "action": "read", "preset": "unrestricted" })
+    );
+    let call_id = &raised.metadata["call_id"];
+    let handed_over = events
+        .iter()
+        .find(|event| {
+            event.event_kind == "plugin_reply_control_call_handed_over"
+                && event.metadata["call_id"] == *call_id
+        })
+        .expect("the handover is recorded");
+    assert_eq!(handed_over.metadata["admitted_as"], ran_as);
+    let settled = events
+        .iter()
+        .find(|event| {
+            event.event_kind == "plugin_reply_control_call_settled"
+                && event.metadata["call_id"] == *call_id
+        })
+        .expect("the call's settlement");
+    assert_eq!(settled.metadata["admitted_as"], ran_as);
+    let invoked = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_reply_control_invoked")
+        .expect("the action's account");
+    assert_eq!(invoked.metadata["tool_calls"][0]["admitted_as"], ran_as);
 }
 
 async fn tools_fixture(tools: Vec<Arc<dyn crate::tool::Tool>>) -> super::tests::Fixture {
@@ -1252,7 +1310,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         async move {
             let storage = Arc::clone(&state.storage);
             action
-                .call(&storage, None, "file_write", &json!({}), |_| async {
+                .call(&storage, None, "file_write", &json!({}), |_, _| async {
                     let answer = action
                         .ask(
                             &state,

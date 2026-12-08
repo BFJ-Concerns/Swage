@@ -740,6 +740,7 @@ impl ReplyControlHost {
     async fn dispatch_tool(
         &self,
         call_id: String,
+        admission: swage_tool::admission::Admission,
         name: &str,
         arguments: &Value,
     ) -> Result<swage_tool::output::ToolOutput, HostCallFailure> {
@@ -775,7 +776,11 @@ impl ReplyControlHost {
             .dispatch_asking(
                 &self.state,
                 &tools.build.dispatcher,
-                tools.context.clone().with_call_id(call_id),
+                tools
+                    .context
+                    .clone()
+                    .with_call_id(call_id)
+                    .with_call_admission(admission),
                 name,
                 arguments.clone(),
                 None,
@@ -788,9 +793,13 @@ impl ReplyControlHost {
 impl PluginHost for ReplyControlHost {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
         self.action
-            .call(&self.state.storage, None, name, &arguments, |id| {
-                self.dispatch_tool(id, name, &arguments)
-            })
+            .call(
+                &self.state.storage,
+                None,
+                name,
+                &arguments,
+                |id, admission| self.dispatch_tool(id, admission, name, &arguments),
+            )
             .await
     }
 
