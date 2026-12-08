@@ -579,6 +579,35 @@ describe("TopicSettingsPage", () => {
     expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "daily"] });
     expect(document.body.textContent).toContain("Saved.");
   });
+  it("shows the open topic's default surfaces and tags after moving from another topic", async () => {
+    const first = { ...topic, tags: ["first-tag"] };
+    const second = { ...topic, id: "topic-2", name: "Second", tags: ["second-tag"] };
+    const plan = (id: string, name: string) => ({
+      id, name, description: name, tags: [], origin_topic_deleted: false, updated_at: "2026-10-01T10:00:00Z",
+    });
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockImplementation(async (id: string) => ({
+      entries: [id === "topic-2" ? plan("b", "Second plan") : plan("a", "First plan")],
+    }));
+    const selected = writable<Topic>(first);
+    const selectedTopic = fromStore(selected);
+    component = mount(TopicSettingsPage, {
+      target: document.body,
+      props: { get topic() { return selectedTopic.current; }, tab: "surfaces" },
+    });
+    await flushUi();
+    const defaults = () => document.querySelector('[aria-label="Default surfaces"]')?.textContent;
+    const tags = () => document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')?.value;
+    expect(defaults()).toContain("First plan");
+    expect(tags()).toBe("first-tag");
+
+    selected.set(second);
+    await vi.waitFor(() => expect(defaults()).toContain("Second plan"));
+    expect(defaults()).not.toContain("First plan");
+    expect(tags()).toBe("second-tag");
+    expect(surfacesApi.listTopicDefaultSurfaces).toHaveBeenLastCalledWith("topic-2");
+  });
+
   it("distinguishes same-name defaults and choices by save time and origin", async () => {
     const times = ["2026-10-01T10:00:00Z", "2026-10-02T10:00:00Z"];
     const entries = times.map((updated_at, i) => ({ id: String(i), name: "Plan", description: "Plan", tags: [], updated_at, origin_topic_deleted: false }));
