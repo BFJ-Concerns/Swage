@@ -1363,7 +1363,15 @@ async fn create_provider_with_retry(
                 )
             }
         };
-        providers.push(
+        let accepts_supplied_reasoning =
+            model_endpoint.accepts_supplied_reasoning(&provider_endpoint.protocol);
+        let refused_reasoning = (!accepts_supplied_reasoning.answer).then(|| {
+            crate::completion_record::RefusedReasoning {
+                model: model_id.clone(),
+                why: accepts_supplied_reasoning.why.clone(),
+            }
+        });
+        providers.push((
             match crate::provider_credential_exposure::judge(
                 storage.as_ref(),
                 &model_endpoint.provider_id,
@@ -1377,11 +1385,7 @@ async fn create_provider_with_retry(
                     provider_config
                         .with_provider_id(&model_endpoint.provider_id)
                         .with_reasoning_replay(model_endpoint.capabilities.reasoning_replay)
-                        .with_supplied_reasoning(
-                            model_endpoint
-                                .accepts_supplied_reasoning(&provider_endpoint.protocol)
-                                .answer,
-                        ),
+                        .with_supplied_reasoning(accepts_supplied_reasoning.answer),
                     plugin_host,
                     config,
                 ),
@@ -1390,7 +1394,8 @@ async fn create_provider_with_retry(
                     &model_endpoint.model_id,
                 )),
             },
-        );
+            refused_reasoning,
+        ));
     }
 
     if providers.is_empty() {
@@ -1403,12 +1408,15 @@ async fn create_provider_with_retry(
     // failover, so a completion is recorded under the model that served it.
     let providers = providers
         .into_iter()
-        .map(|provider| {
-            Box::new(crate::completion_record::RecordingProvider::new(
-                Arc::from(provider),
-                Arc::clone(storage),
-                secret_manager.clone(),
-            )) as Box<dyn swage_provider::LlmProvider>
+        .map(|(provider, refused_reasoning)| {
+            Box::new(
+                crate::completion_record::RecordingProvider::new(
+                    Arc::from(provider),
+                    Arc::clone(storage),
+                    secret_manager.clone(),
+                )
+                .refusing_supplied_reasoning(refused_reasoning),
+            ) as Box<dyn swage_provider::LlmProvider>
         })
         .collect();
     build_provider_chain(providers, retry)
