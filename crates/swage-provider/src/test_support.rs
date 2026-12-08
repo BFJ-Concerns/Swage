@@ -1,6 +1,6 @@
-use swage_core::CompletionRequest;
+use swage_core::{ChatMessage, CompletionRequest, Role};
 
-use crate::ProviderConfig;
+use crate::{LlmProvider, ProviderConfig};
 
 /// The unadorned completion request used by provider projection tests.
 pub(crate) fn empty_completion_request() -> CompletionRequest {
@@ -14,6 +14,34 @@ pub(crate) fn empty_completion_request() -> CompletionRequest {
         metadata: None,
         tool_definitions: vec![],
     }
+}
+
+/// The reasoning a step supplies in the supplied-reasoning tests.
+pub(crate) const SUPPLIED: &str = "It has three lines, so it is short.";
+
+/// A question, an answer the step supplied reasoning for, and a follow-up.
+pub(crate) fn supplied_reasoning_request() -> CompletionRequest {
+    CompletionRequest {
+        messages: vec![
+            ChatMessage::new(Role::User, "Is the file short?"),
+            ChatMessage::new(Role::Assistant, "Yes.")
+                .with_supplied_reasoning(Some(SUPPLIED.into())),
+            ChatMessage::new(Role::User, "Why?"),
+        ],
+        ..empty_completion_request()
+    }
+}
+
+/// The body of the request the turn inspector shows for
+/// [`supplied_reasoning_request`], from a provider `make` builds with
+/// supplied reasoning `accepted` or not.
+pub(crate) fn supplied_reasoning_body<P: LlmProvider>(
+    make: impl Fn(ProviderConfig) -> P,
+    accepted: bool,
+) -> serde_json::Value {
+    make(local_provider_config().with_supplied_reasoning(accepted))
+        .provider_request_snapshot(&supplied_reasoning_request(), false)["body"]
+        .clone()
 }
 
 /// A local provider configuration for request-shape tests.

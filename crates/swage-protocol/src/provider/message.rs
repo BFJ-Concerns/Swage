@@ -109,6 +109,12 @@ pub struct ProviderMessage {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     #[ts(optional, as = "Option<_>")]
     pub reasoning: Vec<NativeReasoning>,
+    /// Reasoning a step before the model call supplied for this assistant
+    /// message: text a plugin wrote, or that another model call produced.
+    /// An adapter sends it in its provider's own form where the model
+    /// accepts supplied reasoning, and leaves it out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub supplied_reasoning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

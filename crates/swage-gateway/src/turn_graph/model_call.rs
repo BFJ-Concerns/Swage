@@ -14,8 +14,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use swage_agent::model_call::{
-    ModelCallSteps, ModelReply, ModelRequest, ReplyCalls, accept_reply, accept_request,
-    model_request,
+    ModelCallSteps, ModelReply, ReplyCalls, accept_reply, accept_request_value, model_request,
 };
 use swage_core::ChatMessage;
 use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
@@ -76,11 +75,7 @@ impl ModelCallSteps for ModelCallSite {
                         step,
                     },
                     input,
-                    |value| {
-                        let returned: ModelRequest =
-                            serde_json::from_value(value).map_err(|error| error.to_string())?;
-                        accept_request(returned)
-                    },
+                    accept_request_value,
                 )
                 .await;
             match returned {
