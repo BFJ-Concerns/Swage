@@ -2568,6 +2568,7 @@ impl Tool for ScreenshotTool {
 
 async fn screenshot_turn(
     recent_result_images: u32,
+    reads_images: bool,
 ) -> (Vec<CompletionRequest>, std::path::PathBuf) {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
     let workspace = tempfile::tempdir().expect("workspace");
@@ -2602,6 +2603,7 @@ async fn screenshot_turn(
     });
     let mut config = AgentConfig::new("agent-a").with_workspace(&directory, vec![]);
     config.recent_result_images = recent_result_images;
+    config.reads_images = reads_images;
     let agent = AgentBuilder::new()
         .config(config)
         .provider(provider.clone())
@@ -2653,7 +2655,7 @@ fn carried(request: &CompletionRequest) -> Vec<(String, bool)> {
 /// naming where each is saved.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_most_recent_tool_result_images_reach_the_model() {
-    let (requests, directory) = screenshot_turn(1).await;
+    let (requests, directory) = screenshot_turn(1, true).await;
     let shot = |n: u8| {
         directory
             .join(format!("shot-{n}.png"))
@@ -2673,13 +2675,16 @@ async fn only_the_most_recent_tool_result_images_reach_the_model() {
     assert!(results.iter().any(|text| text.contains("shot-0.png")));
 }
 
-/// A turn that carries no tool-result images, as one on a model that reads
-/// none does, sends each result as its text.
+/// A turn that carries no tool-result images sends each result as its
+/// text: one configured to carry none, and one on a model that reads none,
+/// whatever count it is configured to carry.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
-    let (requests, _) = screenshot_turn(0).await;
-    for request in &requests {
-        assert!(carried(request).iter().all(|(_, carried)| !carried));
+    for (recent, reads_images) in [(0, true), (1, false)] {
+        let (requests, _) = screenshot_turn(recent, reads_images).await;
+        for request in &requests {
+            assert!(carried(request).iter().all(|(_, carried)| !carried));
+        }
+        assert_eq!(carried(&requests[2]).len(), 2);
     }
-    assert_eq!(carried(&requests[2]).len(), 2);
 }

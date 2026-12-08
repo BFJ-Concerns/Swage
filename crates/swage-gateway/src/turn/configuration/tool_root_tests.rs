@@ -320,4 +320,8 @@ async fn a_topic_worker_keeps_the_private_places_from_its_image_reach() {
         "{:?}",
         config.private_places
     );
+    assert_eq!(
+        config.private_places,
+        crate::tool::workspace::private_place_paths(&state)
+    );
 }
