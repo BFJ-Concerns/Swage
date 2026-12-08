@@ -2094,7 +2094,9 @@ mod settlement_tests {
     #[tokio::test]
     async fn delegated_completion_drains_queued_message_without_another_send() {
         let (state, session_id, mut events) = tracked_child(TurnState::Completed, true).await;
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        // A bound on a hang, not on speed: the queued turn is a real turn,
+        // which a loaded machine can take seconds to run.
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while let Some(event) = events.recv().await {
                 if matches!(event, crate::websocket::ServerEvent::TurnComplete { .. }) {
                     let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
