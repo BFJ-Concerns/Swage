@@ -952,6 +952,34 @@ for (const ending of ["reply", "failure"] as const) {
   });
 }
 
+test("shows once a reply whose ending arrived while another conversation was open", async ({ page }) => {
+  await send(page, "Which conversation stays in view?");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const other = new URL(page.url()).pathname;
+  await send(page, "finish an off-screen turn");
+  const running = new URL(page.url()).pathname;
+  await expect(page.getByLabel("Assistant message")).toContainText("The turn began.");
+  const switcher = page.getByRole("combobox", { name: "Active conversation" });
+  await switcher.selectOption(other.split("/").at(-1)!);
+  await expect(page).toHaveURL(other);
+
+  // The running conversation's socket stays open and delivers the ending off-screen.
+  const reply = "The turn began. The off-screen turn finished.";
+  await expect.poll(async () => {
+    const detail = await (await page.request.get(`/api${running}`)).json();
+    return detail.messages;
+  }).toEqual(expect.arrayContaining([
+    expect.objectContaining({ role: "assistant", content: reply, turn_state: "completed" }),
+  ]));
+
+  await switcher.selectOption(running.split("/").at(-1)!);
+  await expect(page).toHaveURL(running);
+  const shown = page.getByLabel("Assistant message");
+  await expect(shown).toHaveCount(1);
+  await expect(shown).toContainText(reply);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+});
+
 test("settles a reconnected turn while another conversation is open", async ({ page }) => {
   await send(page, "Which conversation stays in view?");
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
