@@ -5,9 +5,12 @@
   revision. A save the gateway refuses — a value outside the declaration, or
   a revision that no longer serves — says why and keeps the edits. An edit
   made while a save is in flight is kept rather than replaced by the values
-  that save stored.
+  that save stored. A form for one catalogue key shows the values the
+  gateway resolves for it, read again whenever `refresh` changes, since a
+  saved default reaches each field the key does not override.
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import { getPluginSettingsSection, savePluginSettingsSection } from "../api/plugins";
   import type { PluginSettingsSection } from "../protocol/PluginSettingsSection";
   import type { PluginSettingValue } from "../protocol/PluginSettingValue";
@@ -17,16 +20,16 @@
     section: PluginSettingsSection;
     catalogueKey?: string;
     heading?: string;
-    defaults?: Record<string, PluginSettingValue>;
-    ondefaultsave?: (values: Record<string, PluginSettingValue>) => void;
+    refresh?: number;
+    onsave?: () => void;
   }
 
-  let { plugin, section, catalogueKey, heading = section.label, defaults, ondefaultsave }: Props = $props();
+  let { plugin, section, catalogueKey, heading = section.label, refresh = 0, onsave }: Props = $props();
   let revision = $state<number | null>(null);
   let storedValues = $state<Record<string, PluginSettingValue>>({});
   let overridden = $state<boolean | undefined>();
   let draft = $state<Record<string, PluginSettingValue> | null>(null);
-  const values = $derived(draft ?? (overridden === false ? defaults ?? storedValues : storedValues));
+  const values = $derived(draft ?? storedValues);
   let loading = $state(true);
   let saving = $state(false);
   let error = $state<string | null>(null);
@@ -43,16 +46,17 @@
   const pluginName = $derived(plugin);
   const sectionName = $derived(section.name);
 
-  $effect(() => {
+  /** Read the values; a fresh load also drops any edits in progress. */
+  function load(name: string, requested: string, key: string | undefined, fresh: boolean) {
     const generation = ++loadGeneration;
-    const name = pluginName;
-    const requested = sectionName;
-    loading = true;
-    error = null;
-    saved = false;
-    revision = null;
-    draft = null;
-    void getPluginSettingsSection(name, requested, catalogueKey)
+    if (fresh) {
+      loading = true;
+      error = null;
+      saved = false;
+      revision = null;
+      draft = null;
+    }
+    void getPluginSettingsSection(name, requested, key)
       .then((loaded) => {
         if (generation !== loadGeneration) return;
         revision = loaded.revision;
@@ -66,6 +70,16 @@
       .finally(() => {
         if (generation === loadGeneration) loading = false;
       });
+  }
+
+  $effect(() => {
+    const [name, requested, key] = [pluginName, sectionName, catalogueKey];
+    untrack(() => load(name, requested, key, true));
+  });
+
+  $effect(() => {
+    if (refresh === 0) return;
+    untrack(() => load(pluginName, sectionName, catalogueKey, false));
   });
 
   function setValue(field: string, value: PluginSettingValue) {
@@ -96,7 +110,7 @@
       revision = stored.revision;
       storedValues = { ...stored.values };
       overridden = stored.overridden ?? undefined;
-      ondefaultsave?.(storedValues);
+      onsave?.();
       if (edits === submitted) {
         draft = null;
         saved = true;

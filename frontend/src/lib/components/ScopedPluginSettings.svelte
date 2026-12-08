@@ -1,6 +1,5 @@
 <script lang="ts">
   import type { PluginSettingsSection } from "../protocol/PluginSettingsSection";
-  import type { PluginSettingValue } from "../protocol/PluginSettingValue";
   import PluginSettingsSectionForm from "./PluginSettingsSectionForm.svelte";
 
   interface Props {
@@ -10,14 +9,16 @@
   }
 
   let { plugin, section, keys }: Props = $props();
-  let defaults = $state<Record<string, PluginSettingValue>>();
+  // Counts saves of the default, so each catalogue key re-reads the values
+  // the gateway now resolves for it.
+  let defaultSaves = $state(0);
 </script>
 
 <fieldset>
   <legend>{section.label}</legend>
-  <PluginSettingsSectionForm {plugin} {section} heading="Default" ondefaultsave={(values) => defaults = values} />
+  <PluginSettingsSectionForm {plugin} {section} heading="Default" onsave={() => defaultSaves += 1} />
   {#each keys as key (key)}
-    <PluginSettingsSectionForm {plugin} {section} catalogueKey={key} heading={key} {defaults} />
+    <PluginSettingsSectionForm {plugin} {section} catalogueKey={key} heading={key} refresh={defaultSaves} />
   {/each}
 </fieldset>
 

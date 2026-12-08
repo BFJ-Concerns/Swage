@@ -412,8 +412,13 @@ describe("PluginsPanel", () => {
     expect(form("slow+route").textContent).toContain("Overrides default");
     expect(mode("slow+route").value).toBe("thorough");
 
+    const reads = (key: string) => fetch.mock.calls.filter(([input, init]) =>
+      String(input).endsWith(`?key=${encodeURIComponent(key)}`) && init?.method !== "PUT").length;
+    expect(reads("slow+route")).toBe(1);
     save("Default", "balanced");
     await vi.waitFor(() => expect(mode("quick-route").value).toBe("balanced"));
+    // An override re-reads too: a field it does not hold takes the new default.
+    await vi.waitFor(() => expect(reads("slow+route")).toBe(2));
     expect(mode("slow+route").value).toBe("thorough");
 
     save("quick-route", "concise");
@@ -426,6 +431,12 @@ describe("PluginsPanel", () => {
     expect(mode("quick-route").value).toBe("concise");
     expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
       expect.objectContaining({ method: "PUT", body: '{"revision":1,"values":null}' }));
+
+    // The default changed elsewhere; returning to it shows what the gateway resolves.
+    defaultMode = "changed-elsewhere";
+    form("quick-route").querySelector<HTMLButtonElement>('button[type="button"]')!.click();
+    await vi.waitFor(() => expect(form("quick-route").textContent).toContain("Uses default"));
+    expect(mode("quick-route").value).toBe("changed-elsewhere");
   });
 
 });
