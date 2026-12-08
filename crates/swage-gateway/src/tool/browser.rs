@@ -785,6 +785,37 @@ mod tests {
     use super::*;
     use crate::tool_executor::GatewayToolContext;
 
+    /// A screenshot taken after an action travels as the result's image,
+    /// named by the file it is saved in, so a model that reads images is
+    /// shown it; a result with none lists no images.
+    #[test]
+    fn a_screenshot_is_returned_as_the_results_image() {
+        let observation = || BrowserObservation {
+            output: "page".into(),
+            url: "https://example.test/".into(),
+            title: "Example".into(),
+            snapshot_seq: 1,
+            full_snapshot: None,
+            refs: Default::default(),
+        };
+        let shot = observation_json(
+            observation(),
+            None,
+            Some("/out/shot.png".into()),
+            BrowserActionKind::Action,
+        );
+        assert_eq!(
+            shot[swage_tool::result_images::RESULT_IMAGES_FIELD],
+            json!([{"path": "/out/shot.png"}])
+        );
+        assert!(shot.get("screenshot").is_none(), "{shot}");
+        let none = observation_json(observation(), None, None, BrowserActionKind::Action);
+        assert!(
+            none.get(swage_tool::result_images::RESULT_IMAGES_FIELD)
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn scroll_with_an_empty_ref_is_refused_before_browser_work() {
         let context = MockToolContext::new("agent", "session");
