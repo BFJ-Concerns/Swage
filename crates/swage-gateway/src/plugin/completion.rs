@@ -5,11 +5,9 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_context::succession::SummaryCapture;
-use swage_core::{ChatMessage, CompletionRequest, Role};
+use swage_core::{ChatMessage, CompletionRequest};
 use swage_plugin::HostCallFailure;
-use swage_protocol::plugin::isolate::{
-    CompletionRole, PluginCompletionReply, PluginCompletionRequest,
-};
+use swage_protocol::plugin::isolate::{PluginCompletionReply, PluginCompletionRequest};
 use swage_provider::{
     LlmProvider,
     attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution},
@@ -192,14 +190,7 @@ async fn request_completion(
         messages: input
             .messages
             .into_iter()
-            .map(|message| {
-                let role = match message.role {
-                    CompletionRole::System => Role::System,
-                    CompletionRole::User => Role::User,
-                    CompletionRole::Assistant => Role::Assistant,
-                };
-                ChatMessage::new(role, message.content)
-            })
+            .map(|message| ChatMessage::new(message.role.into(), message.content))
             .collect(),
         model: model.clone(),
         effort: None,

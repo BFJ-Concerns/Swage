@@ -497,16 +497,20 @@ impl OpenAiProvider {
 
     /// `messages` as the request to `model` sends them, each assistant
     /// message carrying the reasoning this provider's `model` returned for
-    /// it, unless the model is set to have none sent back.
+    /// it, unless the model is set to have none sent back, or the reasoning
+    /// a step supplied where the model accepts it.
     fn wire_messages(&self, messages: &[ChatMessage], model: &str) -> Vec<OpenAiMessage> {
-        Self::convert_messages(messages, &|kept| {
+        let messages = self.config.with_accepted_reasoning(messages);
+        Self::convert_messages(&messages, &|kept| {
             self.config
                 .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
         })
     }
 
     /// Convert `ChatMessage` list to OpenAI wire format, each message
-    /// carrying the kept reasoning `sends_back` accepts.
+    /// carrying the kept reasoning `sends_back` accepts, or else the
+    /// reasoning a step supplied, in `reasoning_content`, the field the
+    /// servers of open reasoning models read.
     fn convert_messages(
         messages: &[ChatMessage],
         sends_back: &dyn Fn(&NativeReasoning) -> bool,
@@ -514,9 +518,14 @@ impl OpenAiProvider {
         messages
             .iter()
             .flat_map(|message| {
-                let reasoning = ChatReasoning::sent_back(
+                let mut reasoning = ChatReasoning::sent_back(
                     message.reasoning().iter().filter(|kept| sends_back(kept)),
                 );
+                if let Some(text) = message.supplied_reasoning()
+                    && reasoning.is_empty()
+                {
+                    reasoning.reasoning_content = text.to_owned();
+                }
                 Self::convert_message(message, reasoning)
             })
             .collect()
@@ -1700,6 +1709,21 @@ mod tests {
             model: model.into(),
             item,
         }
+    }
+
+    /// Reasoning a step supplied goes on its assistant message in
+    /// `reasoning_content` where the model accepts supplied reasoning, in
+    /// the request the inspector shows; otherwise the message goes as it
+    /// would with none.
+    #[test]
+    fn supplied_reasoning_goes_in_reasoning_content_where_accepted() {
+        use crate::test_support::{SUPPLIED, supplied_reasoning_body};
+        let accepted = supplied_reasoning_body(OpenAiProvider::from_config, true);
+        assert_eq!(accepted["messages"][1]["reasoning_content"], SUPPLIED);
+        assert_eq!(accepted["messages"][1]["content"], "Yes.");
+        let refused = supplied_reasoning_body(OpenAiProvider::from_config, false);
+        assert!(refused["messages"][1].get("reasoning_content").is_none());
+        assert!(!refused.to_string().contains(SUPPLIED));
     }
 
     /// A tool round's reasoning goes back on its assistant message in the

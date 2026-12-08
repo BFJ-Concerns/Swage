@@ -1206,20 +1206,58 @@ fn runtime_serves_selected_route(
     };
     let first_serving_model = ordered_runtime_model_ids(runtime_config)
         .into_iter()
-        .filter_map(|entry| runtime_config.models.entries.get(&entry))
-        .find(|model| model.model_id == selected.model_id);
+        .filter_map(|key| {
+            let model = runtime_config.models.entries.get(&key)?;
+            Some((key, model))
+        })
+        .find(|(_, model)| model.model_id == selected.model_id);
     first_serving_model
-        .and_then(|model| {
+        .and_then(|(key, model)| {
             let runtime_endpoint = runtime_config.providers.entries.get(&model.provider_id)?;
             let selected_endpoint = config.providers.entries.get(&selected.provider_id)?;
             Some(
                 model.provider_id == selected.provider_id
-                    && model.capabilities.reasoning_replay
-                        == selected.capabilities.reasoning_replay
-                    && same_connection(runtime_endpoint, selected_endpoint),
+                    && same_connection(runtime_endpoint, selected_endpoint)
+                    && EntryServing::of(&key, model, &runtime_endpoint.protocol)
+                        == EntryServing::of(
+                            &config.models.default,
+                            selected,
+                            &selected_endpoint.protocol,
+                        ),
             )
         })
         .unwrap_or(false)
+}
+
+/// What a catalogue entry's provider is built with beyond its connection
+/// and upstream model id. Two entries may share both and still differ
+/// here, so an entry reuses another's provider only when these agree.
+#[derive(Debug, PartialEq, Eq)]
+struct EntryServing {
+    reasoning_replay: Option<swage_config::ReasoningReplay>,
+    /// Set where the entry's model does not take supplied reasoning; it
+    /// names the entry, so the record of reasoning left out names the
+    /// entry the request was made under.
+    refused_reasoning: Option<crate::completion_record::RefusedReasoning>,
+}
+
+impl EntryServing {
+    fn of(
+        key: &str,
+        model: &swage_config::ModelEndpointConfig,
+        protocol: &swage_config::Protocol,
+    ) -> Self {
+        let accepts = model.accepts_supplied_reasoning(protocol);
+        Self {
+            reasoning_replay: model.capabilities.reasoning_replay,
+            refused_reasoning: (!accepts.answer).then(|| {
+                crate::completion_record::RefusedReasoning {
+                    model: key.to_owned(),
+                    why: accepts.why,
+                }
+            }),
+        }
+    }
 }
 
 /// Two provider entries connect identically: every setting agrees once an
@@ -1366,7 +1404,8 @@ async fn create_provider_with_retry(
                 )
             }
         };
-        providers.push(
+        let serving = EntryServing::of(&model_id, model_endpoint, &provider_endpoint.protocol);
+        providers.push((
             match crate::provider_credential_exposure::judge(
                 storage.as_ref(),
                 &model_endpoint.provider_id,
@@ -1379,7 +1418,8 @@ async fn create_provider_with_retry(
                     provider_endpoint,
                     provider_config
                         .with_provider_id(&model_endpoint.provider_id)
-                        .with_reasoning_replay(model_endpoint.capabilities.reasoning_replay),
+                        .with_reasoning_replay(serving.reasoning_replay)
+                        .with_supplied_reasoning(serving.refused_reasoning.is_none()),
                     plugin_host,
                     config,
                 ),
@@ -1388,7 +1428,8 @@ async fn create_provider_with_retry(
                     &model_endpoint.model_id,
                 )),
             },
-        );
+            serving.refused_reasoning,
+        ));
     }
 
     if providers.is_empty() {
@@ -1401,12 +1442,15 @@ async fn create_provider_with_retry(
     // failover, so a completion is recorded under the model that served it.
     let providers = providers
         .into_iter()
-        .map(|provider| {
-            Box::new(crate::completion_record::RecordingProvider::new(
-                Arc::from(provider),
-                Arc::clone(storage),
-                secret_manager.clone(),
-            )) as Box<dyn swage_provider::LlmProvider>
+        .map(|(provider, refused_reasoning)| {
+            Box::new(
+                crate::completion_record::RecordingProvider::new(
+                    Arc::from(provider),
+                    Arc::clone(storage),
+                    secret_manager.clone(),
+                )
+                .refusing_supplied_reasoning(refused_reasoning),
+            ) as Box<dyn swage_provider::LlmProvider>
         })
         .collect();
     build_provider_chain(providers, retry)
@@ -2728,6 +2772,115 @@ mod tests {
         }
     }
 
+    /// Two entries may serve one upstream model on one provider, one taking
+    /// supplied reasoning and one not. Whichever is the runtime's, a
+    /// completion under the other is sent, and recorded, by its own setting:
+    /// reasoning sent where it accepts it, and left out with a record naming
+    /// it where it does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_entry_sharing_an_upstream_model_keeps_its_supplied_reasoning_setting() {
+        let (url, bodies) =
+            crate::test_support::spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+        let entry = |accepts| ModelEndpointConfig {
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                accepts_supplied_reasoning: Some(accepts),
+                ..Default::default()
+            },
+            ..model("house", "shared-model")
+        };
+        let config = |selected: &str| swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "house".to_string(),
+                entries: [("house".to_string(), endpoint(Protocol::OpenAi, url.clone()))]
+                    .into_iter()
+                    .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: selected.to_string(),
+                entries: [
+                    ("accepting".to_string(), entry(true)),
+                    ("refusing".to_string(), entry(false)),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ..Default::default()
+        };
+        let request = swage_core::CompletionRequest {
+            messages: vec![
+                swage_core::ChatMessage::new(swage_core::Role::User, "hi"),
+                swage_core::ChatMessage::new(swage_core::Role::Assistant, "Hello.")
+                    .with_supplied_reasoning(Some("Greet briefly.".into())),
+                swage_core::ChatMessage::new(swage_core::Role::User, "Go on."),
+            ],
+            ..selected_model_request("shared-model")
+        };
+        for runtime_entry in ["accepting", "refusing"] {
+            for selected in ["accepting", "refusing"] {
+                let case = format!("runtime {runtime_entry}, selected {selected}");
+                let storage =
+                    Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+                let runtime_config = config(runtime_entry);
+                let runtime = create_provider_with_retry(
+                    &runtime_config,
+                    &crate::secret::SecretManager::new(
+                        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+                    ),
+                    &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+                    None,
+                    no_retry(),
+                )
+                .await;
+                let state = crate::state::AppState::for_test(
+                    Arc::clone(&storage) as Arc<dyn Storage>,
+                    Arc::clone(&storage) as Arc<dyn TopicStore>,
+                    runtime,
+                    runtime_config,
+                    crate::tool::ToolDispatcher::allow_all(vec![]),
+                    None,
+                );
+                bodies.lock().unwrap().clear();
+
+                let _ = selected_model_provider(&state, &config(selected))
+                    .await
+                    .complete(request.clone())
+                    .await;
+
+                let sent = bodies.lock().unwrap().first().cloned().expect(&case);
+                assert_eq!(
+                    sent["messages"][1]
+                        .get("reasoning_content")
+                        .and_then(Value::as_str),
+                    (selected == "accepting").then_some("Greet briefly."),
+                    "{case}: {sent}"
+                );
+                // The completion is recorded on a task of its own, and the
+                // record of reasoning left out right behind it.
+                let mut events = Vec::new();
+                for _ in 0..100 {
+                    events = storage.list_audit_events().await.unwrap();
+                    if events.iter().any(|event| event.event_kind == "completion") {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        events = storage.list_audit_events().await.unwrap();
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let left_out: Vec<_> = events
+                    .into_iter()
+                    .filter(|event| event.event_kind == "supplied_reasoning_left_out")
+                    .map(|event| event.metadata["model"].clone())
+                    .collect();
+                let expected: Vec<Value> = if selected == "refusing" {
+                    vec![json!("refusing")]
+                } else {
+                    vec![]
+                };
+                assert_eq!(left_out, expected, "{case}");
+            }
+        }
+    }
+
     /// Two entries serve one upstream model on two providers — a
     /// subscription beside a key — and a completion asking for either entry
     /// is served, and billed, by the provider that entry names.
@@ -3144,6 +3297,56 @@ mod tests {
             &runtime,
             &config("luna-replayed")
         ));
+    }
+
+    /// An entry that does not take supplied reasoning names itself in the
+    /// record of it left out, so it shares no provider with an entry that
+    /// takes it, nor with another entry that refuses it.
+    #[test]
+    fn an_entry_set_apart_by_supplied_reasoning_does_not_reuse_the_runtime_route() {
+        let entry = |accepts| ModelEndpointConfig {
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                accepts_supplied_reasoning: accepts,
+                ..Default::default()
+            },
+            ..model("proxy", "gpt-6-luna")
+        };
+        let config = |selected: &str| swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "proxy".to_string(),
+                entries: [(
+                    "proxy".to_string(),
+                    endpoint(Protocol::OpenAi, "https://proxy.example/v1".to_owned()),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: selected.to_string(),
+                entries: [
+                    ("accepting".to_string(), entry(None)),
+                    ("refusing".to_string(), entry(Some(false))),
+                    ("also-refusing".to_string(), entry(Some(false))),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ..Default::default()
+        };
+
+        for (runtime, selected, shared) in [
+            ("accepting", "accepting", true),
+            ("refusing", "refusing", true),
+            ("accepting", "refusing", false),
+            ("refusing", "accepting", false),
+            ("refusing", "also-refusing", false),
+        ] {
+            assert_eq!(
+                runtime_serves_selected_route(&config(runtime), &config(selected)),
+                shared,
+                "runtime {runtime}, selected {selected}"
+            );
+        }
     }
 
     async fn spawn_openai_compatible_server(

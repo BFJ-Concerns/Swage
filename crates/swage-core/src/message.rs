@@ -34,31 +34,63 @@ impl From<ProviderMessage> for ChatMessage {
 
 /// A message a step hands on, as the host takes it: one in the
 /// conversation's own shape, received and handed back as it came or changed
-/// within that shape, or text the step wrote under a conversational role. A
-/// tool result cannot be written as text, since it answers a call by the
-/// call's id. A refusal reads after the message's position, as "message 3
-/// is …".
+/// within that shape, or text the step wrote under a conversational role.
+/// Reasoning is supplied only for what the model said, and never beside the
+/// model's own reasoning for the same message, which a provider would read
+/// as one account. Empty supplied reasoning is none. A refusal reads after
+/// the message's position, as "message 3 is …".
 pub fn step_message(
     message: swage_protocol::plugin::isolate::StepMessage,
 ) -> Result<ChatMessage, String> {
     use swage_protocol::plugin::isolate::StepMessage;
-    match message {
-        StepMessage::Whole(message) => Ok(ChatMessage::from(message)),
+    let mut message = match message {
+        StepMessage::Whole(message) => ChatMessage::from(message),
         StepMessage::Text {
-            role: Role::Tool, ..
-        } => Err(
-            "is a tool result written as text: a tool result is returned in the \
-             shape it was given in"
-                .into(),
-        ),
-        StepMessage::Text { role, content } => Ok(ChatMessage::new(role, content)),
+            role,
+            content,
+            supplied_reasoning,
+        } => ChatMessage::new(role.into(), content).with_supplied_reasoning(supplied_reasoning),
+    };
+    if message
+        .0
+        .supplied_reasoning
+        .as_deref()
+        .is_some_and(|text| text.trim().is_empty())
+    {
+        message.0.supplied_reasoning = None;
     }
+    if message.0.supplied_reasoning.is_some() {
+        if message.role() != Role::Assistant {
+            return Err(format!(
+                "is a {} message with supplied reasoning: reasoning is supplied only \
+                 on an assistant message",
+                message.role()
+            ));
+        }
+        if !message.reasoning().is_empty() {
+            return Err(
+                "carries the model's own reasoning beside supplied reasoning: clear \
+                 `reasoning` to supply reasoning in its place"
+                    .into(),
+            );
+        }
+    }
+    Ok(message)
 }
 
 /// [`step_message`] for a message a step returned as JSON.
 pub fn step_message_value(message: &serde_json::Value) -> Result<ChatMessage, String> {
     let message = serde_json::from_value(message.clone()).map_err(|_| {
-        "is neither a message in the conversation's shape nor text as { role, content }".to_owned()
+        if message.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+            && message.get("id").is_none()
+        {
+            "is a tool result written as text: a tool result is returned in the \
+             shape it was given in"
+                .to_owned()
+        } else {
+            "is neither a message in the conversation's shape nor text as { role, content }"
+                .to_owned()
+        }
     })?;
     step_message(message)
 }
@@ -84,6 +116,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_replay: None,
             reasoning: Vec::new(),
+            supplied_reasoning: None,
         })
     }
 
@@ -103,6 +136,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_replay: Some(replay),
             reasoning: Vec::new(),
+            supplied_reasoning: None,
         })
     }
 
@@ -125,6 +159,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_replay: None,
             reasoning: Vec::new(),
+            supplied_reasoning: None,
         })
     }
 
@@ -148,6 +183,7 @@ impl ChatMessage {
             tool_calls: Some(tool_calls),
             tool_replay: None,
             reasoning: Vec::new(),
+            supplied_reasoning: None,
         })
     }
 
@@ -165,6 +201,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_replay: None,
             reasoning: Vec::new(),
+            supplied_reasoning: None,
         })
     }
 
@@ -215,12 +252,31 @@ impl ChatMessage {
     /// form. The reasoning is signed or encrypted, so its text cannot be
     /// tokenised; its stored form is at least as long as the text it holds,
     /// so the estimate errs towards compacting early rather than overflowing.
+    /// Reasoning a step supplied counts a quarter of its text's length.
     pub fn reasoning_token_estimate(&self) -> usize {
         self.0
             .reasoning
             .iter()
             .map(|reasoning| reasoning.item.to_string().len() / 4)
-            .sum()
+            .sum::<usize>()
+            + self
+                .0
+                .supplied_reasoning
+                .as_ref()
+                .map_or(0, |text| text.len() / 4)
+    }
+
+    /// Reasoning a step supplied for this message, to be sent where the
+    /// model accepts supplied reasoning.
+    pub fn supplied_reasoning(&self) -> Option<&str> {
+        self.0.supplied_reasoning.as_deref()
+    }
+
+    /// This message with `reasoning` supplied for it.
+    #[must_use]
+    pub fn with_supplied_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.0.supplied_reasoning = reasoning;
+        self
     }
 
     /// This message with the reasoning that led to it, kept to be sent back
@@ -746,5 +802,75 @@ mod tests {
         assert_eq!(sanitized[0].role(), Role::Assistant);
         assert_eq!(sanitized[1].role(), Role::Tool);
         assert_eq!(sanitized[1].tool_call_id(), Some("call_a"));
+    }
+
+    /// Reasoning a step supplies rides on the assistant message it is for,
+    /// in either of the shapes a step returns; it is refused on any other
+    /// message, and beside the model's own reasoning for the same message.
+    #[test]
+    fn supplied_reasoning_is_taken_only_on_an_assistant_message_of_its_own() {
+        let written = step_message_value(&serde_json::json!({
+            "role": "assistant",
+            "content": "The file is short.",
+            "supplied_reasoning": "It has three lines, so it is short.",
+        }))
+        .expect("text with supplied reasoning");
+        assert_eq!(written.role(), Role::Assistant);
+        assert_eq!(
+            written.supplied_reasoning(),
+            Some("It has three lines, so it is short.")
+        );
+
+        let whole = ChatMessage::new(Role::Assistant, "Done.")
+            .with_supplied_reasoning(Some("Checked twice.".into()));
+        let returned = step_message_value(&serde_json::to_value(&whole).expect("a message"))
+            .expect("a whole message with supplied reasoning");
+        assert_eq!(returned, whole);
+
+        let refusal = step_message_value(&serde_json::json!({
+            "role": "user",
+            "content": "Go on.",
+            "supplied_reasoning": "The person wants more.",
+        }))
+        .expect_err("supplied reasoning on a user message");
+        assert!(
+            refusal.contains("only on an assistant message"),
+            "{refusal}"
+        );
+
+        let own = ChatMessage::new(Role::Assistant, "Done.")
+            .with_reasoning(vec![NativeReasoning {
+                format: NativeReasoningFormat::AnthropicMessages,
+                provider: "house".into(),
+                model: "claude-test".into(),
+                item: serde_json::json!({ "type": "thinking", "thinking": "…", "signature": "s" }),
+            }])
+            .with_supplied_reasoning(Some("Checked twice.".into()));
+        let refusal = step_message_value(&serde_json::to_value(&own).expect("a message"))
+            .expect_err("supplied reasoning beside the model's own");
+        assert!(refusal.contains("clear `reasoning`"), "{refusal}");
+
+        let blank = step_message_value(&serde_json::json!({
+            "role": "assistant",
+            "content": "Done.",
+            "supplied_reasoning": "  ",
+        }))
+        .expect("blank supplied reasoning");
+        assert_eq!(blank.supplied_reasoning(), None);
+    }
+
+    /// Text is written under the conversational roles alone: a tool result
+    /// written as text is refused by name, not as a shape not understood.
+    #[test]
+    fn a_tool_result_written_as_text_is_refused_by_name() {
+        let refusal = step_message_value(&serde_json::json!({
+            "role": "tool",
+            "content": "a result",
+        }))
+        .expect_err("a tool result written as text");
+        assert!(
+            refusal.starts_with("is a tool result written as text"),
+            "{refusal}"
+        );
     }
 }

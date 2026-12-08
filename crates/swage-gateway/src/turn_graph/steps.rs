@@ -325,6 +325,7 @@ impl StepRunner {
                 graph_revision: turn.graph_revision,
                 default_model: Some(turn.config.default_model_id().to_owned())
                     .filter(|model| !model.is_empty()),
+                session_model: turn.config.session_model(),
                 stop: turn.stop.cloned(),
             },
             model_key: Some(turn.config.models.default.clone()).filter(|key| !key.is_empty()),
@@ -398,6 +399,7 @@ impl StepRunner {
                     Some(self.topic_id),
                     self.model_key.clone(),
                     Some(&call.step.id),
+                    self.serving.stop.as_ref(),
                 ));
                 // Stopping the turn drops the wait, which cancels the run.
                 match &self.serving.stop {

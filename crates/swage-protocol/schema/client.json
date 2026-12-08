@@ -3770,6 +3770,20 @@
     "ModelCapabilitiesConfig": {
       "additionalProperties": false,
       "properties": {
+        "accepts_supplied_reasoning": {
+          "description": "Whether the model takes reasoning a plugin's step supplies on an\nassistant message, sent in its provider's own form; absent, the\ndefault for the provider's protocol applies.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "drops_earlier_reasoning": {
+          "description": "Whether the provider drops reasoning from replies before the latest\nuser message, so that the model no longer sees it; absent, the\ndefault for the provider's protocol applies.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "effort": {
           "anyOf": [
             {

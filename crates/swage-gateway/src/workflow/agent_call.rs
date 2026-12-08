@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use swage_core::{GatewayError, StorageError};
+use swage_core::GatewayError;
 use swage_protocol::client::workflow::{
     WorkflowAgentCallDispatch, WorkflowAttemptCause, WorkflowCallUsage,
     WorkflowUsageUnavailableReason, WorkflowWorkerPlacementRecord,
@@ -22,10 +22,10 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::budget::RouteAdmission;
+use super::budget::{FailedCallSpend, RouteAdmission, journal_entry_uses_fallback_budget};
 use super::journal::{
-    interrupt_outstanding_rounds, open_agent_call_attempt, provider_round_wire,
-    recorded_dispatch_attempts,
+    failed_worker_spend, interrupt_outstanding_rounds, open_agent_call_attempt,
+    provider_round_wire, recorded_dispatch_attempts,
 };
 
 use crate::state::AppState;
@@ -117,26 +117,16 @@ fn record_workflow_worker_evidence(
     }
 }
 
-async fn persist_workflow_worker_liveness(
+fn workflow_worker_liveness(
     state: &AppState,
     entry_id: Uuid,
-) -> Result<(), StorageError> {
-    let liveness = state
+) -> Option<swage_workflow::WorkerLiveness> {
+    state
         .active_workflow_workers
         .lock()
         .expect("workflow worker liveness")
         .get(&entry_id)
-        .cloned();
-    if let Some(liveness) = liveness {
-        state
-            .storage
-            .set_workflow_journal_terminal_metadata(
-                entry_id,
-                serde_json::json!({ "liveness": liveness }),
-            )
-            .await?;
-    }
-    Ok(())
+        .cloned()
 }
 
 /// A replayed call can name the last attempt's recorded provider failure.
@@ -1247,7 +1237,7 @@ pub(super) async fn complete_agent_entry(
     route_admission: &RouteAdmission,
     admission: Option<AgentCallAdmission>,
     captured_model: Option<&str>,
-) -> Result<AgentCallResult, WorkflowHostError> {
+) -> (Result<AgentCallResult, WorkflowHostError>, FailedCallSpend) {
     let entry_id = entry.id;
     state
         .active_workflow_workers
@@ -1271,7 +1261,7 @@ pub(super) async fn complete_agent_entry(
     let worktree_seq = resolved_working_directory
         .as_ref()
         .and_then(|placement| placement.worktree_seq);
-    match run_ephemeral_agent_call_with_admission(
+    let result = run_ephemeral_agent_call_with_admission(
         state,
         run_id,
         topic_id,
@@ -1285,55 +1275,95 @@ pub(super) async fn complete_agent_entry(
         admission,
         captured_model,
     )
-    .await
+    .await;
+    let liveness = workflow_worker_liveness(state, entry_id);
+    let completed_usage = result
+        .as_ref()
+        .ok()
+        .and_then(|result| result.usage.known_total());
+    let result = async {
+        let mut result = result?;
+        if let Some(worktree_seq) = worktree_seq {
+            #[cfg(test)]
+            super::staged_pauses::workflow_pause_test_hook::pause(
+                super::staged_pauses::PAUSE_BEFORE_WORKER_WORKTREE_FINISH,
+                topic_id,
+            )
+            .await;
+            let completion = state.worktree_host.finish(run_id, worktree_seq).await?;
+            result.worktree = Some(swage_workflow::WorktreeCompletion {
+                base_commit: completion.base_commit,
+                tip_commit: completion.tip_commit,
+                changed: completion.changed,
+                removed: completion.removed,
+            });
+        }
+        Ok::<_, WorkflowHostError>(result)
+    }
+    .await;
+    let cancelled = result
+        .as_ref()
+        .is_err_and(|error| error.to_string() == "WorkflowCancelledError");
+    if (result.is_ok() || cancelled)
+        && let Some(liveness) = &liveness
+        && let Err(error) = state
+            .storage
+            .set_workflow_journal_terminal_metadata(
+                entry_id,
+                serde_json::json!({ "liveness": liveness }),
+            )
+            .await
     {
-        Ok(mut result) => {
-            if let Err(error) = persist_workflow_worker_liveness(state, entry_id).await {
-                tracing::warn!(journal_entry_id = %entry_id, %error, "could not persist workflow worker liveness");
-            }
-            if let Some(worktree_seq) = worktree_seq {
-                let completion = state.worktree_host.finish(run_id, worktree_seq).await?;
-                result.worktree = Some(swage_workflow::WorktreeCompletion {
-                    base_commit: completion.base_commit,
-                    tip_commit: completion.tip_commit,
-                    changed: completion.changed,
-                    removed: completion.removed,
-                });
-            }
-            let completion = state
+        tracing::warn!(journal_entry_id = %entry_id, %error, "could not persist workflow worker liveness");
+    }
+    match result {
+        Ok(result) => {
+            let settled = state
                 .complete_workflow_journal_entry(
                     entry_id,
                     serde_json::to_value(&result).expect("agent result serialises"),
                 )
-                .await;
-            completion.map_err(|error| error.to_string())?;
-            Ok(result)
+                .await
+                .map(|_| result)
+                .map_err(|error| WorkflowHostError::Message(error.to_string()));
+            (settled, FailedCallSpend::default())
         }
-        // A failure the script observes (and may catch in parallel/pipeline)
-        // must settle durably too, or replay treats the entry as live work
-        // and re-executes the call — which may then succeed and change the
-        // resumed path. Settling cancellation here also preserves the
-        // worker's terminal metadata before the live overlay is removed.
+        Err(error) if cancelled => {
+            // The engine settles calls it cuts short when the run ends.
+            (Err(error), FailedCallSpend::default())
+        }
         Err(error) => {
-            let cancelled = error.to_string() == "WorkflowCancelledError";
-            let error_message = if cancelled {
-                "WorkflowCancelledError: run cancelled".to_string()
+            let spend = if !journal_entry_uses_fallback_budget(entry, &route_admission.budget) {
+                FailedCallSpend::default()
+            } else if let Some(tokens) = completed_usage {
+                // The turn succeeded, but finishing its worktree failed.
+                FailedCallSpend::from_usage(Some(tokens))
             } else {
-                error.to_string()
+                match state.storage.list_workflow_journal(run_id).await {
+                    Ok(journal) => match journal.iter().find(|record| record.id == entry_id) {
+                        Some(record) => {
+                            failed_worker_spend(
+                                state.storage.as_ref(),
+                                record,
+                                &route_admission.budget,
+                            )
+                            .await
+                        }
+                        None => FailedCallSpend::from_usage(None),
+                    },
+                    Err(problem) => {
+                        tracing::warn!(journal_entry_id = %entry_id, %problem, "could not read worker journal for token accounting");
+                        FailedCallSpend::from_usage(None)
+                    }
+                }
             };
-            if let Err(metadata_error) = persist_workflow_worker_liveness(state, entry_id).await {
-                tracing::warn!(
-                    journal_entry_id = %entry_id,
-                    %metadata_error,
-                    "could not persist failed workflow worker liveness"
-                );
+            if let Err(problem) = state
+                .fail_workflow_worker(entry_id, &error.to_string(), None, liveness, spend)
+                .await
+            {
+                tracing::warn!(journal_entry_id = %entry_id, %problem, "could not settle failed workflow worker");
             }
-            if !cancelled {
-                let _ = state
-                    .fail_workflow_journal_entry(entry_id, &error_message)
-                    .await;
-            }
-            Err(error)
+            (Err(error), spend)
         }
     }
 }

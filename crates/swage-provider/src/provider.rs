@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::{future::Future, pin::Pin};
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use swage_config::MaskedString;
 use swage_core::{
-    CompletionRequest, CompletionResponse, EffortCapability, NativeReasoning,
+    ChatMessage, CompletionRequest, CompletionResponse, EffortCapability, NativeReasoning,
     NativeReasoningFormat, ProviderAttemptDestination, ProviderError, ReasoningReplay, StreamChunk,
     TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
 };
@@ -270,6 +271,9 @@ pub struct ProviderConfig {
     /// How far the model's earlier reasoning is sent back, as its
     /// configuration sets it; `None` leaves each adapter's default.
     reasoning_replay: Option<ReasoningReplay>,
+    /// Whether the model takes reasoning a step supplied on an assistant
+    /// message; where it does not, the adapter leaves it out.
+    accepts_supplied_reasoning: bool,
 }
 
 impl ProviderConfig {
@@ -285,6 +289,7 @@ impl ProviderConfig {
             base_url: base_url.into(),
             provider_id: None,
             reasoning_replay: None,
+            accepts_supplied_reasoning: false,
         }
     }
 
@@ -296,6 +301,7 @@ impl ProviderConfig {
             base_url: base_url.into(),
             provider_id: None,
             reasoning_replay: None,
+            accepts_supplied_reasoning: false,
         }
     }
 
@@ -315,6 +321,36 @@ impl ProviderConfig {
     pub fn with_reasoning_replay(mut self, replay: Option<ReasoningReplay>) -> Self {
         self.reasoning_replay = replay;
         self
+    }
+
+    /// Set whether the model takes reasoning a step supplied, as the
+    /// model's configuration answers it.
+    #[must_use]
+    pub fn with_supplied_reasoning(mut self, accepted: bool) -> Self {
+        self.accepts_supplied_reasoning = accepted;
+        self
+    }
+
+    /// `messages` as a request to this model may carry them: reasoning a
+    /// step supplied stays only where the model accepts supplied reasoning,
+    /// and each adapter sends what stays in its provider's own form.
+    pub(crate) fn with_accepted_reasoning<'m>(
+        &self,
+        messages: &'m [ChatMessage],
+    ) -> Cow<'m, [ChatMessage]> {
+        if self.accepts_supplied_reasoning
+            || messages
+                .iter()
+                .all(|message| message.supplied_reasoning().is_none())
+        {
+            return Cow::Borrowed(messages);
+        }
+        Cow::Owned(
+            messages
+                .iter()
+                .map(|message| message.clone().with_supplied_reasoning(None))
+                .collect(),
+        )
     }
 
     /// Whether reasoning that must be asked for is asked for: a setting
@@ -420,6 +456,7 @@ impl
             base_url,
             provider_id: Some(model.provider_id.clone()),
             reasoning_replay: model.capabilities.reasoning_replay,
+            accepts_supplied_reasoning: model.accepts_supplied_reasoning(&provider.protocol).answer,
         })
     }
 }

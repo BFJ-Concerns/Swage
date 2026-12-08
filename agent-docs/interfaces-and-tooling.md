@@ -473,6 +473,41 @@ reasoning** on rows for providers that support replay.
   value (see
   [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
+### Supplied reasoning
+
+Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
+(`swage-protocol/src/client/settings.rs`), resolved by
+`ModelEndpointConfig::accepts_supplied_reasoning` and
+`::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
+`ModelAnswer { answer, why }`: the model's own value, else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`.
+
+| Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
+|---|---|---|---|
+| `openai` | true | `reasoning_content` on the assistant message, unless the message's own reasoning is sent | true |
+| `anthropic` | false | unsigned `{"type":"thinking","thinking"}` block after any sent-back thinking | false |
+| `openai-responses` | false | `{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text"}]}` item before the message | true |
+| `google` | false | `{"text","thought":true}` part opening the content | true |
+| `openrouter` | false | as `openai` | true |
+| `codex`, `plugin` | false | plugin adapter: the field stays on the handed message only when accepted | true |
+
+- `ProviderConfig::with_supplied_reasoning` (set in `startup.rs` provider
+  construction) carries the resolved answer; `with_accepted_reasoning`
+  strips `ProviderMessage.supplied_reasoning` before each adapter builds
+  its body, so the request snapshot the inspector shows matches what was
+  sent.
+- `RecordingProvider` (`completion_record.rs`), which wraps each model's
+  adapter beneath retry and failover, is given the catalogue name and `why`
+  of a model that refuses supplied reasoning
+  (`refusing_supplied_reasoning`, set in `startup.rs`). Every request to it
+  whose messages carry `supplied_reasoning` writes a
+  `supplied_reasoning_left_out` event (entity: the `completion` event's id;
+  metadata `turn_id`, `completion_id`, `model`, `messages` positions,
+  `why`) beside that completion, whichever site supplied it: a
+  `model_call` step, a `context_program` step or body.
+- `ResolvedConfig::session_model()` gives the `SessionModel` that
+  `swage.model()` answers.
+
 ## Provider credentials
 
 A provider entry in `config.toml` has two credential fields
@@ -1279,7 +1314,14 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     returns in the shape given or as `{role, content}` text, never a tool
     result as text. At least one message is required, and every tool round
     must be whole. Later rounds build on the returned messages; the stored
-    record is unchanged. It runs every round, after the `context_program`
+    record is unchanged. An assistant message may carry
+    `supplied_reasoning` (`ProviderMessage` field, or on `{role, content}`
+    text); `swage_core::step_message` refuses it on another role or beside
+    non-empty `reasoning`, and treats blank as none. Where the model does
+    not accept it the adapter omits it and the messages keep it; see
+    [Supplied reasoning](#supplied-reasoning) for the record. A returned request is
+    read message by message (`accept_request_value`), so a refusal names
+    its position. It runs every round, after the `context_program`
     after steps. On Codex it runs once per turn, over the context the thread
     is handed. A failed or refused step leaves the messages unchanged.
   - `model_call`, after: receives each round's `ModelReply`
@@ -1550,7 +1592,17 @@ independently of attached workspace write permission:
 a non-truncated stream is reported inline and the artefact file is removed.
 `browser_click`, `browser_select`, and `browser_scroll` write a post-action
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. Every browser tool writes the full accessibility snapshot
+never captures. A registered secret `browser_type` entered (the executor
+reports the values it resolved, `GatewayToolContext::is_resolved_secret`)
+is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+capture is discarded when the browser's own DOM snapshot
+(`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
+in any string, before or after the capture. The snapshot covers in-process
+frames and shadow roots, open or closed; a frame rendered in another
+process (a cross-site `iframe`, `frame`, `object`, `embed` or
+`fencedframe` with no document in it) cannot be searched, so it discards
+the capture (`snapshot_may_hold`), as does a snapshot that cannot be
+taken. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
 returned snapshot was elided or cut; otherwise the result is inline with no
 artefact. `url_fetch` keeps every successfully fetched body
@@ -1608,6 +1660,22 @@ whose grant is absent is not defined:
 
 Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
 when the plugin has the `tools` grant.
+
+`swage.model()` needs no grant: `PluginHost::model` answers a
+`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
+in a slot, step or hook serving a turn (`ServingTurn::session_model`),
+including a context-program body (`CompositionHost` forwards to its slot
+host), and in a reply control or plugin tool (the conversation's
+`ResolvedConfig::session_model()`; a tool called with no conversation
+config refuses with `HostUnavailableError`). Every wrapping host forwards
+`model` to the host it wraps; the trait's default refuses, so a wrapper
+that omits it silently drops the call. Provider-adapter hosts
+(`SecretOnlyHost`) refuse with `HostCapabilityError`. `TextRole` (`system`, `user`,
+`assistant`) types the text form of `StepMessage` and
+`swage.complete` messages; `plugin-isolate.json` carries `StepMessage`,
+`SessionModel`, `ContextProgramInput` and `ContextProgramOutput`, whose
+`rendered_messages` and `messages` are typed as `StepMessage` and read one
+at a time through `swage_core::step_message_value`.
 
 Always present: `swage.log(message)` and the registration functions. Every
 declared item needs its handler, or loading fails naming it:

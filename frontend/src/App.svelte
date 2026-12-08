@@ -55,8 +55,8 @@
 
   const topicStore = createTopicStore();
   let streamingStore: ReturnType<typeof createStreamingStore>;
-  const conversationStore = createConversationStore((record, threadId) => {
-    streamingStore.reconcileWaitingSends(record.id, threadId, record.messages, record.queued, false);
+  const conversationStore = createConversationStore((record, threadId, checkMissing) => {
+    streamingStore.reconcileWaitingSends(record.id, threadId, record.messages, record.queued, checkMissing);
   });
 
   // A turn can outlive its socket and the view that sent it. Keep its
@@ -65,6 +65,7 @@
     generation: number;
     threadId: string | null;
     reportMissingRequest: boolean;
+    checkMissing?: ReadonlySet<string>;
     stopping?: boolean;
     ending?: {
       accepts(record: ConversationDetail): boolean;
@@ -92,12 +93,9 @@
       accepts: ending?.accepts,
       before: ending?.visibleMessages,
       reportFailure: true,
+      checkMissing: recovery.checkMissing,
     });
     if (!record || !isCurrent()) return;
-    streamingStore.reconcileWaitingSends(
-      conversationId, conversationStore.branchIdFor(conversationId, recovery.threadId),
-      record.messages, record.queued, recovery.reportMissingRequest,
-    );
     if (ending) {
       recoveringTurns.delete(conversationId);
     } else {
@@ -138,6 +136,11 @@
     onReconnect: (conversationId, sentPendingMessages) => {
       streamingStore.clearConnectionError(conversationId);
       const stream = streamingStore.streamFor(conversationId);
+      // Frames flushed on reconnect may still be on their way when HTTP
+      // returns. Only check sends that predate a reconnect with no flush.
+      const checkMissing = sentPendingMessages
+        ? undefined
+        : new Set(stream.waitingSends.map((send) => send.client_id));
       if (connectionStore.hasLocalStream(conversationId)) {
         recoveringTurns.set(conversationId, {
           generation: stream.activeTurnGeneration,
@@ -145,23 +148,19 @@
           // A frame sent on this socket may still be on its way when the
           // HTTP read completes. Wait for the gateway to account for it.
           reportMissingRequest: !sentPendingMessages,
+          checkMissing,
         });
       }
       const recovery = recoveringTurn(conversationId);
       if (recovery) void refreshRecoveringTurn(conversationId, recovery);
 
-      const selectedThread = conversationStore.activeThreadId ?? null;
-      if (conversationStore.activeConversation?.id === conversationId &&
-          (!recovery || conversationStore.branchIdFor(conversationId, recovery.threadId) !== selectedThread)) {
-        void conversationStore.refreshConversationRecord(conversationId, selectedThread, { reportFailure: true })
-          .then((record) => {
-            // A frame flushed on reconnect may still be on its way: report none missing then.
-            if (record) {
-              streamingStore.reconcileWaitingSends(
-                conversationId, selectedThread, record.messages, record.queued, !sentPendingMessages,
-              );
-            }
-          });
+      const threads = new Set(stream.waitingSends.map((send) => send.thread_id));
+      if (conversationStore.activeConversation?.id === conversationId) {
+        threads.add(conversationStore.activeThreadId ?? null);
+      }
+      if (recovery) threads.delete(conversationStore.branchIdFor(conversationId, recovery.threadId));
+      for (const threadId of threads) {
+        void conversationStore.refreshConversationRecord(conversationId, threadId, { reportFailure: true, checkMissing });
       }
     },
   });

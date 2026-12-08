@@ -1995,7 +1995,7 @@ describe("a message sent while a turn runs", () => {
     store.reconcileWaitingSends("conv-1", "branch-1", [], [{
       id: "queued-1", client_id: clientId, thread_id: "root-1", origin: "user",
       content: "Follow-up", queued_at: "2026-12-08T00:00:00Z",
-    }], false);
+    }]);
     expect(store.streamFor("conv-1").waitingSends).toEqual([]);
   });
 
@@ -2006,14 +2006,14 @@ describe("a message sent while a turn runs", () => {
     }];
     const running: MessageView[] = [{ ...idle[0], turn_state: "processing" }];
 
-    store.reconcileWaitingSends("conv-1", "branch-1", idle, [], true);
+    store.reconcileWaitingSends("conv-1", "branch-1", idle, [], new Set([clientId]));
     expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
-    store.reconcileWaitingSends("conv-1", null, running, [], true);
+    store.reconcileWaitingSends("conv-1", null, running, [], new Set([clientId]));
     expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
-    store.reconcileWaitingSends("conv-1", null, idle, [], false);
+    store.reconcileWaitingSends("conv-1", null, idle, [], new Set(["an earlier send"]));
     expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
 
-    store.reconcileWaitingSends("conv-1", null, idle, [], true);
+    store.reconcileWaitingSends("conv-1", null, idle, [], new Set([clientId]));
     expect(store.streamFor("conv-1").waitingSends).toEqual([expect.objectContaining({
       content: "Follow-up", unconfirmed: "The gateway has no record of this message after reconnecting.",
     })]);
@@ -2021,7 +2021,7 @@ describe("a message sent while a turn runs", () => {
     store.reconcileWaitingSends("conv-1", null, [...idle, {
       id: "request-2", client_id: clientId, role: "user", content: "Follow-up",
       timestamp: "2026-12-08T00:00:01Z", turn_state: "completed", turn_id: "turn-2",
-    }], [], true);
+    }], [], new Set([clientId]));
     expect(store.streamFor("conv-1").waitingSends).toEqual([]);
   });
 });

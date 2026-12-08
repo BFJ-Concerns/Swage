@@ -95,6 +95,10 @@ pub struct GatewayToolContext {
     /// A context built around another call's context starts without one,
     /// so a wrapper never reports for the call it wraps.
     call_admission: Option<swage_tool::admission::Admission>,
+    /// The values of registered secrets this call's parameters named by
+    /// reference, as resolved for it: a tool that shows its work, as a
+    /// browser does in screenshots, keeps them out of what it records.
+    resolved_secrets: Vec<String>,
     /// Whether this context serves a call a host-side tool makes on the
     /// session's behalf. Such a call's native file changes are checked
     /// against the gateway's attachments where it executes, on the call as
@@ -127,8 +131,15 @@ impl GatewayToolContext {
             process_placement: None,
             plugin_completion_config: None,
             call_admission: None,
+            resolved_secrets: Vec::new(),
             on_session_behalf: false,
         }
+    }
+
+    /// Whether `value` is a registered secret's value that this call's
+    /// parameters named by reference.
+    pub(crate) fn is_resolved_secret(&self, value: &str) -> bool {
+        self.resolved_secrets.iter().any(|secret| secret == value)
     }
 
     /// Mark this context as serving a call made on the session's behalf.
@@ -475,8 +486,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
-        let resolved_params = if tool.device_secret_keys().is_empty() {
-            params.clone()
+        let (resolved_params, resolved_secrets) = if tool.device_secret_keys().is_empty() {
+            (params.clone(), Vec::new())
         } else {
             resolve_secret_params(
                 params,
@@ -494,6 +505,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
         gateway_ctx.admission = self.admission.clone();
+        gateway_ctx.resolved_secrets = resolved_secrets;
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
         crate::turn::refresh_attachment_roots(
@@ -593,10 +605,11 @@ async fn resolve_secret_params(
     keys: &[&str],
     secret_manager: &SecretManager,
     session_id: Option<uuid::Uuid>,
-) -> Result<Value, ToolError> {
+) -> Result<(Value, Vec<String>), ToolError> {
     let mut resolved = params.clone();
+    let mut secrets = Vec::new();
     let Some(object) = resolved.as_object_mut() else {
-        return Ok(resolved);
+        return Ok((resolved, secrets));
     };
     for key in keys {
         let Some(value) = object.get_mut(*key) else {
@@ -615,9 +628,10 @@ async fn resolve_secret_params(
                 name: "secret_resolution".into(),
                 message: error.to_string(),
             })?;
+        secrets.push(secret.value.clone());
         *value = Value::String(secret.value);
     }
-    Ok(resolved)
+    Ok((resolved, secrets))
 }
 
 // ---------------------------------------------------------------------------

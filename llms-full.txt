@@ -401,14 +401,28 @@ plugin and nested Python dispatchers:
   interception) — unsent until its host is configured or decided. While a
   browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
   held request is decided by that call as above and then goes on unchanged,
-  a POST with its body included, or fails. A site question cancelled by
-  stopping the turn aborts the held request: the page keeps the document
-  it had loaded, and the stop is reported with the browser's next
-  observation. With no call running, an
-  undecided host is refused and reported with the next observation. A
+  a POST with its body included, or fails. Every refused request fails as
+  aborted, so the page keeps the document it had loaded rather than
+  Chromium's error page; a `browser_navigate` waiting on it is ended by the
+  refusal (`SiteGate::refused`), and chromiumoxide's wait for that
+  navigation is released (`release_abandoned_navigation`). Each refusal
+  carries the call running when the page asked (`CallOnPage`): it fails
+  that call alone, and any other is told as a note with whatever the
+  browser returns next, an error included. The person's answer is awaited
+  in a task of its own, so a site question whose timer ends the turn still
+  tells the page it went unanswered; a question cancelled by stopping the
+  turn reads as cancelled. A `browser_navigate` that ends with its turn
+  leaves its navigation unfinished, and the page's next call releases it
+  first (`release_unfinished_navigation`), so it does not wait behind it.
+  With no call running, an undecided host is refused and reported with the
+  next observation. A
   decided host is kept for the page only while later calls run under the
-  same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset
-  switch forgets them (`forget_sites`), so a changed preset or attendance
+  same call policy (`hold_sites` compares `TurnCallPolicy`).
+  `browser_navigate` decides each site afresh, except the host the page
+  already shows, which stays decided while the page stays on it
+  (`SiteHold::keep`), so a page kept after a refused navigation is still
+  allowed its own site. A preset
+  switch forgets the decided hosts (`forget_sites`), so a changed preset or attendance
   decides each site again; configured hosts and remembered answers still
   open without asking. Each hop also meets the address checks. A remote device that runs the browser
   itself is not consulted.
@@ -907,6 +921,13 @@ with a timer of its asker's (a tool's `require_approval` entry, a hook's
 request) uses that one (`Agent::question_timer`). A question with no timer
 is stored and sent with no `timeout_at`, and its gate waits until it is
 answered or the turn is cancelled.
+
+A question its turn was stopped before it was answered is settled
+`Expired` with a reason saying who stopped it: the person's Stop
+(`turn::cancel_turn`) writes "stopped by the person" before it cancels the
+turn, and the gate keeps a reason already written, recording
+`TURN_STOPPED_REASON` only where nothing else did (a delegation's cancel,
+shutdown).
 
 Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
@@ -1835,6 +1856,41 @@ reasoning** on rows for providers that support replay.
   value (see
   [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
+### Supplied reasoning
+
+Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
+(`swage-protocol/src/client/settings.rs`), resolved by
+`ModelEndpointConfig::accepts_supplied_reasoning` and
+`::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
+`ModelAnswer { answer, why }`: the model's own value, else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`.
+
+| Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
+|---|---|---|---|
+| `openai` | true | `reasoning_content` on the assistant message, unless the message's own reasoning is sent | true |
+| `anthropic` | false | unsigned `{"type":"thinking","thinking"}` block after any sent-back thinking | false |
+| `openai-responses` | false | `{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text"}]}` item before the message | true |
+| `google` | false | `{"text","thought":true}` part opening the content | true |
+| `openrouter` | false | as `openai` | true |
+| `codex`, `plugin` | false | plugin adapter: the field stays on the handed message only when accepted | true |
+
+- `ProviderConfig::with_supplied_reasoning` (set in `startup.rs` provider
+  construction) carries the resolved answer; `with_accepted_reasoning`
+  strips `ProviderMessage.supplied_reasoning` before each adapter builds
+  its body, so the request snapshot the inspector shows matches what was
+  sent.
+- `RecordingProvider` (`completion_record.rs`), which wraps each model's
+  adapter beneath retry and failover, is given the catalogue name and `why`
+  of a model that refuses supplied reasoning
+  (`refusing_supplied_reasoning`, set in `startup.rs`). Every request to it
+  whose messages carry `supplied_reasoning` writes a
+  `supplied_reasoning_left_out` event (entity: the `completion` event's id;
+  metadata `turn_id`, `completion_id`, `model`, `messages` positions,
+  `why`) beside that completion, whichever site supplied it: a
+  `model_call` step, a `context_program` step or body.
+- `ResolvedConfig::session_model()` gives the `SessionModel` that
+  `swage.model()` answers.
+
 ## Provider credentials
 
 A provider entry in `config.toml` has two credential fields
@@ -2641,7 +2697,14 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     returns in the shape given or as `{role, content}` text, never a tool
     result as text. At least one message is required, and every tool round
     must be whole. Later rounds build on the returned messages; the stored
-    record is unchanged. It runs every round, after the `context_program`
+    record is unchanged. An assistant message may carry
+    `supplied_reasoning` (`ProviderMessage` field, or on `{role, content}`
+    text); `swage_core::step_message` refuses it on another role or beside
+    non-empty `reasoning`, and treats blank as none. Where the model does
+    not accept it the adapter omits it and the messages keep it; see
+    [Supplied reasoning](#supplied-reasoning) for the record. A returned request is
+    read message by message (`accept_request_value`), so a refusal names
+    its position. It runs every round, after the `context_program`
     after steps. On Codex it runs once per turn, over the context the thread
     is handed. A failed or refused step leaves the messages unchanged.
   - `model_call`, after: receives each round's `ModelReply`
@@ -2912,7 +2975,17 @@ independently of attached workspace write permission:
 a non-truncated stream is reported inline and the artefact file is removed.
 `browser_click`, `browser_select`, and `browser_scroll` write a post-action
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. Every browser tool writes the full accessibility snapshot
+never captures. A registered secret `browser_type` entered (the executor
+reports the values it resolved, `GatewayToolContext::is_resolved_secret`)
+is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+capture is discarded when the browser's own DOM snapshot
+(`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
+in any string, before or after the capture. The snapshot covers in-process
+frames and shadow roots, open or closed; a frame rendered in another
+process (a cross-site `iframe`, `frame`, `object`, `embed` or
+`fencedframe` with no document in it) cannot be searched, so it discards
+the capture (`snapshot_may_hold`), as does a snapshot that cannot be
+taken. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
 returned snapshot was elided or cut; otherwise the result is inline with no
 artefact. `url_fetch` keeps every successfully fetched body
@@ -2970,6 +3043,22 @@ whose grant is absent is not defined:
 
 Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
 when the plugin has the `tools` grant.
+
+`swage.model()` needs no grant: `PluginHost::model` answers a
+`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
+in a slot, step or hook serving a turn (`ServingTurn::session_model`),
+including a context-program body (`CompositionHost` forwards to its slot
+host), and in a reply control or plugin tool (the conversation's
+`ResolvedConfig::session_model()`; a tool called with no conversation
+config refuses with `HostUnavailableError`). Every wrapping host forwards
+`model` to the host it wraps; the trait's default refuses, so a wrapper
+that omits it silently drops the call. Provider-adapter hosts
+(`SecretOnlyHost`) refuse with `HostCapabilityError`. `TextRole` (`system`, `user`,
+`assistant`) types the text form of `StepMessage` and
+`swage.complete` messages; `plugin-isolate.json` carries `StepMessage`,
+`SessionModel`, `ContextProgramInput` and `ContextProgramOutput`, whose
+`rendered_messages` and `messages` are typed as `StepMessage` and read one
+at a time through `swage_core::step_message_value`.
 
 Always present: `swage.log(message)` and the registration functions. Every
 declared item needs its handler, or loading fails naming it:
