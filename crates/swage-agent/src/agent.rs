@@ -2774,12 +2774,23 @@ impl Agent {
         let mut incomplete_reason = None;
         // The provider's own account of why it stopped, as its response witness reports it.
         let mut provider_stop_reason = None;
+        let mut latest_witness: Option<swage_core::ProviderResponseWitness> = None;
+        let record_witness = |latest: &mut Option<swage_core::ProviderResponseWitness>| {
+            if let Some(witness) = latest.take() {
+                let _ = event_tx.send(AgentEvent::ProviderResponseCaptured {
+                    turn_id: execution.turn_id,
+                    round,
+                    witness,
+                });
+            }
+        };
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
 
         loop {
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
+                    record_witness(&mut latest_witness);
                     if let Some(mut record) = active_attempt.take() {
                         record.ended_at_ms = Some(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default());
                         record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
@@ -2801,6 +2812,7 @@ impl Agent {
                 chunk = stream.next() => {
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
+                            record_witness(&mut latest_witness);
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             self.storage.update_turn_state(execution.turn_id, TurnState::Refused).await?;
                             self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
@@ -2854,16 +2866,13 @@ impl Agent {
                         }
                         Some(StreamChunk::ProviderResponseWitness(witness)) => {
                             provider_stop_reason = witness.stop_reason.clone();
-                            let _ = event_tx.send(AgentEvent::ProviderResponseCaptured {
-                                turn_id: execution.turn_id,
-                                round,
-                                witness,
-                            });
+                            latest_witness = Some(witness);
                         }
                         Some(StreamChunk::ProviderAttempt(mut record)) => {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    record_witness(&mut latest_witness);
                                     provider_stop_reason = None;
                                 }
                                 Some(record.clone())
@@ -2899,6 +2908,7 @@ impl Agent {
                             });
                         }
                         Some(StreamChunk::Error { message }) => {
+                            record_witness(&mut latest_witness);
                             let persisted = self.persist_terminal_response(
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
@@ -2928,6 +2938,7 @@ impl Agent {
                             return Err(failure);
                         }
                         Some(StreamChunk::ProviderAnomaly { message }) => {
+                            record_witness(&mut latest_witness);
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
@@ -2955,6 +2966,7 @@ impl Agent {
             }
         }
 
+        record_witness(&mut latest_witness);
         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
             turn_id: execution.turn_id,
             round,
