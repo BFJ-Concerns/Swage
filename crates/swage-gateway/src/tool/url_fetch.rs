@@ -281,7 +281,7 @@ impl UrlFetchTool {
         let text = if is_html {
             html_to_text(&body_bytes)
         } else {
-            String::from_utf8_lossy(&body_bytes).into_owned()
+            captured_text(&body_bytes, total_body_bytes > body_bytes.len())
         };
 
         let retained = RetainedBody {
@@ -473,6 +473,47 @@ fn fetch_html_output_value(
         value["raw_body_follow_up"] = file_read_follow_up(retained.artifact_path);
     }
     value
+}
+
+/// The text of a captured text or JSON body. A body cut at the capture
+/// limit can end part-way through a character; that partial character is
+/// left for the continuation to return whole, so the output never ends in a
+/// replacement character and its `next_offset_bytes` falls on a character
+/// boundary of the body.
+fn captured_text(body_bytes: &[u8], cut: bool) -> String {
+    let complete = if cut {
+        &body_bytes[..complete_characters_end(body_bytes)]
+    } else {
+        body_bytes
+    };
+    String::from_utf8_lossy(complete).into_owned()
+}
+
+/// Where the last complete UTF-8 character of `bytes` ends: the whole length
+/// unless the bytes end with the start of a character whose remaining bytes
+/// are missing.
+fn complete_characters_end(bytes: &[u8]) -> usize {
+    let Some(lead) = bytes
+        .iter()
+        .rev()
+        .take(4)
+        .position(|byte| byte & 0b1100_0000 != 0b1000_0000)
+        .map(|from_end| bytes.len() - 1 - from_end)
+    else {
+        return bytes.len();
+    };
+    let width = match bytes[lead] {
+        byte if byte & 0b1000_0000 == 0 => 1,
+        byte if byte & 0b1110_0000 == 0b1100_0000 => 2,
+        byte if byte & 0b1111_0000 == 0b1110_0000 => 3,
+        byte if byte & 0b1111_1000 == 0b1111_0000 => 4,
+        _ => return bytes.len(),
+    };
+    if bytes.len() - lead < width {
+        lead
+    } else {
+        bytes.len()
+    }
 }
 
 fn fetch_text_output_value(
@@ -1002,6 +1043,55 @@ mod tests {
             text["capture"]["arguments"]["fetch_call"],
             json!("tool_call:turn:call:result")
         );
+    }
+
+    /// Fetch `body` from `offset` as the tool does: capture up to the
+    /// offset plus the output limit, then decode and cut the capture.
+    fn fetch_body_from(body: &str, max_output_bytes: usize, offset: usize) -> Value {
+        let captured = &body.as_bytes()[..(offset + max_output_bytes).min(body.len())];
+        fetch_text_output_value(
+            &captured_text(captured, captured.len() < body.len()),
+            "https://example.com/data.txt",
+            max_output_bytes,
+            offset,
+            body.len(),
+            &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
+        )
+        .expect("continuable text output")
+    }
+
+    /// A text body whose capture limit falls inside a character is read to
+    /// its end by following each continuation, with every character whole.
+    #[test]
+    fn continuations_through_multibyte_text_return_every_character_whole() {
+        let body = "a😀b€c😀ü😀 end";
+        for max_output_bytes in 4..=9 {
+            let mut offset = 0;
+            let mut read = String::new();
+            loop {
+                let value = fetch_body_from(body, max_output_bytes, offset);
+                read.push_str(value["output"].as_str().unwrap());
+                let Some(next) = value["next_offset_bytes"].as_u64() else {
+                    break;
+                };
+                assert!(body.is_char_boundary(next as usize));
+                assert!(next as usize > offset, "each continuation moves on");
+                offset = next as usize;
+            }
+            assert_eq!(read, body, "limit {max_output_bytes}");
+        }
+    }
+
+    #[test]
+    fn complete_characters_end_drops_only_a_partial_last_character() {
+        let emoji = "😀".as_bytes();
+        for cut in 1..4 {
+            let bytes = [b"ab".as_slice(), &emoji[..cut]].concat();
+            assert_eq!(complete_characters_end(&bytes), 2);
+        }
+        assert_eq!(complete_characters_end("ab😀".as_bytes()), 6);
+        assert_eq!(complete_characters_end(b"plain"), 5);
+        assert_eq!(complete_characters_end(b""), 0);
     }
 
     #[test]

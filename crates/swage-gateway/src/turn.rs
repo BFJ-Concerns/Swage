@@ -1269,8 +1269,10 @@ async fn coordinate_turn(
     let dispatcher = dispatcher_build.dispatcher;
     // What the turn's tools may do, as its dispatcher decides their calls,
     // in both the stored report and the one the live event carries.
-    let effective_tool_permissions =
-        effective_tool_permissions_record(&config, &dispatcher.enforced_approvals());
+    let effective_tool_permissions = effective_tool_permissions_record(
+        dispatcher.permissions(),
+        &dispatcher.enforced_approvals(),
+    );
     report_json["effective_tool_permissions"] =
         serde_json::to_value(&effective_tool_permissions)
             .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
