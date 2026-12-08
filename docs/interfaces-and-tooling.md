@@ -1637,6 +1637,32 @@ question it was waiting on expires. The
 handler's returned
 `message` is shown beside the reply; a failure is shown there instead.
 
+A handler can also ask for a fresh reply, so a plugin can offer its own way
+of redoing a reply. Return `fresh_reply` beside the message, with any JSON
+value as its `data`:
+
+```js
+swage.provide.replyControl("redo_briefly", ({ text }) => ({
+  message: "Asking again, briefly.",
+  fresh_reply: { data: { style: "brief" } },
+}));
+```
+
+Once the handler has finished, the gateway sends the request the reply
+answered again on a new branch, as "Ask again" does, and the conversation
+opens that branch while the reply streams in. A request a hook rewrote is
+sent again as the person typed it. In that turn, each of the plugin's own
+hooks, slots and steps finds what the control asked for in its context as
+`context.replyRequest`: the plugin's name as `plugin`, the `control`, the
+`reply` the control was used on, the `text` the person typed in the
+control's field, and the handler's `data`. No other plugin is handed it,
+and no other turn carries it. A reply that answers no request a person
+sent, such as a scheduled brief's, has nothing to ask again. While the
+conversation is still answering, or holds queued messages, no reply is
+started. In either case the control is shown as failed, with the handler's
+message and why the reply was not started; whatever else the handler did
+stands.
+
 Each invocation is recorded in the session's audit trail before anything
 can take effect: a `plugin_reply_control_started` event, then a
 `plugin_reply_control_call` event for each tool call before it runs and a
@@ -1648,9 +1674,11 @@ question is, with the reply it belongs to. When the handler finishes, a
 `plugin_reply_control_invoked` event carries the revision, control, message
 and its thread, text, every tool call with its arguments and outcome, and
 the handler's message or error, and its outcome: `succeeded`, `failed` or
-`interrupted`. If that last event cannot be written, what the action did
-stands without it, and the request that ran the control reports the
-failure.
+`interrupted`. Where the handler asked for a fresh reply, the event's
+`fresh_reply` carries its `data` with the branch's `thread_id` and the
+`turn_id`, or why it was not started (`not_started`). If that last event
+cannot be written, what the action did stands without it, and the request
+that ran the control reports the failure.
 
 ### The turn graph
 

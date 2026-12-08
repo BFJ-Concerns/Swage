@@ -120,6 +120,7 @@
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
   import ReplyControls from "./ReplyControls.svelte";
   import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
+  import type { StartedReply } from "../protocol/StartedReply";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";
 
   /**
@@ -484,6 +485,13 @@
     }
   }
 
+  // A reply control's fresh reply runs on a branch of its own, opened as
+  // "Ask again" opens its branch while the person is still in the
+  // conversation the control was used in.
+  async function openStartedReply(conversation: string, reply: StartedReply) {
+    await store?.openBranch?.(conversation, reply.branch);
+  }
+
   // What Retry resends for a failed turn, shown on the message holding the
   // turn's account: the request itself when no reply came, or — under a
   // partial reply — the request that partial reply answered.
@@ -707,6 +715,7 @@
               turnId={message.turn_id}
               threadId={message.thread_id ?? threadInView ?? null}
               controls={replyControls}
+              onReplyStarted={openStartedReply}
             />
           {/key}
         {/if}

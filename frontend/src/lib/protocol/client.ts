@@ -55,7 +55,7 @@ import type { RelinkWorkspaceAttachmentRequest } from "./RelinkWorkspaceAttachme
 import type { RememberedAnswerListResponse } from "./RememberedAnswerListResponse";
 import type { RenameSurfaceRequest } from "./RenameSurfaceRequest";
 import type { ReplyControlOffers } from "./ReplyControlOffers";
-import type { ReplyControlResult } from "./ReplyControlResult";
+import type { ReplyControlOutcome } from "./ReplyControlOutcome";
 import type { RestartStatusResponse } from "./RestartStatusResponse";
 import type { RotateSecretRequest } from "./RotateSecretRequest";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
@@ -389,13 +389,13 @@ export async function listReplyControls(id: string): Promise<ReplyControlOffers>
 }
 
 /** Run an offered control on an assistant reply of the conversation. */
-export async function invokeOfferedReplyControl(id: string, messageId: string, controlId: string, body: InvokeOfferedReplyControlRequest): Promise<ReplyControlResult> {
-  return request<ReplyControlResult>("POST", `/api/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/reply-controls/${encodeURIComponent(controlId)}`, body);
+export async function invokeOfferedReplyControl(id: string, messageId: string, controlId: string, body: InvokeOfferedReplyControlRequest): Promise<ReplyControlOutcome> {
+  return request<ReplyControlOutcome>("POST", `/api/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/reply-controls/${encodeURIComponent(controlId)}`, body);
 }
 
 /** Run a plugin's control on an assistant reply of the conversation. */
-export async function invokeReplyControl(id: string, messageId: string, plugin: string, control: string, body: InvokeReplyControlRequest): Promise<ReplyControlResult> {
-  return request<ReplyControlResult>("POST", `/api/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/reply-controls/${encodeURIComponent(plugin)}/${encodeURIComponent(control)}`, body);
+export async function invokeReplyControl(id: string, messageId: string, plugin: string, control: string, body: InvokeReplyControlRequest): Promise<ReplyControlOutcome> {
+  return request<ReplyControlOutcome>("POST", `/api/conversations/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/reply-controls/${encodeURIComponent(plugin)}/${encodeURIComponent(control)}`, body);
 }
 
 /** List a session's surfaces — the work surfaces open with it. */

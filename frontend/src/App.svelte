@@ -383,6 +383,7 @@
       conversationStore.refreshActiveConversation(shouldInstall),
     selectThread: (threadId) => conversationStore.selectThread!(threadId),
     branchFrom: (messageId, before, signal) => conversationStore.branchFrom!(messageId, before, signal),
+    openBranch: (conversationId, branch) => conversationStore.openBranch!(conversationId, branch),
     abandonActiveBranch: () => conversationStore.abandonActiveBranch!(),
   };
 
