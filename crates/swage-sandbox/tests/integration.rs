@@ -204,14 +204,7 @@ async fn bubblewrap_agent_connects_when_socket_lies_under_tmp() {
         config
             .environment
             .insert("HOST_TMP_GRANTED".into(), granted.display().to_string());
-        let mut sandbox = BubblewrapSandbox::new(
-            config,
-            HostLlmHandler::new(|_req: CompletionRequest| async {
-                Err::<swage_core::CompletionResponse, _>(swage_core::SandboxError::IpcError {
-                    message: "no LLM in this test".into(),
-                })
-            }),
-        );
+        let mut sandbox = BubblewrapSandbox::new(config);
         let started = sandbox.spawn_agent().await;
         assert!(
             started.is_ok(),

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { settingsLabels } from "../../protocol/settings-labels";
   import { providerBaseUrlError } from "./provider-endpoint";
-  import type { DiscoveredModel, ModelSettings, ProviderSettings } from "../../types";
+  import type { DiscoveredModel, ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import CodexProviderAuthentication from "./CodexProviderAuthentication.svelte";
@@ -12,7 +12,7 @@
     secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string; onretrysecrets: () => void;
     adapters: readonly ProviderAdapterChoice[]; adapterListing: "loading" | "failed" | "loaded";
     id: string; index: number; provider: ProviderSettings; displayName: string; kindLabel: string;
-    models: [string, ModelSettings][]; defaultModel: string; saved: boolean; baseUrlDraft?: string;
+    models: [string, ModelSettings][]; modelEffortLevels: SettingsResponse["model_effort_levels"]; defaultModel: string; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
     selected: boolean; discoveryWaiting: boolean; query: string; discoveredModels: DiscoveredModel[]; addedModelIds: Set<string>; isPersisting: boolean;
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
@@ -21,7 +21,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, index, provider = $bindable(), displayName, kindLabel, models, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, index, provider = $bindable(), displayName, kindLabel, models, modelEffortLevels, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
   let collapsed = $state(false);
   let manualModelId = $state("");
   // A base URL the page refuses is held as a draft (by the page, so the save
@@ -118,7 +118,7 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p role="status">Model discovery resumes after the provider changes are saved.</p>{/if}
-      <ProviderModelManagement providerId={id} providerName={displayName} {models} {defaultModel} {codexUsable} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
+      <ProviderModelManagement providerId={id} providerName={displayName} {models} {modelEffortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={provider.protocol !== "plugin" && provider.protocol !== "codex"} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
     </div>
   {/if}
 </section>

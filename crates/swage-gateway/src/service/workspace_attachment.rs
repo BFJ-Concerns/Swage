@@ -16,8 +16,6 @@ pub use swage_protocol::client::topic::{
     UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse, WorkspaceAttachmentResponse,
 };
 
-use swage_protocol::client::topic::default_workspace_permissions;
-
 pub struct WorkspaceAttachmentService {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) topic_store: Arc<dyn TopicStore>,
@@ -72,7 +70,7 @@ impl WorkspaceAttachmentService {
                     .to_string()
             });
         let permissions = if req.permissions.is_empty() {
-            default_workspace_permissions()
+            vec!["read".into()]
         } else {
             req.permissions
         };

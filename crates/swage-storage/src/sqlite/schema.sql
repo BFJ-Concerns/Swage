@@ -1370,9 +1370,14 @@ CREATE TRIGGER trg_tool_calls_settled_audit
             'tool_call',
             NEW.id,
             'tool_call',
+            -- A call handed over as another tool and then stopped before
+            -- its execution began ran nothing, so it is not said to have
+            -- run as that tool.
             'tool ' || NEW.tool
-                || CASE WHEN NEW.admitted_tool IS NOT NULL AND NEW.admitted_tool <> NEW.tool
-                        THEN ' ran as ' || NEW.admitted_tool ELSE '' END
+                || CASE WHEN NEW.admitted_tool IS NULL OR NEW.admitted_tool = NEW.tool THEN ''
+                        WHEN json_extract(NEW.execution, '$.stage') = 'not_started'
+                            THEN ' handed over as ' || NEW.admitted_tool
+                        ELSE ' ran as ' || NEW.admitted_tool END
                 || ' ' || NEW.status,
             json_object(
                 'tool', NEW.tool,

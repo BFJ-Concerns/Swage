@@ -11,13 +11,19 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      far its earlier reasoning is sent back as things stand, in the values the argument of \
      that name takes, and `reasoning_replay_source`, which is `model` where that value was \
      set for the model and `provider_default` where the model sets none and its provider's \
-     default applies. `list` also names the default model, which a session uses when \
-     neither the person nor its agent definition picks another. That is the one default \
-     model there is: such a session is served by the provider the default model belongs to, \
-     and no provider is a default apart from it. `update` changes one model's default \
-     effort, changes how far its earlier reasoning is sent back, makes it the default \
-     model, or does any of these in one call, and returns the model's default effort, its \
-     `reasoning_replay` with its source, and the default model, as they then stand.\n\n\
+     default applies. Reasoning cannot be sent back through a provider whose `protocol` is \
+     `codex` or `plugin`: every model on one is listed as `off` from `provider_default`, \
+     and no call changes that. `list` also names the default model, which a session uses \
+     when neither the person nor its agent definition picks another. That is the one \
+     default model there is: such a session is served by the provider the default model \
+     belongs to, and no provider is a default apart from it. `update` changes one model's \
+     default effort, changes how far its earlier reasoning is sent back, makes it the \
+     default model, or does any of these in one call, and returns the model's default \
+     effort, its `reasoning_replay` with its source, and the default model, as they then \
+     stand. An `update` that carries `reasoning_replay` for a model on a `codex` or \
+     `plugin` provider is refused whatever value it gives, null included, and changes \
+     nothing it named; that model's default effort and its place as the default model are \
+     changed by an `update` that leaves `reasoning_replay` out.\n\n\
      It applies when the person asks which providers or models are configured, or asks for \
      one of these settings to be changed. A request to make a provider the default is a \
      request for one of its models to become the default model; where the provider serves \
@@ -55,7 +61,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider with its models and the default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay` and `make_default`."
+                "description": "Use list alone to read every provider with its models and the default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay` and `make_default`, and is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`."
             },
             "provider": {
                 "type": "string",
@@ -73,7 +79,7 @@ pub(super) fn parameters() -> Value {
             "reasoning_replay": {
                 "type": ["string", "null"],
                 "enum": ["off", "tool_rounds", "every_request", null],
-                "description": "For update: how far the model's earlier reasoning is sent back to it on later requests of the same conversation, which many current models that reason before they answer rely on. `every_request` sends it back on the requests that follow a tool result and on every later turn. `tool_rounds` sends it back only within the turn that produced it, on the requests that follow that turn's tool results, and suits a provider that wants earlier turns' reasoning left out. `off` never sends it back, and suits a provider that rejects it. Null clears the model's own setting, so that its provider's default applies: `every_request` where the gateway knows the form the provider takes reasoning in, and `off` where it does not, as for a provider a plugin serves; the result names the value then in force. Reasoning goes back only to the model and provider that produced it, in the form that provider returned it, so this sets how far back it reaches and not its form, and what is sent back takes up room in each request that carries it. A provider whose protocol is `openai-responses` returns reasoning for sending back only when a request asks for it: under the default the gateway asks only for a model it recognises as one that reasons or one with an effort set, while `tool_rounds` or `every_request` set here asks for any model, and `off` for none."
+                "description": "For update: how far the model's earlier reasoning is sent back to it on later requests of the same conversation, which many current models that reason before they answer rely on. Give it only for a model on a provider whose `protocol`, as list returns it, is neither `codex` nor `plugin`: reasoning cannot be sent back through those two, every model on one is `off`, and an update that carries this argument for such a model is refused whatever the value, null included, with nothing else in the call applied. `every_request` sends it back on the requests that follow a tool result and on every later turn. `tool_rounds` sends it back only within the turn that produced it, on the requests that follow that turn's tool results, and suits a provider that wants earlier turns' reasoning left out. `off` never sends it back, and suits a provider that rejects it. Null clears the model's own setting, so that its provider's default, `every_request`, applies; the result names the value then in force. Reasoning goes back only to the model and provider that produced it, in the form that provider returned it, so this sets how far back it reaches and not its form, and what is sent back takes up room in each request that carries it. A provider whose protocol is `openai-responses` returns reasoning for sending back only when a request asks for it: under the default the gateway asks only for a model it recognises as one that reasons or one with an effort set, while `tool_rounds` or `every_request` set here asks for any model, and `off` for none."
             },
             "make_default": {
                 "const": true,

@@ -236,7 +236,7 @@ async fn run_summary_workflow(
         None,
     ))
     .await
-    .map_err(SuccessionError::Summariser)
+    .map_err(|failure| SuccessionError::Summariser(failure.to_string()))
 }
 
 fn summary_text(value: serde_json::Value) -> Result<String, SuccessionError> {
@@ -2595,6 +2595,7 @@ mod tests {
                 agent_id: "agent-a".into(),
                 call_id: None,
                 working_directory: "/work".into(),
+                reply_request: None,
             },
         );
         let provider = RecordingProvider::default();

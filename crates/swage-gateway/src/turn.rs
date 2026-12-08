@@ -34,7 +34,7 @@ use swage_agent::{
     TurnRequest,
 };
 use swage_safety::LeakDetector;
-use swage_sandbox::{Sandbox, llm_handler::HostLlmHandler};
+use swage_sandbox::Sandbox;
 use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::permission::PermissionConfig;
 use swage_tool::permission::RequireApprovalEntry as ToolRequireApprovalEntry;
@@ -249,13 +249,6 @@ pub(super) async fn process_turn_with_composition_and_focus(
     result
 }
 
-/// The turn itself, from admission to settlement. `prepared_turn_id` is
-/// filled in once the turn's record exists, and `held` once the turn holds
-/// its session (from the start for a caller's own turn), so the caller can
-/// settle and hand on a turn that fails after that point. A turn that ends
-/// on its own publishes its ending, clears `prepared_turn_id` and takes
-/// `held` to hand its session on.
-#[allow(clippy::too_many_arguments)]
 /// The graph revision a turn serves under: the active one, less the step a
 /// workflow worker's run serves when the turn is that worker's.
 async fn served_graph(
@@ -277,6 +270,13 @@ async fn served_graph(
     })
 }
 
+/// The turn itself, from admission to settlement. `prepared_turn_slot` is
+/// filled in once the turn's record exists, and `held` once the turn holds
+/// its session (from the start for a caller's own turn), so the caller can
+/// settle and hand on a turn that fails after that point. A turn that ends
+/// on its own publishes its ending, clears `prepared_turn_slot` and takes
+/// `held` to hand its session on.
+#[allow(clippy::too_many_arguments)]
 async fn coordinate_turn(
     state: &AppState,
     session_id: Uuid,
@@ -310,6 +310,7 @@ async fn coordinate_turn(
         attachments,
         origin,
         client_id,
+        reply_request,
     } = input;
 
     let cancel_token = match &authority {
@@ -626,8 +627,10 @@ async fn coordinate_turn(
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
     let active_graph = served_graph(state, workflow_run_id).await?;
-    let slot_context =
-        crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path);
+    let slot_context = swage_plugin::InvocationContext {
+        reply_request,
+        ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
+    };
     let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
     let hook_turn = crate::plugin::slot::HookTurn {
         topic_id: Some(topic_id),

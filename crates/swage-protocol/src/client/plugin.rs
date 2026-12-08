@@ -145,11 +145,20 @@ pub struct InvokeReplyControlRequest {
     pub text: Option<String>,
 }
 
-/// Plain-text feedback from the control's handler after its action finishes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ReplyControlResult {
+/// What a person's use of a reply control came to: the handler's feedback,
+/// and the reply it started where it asked for one.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ReplyControlOutcome {
     pub message: String,
+    pub started_reply: Option<StartedReply>,
+}
+
+/// A fresh reply a reply control started: the branch it runs on and its turn.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct StartedReply {
+    pub branch: super::conversation::ConversationBranchResponse,
+    pub turn_id: Uuid,
 }
 
 /// What a plugin provides, by kind.
