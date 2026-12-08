@@ -131,6 +131,36 @@ describe("reconnect reconciliation", () => {
     expect(store.streamedContent).toBe("");
   });
 
+  it("streams a turn another route starts after its predecessor settled from the record", () => {
+    const messages: MessageView[] = [{
+      role: "assistant", content: "Recovered response", timestamp: "2026-08-24T10:00:00Z",
+      turn_state: "completed", turn_id: "recovered-turn",
+    }];
+    const appendAssistantMessage = vi.fn();
+    const store = createStreamingStore({ conversationStore: {
+      get activeConversation() { return { id: "conv-1", messages }; },
+      appendOptimisticUserMessage: () => {}, appendAssistantMessage,
+    } });
+    store.startTurn("Continue the recovered turn");
+    const generation = store.activeTurnGeneration;
+    store.handleServerEvent({ type: "context_assembled", turn_id: "recovered-turn", report: {} as never }, "conv-1");
+    store.reconcileAfterReconnect(generation, "conv-1", messages, [], false);
+    store.handleServerEvent({ type: "token", content: "late" }, "conv-1");
+    expect(store.streamFor("conv-1").streamedContent).toBe("");
+
+    // A script's socket turn carries no client id; its start alone marks the new output.
+    store.handleServerEvent({ type: "turn_started", turn_id: "script-turn", thread_id: "root-1" }, "conv-1");
+    store.handleServerEvent({ type: "tool_start", call_id: "call-1", tool: "shell", arguments: {} }, "conv-1");
+    store.handleServerEvent({ type: "token", content: "Script reply" }, "conv-1");
+    expect(store.streamFor("conv-1").isStreaming).toBe(true);
+    expect(store.streamFor("conv-1").streamedContent).toBe("Script reply");
+    expect(store.streamFor("conv-1").activeToolCalls).toHaveLength(1);
+    store.handleServerEvent({ type: "turn_complete", turn_id: "script-turn" }, "conv-1");
+    expect(appendAssistantMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ content: "Script reply", turn_id: "script-turn" }), "conv-1",
+    );
+  });
+
   it("keeps a sent request visible when recovery reads before the gateway records it", () => {
     let messages: MessageView[] = [{
       role: "assistant", content: "Previous completed reply",
