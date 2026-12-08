@@ -2,13 +2,15 @@
   The controls installed plugins draw on one assistant reply. A control with a
   text label opens a short form for the optional text before it runs; one
   without runs when pressed. The plugin's answer, or why it failed, is shown
-  beside the controls. A reply that streamed into this view has no recorded
+  beside the controls. A handler that starts a fresh reply hands its branch
+  to `onReplyStarted`, which opens it. A reply that streamed into this view has no recorded
   id yet; its controls are drawn at once and address the reply the gateway
   recorded for its turn, looked up on first use.
 -->
 <script lang="ts">
   import { invokeReplyControl, type AvailableReplyControl } from "../api/plugins";
   import { getConversation, getThread } from "../api/conversations";
+  import type { StartedReply } from "../protocol/StartedReply";
 
   interface Props {
     conversationId: string;
@@ -20,9 +22,11 @@
      * the conversation's own thread is read. */
     threadId?: string | null;
     controls: AvailableReplyControl[];
+    /** Open the branch a control's fresh reply runs on in its conversation. */
+    onReplyStarted?: (conversationId: string, reply: StartedReply) => void | Promise<void>;
   }
 
-  let { conversationId, messageId, turnId, threadId, controls }: Props = $props();
+  let { conversationId, messageId, turnId, threadId, controls, onReplyStarted }: Props = $props();
   let recordedId = $state<string | null>(null);
 
   /** The reply's recorded id: given, or the thread's reply for its turn. */
@@ -48,13 +52,15 @@
     if (running) return;
     running = key(available);
     outcome = null;
+    const conversation = conversationId;
     try {
-      const result = await invokeReplyControl(conversationId, await replyId(), available, input);
+      const result = await invokeReplyControl(conversation, await replyId(), available, input);
       outcome = { message: result.message, failed: false };
       if (opened?.binding === available.binding) {
         opened = null;
         text = "";
       }
+      if (result.started_reply) await onReplyStarted?.(conversation, result.started_reply);
     } catch (err: unknown) {
       outcome = { message: err instanceof Error ? err.message : "The control failed.", failed: true };
     } finally {

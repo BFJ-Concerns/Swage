@@ -137,6 +137,12 @@ export interface ConversationStore {
   selectThread?(threadId: string | null): Promise<void>;
   /** Branch at the anchor and return the child ID once it is in view. */
   branchFrom?(messageId: string, before?: boolean, signal?: AbortSignal): Promise<string | null>;
+  /**
+   * Show a branch of `conversationId` made elsewhere, such as by a reply
+   * control, and list it among its branches; nothing while another
+   * conversation is active.
+   */
+  openBranch?(conversationId: string, branch: ConversationBranch): Promise<void>;
   /** Set the active branch aside and return to the root thread. */
   abandonActiveBranch?(): Promise<void>;
 }
@@ -242,6 +248,14 @@ export function createConversationStore(): ConversationStore & {
     activeConversationStore.set({ ...current, messages: thread.messages });
     activeThreadIdStore.set(threadId);
     markIncomplete(conversationViewKey(activeConversation.id, threadId), false);
+  }
+
+  function listBranch(branch: ConversationBranch): void {
+    branchesStore.update((branches) =>
+      branches.some((listed) => listed.child_thread_id === branch.child_thread_id)
+        ? branches
+        : [...branches, branch],
+    );
   }
 
   function replaceActiveConversationIfCurrent(conversation: ConversationDetail): void {
@@ -828,12 +842,21 @@ export function createConversationStore(): ConversationStore & {
       if (!sameView() || !parentThreadId) return null;
       const branch = await api.createBranch(id, parentThreadId, messageId, before);
       if (!sameConversation()) return null;
-      branchesStore.update((branches) => [...branches, branch]);
+      listBranch(branch);
       if (!sameView()) return null;
       await showThread(branch.child_thread_id, sameView);
       return sameConversation() && get(activeThreadIdStore) === branch.child_thread_id
         ? branch.child_thread_id
         : null;
+    },
+
+    async openBranch(conversationId, branch) {
+      if (get(activeConversationStore)?.id !== conversationId) return;
+      const request = selectionRequest;
+      const sameConversation = () =>
+        request === selectionRequest && get(activeConversationStore)?.id === conversationId;
+      listBranch(branch);
+      await showThread(branch.child_thread_id, sameConversation);
     },
 
     async abandonActiveBranch() {

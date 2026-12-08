@@ -924,6 +924,30 @@ describe("threads and branches", () => {
     expect(store.activeThreadId).toBe("branch-2");
   });
 
+  it("opens a branch made elsewhere in its conversation, and not in another", async () => {
+    vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
+    vi.mocked(api.listBranches).mockResolvedValue([]);
+    vi.mocked(api.getThread).mockResolvedValue({
+      id: "branch-3",
+      session_id: "conv-1",
+      agent_id: "gateway",
+      state: "processing",
+      messages: [],
+      branch: makeBranch("branch-3"),
+    });
+    const store = createConversationStore();
+    await store.selectConversation("conv-1");
+
+    await store.openBranch!("conv-2", makeBranch("branch-3"));
+    expect(store.branches).toEqual([]);
+    expect(store.activeThreadId).toBeNull();
+
+    await store.openBranch!("conv-1", makeBranch("branch-3"));
+    await store.openBranch!("conv-1", makeBranch("branch-3"));
+    expect(store.branches?.map((b) => b.child_thread_id)).toEqual(["branch-3"]);
+    expect(store.activeThreadId).toBe("branch-3");
+  });
+
   it("a message appended while a branch is active belongs to that branch", async () => {
     vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
     vi.mocked(api.listBranches).mockResolvedValue([makeBranch("branch-1")]);
