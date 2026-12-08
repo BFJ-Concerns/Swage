@@ -93,7 +93,7 @@ impl Tool for WorkflowSaveTool {
                 },
                 "name": {
                     "type": "string",
-                    "description": "The workflow's name in this topic, in letters, digits, hyphens and underscores. Where the script's own `meta` header declares a name, that name is used in place of this one."
+                    "description": "The workflow's name in this topic: ASCII letters, digits, hyphens and underscores, 64 characters at most. On `save`, the name to keep the script under, unless the script's own `meta` header declares a `name`, which is then used in place of this one. On `update`, the name of the workflow to change, as the topic keeps it; the workflow keeps that name, and a `name` in the replacement script's `meta` header does not rename it. To keep a script under another name, `save` it under that name: that is a separate workflow, and this one stays as it is."
                 },
                 "source": {
                     "type": "string",
