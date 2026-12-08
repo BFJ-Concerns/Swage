@@ -526,7 +526,9 @@ requests ask the model for short replies, resolved by
 `SettledAnswer`: the model's own value, else true only for an
 `openai-responses` provider whose `request_base_url()` host is
 `api.openai.com` and a model id `gpt-<n>…` with `n` ≥ 5 and no `-chat`
-part. `ProviderConfig::with_short_replies` (set in `startup.rs` from
+part. A session's draw at `turn.short_replies_default` answers for a model that
+sets none (see agents-and-permissions.md).
+`ProviderConfig::with_short_replies` (set in `startup.rs` from
 `EntryServing`) carries it, and the Responses adapter sends
 `text: {"verbosity": "low"}` where it is true; no other adapter sends a
 reply-length preference.

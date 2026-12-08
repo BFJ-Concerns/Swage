@@ -1086,6 +1086,9 @@ round after tool rounds returns none; sets
 `AgentConfig::closing_account_request`), `turn.reasoning_replay_default`
 (the earlier-reasoning reach for a model with no `reasoning_replay` of its
 own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
+`turn.short_replies_default` (the short-replies answer for a model with no
+`short_replies` of its own; see
+[Short replies](interfaces-and-tooling.md#short-replies)),
 `browser.snapshot_priority` (which subtrees an over-limit browser snapshot
 elides last) and `prompts.delivered_material_frame`
 (the frame around material another conversation wrote — a delegated agent's
@@ -1173,6 +1176,11 @@ Outside `context.assembly`, use the choices registered by the gateway.
 runs at turn admission, so it binds when the session starts its first turn
 and later turns reuse the record. A model's own `reasoning_replay`
 overrides it.
+`turn.short_replies_default` offers only `model_default` and binds the same
+way. A drawn answer is written into the turn's configuration for each model
+with no `short_replies` of its own
+(`turn::configuration::with_drawn_short_replies`), so the turn's provider is
+built with it; a model's own `short_replies` overrides it.
 `browser.snapshot_priority` offers `page-outline` (default: subtrees holding
 a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved
