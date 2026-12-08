@@ -599,7 +599,7 @@ mod tests {
         use crate::store::AuditStore;
         let (storage, topic_id, observation_id) = fixture().await;
         let created = card(&storage, topic_id, observation_id, "Audit card").await;
-        storage
+        let retirement = storage
             .retire_orientation_card(topic_id, created.id, "agent-beta".into(), None)
             .await
             .unwrap();
@@ -615,5 +615,8 @@ mod tests {
             .unwrap();
         assert_eq!(authored.metadata["actor"], "agent-alpha");
         assert_eq!(retired.metadata["actor"], "agent-beta");
+        // Each event carries the time of the change it records.
+        assert_eq!(authored.created_at, created.created_at);
+        assert_eq!(retired.created_at, retirement.created_at);
     }
 }
