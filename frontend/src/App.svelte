@@ -34,6 +34,7 @@
     createStreamingStore,
     withConversationAutoCreate,
     type ConversationCreation,
+    type WaitingSend,
   } from "./lib/stores/streaming";
   import { createTopicStore } from "./lib/stores/topics";
   import { watchOpenConversation } from "./lib/open-conversation-updates";
@@ -55,9 +56,15 @@
 
   const topicStore = createTopicStore();
   let streamingStore: ReturnType<typeof createStreamingStore>;
-  const conversationStore = createConversationStore((record, threadId, checkMissing) => {
-    streamingStore.reconcileWaitingSends(record.id, threadId, record.messages, record.queued, checkMissing);
-  });
+  const waitingSendsBeforeReconnect = new WeakSet<WaitingSend>();
+  const conversationStore = createConversationStore(
+    (record, threadId, checkMissing) => {
+      streamingStore.reconcileWaitingSends(record.id, threadId, record.messages, record.queued, checkMissing);
+    },
+    (conversationId, threadId) => new Set(streamingStore.streamFor(conversationId).waitingSends
+      .filter((send) => send.thread_id === threadId && waitingSendsBeforeReconnect.has(send))
+      .map((send) => send.client_id)),
+  );
 
   // A turn can outlive its socket and the view that sent it. Keep its
   // thread and generation until the gateway record accounts for the ending.
@@ -65,7 +72,6 @@
     generation: number;
     threadId: string | null;
     reportMissingRequest: boolean;
-    checkMissing?: ReadonlySet<string>;
     stopping?: boolean;
     ending?: {
       accepts(record: ConversationDetail): boolean;
@@ -93,7 +99,6 @@
       accepts: ending?.accepts,
       before: ending?.visibleMessages,
       reportFailure: true,
-      checkMissing: recovery.checkMissing,
     });
     if (!record || !isCurrent()) return;
     if (ending) {
@@ -136,11 +141,13 @@
     onReconnect: (conversationId, sentPendingMessages) => {
       streamingStore.clearConnectionError(conversationId);
       const stream = streamingStore.streamFor(conversationId);
-      // Frames flushed on reconnect may still be on their way when HTTP
-      // returns. Only check sends that predate a reconnect with no flush.
-      const checkMissing = sentPendingMessages
-        ? undefined
-        : new Set(stream.waitingSends.map((send) => send.client_id));
+      // Frames flushed on reconnect may still be on their way. Keep earlier
+      // sends eligible for later reads if the first read fails or finds a turn running.
+      if (!sentPendingMessages) {
+        for (const send of stream.waitingSends) {
+          if (!send.unconfirmed) waitingSendsBeforeReconnect.add(send);
+        }
+      }
       if (connectionStore.hasLocalStream(conversationId)) {
         recoveringTurns.set(conversationId, {
           generation: stream.activeTurnGeneration,
@@ -148,7 +155,6 @@
           // A frame sent on this socket may still be on its way when the
           // HTTP read completes. Wait for the gateway to account for it.
           reportMissingRequest: !sentPendingMessages,
-          checkMissing,
         });
       }
       const recovery = recoveringTurn(conversationId);
@@ -160,7 +166,7 @@
       }
       if (recovery) threads.delete(conversationStore.branchIdFor(conversationId, recovery.threadId));
       for (const threadId of threads) {
-        void conversationStore.refreshConversationRecord(conversationId, threadId, { reportFailure: true, checkMissing });
+        void conversationStore.refreshConversationRecord(conversationId, threadId, { reportFailure: true });
       }
     },
   });

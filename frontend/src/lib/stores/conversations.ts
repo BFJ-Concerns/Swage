@@ -24,8 +24,6 @@ type RecordRefresh = {
   reportFailure?: boolean;
   /** A branch switch reads its transcript and keeps the conversation's shared queue. */
   refreshQueue?: boolean;
-  /** Only these waiting sends predate the read and can be reported missing. */
-  checkMissing?: ReadonlySet<string>;
   /** Local rows present when this ending was first observed, including on retries. */
   before?: MessageView[];
 };
@@ -164,6 +162,7 @@ const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "a
 
 export function createConversationStore(
   onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: ReadonlySet<string>) => void,
+  waitingSendsToCheck?: (id: string, threadId: string | null) => ReadonlySet<string>,
 ): ConversationStore & {
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
@@ -219,6 +218,7 @@ export function createConversationStore(
     shouldInstall: () => boolean,
     onSelected?: (record: ConversationDetail) => void,
   ): Promise<void> {
+    const checkMissing = waitingSendsToCheck?.(id, null);
     const [detail, branches] = await Promise.all([
       api.getConversation(id),
       api.listBranches(id),
@@ -229,7 +229,7 @@ export function createConversationStore(
     activeThreadIdStore.set(null);
     branchesStore.set(branches);
     markIncomplete(conversationViewKey(id, null), false);
-    onRecordRead?.(detail, null);
+    onRecordRead?.(detail, null, checkMissing);
     onSelected?.(detail);
   }
 
@@ -248,7 +248,7 @@ export function createConversationStore(
       isCurrent: () => selectionRequest === conversation && threadSelection === selection &&
         get(activeConversationStore)?.id === active.id,
       reportFailure: true,
-      refreshQueue: false,
+      refreshQueue: get(incompleteRecords).has(conversationViewKey(active.id, threadId)),
     });
   }
 
@@ -332,7 +332,7 @@ export function createConversationStore(
     threadId: string | null,
     {
       isCurrent = () => true, accepts = () => true, reportFailure = false,
-      refreshQueue = true, before, checkMissing,
+      refreshQueue = true, before,
     }: RecordRefresh = {},
   ): Promise<ConversationDetail | undefined> {
     const read = ++nextRecordRead;
@@ -341,20 +341,29 @@ export function createConversationStore(
     const heldBefore = new Set(initial?.id === id ? initial.queued?.map((input) => input.id) : []);
     let branchId = branchIdFor(id, threadId);
     const canInstall = (key: string) => isCurrent() && read > (installedTranscriptReads.get(key) ?? 0);
-    const knownConversation = !refreshQueue && branchId !== null && initial?.id === id ? initial : undefined;
+    const checkMissing = waitingSendsToCheck?.(id, branchId);
+    const checkingMissing = Boolean(checkMissing?.size);
+    const knownConversation = !refreshQueue && !checkingMissing && branchId !== null && initial?.id === id
+      ? initial : undefined;
 
     let record: ConversationDetail;
+    let threadProcessing = false;
     try {
       const [root, thread] = await Promise.all([
         knownConversation ?? api.getConversation(id),
-        branchId !== null && (knownConversation || rootThreads.has(id)) ? api.getThread(branchId) : undefined,
+        // For a missing-send check, read the queue first. A send drained
+        // between the reads can then appear in the queue or in the transcript.
+        !checkingMissing && branchId !== null && (knownConversation || rootThreads.has(id))
+          ? api.getThread(branchId) : undefined,
       ]);
       rememberRoot(root);
       // The first read of a newly created conversation may be the one
       // that resolves a queued turn's explicit thread id to the root.
       branchId = branchIdFor(id, threadId);
       if (!isCurrent()) return;
-      record = branchId === null ? root : { ...root, messages: (thread ?? await api.getThread(branchId)).messages };
+      const branch = branchId === null ? undefined : thread ?? await api.getThread(branchId);
+      threadProcessing = branch?.state === "processing";
+      record = branch ? { ...root, messages: branch.messages } : root;
     } catch (error) {
       if (!reportFailure) throw error;
       const key = conversationViewKey(id, branchId);
@@ -369,8 +378,8 @@ export function createConversationStore(
       return;
     }
 
-    // Waiting sends can use the record even when a newer read installed the view.
-    onRecordRead?.(record, branchId, checkMissing);
+    // A superseded read can still confirm a send, but cannot report one missing.
+    onRecordRead?.(record, branchId, canInstall(key) && !threadProcessing ? checkMissing : undefined);
     if (!canInstall(key)) return;
     installedTranscriptReads.set(key, read);
     markIncomplete(key, false);

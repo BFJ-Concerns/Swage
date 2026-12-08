@@ -268,13 +268,18 @@ describe("ambient channel control path", () => {
     expect(wsClient.connect).toHaveBeenLastCalledWith("conv-2");
   });
 
-  async function sendDraft(): Promise<void> {
-    await tick();
+  function fillDraft(text: string): HTMLTextAreaElement {
     const draft = document.querySelector<HTMLTextAreaElement>("textarea")!;
     flushSync(() => {
-      draft.value = "First message";
+      draft.value = text;
       draft.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    return draft;
+  }
+
+  async function sendDraft(): Promise<void> {
+    await tick();
+    fillDraft("First message");
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
   }
 
@@ -530,6 +535,86 @@ describe("ambient channel control path", () => {
     expect(replies()[0].classList.contains("streaming")).toBe(false);
     expect(document.querySelector(".action.send")).not.toBeNull();
   });
+
+  it.each(["failed", "processing"] as const)(
+    "checks waiting sends again after an empty branch returns %s on reconnect",
+    async (firstRead) => {
+      const branch = {
+        child_thread_id: "empty-branch", parent_thread_id: "root-1", branched_from_message_id: "m-0",
+        state: "idle", created_at: "2026-08-29T10:00:01Z",
+      };
+      const held = {
+        id: "held", client_id: "other-send", content: "Already held by the gateway",
+        origin: "user" as const, attachments: [], thread_id: branch.child_thread_id,
+        queued_at: "2026-08-29T10:00:02Z",
+      };
+      const readBranch = vi.mocked(getThread);
+      const empty = { id: branch.child_thread_id, session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [] };
+      readBranch.mockResolvedValue(empty);
+      vi.mocked(listBranches).mockResolvedValue([branch]);
+      vi.mocked(getConversation).mockImplementation(async (id: string) => ({
+        ...detail(id), root_thread_id: "root-1", queued: [held],
+      }));
+      onTestFinished(() => {
+        vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id));
+        vi.mocked(listBranches).mockResolvedValue([]);
+        readBranch.mockReset();
+      });
+      await mountAppOnConversation();
+      const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+      const receive = wsClient.onEvent.mock.lastCall![0];
+      setStatus("connected");
+
+      await sendDraft();
+      receive({ type: "turn_started", turn_id: "main-turn", thread_id: "root-1", client_id: wsClient.send.mock.lastCall![0].client_id });
+
+      function selectThread(threadId: string) {
+        const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active thread"]')!;
+        selector.value = threadId;
+        selector.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      const button = (label: string) => Array.from(document.querySelectorAll("button"))
+        .find((candidate) => candidate.textContent?.trim() === label);
+      const waiting = () => Array.from(document.querySelectorAll('[aria-label="Waiting message"]'));
+      function sendFollowUp(text: string) {
+        const draft = fillDraft(text);
+        flushSync(() => draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      }
+      selectThread(branch.child_thread_id);
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(held.content));
+      sendFollowUp("Waiting on this branch");
+      expect(waiting()[0]?.textContent).toContain("Waiting on this branch");
+      expect(waiting()[0]?.textContent).toContain("You · waiting");
+
+      if (firstRead === "failed") readBranch.mockRejectedValue(new Error("gateway unavailable"));
+      else readBranch.mockResolvedValue({ ...empty, state: "processing" });
+      readBranch.mockClear();
+      setStatus("reconnecting");
+      setStatus("connected", undefined, false);
+      await vi.waitFor(() => expect(readBranch).toHaveBeenCalledOnce());
+      await tick();
+      expect(waiting()[0]?.textContent).toContain("You · waiting");
+      expect(button("Send again")).toBeUndefined();
+
+      sendFollowUp("Sent after reconnect");
+      readBranch.mockResolvedValue(empty);
+      if (firstRead === "failed") {
+        expect(document.body.textContent).toContain("Could not recover the complete conversation");
+        expect(button("Retry reading thread")).toBeDefined();
+        button("Retry reading thread")!.click();
+      } else {
+        selectThread("");
+        await vi.waitFor(() => expect(waiting()).toHaveLength(0));
+        selectThread(branch.child_thread_id);
+      }
+      await vi.waitFor(() => expect(waiting()[0]?.textContent).toContain("not confirmed"));
+      expect(button("Send again")).toBeDefined();
+      expect(button("Clear")).toBeDefined();
+      expect(waiting()[1]?.textContent).toContain("Sent after reconnect");
+      expect(waiting()[1]?.textContent).toContain("You · waiting");
+      expect(button("Retry reading thread")).toBeUndefined();
+    },
+  );
 
   function mockSessionSignal() {
     const listeners: Array<(event: ServerEvent) => void> = [];
