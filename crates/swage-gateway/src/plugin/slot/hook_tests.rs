@@ -102,7 +102,11 @@ async fn captured_direct_and_shared_hooks_keep_their_veto_until_disabled() {
             r#"swage.provide.hook("tool_call", () => ({ action: "continue" }));"#,
         )
         .await;
-        let hook = PluginCallHook::new(hooks.attached, None);
+        let hook = PluginCallHook::new(
+            hooks.attached,
+            None,
+            swage_core::RegisteredSecretValues::default(),
+        );
         let tool_context = swage_tool::context::MockToolContext::new("gateway", "session");
         let result = hook
             .before_dispatch("sample", json!({}), &tool_context)

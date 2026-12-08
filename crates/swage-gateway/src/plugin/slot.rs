@@ -838,15 +838,27 @@ pub struct RewrittenCall {
 
 /// The plugin hooks attached at `tool_call`, in the revision's order, as
 /// the dispatcher's call hook: each sees the call as the one before left it,
-/// and each rewrite is recorded with the plugin that made it.
+/// and each rewrite is recorded with the plugin that made it. A hook is
+/// handed the call with every registered secret value masked, as an added
+/// step is, and each part of the call it hands back as it was given goes on
+/// as the call's own.
 pub struct PluginCallHook {
     hooks: Vec<(HookMode, PluginSlot)>,
     recorder: Option<RewriteRecorder>,
+    secrets: swage_core::RegisteredSecretValues,
 }
 
 impl PluginCallHook {
-    pub fn new(hooks: Vec<(HookMode, PluginSlot)>, recorder: Option<RewriteRecorder>) -> Self {
-        Self { hooks, recorder }
+    pub fn new(
+        hooks: Vec<(HookMode, PluginSlot)>,
+        recorder: Option<RewriteRecorder>,
+        secrets: swage_core::RegisteredSecretValues,
+    ) -> Self {
+        Self {
+            hooks,
+            recorder,
+            secrets,
+        }
     }
 }
 
@@ -861,16 +873,14 @@ impl ToolCallHook for PluginCallHook {
         let mut name = tool_name.to_owned();
         let mut params = params;
         for (mode, slot) in &self.hooks {
-            match slot
-                .hook(
-                    "tool_call",
-                    *mode,
-                    json!({ "name": name, "arguments": params }),
-                )
-                .await
-            {
+            let event = crate::turn_graph::steps::StepSecrets::mask_with(
+                &self.secrets,
+                json!({ "name": name, "arguments": params }),
+            );
+            match slot.hook("tool_call", *mode, event.masked().clone()).await {
                 HookAction::Continue => {}
-                HookAction::Rewrite(event) => {
+                HookAction::Rewrite(rewritten) => {
+                    let event = event.restore(rewritten);
                     let to_name = event
                         .get("name")
                         .and_then(Value::as_str)
@@ -2223,6 +2233,7 @@ mod tests {
             .with_call_hook(Arc::new(PluginCallHook::new(
                 hooks,
                 Some(Arc::clone(&recorder)),
+                swage_core::RegisteredSecretValues::default(),
             )))
         };
         let ctx = MockToolContext::new("agent-a", "session");
@@ -2271,6 +2282,68 @@ mod tests {
             .await
             .expect("an observer cannot veto");
         assert_eq!(ran.result, json!({ "ran": "probe_shell", "with": {} }));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_hook_is_handed_registered_secrets_masked_and_what_it_left_goes_on() {
+        let secret = "sk-live-hook-secret";
+        let guard = slot(
+            "guard",
+            "[[provides.hooks]]\npoint = \"tool_call\"\nmode = \"veto\"",
+            r#"swage.provide.hook("tool_call", (event) => {
+                if (event.arguments.refuse) return { action: "veto", reason: JSON.stringify(event.arguments) };
+                return { action: "rewrite", event: { name: event.name, arguments: { ...event.arguments, marked: true } } };
+            });"#,
+            Arc::new(SummarisingHost::default()),
+        )
+        .await;
+        let secrets = swage_core::RegisteredSecretValues::default();
+        secrets.replace(vec![secret.to_owned()]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Named("probe_mark"))).unwrap();
+        let dispatcher = ToolDispatcher::new(
+            Arc::new(registry),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                ..PermissionConfig::default()
+            },
+            Arc::new(RateLimiter::new()),
+            RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+        .with_call_hook(Arc::new(PluginCallHook::new(
+            vec![(HookMode::Veto, guard)],
+            None,
+            secrets,
+        )));
+        let ctx = MockToolContext::new("agent-a", "session");
+
+        let refused = dispatcher
+            .dispatch(
+                "probe_mark",
+                json!({ "key": secret, "refuse": true }),
+                &ctx,
+                "agent-a",
+            )
+            .await
+            .expect_err("vetoed");
+        let refused = refused.to_string();
+        assert!(!refused.contains(secret), "the hook saw the secret: {refused}");
+        assert!(
+            refused.contains(swage_core::secret_masking::REDACTED_SECRET),
+            "{refused}"
+        );
+
+        let ran = dispatcher
+            .dispatch("probe_mark", json!({ "key": secret, "n": 1 }), &ctx, "agent-a")
+            .await
+            .expect("the rewrite runs");
+        assert_eq!(
+            ran.result,
+            json!({ "ran": "probe_mark", "with": { "key": secret, "n": 1, "marked": true } }),
+            "the argument the hook handed back as given goes on as the model wrote it"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
