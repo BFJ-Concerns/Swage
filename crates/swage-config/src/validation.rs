@@ -826,11 +826,16 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
-        // A listing that says the model takes no effort is a fact about the
-        // model, not a contradiction in what the owner wrote: a default
-        // effort over it resolves to none, as the turn's record says.
+        // Only what the owner wrote and the protocol documents can refuse a
+        // default effort. A row a listing has been read for follows what the
+        // listing says, and that changes without the owner: a listing that
+        // says the model takes no effort, or stops saying it takes one, is a
+        // fact about the model, not a contradiction in what the owner wrote,
+        // and a default effort over it resolves to none, as the turn's
+        // record says. Judging it here would also refuse the listing's own
+        // refresh.
         if let (Some(protocol), Some(level)) = (protocol, model.default_effort)
-            && model.listed.effort.is_none()
+            && model.listed.is_empty()
             && model.served_effort(protocol) == swage_core::EffortCapability::None
         {
             problems.push(make_problem(
@@ -2933,6 +2938,56 @@ message_ttl_secs = 86400
                     can_disable: false,
                 }),
             )
+            .is_empty()
+        );
+    }
+
+    /// A row a listing has been read for keeps its default effort whatever
+    /// the listing says of effort, so a listing that stops declaring levels
+    /// the default was chosen from does not make its own refresh invalid.
+    #[test]
+    fn a_default_effort_on_a_listed_row_is_not_judged_by_the_listing() {
+        use swage_protocol::client::settings::Effort;
+        let problems_with = |listed: crate::ListedCapabilities| {
+            let mut config = ResolvedConfig::default();
+            config.models.default = "m".into();
+            config.models.entries.insert(
+                "m".into(),
+                crate::ModelEndpointConfig {
+                    provider_id: "p".into(),
+                    model_id: "local-model".into(),
+                    default_effort: Some(Effort::High),
+                    listed,
+                    ..Default::default()
+                },
+            );
+            config.providers.entries.insert(
+                "p".into(),
+                crate::ProviderEndpointConfig {
+                    protocol: crate::Protocol::OpenAi,
+                    base_url: Some("http://127.0.0.1:8080/v1".into()),
+                    ..Default::default()
+                },
+            );
+            validate_resolved_catalog_references(&config, Path::new("config.toml"))
+        };
+        assert_eq!(
+            problems_with(crate::ListedCapabilities::default()).len(),
+            1,
+            "an unlisted row is judged by its own answer and its protocol"
+        );
+        assert!(
+            problems_with(crate::ListedCapabilities {
+                name: Some("Local".into()),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+        assert!(
+            problems_with(crate::ListedCapabilities {
+                effort: Some(swage_core::EffortCapability::None),
+                ..Default::default()
+            })
             .is_empty()
         );
     }

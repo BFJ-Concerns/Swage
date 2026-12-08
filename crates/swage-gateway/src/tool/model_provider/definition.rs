@@ -42,9 +42,11 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      a `codex` or `plugin` provider is refused whatever value it gives, null included, and \
      changes nothing it named; that model's other settings are changed by an `update` \
      that leaves `reasoning_replay` out. An `update` that gives a `default_effort` level \
-     to a model that takes no effort setting is refused in the same way, with an error \
-     that names the model and says to remove the setting; that model's other settings are \
-     changed by an `update` that leaves `default_effort` out. An `update` that sets \
+     to a model that takes no effort setting, by its own answer or its protocol's, and has \
+     no provider listing read for it, is refused in the same way, with an error that names \
+     the model and says to remove the setting; that model's other settings are changed by \
+     an `update` that leaves `default_effort` out. A default effort on a model whose \
+     listing says it takes none is kept, and its requests carry none. An `update` that sets \
      `reads_images` to true for a model on a `codex` or `plugin` provider is refused in \
      the same way.\n\n\
      It applies when the person asks which providers or models are configured, or asks for \
@@ -100,7 +102,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider with its models and the installation's default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images`, `supports_tools` and `make_default`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`, sets `reads_images` to true for such a model, or gives a `default_effort` level to a model that takes no effort setting."
+                "description": "Use list alone to read every provider with its models and the installation's default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images`, `supports_tools` and `make_default`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`, sets `reads_images` to true for such a model, or gives a `default_effort` level to a model that takes no effort setting and has no provider listing read for it."
             },
             "provider": {
                 "type": "string",
@@ -113,7 +115,7 @@ pub(super) fn parameters() -> Value {
             "default_effort": {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
-                "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. A model whose list is empty takes no effort setting: no request to it would carry one, so an update that gives it any level, `off` included, is refused with nothing else in the call applied, and the error names the model and says to remove the setting. Call again without this argument to change that model's other settings; this tool cannot make a model take an effort setting. Null clears the model's own default, so that the default its provider's listing declares applies, if it declares one; otherwise requests to the model then carry no effort setting."
+                "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. A model whose list is empty takes no effort setting: no request to it would carry one. Where no provider listing has been read for it, an update that gives it any level, `off` included, is refused with nothing else in the call applied, and the error names the model and says to remove the setting; where its listing says it takes none, the level is kept and its requests carry none. Call again without this argument to change that model's other settings; this tool cannot make a model take an effort setting. Null clears the model's own default, so that the default its provider's listing declares applies, if it declares one; otherwise requests to the model then carry no effort setting."
             },
             "reasoning_replay": {
                 "type": ["string", "null"],
