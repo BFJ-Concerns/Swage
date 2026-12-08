@@ -556,6 +556,15 @@ describe("ambient channel control path", () => {
     expect(window.location.hash).toBe("");
     expect(document.querySelector(".source-target")).toBeNull();
     expect(window.history.length).toBe(historyLength);
+
+    const currentSession = document.querySelector<HTMLButtonElement>(".conversation-item.active .conversation-select-btn");
+    expect(currentSession).not.toBeNull();
+    currentSession!.click();
+    await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
+      .toContain("History of conv-1"));
+    expect(window.location.search).toBe("");
+    expect(threads.value).toBe("");
+    expect(document.getElementById("branch-branch-1-message-12")).toBeNull();
   });
 
   it("shows a branch's reply once when returning after its ending was missed off-screen", async () => {
