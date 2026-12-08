@@ -1284,18 +1284,29 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let source = r#"return await agent("return a JSON object", {
+    let source = r#"const failed = await agent("return a JSON object", {
         model: "pinned", fallbackModel: "fallback",
         schema: {type: "object", required: ["answer"]}, maxAttempts: 2,
         identity: true, label: "schema leg", phase: "fan-in"
-    });"#;
+    });
+    const budget = await budgetSnapshot();
+    let refusal = null;
+    try {
+        await agent("must not pass the token gate", {model: "pinned"});
+    } catch (error) {
+        refusal = String(error);
+    }
+    return {...failed, budget, refusal};"#;
     let Json(started) = start_inline_run(
         State(state.clone()),
         Path(topic.id),
         Json(StartInlineWorkflowRunRequest {
             source: source.into(),
             args: Value::Null,
-            budget: None,
+            budget: Some(swage_protocol::client::workflow::WorkflowBudget {
+                max_total_tokens: Some(12),
+                ..Default::default()
+            }),
         }),
     )
     .await
@@ -1308,6 +1319,15 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
         .expect("run")
         .expect("present");
     assert_eq!(completed.state, "completed");
+    let output = completed.final_output.as_ref().expect("workflow output");
+    assert_eq!(output["budget"]["usage_unavailable_calls"], 1);
+    assert_eq!(output["budget"]["remaining"], Value::Null);
+    assert!(
+        output["refusal"]
+            .as_str()
+            .is_some_and(|error| error.contains("BudgetUsageUnavailableError")),
+        "unknown spend must close the token gate: {output}"
+    );
     assert_eq!(
         completed
             .final_output
@@ -1348,7 +1368,7 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
         .list_workflow_journal(started.id)
         .await
         .expect("journal");
-    assert_eq!(journal.len(), 2);
+    assert_eq!(journal.len(), 4);
     let agent_call = journal
         .iter()
         .find(|entry| entry.kind == "agent_call")
@@ -1365,9 +1385,16 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             .iter()
             .find(|entry| entry.kind == "terminal_budget")
             .expect("terminal budget audit")
-            .status,
-        "completed"
+            .result
+            .as_ref()
+            .expect("terminal budget reading")["usage_unavailable_calls"],
+        1
     );
+    let reconstructed = super::super::budget::terminal_budget_accounting_from_journal(
+        &journal,
+        &swage_protocol::client::workflow::WorkflowBudget::default(),
+    );
+    assert_eq!(reconstructed.usage_unavailable_calls, 1);
     assert_eq!(
         provider.requests.lock().expect("requests").len(),
         2,
@@ -1394,11 +1421,11 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
         .list_workflow_journal(started.id)
         .await
         .expect("journal");
-    assert_eq!(replayed_journal.len(), 2);
+    assert_eq!(replayed_journal.len(), 4);
     assert_eq!(
         replayed_journal
             .iter()
-            .filter(|entry| entry.kind == "agent_call")
+            .filter(|entry| entry.kind == "agent_call" && entry.dispatch_attempts.is_some())
             .count(),
         1
     );

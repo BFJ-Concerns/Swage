@@ -36,6 +36,12 @@ pub(super) struct TokenBudgetState {
     pub(super) usage_unavailable_calls: u32,
 }
 
+impl TokenBudgetState {
+    pub(super) fn note_unavailable_usage(&mut self) {
+        self.usage_unavailable_calls = self.usage_unavailable_calls.saturating_add(1);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RouteTokenBudgetState {
     pub(super) default: TokenBudgetState,
@@ -284,11 +290,23 @@ pub(super) async fn record_terminal_budget(
     complete_terminal_budget_entry(state, intent.id, reading).await
 }
 
-fn journal_entry_uses_fallback_budget(
+pub(super) fn journal_entry_uses_fallback_budget(
     entry: &WorkflowJournalRecord,
     budget: &WorkflowBudget,
 ) -> bool {
     journal_entry_provider_route(entry).is_none_or(|route| !budget.per_route.contains_key(route))
+}
+
+/// Failed dispatches lack a settled usage result. A recorded attempt means
+/// the worker could have spent tokens, even if no turn was resolved.
+pub(super) fn fallback_call_may_have_spent(
+    entry: &WorkflowJournalRecord,
+    budget: &WorkflowBudget,
+) -> bool {
+    entry.kind == "agent_call"
+        && entry.dispatch_attempts.is_some()
+        && entry.termination.is_none()
+        && journal_entry_uses_fallback_budget(entry, budget)
 }
 
 fn journal_entry_provider_route(entry: &WorkflowJournalRecord) -> Option<&str> {
@@ -374,10 +392,13 @@ pub(super) fn terminal_budget_accounting_from_journal(
     budget: &WorkflowBudget,
 ) -> RouteTokenBudgetState {
     let mut accounting = RouteTokenBudgetState::default();
-    for entry in journal
-        .iter()
-        .filter(|entry| entry.kind == "agent_call" && entry.status == "completed")
-    {
+    for entry in journal.iter().filter(|entry| entry.kind == "agent_call") {
+        if entry.status == "failed" && fallback_call_may_have_spent(entry, budget) {
+            accounting.default.note_unavailable_usage();
+        }
+        if entry.status != "completed" {
+            continue;
+        }
         let route = journal_entry_provider_route(entry).unwrap_or("default");
         let known_usage = entry.result.as_ref().and_then(journal_result_known_usage);
         let ledger = if journal_entry_uses_fallback_budget(entry, budget) {

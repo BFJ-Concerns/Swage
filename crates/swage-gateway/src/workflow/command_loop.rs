@@ -26,8 +26,9 @@ use super::agent_call::{
 };
 use super::budget::{
     RouteAdmission, RouteTokenBudgetState, closing_partition_remaining,
-    completed_fallback_agent_usage_before, record_agent_budget_refusal, route_is_exhausted,
-    route_was_winding_down_before, terminal_budget_reading, token_reservation_per_call,
+    completed_fallback_agent_usage_before, fallback_call_may_have_spent,
+    record_agent_budget_refusal, route_is_exhausted, route_was_winding_down_before,
+    terminal_budget_reading, token_reservation_per_call,
 };
 use super::captured_sources::complete_captured_sources;
 use super::child_run::{
@@ -608,7 +609,15 @@ async fn run_host_commands_inner(
                         {
                             let recorded = match existing_call {
                                 Some(entry) => {
-                                    settle_agent_call_refusal(&state, entry, &error).await
+                                    let recorded =
+                                        settle_agent_call_refusal(&state, entry, &error).await;
+                                    if recorded.is_ok()
+                                        && fallback_call_may_have_spent(entry, &budget)
+                                    {
+                                        let mut accounting = token_budget.lock().await;
+                                        accounting.note_unavailable_usage();
+                                    }
+                                    recorded
                                 }
                                 None => {
                                     record_agent_call_refusal(
@@ -652,6 +661,10 @@ async fn run_host_commands_inner(
                     if let Err(error) = admission.admit(route).await {
                         let reason = format!("{error} for provider '{route}'");
                         let result = settle_agent_call_refusal(&state, entry, &reason).await;
+                        if result.is_ok() && fallback_call_may_have_spent(entry, &budget) {
+                            let mut accounting = token_budget.lock().await;
+                            accounting.note_unavailable_usage();
+                        }
                         let result = result.map_or_else(Err, |_| {
                             agent_calls.fetch_sub(1, Ordering::SeqCst);
                             seq.fetch_add(1, Ordering::SeqCst);
@@ -1276,8 +1289,7 @@ async fn run_host_commands_inner(
                         }
                     } else {
                         if matches!(known, Some(None)) {
-                            accounting.usage_unavailable_calls =
-                                accounting.usage_unavailable_calls.saturating_add(1);
+                            accounting.note_unavailable_usage();
                         }
                         accounting.spent = accounting.spent.saturating_add(actual);
                         spent.store(accounting.spent, Ordering::SeqCst);

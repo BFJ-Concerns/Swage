@@ -22,7 +22,9 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::budget::RouteAdmission;
+use super::budget::{
+    RouteAdmission, fallback_call_may_have_spent, journal_entry_uses_fallback_budget,
+};
 use super::journal::{
     interrupt_outstanding_rounds, open_agent_call_attempt, provider_round_wire,
     recorded_dispatch_attempts,
@@ -1271,7 +1273,7 @@ pub(super) async fn complete_agent_entry(
     let worktree_seq = resolved_working_directory
         .as_ref()
         .and_then(|placement| placement.worktree_seq);
-    match run_ephemeral_agent_call_with_admission(
+    let result = run_ephemeral_agent_call_with_admission(
         state,
         run_id,
         topic_id,
@@ -1285,53 +1287,56 @@ pub(super) async fn complete_agent_entry(
         admission,
         captured_model,
     )
-    .await
-    {
-        Ok(mut result) => {
-            if let Err(error) = persist_workflow_worker_liveness(state, entry_id).await {
-                tracing::warn!(journal_entry_id = %entry_id, %error, "could not persist workflow worker liveness");
-            }
-            if let Some(worktree_seq) = worktree_seq {
-                let completion = state.worktree_host.finish(run_id, worktree_seq).await?;
-                result.worktree = Some(swage_workflow::WorktreeCompletion {
-                    base_commit: completion.base_commit,
-                    tip_commit: completion.tip_commit,
-                    changed: completion.changed,
-                    removed: completion.removed,
-                });
-            }
-            let completion = state
+    .await;
+    if let Err(error) = persist_workflow_worker_liveness(state, entry_id).await {
+        tracing::warn!(journal_entry_id = %entry_id, %error, "could not persist workflow worker liveness");
+    }
+    let result = async {
+        let mut result = result?;
+        if let Some(worktree_seq) = worktree_seq {
+            let completion = state.worktree_host.finish(run_id, worktree_seq).await?;
+            result.worktree = Some(swage_workflow::WorktreeCompletion {
+                base_commit: completion.base_commit,
+                tip_commit: completion.tip_commit,
+                changed: completion.changed,
+                removed: completion.removed,
+            });
+        }
+        Ok::<_, WorkflowHostError>(result)
+    }
+    .await;
+    match result {
+        Ok(result) => {
+            state
                 .complete_workflow_journal_entry(
                     entry_id,
                     serde_json::to_value(&result).expect("agent result serialises"),
                 )
-                .await;
-            completion.map_err(|error| error.to_string())?;
+                .await
+                .map_err(|error| error.to_string())?;
             Ok(result)
         }
-        // A failure the script observes (and may catch in parallel/pipeline)
-        // must settle durably too, or replay treats the entry as live work
-        // and re-executes the call — which may then succeed and change the
-        // resumed path. Settling cancellation here also preserves the
-        // worker's terminal metadata before the live overlay is removed.
         Err(error) => {
-            let cancelled = error.to_string() == "WorkflowCancelledError";
-            let error_message = if cancelled {
-                "WorkflowCancelledError: run cancelled".to_string()
-            } else {
-                error.to_string()
-            };
-            if let Err(metadata_error) = persist_workflow_worker_liveness(state, entry_id).await {
-                tracing::warn!(
-                    journal_entry_id = %entry_id,
-                    %metadata_error,
-                    "could not persist failed workflow worker liveness"
-                );
-            }
-            if !cancelled {
-                let _ = state
-                    .fail_workflow_journal_entry(entry_id, &error_message)
-                    .await;
+            // Persist the failure before returning it so replay does not run
+            // the worker again. Cancellation is settled by the run ending.
+            let message = error.to_string();
+            if message != "WorkflowCancelledError" {
+                let unavailable = match state.fail_workflow_journal_entry(entry_id, &message).await
+                {
+                    Ok(entry) => fallback_call_may_have_spent(&entry, &route_admission.budget),
+                    Err(error) => {
+                        tracing::warn!(journal_entry_id = %entry_id, %error, "could not settle failed workflow worker");
+                        // A failed journal write cannot establish zero spend.
+                        journal_entry_uses_fallback_budget(entry, &route_admission.budget)
+                    }
+                };
+                if unavailable {
+                    route_admission
+                        .accounting
+                        .lock()
+                        .await
+                        .note_unavailable_usage();
+                }
             }
             Err(error)
         }
