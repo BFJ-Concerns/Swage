@@ -9,7 +9,7 @@ use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
     InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
     PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
-    ReplyControlOffers, ReplyControlResult, SetPluginSecretBinding,
+    ReplyControlOffers, ReplyControlOutcome, SetPluginSecretBinding,
 };
 use uuid::Uuid;
 
@@ -130,7 +130,7 @@ pub async fn invoke_offered_reply_control(
     State(state): State<AppState>,
     Path((session_id, message_id, function)): Path<(Uuid, Uuid, String)>,
     Json(request): Json<InvokeOfferedReplyControlRequest>,
-) -> Result<Json<ReplyControlResult>, ApiError> {
+) -> Result<Json<ReplyControlOutcome>, ApiError> {
     crate::plugin::reply_control::invoke_offered(&state, session_id, message_id, &function, request)
         .await
         .map(Json)
@@ -143,7 +143,7 @@ pub async fn invoke_reply_control(
     State(state): State<AppState>,
     Path((session_id, message_id, plugin, control)): Path<(Uuid, Uuid, String, String)>,
     Json(request): Json<InvokeReplyControlRequest>,
-) -> Result<Json<ReplyControlResult>, ApiError> {
+) -> Result<Json<ReplyControlOutcome>, ApiError> {
     use crate::plugin::reply_control::{ReplyControlCall, invoke};
     invoke(
         &state,

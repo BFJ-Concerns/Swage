@@ -491,6 +491,43 @@ async fn sessions_are_isolated_between_topics() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn workspace_attachment_accepts_omitted_permissions_and_keeps_empty_permissions_read_only() {
+    let (router, _) = make_test_router();
+    let (status, topic) = http_json(
+        &router,
+        "POST",
+        "/api/topics",
+        Some(json!({"name": "Access"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let topic_id = topic["id"].as_str().unwrap();
+    let path = format!("/api/topics/{topic_id}/workspaces");
+    let writable = tempfile::tempdir().unwrap();
+    let read_only = tempfile::tempdir().unwrap();
+
+    let (status, attachment) = http_json(
+        &router,
+        "POST",
+        &path,
+        Some(json!({"path": writable.path()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(attachment["permissions"], json!(["read", "write"]));
+
+    let (status, attachment) = http_json(
+        &router,
+        "POST",
+        &path,
+        Some(json!({"path": read_only.path(), "permissions": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(attachment["permissions"], json!(["read"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn workspace_attachment_mutations_record_whole_state_audit_events() {
     let (router, storage) = make_test_router();
     let (status, topic) = http_json(
@@ -825,9 +862,9 @@ async fn topic_rename_keeps_its_storage_and_allows_reusing_its_old_name() {
     .unwrap();
 
     let path = format!("/api/topics/{id}");
-    let (status, renamed) =
-        http_json(&router, "PUT", &path, Some(json!({"name": "Field Notes"}))).await;
+    let (status, renamed) = http_json(&router, "PUT", &path, Some(json!({"name": "東京"}))).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["name"], "東京");
     assert_eq!(renamed["slug"], slug);
     assert_eq!(renamed["effective_default_model"], "agent-model");
     let renamed_topic = TopicStore::get(storage.as_ref(), id.parse().unwrap())

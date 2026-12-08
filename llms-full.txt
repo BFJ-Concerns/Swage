@@ -138,7 +138,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` for the provider's default) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `reasoning_replay` in force and its `reasoning_replay_source` (`model` or `provider_default`); an `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so the provider's default applies; refused for a `codex` or `plugin` provider) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `reasoning_replay` in force and its `reasoning_replay_source` (`model` or `provider_default`). A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `provider_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
@@ -1799,8 +1799,8 @@ starts after setup.
 
 `models.entries.<id>.capabilities.reasoning_replay` (`ReasoningReplay` in
 `swage-protocol/src/client/settings.rs`) sets how far a model's earlier
-reasoning is sent back to it. Settings → Providers shows it on each model
-row as **Earlier reasoning**.
+reasoning is sent back to it. Settings → Providers shows **Earlier
+reasoning** on rows for providers that support replay.
 
 | Value | Settings choice | Sent back |
 |---|---|---|
@@ -1810,9 +1810,9 @@ row as **Earlier reasoning**.
 | `off` | Not sent back | Never |
 
 - Resolution per turn (`turn_reasoning_replay` in
-  `turn/configuration.rs`): the model's own value; else the session's draw
-  at `turn.reasoning_replay_default`; else the protocol default. A model
-  whose `provider_id` names no configured provider gets `off`.
+  `turn/configuration.rs`): `off` for Codex, plugin and missing providers.
+  For the other providers, use the model's own value, then the session's
+  draw at `turn.reasoning_replay_default`, then the protocol default.
 - Reasoning is kept as `NativeReasoning` (`format`, `provider`, `model`,
   `item`) and goes back only where all three match the turn's model entry's
   provider id, upstream `model_id` and protocol form. Another model's
@@ -1829,6 +1829,11 @@ row as **Earlier reasoning**.
   [Effort](agents-and-permissions.md#effort).
 - A Settings save or a `model_provider` `update` applies from each
   session's next turn; a hand edit of `config.toml` needs a restart.
+- `model_provider` gives a model on a `codex` or `plugin` provider as `off`
+  from `provider_default` and refuses a `reasoning_replay` argument for it,
+  `null` included; on the other protocols `null` clears the model's own
+  value (see
+  [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
 ## Provider credentials
 
@@ -3014,7 +3019,7 @@ that plugin's own adapter and is refused.
 |---|---|---|
 | `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
 | `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
-| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlResult` (`message`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
+| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
 
 A setting's type follows its `default` (`PluginSettingValue`: text,
 boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
@@ -3028,14 +3033,29 @@ registry, grants, deny list, sandbox and location checks; a call needing
 approval or reaching an ungranted location asks in the conversation as the
 action's question (`approval_required` names `reply_action` with
 `invocation_id` and `message_id`), answered through the ordinary decision
-routes and remembered scopes. Audit events, all with the session:
+routes and remembered scopes.
+
+A handler returns `ReplyControlResult` (`message`, optional `fresh_reply`
+with `data`). With `fresh_reply`, once the handler has finished,
+`plugin/reply_control/fresh_reply.rs` branches just before the person's
+request the reply answered (`before: true`, as "Ask again") and starts an
+attended turn there that sends it again, its text as submitted. The turn's
+`TurnInput.reply_request` (`ReplyControlRequest`: `plugin`, `control`,
+`reply`, `text`, `data`) becomes the turn's slot context, and
+`PluginCallContext::for_plugin` in `isolate_slot` hands it, as
+`context.replyRequest`, only to that plugin's hooks, slots and steps. It is
+refused, leaving no branch, while the session's turn slot is claimed or
+queued input stands, and for a reply whose turn has no person-authored
+request; the control then fails (`runtime_error`) with the handler's
+message and the reason. The web client opens `started_reply.branch` through
+the conversation store's `openBranch`. Audit events, all with the session:
 
 | Event | When | Write failure |
 |---|---|---|
 | `plugin_reply_control_started` | before the handler runs | the handler does not run (500) |
 | `plugin_reply_control_call` | before each tool call | the call does not run; the handler gets the failure |
 | `plugin_reply_control_call_settled` | after each tool call | the call has run; the handler is told it failed (`HostUnavailableError`) |
-| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted` and every call | the action's effects stand unrecorded; the request returns 500 |
+| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
 
 A question timer running out under `interrupt`, or the gateway stopping,
 ends the action as `interrupted`.

@@ -3819,9 +3819,12 @@
       },
       "ModelCatalogueBaseline": {
         "additionalProperties": false,
-        "description": "Model catalogue the Settings page read before making its edits.",
+        "description": "Providers, models and defaults the Settings page read before editing.",
         "properties": {
           "default_model": {
+            "type": "string"
+          },
+          "default_provider": {
             "type": "string"
           },
           "models": {
@@ -3829,9 +3832,17 @@
               "$ref": "#/components/schemas/ModelSettings"
             },
             "type": "object"
+          },
+          "providers": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SaveProviderSettings"
+            },
+            "type": "object"
           }
         },
         "required": [
+          "default_provider",
+          "providers",
           "default_model",
           "models"
         ],
@@ -6094,12 +6105,21 @@
         ],
         "type": "object"
       },
-      "ReplyControlResult": {
-        "additionalProperties": false,
-        "description": "Plain-text feedback from the control's handler after its action finishes.",
+      "ReplyControlOutcome": {
+        "description": "What a person's use of a reply control came to: the handler's feedback,\nand the reply it started where it asked for one.",
         "properties": {
           "message": {
             "type": "string"
+          },
+          "started_reply": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StartedReply"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -8819,6 +8839,16 @@
           "memory": {
             "$ref": "#/components/schemas/MemoryConfig"
           },
+          "model_effort_levels": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/Effort"
+              },
+              "type": "array"
+            },
+            "description": "Effort levels the configured provider serves for each catalogue entry.",
+            "type": "object"
+          },
           "models": {
             "additionalProperties": {
               "$ref": "#/components/schemas/ModelSettings"
@@ -8857,6 +8887,7 @@
           "providers",
           "default_provider",
           "models",
+          "model_effort_levels",
           "default_model",
           "generation_presets",
           "sandbox",
@@ -9118,6 +9149,23 @@
         },
         "required": [
           "args"
+        ],
+        "type": "object"
+      },
+      "StartedReply": {
+        "description": "A fresh reply a reply control started: the branch it runs on and its turn.",
+        "properties": {
+          "branch": {
+            "$ref": "#/components/schemas/ConversationBranchResponse"
+          },
+          "turn_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "branch",
+          "turn_id"
         ],
         "type": "object"
       },
@@ -14347,7 +14395,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ReplyControlResult"
+                  "$ref": "#/components/schemas/ReplyControlOutcome"
                 }
               }
             },
@@ -14414,7 +14462,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ReplyControlResult"
+                  "$ref": "#/components/schemas/ReplyControlOutcome"
                 }
               }
             },

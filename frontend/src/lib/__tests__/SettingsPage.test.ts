@@ -155,6 +155,7 @@ describe("SettingsPage", () => {
       }])),
       default_provider: payload.default_provider,
       models: payload.models,
+      model_effort_levels: {},
       default_model: payload.default_model,
       generation_presets: payload.generation_presets,
       tools: { ...emptySettings().tools, ...payload.tools },
@@ -230,6 +231,36 @@ describe("SettingsPage", () => {
     },
   );
 
+  it("takes up an externally added provider and its default model before the next save", async () => {
+    const initial = emptySettings();
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial);
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { get settingsRevision() { return revisionValue.current; } },
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Add provider"));
+    const live = emptySettings();
+    live.providers.remote = {
+      display_name: "Remote gateway", protocol: "openai", base_url: "https://example.test/v1",
+      has_credential: false,
+    };
+    live.models.remote = { provider_id: "remote", model_id: "fast", aliases: [], generation_preset: null };
+    live.default_provider = "remote";
+    live.default_model = "remote";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Remote gateway"));
+    expect(vi.mocked(settingsApi.saveSettings)).not.toHaveBeenCalled();
+
+    document.querySelector<HTMLButtonElement>('[aria-label="Remove provider Remote gateway"]')!.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0]![0];
+    expect(sent.model_baseline?.providers.remote?.base_url).toBe("https://example.test/v1");
+    expect(sent.default_provider).toBe("");
+    expect(sent.providers.remote).toBeUndefined();
+  });
+
   it("saves a cleared approval timeout as no timer", async () => {
     const settings = configuredProvider();
     settings.hitl = { timeout: 1, timeout_policy: "reject" };
@@ -285,6 +316,25 @@ describe("SettingsPage", () => {
     if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
   });
 
+  it("offers the model's reported effort levels and saves the selected level", async () => {
+    const settings = configuredProvider();
+    const model = "proxy:MixedCase-Model";
+    settings.model_effort_levels[model] = ["low", "high", "xhigh"];
+    settings.models[model].default_effort = "max";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const select = document.querySelector<HTMLSelectElement>(`select[aria-label="Default effort for ${model}"]`)!;
+    expect(Array.from(select.options).filter(option => !option.disabled).map(option => option.textContent))
+      .toEqual(["No effort", "Low", "High", "Extra high"]);
+    expect(select.selectedOptions[0].textContent).toBe("Maximum (unavailable)");
+    choose(select, "xhigh");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(sent.models[model].default_effort).toBe("xhigh");
+    expect(sent).not.toHaveProperty("model_effort_levels");
+  });
+
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds", effort: null };
@@ -302,6 +352,17 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
     expect(cleared.capabilities?.reasoning_replay).toBeUndefined();
+  });
+
+  it.each(["plugin", "codex"] as const)("omits Earlier reasoning for %s models", async (protocol) => {
+    const settings = configuredProvider("stored");
+    settings.providers.proxy.protocol = protocol;
+    settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("MixedCase-Model");
+    expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).toBeNull();
   });
 
   it.each(["env", "file"] as const)("renders governed %s credentials without offering pasted rotation", async (backend) => {

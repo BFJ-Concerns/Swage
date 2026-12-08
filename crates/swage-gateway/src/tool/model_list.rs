@@ -6,49 +6,13 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_config::RESERVED_WORKFLOW_AGENT_ID;
 use swage_context::working_norms::ModelFamily;
-use swage_core::{Effort, EffortCapability, ToolError};
+use swage_core::ToolError;
 use swage_tool::context::ToolContext;
 use uuid::Uuid;
 
 use crate::{state::AppState, tool::Tool};
 
 pub const MODEL_LIST_TOOL: &str = "model_list";
-
-/// The levels a model serves as asked, lowest first: a level outside the
-/// list is clamped to another, and an empty list means the model takes no
-/// effort setting at all. `off` is in the list where the model can switch
-/// reasoning off, and is never what another level clamps to
-/// (`swage_core::resolve_effort`).
-fn levels_served_as_asked(capability: &EffortCapability) -> Vec<Effort> {
-    let (mut levels, can_disable) = match capability {
-        EffortCapability::None => return Vec::new(),
-        EffortCapability::Levels {
-            levels,
-            can_disable,
-        } => (
-            levels
-                .iter()
-                .copied()
-                .filter(|level| *level != Effort::Off)
-                .collect::<Vec<_>>(),
-            *can_disable,
-        ),
-        // A budget expresses every level as a distinct token count.
-        EffortCapability::Budget { can_disable, .. } => (
-            Effort::ALL
-                .into_iter()
-                .filter(|level| *level != Effort::Off)
-                .collect(),
-            *can_disable,
-        ),
-    };
-    if can_disable {
-        levels.push(Effort::Off);
-    }
-    levels.sort();
-    levels.dedup();
-    levels
-}
 
 /// The calling topic's catalogue for a workflow worker with no agent
 /// override, one entry per model id, sorted by id.
@@ -80,7 +44,7 @@ pub(crate) async fn models_for_session(
         let mut model = json!({
             "id": id,
             "model": entry.model_id,
-            "effort_levels": levels_served_as_asked(&capability),
+            "effort_levels": capability.levels_served_as_asked(),
         });
         if !entry.aliases.is_empty() {
             model["aliases"] = json!(entry.aliases);
@@ -168,6 +132,7 @@ mod tests {
     use super::*;
     use crate::secret::CreateSecretRequest;
     use crate::tool_executor::GatewayToolContext;
+    use swage_core::{Effort, EffortCapability};
     use swage_storage::{
         AuditStore, NewSession, NewTopic, SessionStore, SqliteStorage, Storage, TopicStore,
     };

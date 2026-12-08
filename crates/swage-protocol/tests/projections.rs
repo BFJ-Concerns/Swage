@@ -134,7 +134,7 @@ fn typescript_bindings_are_regenerated() {
         .expect("export offered reply control request");
     client::plugin::InvokeReplyControlRequest::export_all(&cfg)
         .expect("export reply control invocation");
-    client::plugin::ReplyControlResult::export_all(&cfg).expect("export reply control result");
+    client::plugin::ReplyControlOutcome::export_all(&cfg).expect("export reply control outcome");
     client::turn_graph::TurnGraphResponse::export_all(&cfg).expect("export turn graph");
     client::turn_graph::ProposeTurnGraphRequest::export_all(&cfg)
         .expect("export propose turn graph");
