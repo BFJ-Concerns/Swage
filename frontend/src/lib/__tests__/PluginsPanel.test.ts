@@ -71,7 +71,9 @@ describe("PluginsPanel", () => {
 
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
       if (url === "/api/plugins" && options?.method === "POST") return jsonResponse(installed);
-      if (url === "/api/plugins/echo/enablement") return jsonResponse({ ...installed, enabled_for_install: true });
+      if (url === "/api/plugins/echo/enablement") {
+        return jsonResponse({ ...installed, enabled_for_install: true, description: "Enabled by the gateway." });
+      }
       return jsonResponse({ plugins: [inactive] });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
@@ -94,7 +96,10 @@ describe("PluginsPanel", () => {
       "/api/plugins/echo/enablement",
       expect.objectContaining({ method: "PUT" }),
     ));
-    await vi.waitFor(() => expect(detail()?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true));
+    const enablementCall = fetchSpy.mock.calls.find(([url]) => url === "/api/plugins/echo/enablement")!;
+    expect(JSON.parse(String(enablementCall[1]?.body))).toMatchObject({ enabled: true });
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("Enabled by the gateway."));
+    expect(detail()?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true);
   });
 
   it("lists plugins with what each provides and where it is enabled", async () => {

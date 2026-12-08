@@ -1583,6 +1583,8 @@ mod tests {
         }
         let old = dir.path().join("plugins/succession-summariser/1");
         std::fs::write(old.join("marker"), "existing contents").unwrap();
+        std::fs::write(old.join("plugin.toml"), "existing manifest").unwrap();
+        let old_files = std::fs::read_dir(&old).unwrap().count();
 
         let (service, storage) = service(dir.path());
         let installed = service.install_shipped(&packages, &names, &[]).await;
@@ -1593,6 +1595,11 @@ mod tests {
             std::fs::read_to_string(old.join("marker")).unwrap(),
             "existing contents"
         );
+        assert_eq!(
+            std::fs::read_to_string(old.join("plugin.toml")).unwrap(),
+            "existing manifest"
+        );
+        assert_eq!(std::fs::read_dir(&old).unwrap().count(), old_files);
         let records = storage.list_plugin_revisions().await.unwrap();
         let fresh = Path::new(&records[0].install_dir);
         assert_ne!(fresh, old);
@@ -1614,10 +1621,19 @@ mod tests {
         let source = dir.path().join("src");
         let original = r#"swage.provide.tool("echo", (p) => p);"#;
         write_package(&source, original);
-        PluginService::new(storage.clone(), root.clone())
-            .install(&source, &[], None)
+        let first = PluginService::new(storage.clone(), root.clone());
+        first.install(&source, &[], None).await.unwrap();
+        std::fs::write(
+            source.join("plugin.toml"),
+            MANIFEST.replace("1.0.0", "1.1.0"),
+        )
+        .unwrap();
+        first.install(&source, &[], None).await.unwrap();
+        first
+            .set_enablement("echo", None, true, None)
             .await
             .unwrap();
+        drop(first);
         rusqlite::Connection::open(&db)
             .unwrap()
             .execute("UPDATE plugin_revisions SET active = 0", [])
@@ -1642,9 +1658,11 @@ mod tests {
         let inactive = &listed.plugins[0];
         assert_eq!(inactive.name, "echo");
         assert_eq!(inactive.service, PluginServiceState::Inactive);
-        assert_eq!(inactive.revision, 1);
-        assert_eq!(inactive.revisions.len(), 1);
-        assert!(!inactive.revisions[0].active);
+        assert_eq!(inactive.revision, 2);
+        assert_eq!(inactive.version, "1.1.0");
+        assert_eq!(inactive.revisions.len(), 2);
+        assert!(inactive.revisions.iter().all(|revision| !revision.active));
+        assert!(inactive.enabled_for_install);
         assert!(inactive.provides.tools.is_empty());
         assert!(inactive.profile.is_none());
         assert!(!service.provides_tool("echo"));
@@ -1700,12 +1718,12 @@ mod tests {
             "the saved package must survive the reinstall attempt: {reinstalled:?}"
         );
         let summary = reinstalled.unwrap();
-        assert_eq!(summary.revision, 2);
-        assert_eq!(summary.revisions.len(), 2);
-        assert!(!summary.revisions[0].active);
-        assert!(summary.revisions[1].active);
+        assert_eq!(summary.revision, 3);
+        assert_eq!(summary.revisions.len(), 3);
+        assert!(!summary.revisions[1].active);
+        assert!(summary.revisions[2].active);
         assert!(summary.enabled_for_install);
-        assert_eq!(service.execution_of("echo", None).unwrap().0, 2);
+        assert_eq!(service.execution_of("echo", None).unwrap().0, 3);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1779,6 +1797,52 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.join("echo")).unwrap().count(), 2);
     }
 
+    /// Only a shipped revision of the same plugin at the same version counts
+    /// as already shipped: another plugin's shipped row, or a revision the
+    /// person installed at that version, does not suppress the install.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shipped_install_is_suppressed_only_by_its_own_shipped_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let shipped = dir.path().join("shipped");
+        let echo = shipped.join("echo");
+        write_package(&echo, r#"swage.provide.tool("echo", (p) => p);"#);
+        let other = shipped.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("plugin.toml"),
+            MANIFEST
+                .replacen("name = \"echo\"", "name = \"other\"", 1)
+                .replace("name = \"echo\"", "name = \"other_tool\""),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("plugin.js"),
+            r#"swage.provide.tool("other_tool", (p) => p);"#,
+        )
+        .unwrap();
+        let (service, storage) = service(dir.path());
+        assert_eq!(
+            service
+                .install_shipped(&shipped, &["other"], &[])
+                .await
+                .len(),
+            1
+        );
+        service.install(&echo, &[], None).await.unwrap();
+
+        let installed = service.install_shipped(&shipped, &["echo"], &[]).await;
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].revision, 2);
+        assert_eq!(installed[0].provenance, PluginProvenance::Shipped);
+        assert!(
+            service
+                .install_shipped(&shipped, &["echo"], &[])
+                .await
+                .is_empty()
+        );
+        assert_eq!(storage.list_plugin_revisions().await.unwrap().len(), 3);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rejected_revision_write_discards_only_the_attempted_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -1814,6 +1878,7 @@ mod tests {
             std::fs::read_to_string(root.join("2/marker")).unwrap(),
             "occupied"
         );
+        assert_eq!(std::fs::read_dir(root.join("2")).unwrap().count(), 1);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
         let stored = storage.list_plugin_revisions().await.unwrap();
         assert_eq!(stored.len(), 1);
