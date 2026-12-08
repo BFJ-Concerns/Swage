@@ -1,7 +1,7 @@
 //! BubblewrapSandbox — full Sandbox trait implementation for Linux.
 //!
 //! Spawns agents inside bubblewrap with namespace isolation and IPC-mediated
-//! tool dispatch and LLM proxying. Landlock is applied by the child process
+//! tool dispatch. Landlock is applied by the child process
 //! after bubblewrap has exec'd the agent binary.
 
 use std::sync::Arc;
@@ -18,7 +18,6 @@ use crate::egress::{EgressProxy, EgressSetup};
 use crate::ipc::in_flight::InFlightToolCall;
 use crate::ipc::message::{ErrorCategory, IpcMessage};
 use crate::ipc::transport::IpcTransport;
-use crate::llm_handler::HostLlmHandler;
 use crate::process::{ChildProcessManager, cleanup_failed_startup_process};
 use crate::resolve_agent_binary;
 use crate::sandbox::{Sandbox, ToolCallResult};
@@ -119,7 +118,6 @@ fn spawn_stderr_relay(stderr: tokio::process::ChildStderr) -> StderrRelay {
 /// transport is protected by a `Mutex` for interior mutability.
 pub struct BubblewrapSandbox {
     config: SandboxConfig,
-    llm_handler: HostLlmHandler,
     /// The policy and recorder the egress proxy runs with; `None` leaves the
     /// sandbox with no route to the network.
     egress: Option<EgressSetup>,
@@ -139,10 +137,9 @@ impl BubblewrapSandbox {
     /// The sandbox is not yet running — call `spawn_agent` to start it.
     /// Returns `SandboxError::Unavailable` at spawn time if `bwrap` is not
     /// installed on the host.
-    pub fn new(config: SandboxConfig, llm_handler: HostLlmHandler) -> Self {
+    pub fn new(config: SandboxConfig) -> Self {
         Self {
             config,
-            llm_handler,
             egress: None,
             egress_proxy: Mutex::new(None),
             socket_manager: Mutex::new(None),
@@ -163,14 +160,9 @@ impl BubblewrapSandbox {
     /// Allows unit tests to exercise the IPC dispatch loop without spawning a
     /// real bwrap process. Not part of the public API.
     #[cfg(test)]
-    pub(crate) fn with_transport(
-        config: SandboxConfig,
-        llm_handler: HostLlmHandler,
-        transport: IpcTransport,
-    ) -> Self {
+    pub(crate) fn with_transport(config: SandboxConfig, transport: IpcTransport) -> Self {
         Self {
             config,
-            llm_handler,
             egress: None,
             egress_proxy: Mutex::new(None),
             socket_manager: Mutex::new(None),
@@ -344,8 +336,7 @@ impl Sandbox for BubblewrapSandbox {
             })
             .await?;
 
-        // Dispatch loop: route interleaved LLM proxy requests and return when
-        // the tool call result arrives.
+        // Wait for the tool result, handling protocol errors along the way.
         loop {
             let msg = call
                 .transport()
@@ -379,28 +370,14 @@ impl Sandbox for BubblewrapSandbox {
                     });
                 }
 
-                IpcMessage::LlmRequest(llm_req) => {
-                    // Agent needs an LLM completion mid-tool-call; proxy it.
-                    let llm_id = llm_req.request_id.clone();
-                    match self.llm_handler.handle_request(llm_req).await {
-                        Ok(llm_resp) => {
-                            call.transport()
-                                .send(&IpcMessage::LlmResponse(llm_resp))
-                                .await?;
-                        }
-                        Err(e) => {
-                            // Proxy failure — tell the agent so it can surface
-                            // the error rather than hanging indefinitely.
-                            call.transport()
-                                .send(&IpcMessage::ErrorMessage {
-                                    request_id: Some(llm_id),
-                                    category: ErrorCategory::Provider,
-                                    description: format!("LLM proxy error: {e}"),
-                                })
-                                .await?;
-                        }
-                    }
-                    // Continue the loop — tool result still pending.
+                IpcMessage::LlmRequest(request) => {
+                    call.transport()
+                        .send(&IpcMessage::ErrorMessage {
+                            request_id: Some(request.request_id),
+                            category: ErrorCategory::Provider,
+                            description: "The tool sandbox does not serve model requests".into(),
+                        })
+                        .await?;
                 }
 
                 IpcMessage::ErrorMessage { description, .. } => {
@@ -473,14 +450,13 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::json;
-    use swage_core::{CompletionResponse, FinishReason, SandboxError};
+    use swage_core::SandboxError;
     use tokio::net::UnixStream;
 
     use super::BubblewrapSandbox;
     use crate::config::SandboxConfig;
     use crate::ipc::message::IpcMessage;
     use crate::ipc::transport::IpcTransport;
-    use crate::llm_handler::HostLlmHandler;
     use crate::sandbox::Sandbox;
 
     // -----------------------------------------------------------------------
@@ -536,30 +512,12 @@ mod tests {
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
 
-    fn no_op_llm_handler() -> HostLlmHandler {
-        HostLlmHandler::new(|_req| async {
-            Ok::<_, SandboxError>(CompletionResponse {
-                content: "mock response".into(),
-                input_tokens: 5,
-                output_tokens: 3,
-                usage_reported: true,
-                finish_reason: FinishReason::Stop,
-                provider_stop_reason: None,
-                cost: None,
-                model: None,
-            })
-        })
-    }
-
     /// Creates a BubblewrapSandbox wired to the host side of a socket pair.
     /// Returns the sandbox and the mock "agent" transport for injecting messages.
     fn sandbox_with_mock_agent() -> (BubblewrapSandbox, IpcTransport) {
         let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let sandbox = BubblewrapSandbox::with_transport(
-            test_config(),
-            no_op_llm_handler(),
-            IpcTransport::new(host_stream),
-        );
+        let sandbox =
+            BubblewrapSandbox::with_transport(test_config(), IpcTransport::new(host_stream));
         (sandbox, IpcTransport::new(agent_stream))
     }
 
@@ -567,11 +525,7 @@ mod tests {
     async fn cancelled_receive_keeps_partial_frame_for_next_call() {
         use tokio::io::AsyncWriteExt;
         let (host, peer) = UnixStream::pair().unwrap();
-        let sandbox = BubblewrapSandbox::with_transport(
-            test_config(),
-            no_op_llm_handler(),
-            IpcTransport::new(host),
-        );
+        let sandbox = BubblewrapSandbox::with_transport(test_config(), IpcTransport::new(host));
         let (read, mut write) = peer.into_split();
         let mut read = tokio::io::BufReader::new(read);
         let first = sandbox.execute_tool("echo", json!({}));
@@ -648,7 +602,7 @@ mod tests {
         };
         unsafe { std::env::set_var("PATH", test_path) };
 
-        let mut sandbox = BubblewrapSandbox::new(startup_timeout_config(), no_op_llm_handler());
+        let mut sandbox = BubblewrapSandbox::new(startup_timeout_config());
         let result = sandbox.spawn_agent().await;
 
         match previous_path {
@@ -689,7 +643,7 @@ mod tests {
         };
         unsafe { std::env::set_var("PATH", test_path) };
 
-        let mut sandbox = BubblewrapSandbox::new(test_config(), no_op_llm_handler());
+        let mut sandbox = BubblewrapSandbox::new(test_config());
         let started = std::time::Instant::now();
         let result = sandbox.spawn_agent().await;
         let elapsed = started.elapsed();
@@ -759,7 +713,7 @@ sys.exit(1)
         use crate::bubblewrap::find_bwrap;
 
         if find_bwrap().is_err() {
-            let mut sandbox = BubblewrapSandbox::new(test_config(), no_op_llm_handler());
+            let mut sandbox = BubblewrapSandbox::new(test_config());
             let result = sandbox.spawn_agent().await;
             assert!(result.is_err(), "spawn should fail without bwrap");
             match result.unwrap_err() {
@@ -807,7 +761,7 @@ sys.exit(1)
     }
 
     #[tokio::test]
-    async fn execute_tool_handles_interleaved_llm_request() {
+    async fn execute_tool_rejects_model_requests_and_keeps_the_tool_call() {
         let (sandbox, mut agent) = sandbox_with_mock_agent();
 
         let sandbox_handle = tokio::spawn(async move {
@@ -823,7 +777,7 @@ sys.exit(1)
             other => panic!("expected ToolCallRequest, got {other:?}"),
         };
 
-        // Agent: mid-execution, needs an LLM completion.
+        // The tool process attempts a model request.
         agent
             .send(&IpcMessage::LlmRequest(
                 swage_protocol::sandbox::LlmRequest {
@@ -841,12 +795,15 @@ sys.exit(1)
             .await
             .unwrap();
 
-        // Agent: receive the LlmResponse from the host.
-        let llm_resp = agent.receive().await.unwrap();
-        assert!(
-            matches!(llm_resp, IpcMessage::LlmResponse(_)),
-            "host must respond to LlmRequest; got {llm_resp:?}"
-        );
+        let response = agent.receive().await.unwrap();
+        assert!(matches!(
+            response,
+            IpcMessage::ErrorMessage {
+                request_id: Some(id),
+                category: crate::ipc::message::ErrorCategory::Provider,
+                ..
+            } if id == "llm-1"
+        ));
 
         // Agent: now send the final ToolCallResult.
         agent
@@ -861,57 +818,6 @@ sys.exit(1)
 
         let result = sandbox_handle.await.unwrap().unwrap();
         assert_eq!(result.output, json!({"answer": "42"}));
-    }
-
-    #[tokio::test]
-    async fn execute_tool_handles_multiple_interleaved_llm_requests() {
-        let (sandbox, mut agent) = sandbox_with_mock_agent();
-
-        let sandbox_handle =
-            tokio::spawn(async move { sandbox.execute_tool("complex_tool", json!({})).await });
-
-        let msg = agent.receive().await.unwrap();
-        let req_id = match &msg {
-            IpcMessage::ToolCallRequest { request_id, .. } => request_id.clone(),
-            other => panic!("expected ToolCallRequest, got {other:?}"),
-        };
-
-        // Two sequential LLM requests before the result.
-        for i in 0..2u32 {
-            agent
-                .send(&IpcMessage::LlmRequest(
-                    swage_protocol::sandbox::LlmRequest {
-                        request_id: format!("llm-{i}"),
-                        messages: vec![],
-                        model: None,
-                        effort: None,
-                        max_tokens: None,
-                        temperature: None,
-                        stop_sequences: None,
-                        metadata: None,
-                        tool_definitions: vec![],
-                    },
-                ))
-                .await
-                .unwrap();
-
-            // Host must respond to each.
-            let resp = agent.receive().await.unwrap();
-            assert!(matches!(resp, IpcMessage::LlmResponse(_)));
-        }
-
-        agent
-            .send(&IpcMessage::ToolCallResult {
-                request_id: req_id,
-                output: json!("done"),
-                duration_ms: 100,
-                error: None,
-            })
-            .await
-            .unwrap();
-
-        let result = sandbox_handle.await.unwrap().unwrap();
-        assert_eq!(result.output, json!("done"));
     }
 
     #[tokio::test]
@@ -946,7 +852,7 @@ sys.exit(1)
 
     #[tokio::test]
     async fn execute_tool_before_spawn_returns_unavailable() {
-        let sandbox = BubblewrapSandbox::new(test_config(), no_op_llm_handler());
+        let sandbox = BubblewrapSandbox::new(test_config());
 
         let result = sandbox.execute_tool("echo", json!({})).await;
         assert!(result.is_err(), "expected error before spawn_agent");
@@ -1049,7 +955,7 @@ sys.exit(1)
 
     #[tokio::test]
     async fn shutdown_before_spawn_is_idempotent() {
-        let sandbox = BubblewrapSandbox::new(test_config(), no_op_llm_handler());
+        let sandbox = BubblewrapSandbox::new(test_config());
         sandbox
             .shutdown()
             .await
@@ -1084,11 +990,7 @@ sys.exit(1)
             .unwrap();
 
         let (host_stream, _agent_stream) = UnixStream::pair().unwrap();
-        let sandbox = BubblewrapSandbox::with_transport(
-            config,
-            no_op_llm_handler(),
-            IpcTransport::new(host_stream),
-        );
+        let sandbox = BubblewrapSandbox::with_transport(config, IpcTransport::new(host_stream));
 
         // _agent_stream kept alive but sends nothing — host will time out.
         sandbox

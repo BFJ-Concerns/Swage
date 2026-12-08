@@ -34,7 +34,7 @@ use swage_agent::{
     TurnRequest,
 };
 use swage_safety::LeakDetector;
-use swage_sandbox::{Sandbox, llm_handler::HostLlmHandler};
+use swage_sandbox::Sandbox;
 use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::permission::PermissionConfig;
 use swage_tool::permission::RequireApprovalEntry as ToolRequireApprovalEntry;
