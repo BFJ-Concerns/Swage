@@ -518,6 +518,31 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
     config
 }
 
+/// A route whose default effort only its provider's listing declares pins
+/// that effort when the worker opens, as one the model sets itself does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_pins_the_listed_default_effort_when_it_opens() {
+    let source = r#"
+        const worker = await session({agent: "gateway"});
+        await send(worker, "first");
+        await close(worker);
+        return worker.creation;
+    "#;
+    let mut config = held_worker_route_config(None);
+    let route = config.models.entries.get_mut("steady").expect("route");
+    route.default_effort = None;
+    route.listed.default_effort = Some(swage_core::Effort::Low);
+    let (_storage, run, _provider, _home) = run_held_worker_script_with_config(
+        source,
+        vec![scripted_text_output("first done")],
+        config,
+    )
+    .await;
+    assert_eq!(run.state, "completed", "run error: {:?}", run.error_message);
+    let creation = run.final_output.as_ref().expect("creation envelope");
+    assert_eq!(creation["effort"], "low");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_opened_without_a_model_is_pinned_to_the_route_it_opened_against() {
     let source = r#"
