@@ -132,6 +132,7 @@ enum AnswerSource {
 }
 
 impl ReasoningAnswersInForce {
+    /// The answers a turn on `model` reads, from the same resolution.
     fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
         let provider = settings.providers.get(&model.provider_id).ok_or_else(|| {
             ApiError::internal(format!(
@@ -140,23 +141,18 @@ impl ReasoningAnswersInForce {
             ))
         })?;
         let protocol = configured_provider_protocol(&provider.protocol)?;
-        let settled = |own: Option<bool>, (default, _): (bool, &str)| match own {
-            Some(answer) => (answer, AnswerSource::Model),
-            None => (default, AnswerSource::ProtocolDefault),
+        let model = swage_config::ModelEndpointConfig::from(model);
+        let source = |settled: swage_config::SettledAnswer| match settled.source {
+            swage_config::AnswerSource::Model => AnswerSource::Model,
+            swage_config::AnswerSource::Default => AnswerSource::ProtocolDefault,
         };
-        let (accepts_supplied_reasoning, accepts_supplied_reasoning_source) = settled(
-            model.capabilities.accepts_supplied_reasoning,
-            protocol.accepts_supplied_reasoning(),
-        );
-        let (drops_earlier_reasoning, drops_earlier_reasoning_source) = settled(
-            model.capabilities.drops_earlier_reasoning,
-            protocol.drops_earlier_reasoning(),
-        );
+        let accepts = model.accepts_supplied_reasoning(&protocol);
+        let drops = model.drops_earlier_reasoning(&protocol);
         Ok(Self {
-            accepts_supplied_reasoning,
-            accepts_supplied_reasoning_source,
-            drops_earlier_reasoning,
-            drops_earlier_reasoning_source,
+            accepts_supplied_reasoning: accepts.answer,
+            accepts_supplied_reasoning_source: source(accepts),
+            drops_earlier_reasoning: drops.answer,
+            drops_earlier_reasoning_source: source(drops),
         })
     }
 }
