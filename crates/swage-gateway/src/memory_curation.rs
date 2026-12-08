@@ -645,6 +645,7 @@ async fn curator_body(
                 topic_id,
                 graph_revision: graph.revision,
                 default_model: None,
+                session_model: None,
                 stop: None,
             });
             served.served = format!("plugin {}", slot.plugin);
