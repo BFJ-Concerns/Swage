@@ -794,8 +794,10 @@ impl PluginSlot {
     /// at `point` was not used and why; the event goes on as it was.
     async fn record_unused_answer(&self, point: &str, problem: &str) {
         tracing::warn!(plugin = %self.plugin, point, problem, "plugin hook's answer was not used; the event continues");
-        let SlotHostSource::Gateway { state, .. } = &self.host else {
-            return;
+        let state = match &self.host {
+            SlotHostSource::Gateway { state, .. } => state,
+            #[cfg(test)]
+            SlotHostSource::Test(_) => return,
         };
         if let Err(error) = state
             .storage
