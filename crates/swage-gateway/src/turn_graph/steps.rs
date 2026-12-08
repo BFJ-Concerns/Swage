@@ -12,7 +12,8 @@
 //! as the person and the record see it, whatever the site ([`StepSecrets`]).
 //! What the step hands back unchanged is the site's own value: a part of its
 //! return equal to the masked part it was handed goes on unmasked, so masking
-//! changes nothing a step left alone.
+//! changes nothing a step left alone. Where a step changed a list, a secret
+//! goes back only into the item it came from (`restore_unchanged`).
 
 use std::sync::Arc;
 
@@ -175,35 +176,93 @@ impl StepSecrets {
     }
 }
 
-/// `returned` with each part equal to the same part of `masked` replaced by
-/// that part of `original`: an object's fields by name and an array's
-/// items by position, so a step that changes one field of a call's
-/// arguments leaves the others as the model gave them.
+/// `returned` with each part the step left as it was given put back as the
+/// site's own: the parts of `masked` a step's return was taken from, beside
+/// the same parts of `original`.
+///
+/// An object's fields are matched by name. An array's items carry no name, so
+/// a returned item equal to one it was handed is that item, wherever the step
+/// moved it; an item the step changed could have come from any item, and a
+/// part of it goes back only where every item it could have come from held
+/// the same value there. A secret therefore never lands in an item other than
+/// its own: an item a step removed, reordered or changed does not lend its
+/// secret to the item now in its place.
 fn restore_unchanged(returned: Value, masked: &Value, original: &Value) -> Value {
-    if &returned == masked {
-        return original.clone();
+    restore_from(returned, &[(masked, original)])
+}
+
+/// `returned` restored against every part it could have come from, as
+/// `(masked, original)` pairs.
+fn restore_from(returned: Value, sources: &[(&Value, &Value)]) -> Value {
+    if sources.is_empty() {
+        return returned;
     }
-    match (returned, masked, original) {
-        (Value::Object(returned), Value::Object(masked), Value::Object(original)) => returned
-            .into_iter()
-            .map(|(key, value)| {
-                let value = match (masked.get(&key), original.get(&key)) {
-                    (Some(masked), Some(original)) => restore_unchanged(value, masked, original),
-                    _ => value,
-                };
-                (key, value)
-            })
-            .collect(),
-        (Value::Array(returned), Value::Array(masked), Value::Array(original)) => returned
-            .into_iter()
-            .enumerate()
-            .map(|(at, value)| match (masked.get(at), original.get(at)) {
-                (Some(masked), Some(original)) => restore_unchanged(value, masked, original),
-                _ => value,
-            })
-            .collect(),
-        (returned, _, _) => returned,
+    if sources.iter().all(|(masked, _)| **masked == returned) {
+        return agreed_original(sources).cloned().unwrap_or(returned);
     }
+    match returned {
+        Value::Object(fields) => {
+            let objects: Option<Vec<_>> = sources
+                .iter()
+                .map(|(masked, original)| Some((masked.as_object()?, original.as_object()?)))
+                .collect();
+            let Some(objects) = objects else {
+                return Value::Object(fields);
+            };
+            fields
+                .into_iter()
+                .map(|(key, value)| {
+                    let at: Option<Vec<_>> = objects
+                        .iter()
+                        .map(|(masked, original)| Some((masked.get(&key)?, original.get(&key)?)))
+                        .collect();
+                    let value = match at {
+                        Some(at) => restore_from(value, &at),
+                        None => value,
+                    };
+                    (key, value)
+                })
+                .collect()
+        }
+        Value::Array(items) => {
+            let arrays: Option<Vec<_>> = sources
+                .iter()
+                .map(|(masked, original)| Some((masked.as_array()?, original.as_array()?)))
+                .collect();
+            let Some(arrays) = arrays else {
+                return Value::Array(items);
+            };
+            let given: Vec<(&Value, &Value)> = arrays
+                .iter()
+                .flat_map(|(masked, original)| masked.iter().zip(original.iter()))
+                .collect();
+            items
+                .into_iter()
+                .map(|item| {
+                    let same: Vec<_> = given
+                        .iter()
+                        .copied()
+                        .filter(|(masked, _)| **masked == item)
+                        .collect();
+                    if same.is_empty() {
+                        restore_from(item, &given)
+                    } else {
+                        agreed_original(&same).cloned().unwrap_or(item)
+                    }
+                })
+                .collect()
+        }
+        other => other,
+    }
+}
+
+/// The original every source agrees on, if they agree.
+fn agreed_original<'a>(sources: &[(&Value, &'a Value)]) -> Option<&'a Value> {
+    let (_, first) = sources.first()?;
+    sources
+        .iter()
+        .all(|(_, original)| original == first)
+        .then_some(*first)
 }
 
 /// Whether a step's `returned` value changes which tool calls run: the call
@@ -427,6 +486,82 @@ mod tests {
                     { "call_id": "c", "arguments": { "path": "z" } }
                 ]
             })
+        );
+    }
+
+    /// A secret goes back only into the list item it came from: an item kept
+    /// whole is itself wherever it moves, and an item the step changed takes
+    /// back only what every item it could have come from agreed on.
+    #[test]
+    fn a_secret_never_goes_back_into_another_items_place() {
+        let masked_key = json!(swage_core::secret_masking::REDACTED_SECRET);
+        let original = json!([
+            { "label": "A", "key": "secret-A" },
+            { "label": "B", "key": "secret-B" }
+        ]);
+        let masked = json!([
+            { "label": "A", "key": masked_key },
+            { "label": "B", "key": masked_key }
+        ]);
+
+        // The first item removed, the second kept whole.
+        let kept_second = json!([{ "label": "B", "key": masked_key }]);
+        assert_eq!(
+            restore_unchanged(kept_second, &masked, &original),
+            json!([{ "label": "B", "key": "secret-B" }])
+        );
+        // A reply's calls: the first dropped, the second handed back as given.
+        let reply = |calls: Value| json!({ "text": "", "tool_calls": calls });
+        assert_eq!(
+            restore_unchanged(
+                reply(json!([{ "label": "B", "key": masked_key }])),
+                &reply(masked.clone()),
+                &reply(original.clone())
+            ),
+            reply(json!([{ "label": "B", "key": "secret-B" }]))
+        );
+        // Swapped, each kept whole.
+        assert_eq!(
+            restore_unchanged(
+                json!([masked[1].clone(), masked[0].clone()]),
+                &masked,
+                &original
+            ),
+            json!([original[1].clone(), original[0].clone()])
+        );
+        // Changed in place or swapped and changed: either item could be the
+        // source, and they hold different secrets, so none goes back.
+        let edited = json!([
+            { "label": "B", "key": masked_key, "note": 1 },
+            { "label": "A", "key": masked_key, "note": 2 }
+        ]);
+        assert_eq!(
+            restore_unchanged(edited.clone(), &masked, &original),
+            edited
+        );
+        // The first removed and the second changed.
+        let second_changed = json!([{ "label": "B", "key": masked_key, "note": 1 }]);
+        assert_eq!(
+            restore_unchanged(second_changed.clone(), &masked, &original),
+            second_changed
+        );
+
+        // Two items that look alike once masked are told apart by nothing.
+        let alike = json!([{ "key": "secret-A" }, { "key": "secret-B" }]);
+        let alike_masked = json!([{ "key": masked_key }, { "key": masked_key }]);
+        let one = json!([{ "key": masked_key }]);
+        assert_eq!(restore_unchanged(one.clone(), &alike_masked, &alike), one);
+
+        // A single item changed in place has only itself to come from.
+        let single = json!([{ "label": "A", "key": "secret-A" }]);
+        let single_masked = json!([{ "label": "A", "key": masked_key }]);
+        assert_eq!(
+            restore_unchanged(
+                json!([{ "label": "A2", "key": masked_key }]),
+                &single_masked,
+                &single
+            ),
+            json!([{ "label": "A2", "key": "secret-A" }])
         );
     }
 
