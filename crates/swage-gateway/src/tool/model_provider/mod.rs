@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(before["providers"]["other"]["has_credential"], true);
         assert_eq!(
             before["providers"]["other"]["base_url"],
-            "https://127.0.0.1:65534/v1"
+            "https://127.0.0.1:65534"
         );
         assert!(!before.to_string().contains("SWAGE_TEST_OTHER_KEY"));
 

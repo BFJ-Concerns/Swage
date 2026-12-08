@@ -79,7 +79,7 @@
   }
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
   const credentialSource = $derived(provider.api_key_secret_ref
-    ? selectedSecret?.backend_kind === "managed" ? settingsLabels["providers.*.api_key_secret_ref"]
+    ? selectedSecret?.backend_kind === "managed" ? "Stored credential"
       : selectedSecret?.backend_kind === "env" ? "Environment credential"
       : selectedSecret?.backend_kind === "file" ? "File credential" : "Governed credential"
     : provider.api_key_env ? "Environment credential" : "No credential");

@@ -157,23 +157,23 @@ pub(crate) struct ProviderOverview<'a> {
 }
 
 pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview<'_> {
-    let base_url = provider
-        .base_url
-        .as_deref()
-        .and_then(|url| url::Url::parse(url).ok())
-        .map(|mut url| {
-            let _ = url.set_password(None);
-            let _ = url.set_username("");
-            url.set_query(None);
-            url.set_fragment(None);
-            url.into()
-        });
     ProviderOverview {
         display_name: provider.display_name.as_deref(),
         protocol: &provider.protocol,
-        base_url,
+        base_url: provider
+            .base_url
+            .as_deref()
+            .and_then(told_base_url),
         has_credential: provider.has_credential,
     }
+}
+
+/// A Base URL as records and listings tell it: its origin alone, since some
+/// providers take a key in the URL's path, user, password or query.
+fn told_base_url(url: &str) -> Option<String> {
+    url::Url::parse(url.trim())
+        .ok()
+        .map(|parsed| parsed.origin().ascii_serialization())
 }
 
 pub(crate) fn configured_provider_protocol(
@@ -246,7 +246,7 @@ fn provider_snapshot(
     settings: &SettingsResponse,
     id: &str,
     include_default: bool,
-    credential_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    credential: Option<String>,
 ) -> Option<serde_json::Value> {
     let models: std::collections::BTreeMap<_, _> = settings
         .models
@@ -261,8 +261,8 @@ fn provider_snapshot(
     if let Some(provider) = provider {
         let mut visible = json!(provider);
         visible["base_url"] = json!(provider_overview(provider).base_url);
-        if let Some(updated_at) = credential_updated_at {
-            visible["api_key"] = json!(format!("Updated {}", updated_at.to_rfc3339()));
+        if let Some(credential) = credential {
+            visible["api_key"] = json!(credential);
         }
         view["providers"] = json!({ (id): visible });
     }
@@ -321,16 +321,31 @@ impl SettingsAudit<'_> {
                 Some(install_snapshot(self.after, default_provider.is_none())?),
             ),
             SettingsEntity::ModelProvider(id) => {
-                let include_default = default_provider == Some(id);
+                // A provider that gains or loses the default model shows it
+                // on both sides: the model it replaced, or the one that
+                // replaced it.
+                let lost_default = self
+                    .before
+                    .models
+                    .get(&self.before.default_model)
+                    .is_some_and(|model| model.provider_id == id);
+                let include_default = lost_default || default_provider == Some(id);
                 let rotation = self.rotations.get(id);
                 let mut prior = provider_snapshot(
                     self.before,
                     id,
                     include_default,
-                    rotation.map(|pair| pair.0),
+                    rotation.map(|pair| format!("Stored {}", pair.0.to_rfc3339())),
+                )
+                .or_else(|| {
+                    include_default.then(|| json!({ "default_model": self.before.default_model }))
+                });
+                let mut new = provider_snapshot(
+                    self.after,
+                    id,
+                    include_default,
+                    rotation.map(|pair| format!("Replaced {}", pair.1.to_rfc3339())),
                 );
-                let mut new =
-                    provider_snapshot(self.after, id, include_default, rotation.map(|pair| pair.1));
                 if let (Some(before), Some(after), Some(prior), Some(new)) = (
                     self.before.providers.get(id),
                     self.after.providers.get(id),
@@ -2310,6 +2325,19 @@ mod tests {
             "rotated-fixture-key"
         );
         assert!(after.revealed_value.is_none());
+        let events = state.storage.list_audit_events().await.unwrap();
+        let rotation = events
+            .iter()
+            .find(|event| event.entity_kind == "model_provider" && event.entity_id == "local")
+            .unwrap();
+        let key = |side: &str| {
+            rotation.metadata[side]["providers"]["local"]["api_key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(key("prior_state").starts_with("Stored "), "{}", key("prior_state"));
+        assert!(key("new_state").starts_with("Replaced "), "{}", key("new_state"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2556,8 +2584,8 @@ mod tests {
             json!([{
                 "path": ["providers", "local", "base_url"],
                 "label": "Providers › local › Base URL",
-                "prior": "https://127.0.0.1:65535/v1",
-                "new": "https://127.0.0.1:65535/v1 (redacted details changed)",
+                "prior": "https://127.0.0.1:65535",
+                "new": "https://127.0.0.1:65535 (redacted details changed)",
             }])
         );
         assert!(
@@ -2570,6 +2598,59 @@ mod tests {
             Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
         ));
         assert!(signals.try_recv().is_err());
+    }
+
+    /// A key carried in the Base URL's path stays out of the record, and a
+    /// default model moved to a new provider reads, on both providers'
+    /// records, from the model it replaced to the one that replaced it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_records_keep_the_path_out_and_show_a_moved_default() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        save_settings(&state, succession_settings_request(None))
+            .await
+            .unwrap();
+        let mut moved = succession_settings_request(None);
+        let mut remote = moved.providers["local"].clone();
+        remote.base_url = Some("https://127.0.0.1:65535/fixture-path-key/v1".into());
+        moved.providers.insert("remote".into(), remote);
+        let mut fresh = moved.models["kept"].clone();
+        fresh.provider_id = "remote".into();
+        moved.models.insert("fresh".into(), fresh);
+        moved.default_model = "fresh".into();
+        moved.default_provider = "remote".into();
+        save_settings(&state, moved).await.unwrap();
+
+        // Newest first.
+        let events = state.storage.list_audit_events().await.unwrap();
+        let latest = |id: &str| {
+            events
+                .iter()
+                .find(|event| event.entity_kind == "model_provider" && event.entity_id == id)
+                .unwrap()
+                .metadata
+                .clone()
+        };
+        let remote = latest("remote");
+        assert!(!remote.to_string().contains("fixture-path-key"), "{remote}");
+        assert_eq!(
+            remote["new_state"]["providers"]["remote"]["base_url"],
+            "https://127.0.0.1:65535"
+        );
+        assert_eq!(remote["prior_state"]["default_model"], "kept");
+        assert_eq!(remote["new_state"]["default_model"], "fresh");
+        let local = latest("local");
+        assert_eq!(local["prior_state"]["default_model"], "kept");
+        assert_eq!(local["new_state"]["default_model"], "fresh");
     }
 
     #[tokio::test]
