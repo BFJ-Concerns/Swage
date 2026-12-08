@@ -26,9 +26,8 @@ use super::journal::{
 /// The error recorded for an entry still in flight when its run is cancelled.
 pub(super) const CANCELLED_JOURNAL_SETTLEMENT: &str = "WorkflowCancelledError: run cancelled";
 
-/// What cut a worker short, said in the account rather than written over the
-/// worker's journal entry. The ending names itself, so a reader never has to
-/// infer from the wording of a failure that was not the worker's own.
+/// What cut a worker short, recorded in the terminal account and on its
+/// journal entry when the run ends with the worker still in flight.
 fn run_end_settlement_detail(ending: &WorkflowRunEnding) -> &'static str {
     match ending {
         WorkflowRunEnding::Cancelled => CANCELLED_JOURNAL_SETTLEMENT,

@@ -89,11 +89,11 @@ impl Tool for WorkflowSaveTool {
                 "action": {
                     "type": "string",
                     "enum": ["save", "update"],
-                    "description": "`save` stores the script under `name`, creating the workflow or adding a version to it. `update` changes the `source` or the `description` of a workflow this topic already keeps."
+                    "description": "`save` stores the whole script: it creates the workflow where the topic keeps none under the script's name, and otherwise adds a version to the one it keeps. `name` says which name that is when the script's `meta` header declares one. `update` changes the `source`, the `description` or both of the workflow the topic keeps under `name`: it leaves that workflow's name, and whatever the call does not give, as they are, and fails where the topic keeps no workflow of that name."
                 },
                 "name": {
                     "type": "string",
-                    "description": "The workflow's name in this topic, in letters, digits, hyphens and underscores. Where the script's own `meta` header declares a name, that name is used in place of this one."
+                    "description": "The workflow's name in this topic: ASCII letters, digits, hyphens and underscores, 64 characters at most. On `save`, the name to keep the script under, unless the script's own `meta` header declares a `name`, which is then used in place of this one. On `update`, the name of the workflow to change, as the topic keeps it; the workflow keeps that name, and a `name` in the replacement script's `meta` header does not rename it. To keep a script under another name, `save` it under that name, first changing or removing a `name` its header declares: a `save` whose header still declares the old name adds a version to that workflow, whatever name is given here. The copy is a separate workflow, and the original stays as it is."
                 },
                 "source": {
                     "type": "string",
@@ -101,7 +101,7 @@ impl Tool for WorkflowSaveTool {
                 },
                 "description": {
                     "type": "string",
-                    "description": "What the workflow does and when to start it, for whoever reads it in `workflow_list`."
+                    "description": "What the workflow does and when to start it, for whoever reads it in `workflow_list`. Where the `source` given in the same call opens with a `meta` header that declares a `description`, the header's is kept and this one is ignored, on `save` and on `update` alike. Otherwise, on `save` this is the description, and leaving it out keeps the workflow with none, even where it had one before; on `update` this replaces the description, and leaving it out leaves the description as it is."
                 }
             },
             "required": ["action", "name"],
@@ -470,7 +470,12 @@ mod tests {
 
         WorkflowSaveTool
             .execute(
-                json!({"action": "save", "name": "keeper", "source": "return 1;"}),
+                json!({
+                    "action": "save",
+                    "name": "keeper",
+                    "description": "A workflow to keep",
+                    "source": "return 1;"
+                }),
                 &context,
             )
             .await
@@ -504,13 +509,14 @@ mod tests {
             storage.list_workflow_scripts(topic_id).await.unwrap().len(),
             1
         );
+        let updated_script = storage
+            .get_workflow_script(script.id)
+            .await
+            .unwrap()
+            .expect("updated workflow");
+        assert_eq!(updated_script.description, "A workflow to keep");
         assert!(
-            !storage
-                .get_workflow_script(script.id)
-                .await
-                .unwrap()
-                .expect("updated workflow")
-                .captured_sources_grant,
+            !updated_script.captured_sources_grant,
             "conversation authorship must clear the privileged store read"
         );
 
@@ -526,6 +532,60 @@ mod tests {
                 if message.contains("keeps no workflow")),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copying_a_workflow_requires_changing_or_removing_its_header_name() {
+        let (state, storage) = state();
+        let (topic_id, session_id) = saving_session(&state, &storage).await;
+        let (context, _ws) = host_context(&state, &storage, session_id);
+        let tool = WorkflowSaveTool;
+
+        tool.execute(
+            json!({
+                "action": "save",
+                "name": "original",
+                "description": "Original description",
+                "source": r#"export const meta = {name: "original"}; return 1;"#
+            }),
+            &context,
+        )
+        .await
+        .expect("save the original");
+        let originals = storage.list_workflow_scripts(topic_id).await.unwrap();
+        assert_eq!(originals[0].description, "Original description");
+
+        let resaved = tool
+            .execute(
+                json!({
+                    "action": "save",
+                    "name": "copy",
+                    "source": r#"export const meta = {name: "original"}; return 2;"#
+                }),
+                &context,
+            )
+            .await
+            .expect("save under the header name");
+        assert_eq!(resaved["name"], "original");
+        assert_eq!(resaved["version"], 2);
+        assert_eq!(resaved["created"], false);
+        let scripts = storage.list_workflow_scripts(topic_id).await.unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert!(
+            scripts[0].description.is_empty(),
+            "save with no description"
+        );
+
+        let copied = tool
+            .execute(
+                json!({"action": "save", "name": "copy", "source": "return 2;"}),
+                &context,
+            )
+            .await
+            .expect("save a copy without a header name");
+        assert_eq!(copied["name"], "copy");
+        assert_eq!(copied["version"], 1);
+        assert_eq!(copied["created"], true);
     }
 
     #[tokio::test(flavor = "multi_thread")]
