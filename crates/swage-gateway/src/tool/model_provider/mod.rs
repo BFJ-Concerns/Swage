@@ -908,6 +908,24 @@ mod tests {
         let listing = list_plain(&context).await;
         assert_eq!(listing["reads_images"], false);
         assert_eq!(listing["reads_images_source"], "protocol_default");
+
+        // A model's own `false` is listed as the protocol's answer too.
+        let mut config = state.active_config();
+        config
+            .models
+            .entries
+            .get_mut("local:plain")
+            .unwrap()
+            .capabilities
+            .reads_images = Some(false);
+        state.replace_runtime(
+            config,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+        let listing = list_plain(&context).await;
+        assert_eq!(listing["reads_images"], false);
+        assert_eq!(listing["reads_images_source"], "protocol_default");
     }
 
     /// A value the provider's listing declares is listed with the source

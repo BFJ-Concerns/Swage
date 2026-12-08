@@ -209,9 +209,41 @@ async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() 
     let mut vision = text_only.clone();
     vision.capabilities.reads_images = None;
     config.models.entries.insert("vision".into(), vision);
+    // The selected model's adapter is built for real; it reaches a loopback
+    // listener that keeps what the request carried.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.providers.entries.get_mut("openai").unwrap().base_url =
+        Some(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let received = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt as _;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let text = String::from_utf8_lossy(&request);
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .expect("the request states its length");
+                if body.len() >= length {
+                    return serde_json::from_str::<serde_json::Value>(body)
+                        .expect("the request body is JSON");
+                }
+            }
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => panic!("the request ended early: {text}"),
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+            }
+        }
+    });
     let (state, session_id) =
         make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
-    // Uploads are kept for whichever model a session uses.
+    // The default model's answer does not narrow what uploads are kept.
     assert!(state.workflow_capabilities.vision());
 
     let image = || {
@@ -264,6 +296,29 @@ async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() 
         assert!(!refused(error), "{error}");
     }
     assert!(!storage.db.lock().await.messages.is_empty());
+    let request = tokio::time::timeout(Duration::from_secs(10), received)
+        .await
+        .expect("the selected model is asked")
+        .unwrap();
+    assert!(
+        carries_image_part(&request, "data:image/png;base64,cG5nLWJ5dGVz"),
+        "the request carries the image as an image part: {request}"
+    );
+}
+
+/// Whether `value` holds an image part whose `image_url`, given as a string
+/// or as an object's `url`, is `url`.
+fn carries_image_part(value: &serde_json::Value, url: &str) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            object.get("image_url").is_some_and(|image| {
+                image.as_str() == Some(url)
+                    || image.get("url").and_then(|u| u.as_str()) == Some(url)
+            }) || object.values().any(|inner| carries_image_part(inner, url))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|inner| carries_image_part(inner, url)),
+        _ => false,
+    }
 }
 
 fn google_vision_config() -> swage_config::ResolvedConfig {

@@ -244,6 +244,46 @@ mod approval_tests {
         }
     }
 
+    /// A turn reads tool images through the locations its calls were
+    /// granted and the session's remembered location answers, beside its
+    /// configured paths.
+    #[test]
+    fn a_turn_reads_images_through_the_locations_it_was_granted() {
+        let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
+        config.remembered_answers = vec![
+            location_question("/remembered", LocationAccess::Read),
+            shell_question(),
+        ];
+        let agent = Agent {
+            config,
+            provider: Arc::new(swage_provider::UnsupportedLlmProvider::new("not called")),
+            storage: Arc::new(SqliteStorage::in_memory().expect("in-memory storage")),
+            tool_dispatcher: None,
+            hook_registry: None,
+            leak_detector: None,
+            approval_registrar: None,
+            request_judge: None,
+            model_call_steps: None,
+            delegation_handler: None,
+            context_transfer_config: swage_config::ContextTransferConfig::default(),
+            compaction_summariser: None,
+            records_failure_explanation: false,
+            granted_image_roots: Default::default(),
+        };
+
+        agent.grant_image_roots(&["/work".into(), "/first".into()]);
+        agent.grant_image_roots(&["/work".into(), "/second".into()]);
+        assert_eq!(
+            agent.image_reach().readable,
+            [
+                std::path::PathBuf::from("/work"),
+                "/remembered".into(),
+                "/first".into(),
+                "/second".into()
+            ]
+        );
+    }
+
     #[test]
     fn an_answer_remembered_in_the_turn_passes_only_the_gates_it_covers() {
         let mut scope = TurnApprovalScope::default();
@@ -651,6 +691,7 @@ mod approval_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
+            granted_image_roots: Default::default(),
         };
         let execution = TurnExecutionContext {
             session_id: session.id,
@@ -1205,6 +1246,7 @@ mod approval_tests {
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
                 records_failure_explanation: false,
+                granted_image_roots: Default::default(),
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
             let running = agent.process_turn_streaming(
@@ -1478,8 +1520,12 @@ mod compaction_caller_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provider_without_native_counting_can_still_compact() {
+    /// Whether a turn of an agent configured by `configure`, over
+    /// `messages`, compacts its context before the first request.
+    async fn turn_compacts(
+        configure: impl FnOnce(&mut AgentConfig),
+        messages: Vec<ChatMessage>,
+    ) -> bool {
         let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
         let topic = storage.general_scope().await.expect("default topic");
         let session = storage
@@ -1499,7 +1545,7 @@ mod compaction_caller_tests {
         .await
         .expect("thread");
         let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
-        config.compaction_threshold = CompactionThreshold::TokenCount(25);
+        configure(&mut config);
         let agent = Agent {
             config,
             provider: Arc::new(NoNativeCountingProvider),
@@ -1514,11 +1560,8 @@ mod compaction_caller_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
+            granted_image_roots: Default::default(),
         };
-        let messages = ["a", "b", "c", "d"]
-            .into_iter()
-            .map(|prefix| ChatMessage::new(Role::User, format!("{prefix}{}", "x".repeat(39))))
-            .collect();
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let outbound = agent
@@ -1541,14 +1584,65 @@ mod compaction_caller_tests {
                 event_tx,
             )
             .await
-            .expect("estimate-only threshold breach must compact successfully");
+            .expect("the turn completes");
 
         assert_eq!(outbound.response, "completed");
+        std::iter::from_fn(|| event_rx.try_recv().ok())
+            .any(|event| matches!(event, AgentEvent::CompactionApplied { .. }))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_without_native_counting_can_still_compact() {
+        let messages = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|prefix| ChatMessage::new(Role::User, format!("{prefix}{}", "x".repeat(39))))
+            .collect();
+
         assert!(
-            std::iter::from_fn(|| event_rx.try_recv().ok())
-                .any(|event| matches!(event, AgentEvent::CompactionApplied { .. })),
+            turn_compacts(
+                |config| config.compaction_threshold = CompactionThreshold::TokenCount(25),
+                messages,
+            )
+            .await,
             "the production caller must take the compaction path"
         );
+    }
+
+    /// A turn whose model reads no images measures its context with the
+    /// notes it sends in their place, so an attachment it never sends does
+    /// not push it into compaction; a model that reads images counts it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_text_only_turn_measures_attachments_as_their_notes() {
+        let messages = || {
+            let mut messages: Vec<ChatMessage> = ["a", "b", "c"]
+                .into_iter()
+                .map(|text| ChatMessage::new(Role::User, text))
+                .collect();
+            messages.insert(
+                0,
+                ChatMessage::new_parts(
+                    Role::User,
+                    vec![
+                        swage_core::ContentPart::Text {
+                            text: "look".into(),
+                        },
+                        swage_core::ContentPart::ImageUrl {
+                            url: "data:image/png;base64,AAAA".into(),
+                        },
+                    ],
+                ),
+            );
+            messages
+        };
+        let threshold = |reads_images| {
+            move |config: &mut AgentConfig| {
+                config.compaction_threshold = CompactionThreshold::TokenCount(200);
+                config.reads_images = reads_images;
+            }
+        };
+
+        assert!(turn_compacts(threshold(true), messages()).await);
+        assert!(!turn_compacts(threshold(false), messages()).await);
     }
 }
 // Agent struct
@@ -1742,6 +1836,9 @@ pub struct Agent {
     /// the gateway records the explanation it shows the person, and a turn
     /// keeps the first explanation recorded.
     pub(crate) records_failure_explanation: bool,
+    /// The locations this turn's calls were granted beyond the configured
+    /// paths, through which the turn also reads its tool-result images.
+    pub(crate) granted_image_roots: std::sync::Mutex<Vec<std::path::PathBuf>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1869,8 +1966,16 @@ impl Agent {
         );
 
         // The images the first request will carry are loaded before the
-        // context is measured, so their size counts towards its budget.
-        self.carry_recent_result_images(&mut request.assembled_context);
+        // context is measured, so their size counts towards its budget; a
+        // model that reads none is measured with the notes it is sent.
+        if self.config.reads_images {
+            self.carry_recent_result_images(&mut request.assembled_context);
+        } else {
+            request.assembled_context = std::mem::take(&mut request.assembled_context)
+                .into_iter()
+                .map(ChatMessage::without_images)
+                .collect();
+        }
         let threshold_evaluation = crate::compaction::exceeds_threshold_with_model(
             &request.assembled_context,
             &self.config.compaction_threshold,
@@ -3891,6 +3996,7 @@ impl Agent {
         reached_ctx: &AgentToolContext,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
+        self.grant_image_roots(&reached_ctx.allowed_paths);
         let result = self
             .race_tool_dispatch(
                 dispatcher,
@@ -4056,25 +4162,35 @@ impl Agent {
 
     /// Carry the most recent tool-result images in `messages` as images,
     /// each read again through this turn's reach, and the rest as the text
-    /// naming where each is saved.
+    /// naming where each is saved. A model that reads no images is carried
+    /// none, whatever the count.
     fn carry_recent_result_images(&self, messages: &mut [ChatMessage]) {
         let reach = self.image_reach();
-        swage_core::carry_recent_result_images(
-            messages,
-            self.config.recent_result_images as usize,
-            &mut |image| reach.load(image),
-        );
+        let count = if self.config.reads_images {
+            self.config.recent_result_images as usize
+        } else {
+            0
+        };
+        swage_core::carry_recent_result_images(messages, count, &mut |image| reach.load(image));
     }
 
     /// Where this turn reads tool-result images from: its working
     /// directory, its granted paths and its tool output, short of the
     /// private places none of them opens.
     fn image_reach(&self) -> swage_tool::result_images::ImageReach {
-        let tool_output = self
+        let remembered = self
             .config
-            .tool_output_directory
-            .as_ref()
-            .map(|directory| directory.join(swage_tool::context::TOOL_OUTPUT_ROOT));
+            .remembered_answers
+            .iter()
+            .filter_map(|answer| match answer {
+                QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
+                _ => None,
+            });
+        let granted = self
+            .granted_image_roots
+            .lock()
+            .map(|roots| roots.clone())
+            .unwrap_or_default();
         swage_tool::result_images::ImageReach {
             working_directory: self.config.working_directory.clone(),
             readable: self
@@ -4082,9 +4198,25 @@ impl Agent {
                 .allowed_paths
                 .iter()
                 .cloned()
-                .chain(tool_output)
+                .chain(remembered)
+                .chain(granted)
                 .collect(),
+            tool_output: self.config.tool_output_directory.clone(),
             private: self.config.private_places.clone(),
+        }
+    }
+
+    /// Keep the roots in `reached` that a call of this turn was granted
+    /// beyond the configured paths, so the images it returns from them are
+    /// read for the rest of the turn.
+    fn grant_image_roots(&self, reached: &[std::path::PathBuf]) {
+        let Ok(mut granted) = self.granted_image_roots.lock() else {
+            return;
+        };
+        for root in reached {
+            if !self.config.allowed_paths.contains(root) && !granted.contains(root) {
+                granted.push(root.clone());
+            }
         }
     }
 
@@ -5432,6 +5564,7 @@ mod judge_seam_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
+            granted_image_roots: Default::default(),
         };
         let execution = TurnExecutionContext {
             session_id: session.id,

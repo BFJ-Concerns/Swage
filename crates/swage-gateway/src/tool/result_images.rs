@@ -20,8 +20,11 @@ pub(crate) async fn save_inline_result_images(result: &mut Value, ctx: &dyn Tool
     for image in inline_result_images(result) {
         let path =
             tool_output_artifact_path(ctx, &format!("image-{}.{}", image.index, image.extension));
-        // The file stays only once it is whole: a write that fails, or is
-        // abandoned with the turn, removes it.
+        // A write that fails, or is dropped with the turn while under way,
+        // tries to remove its file, logging a removal that fails. An image
+        // already saved stays in the call's tool output whether or not the
+        // result naming it is then recorded, and a gateway killed mid-write
+        // leaves its partial file.
         let saved = async {
             let (mut file, pending) =
                 create_pending_tool_output_artifact(ctx, &path.absolute).await?;
@@ -75,6 +78,7 @@ mod tests {
             &ImageReach {
                 working_directory: dir.path().to_owned(),
                 readable: Vec::new(),
+                tool_output: None,
                 private: Vec::new(),
             },
         );

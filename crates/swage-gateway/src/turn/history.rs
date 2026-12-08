@@ -409,11 +409,13 @@ fn compact_tool_replay_messages_with_retrieval(
         for record in round_records {
             // The images the result named travel by reference; the turn
             // decides which are read again and sent (`carry_recent_result_images`).
-            let images = record_result_images(record);
-            let model_result = with_image_paths(
-                model_facing_replay(replay_result(record, secret_values), retrieval, frame),
-                &images,
-            );
+            // A result that cannot be replayed safely carries none of its
+            // images, and an image whose path now holds a registered secret
+            // is left out rather than named.
+            let replayed = replay_result(record, secret_values);
+            let images = replayable_images(record, &replayed, secret_values);
+            let model_result =
+                with_image_paths(model_facing_replay(replayed, retrieval, frame), &images);
             tool_calls.push(ToolCall {
                 call_id: record.call_id.clone(),
                 name: record.tool.clone(),
@@ -459,12 +461,52 @@ fn with_image_paths(text: String, images: &[swage_core::ToolResultImage]) -> Str
     let missing: Vec<&str> = images
         .iter()
         .map(|image| image.path.as_str())
-        .filter(|path| !text.contains(path))
+        .filter(|path| !names_path(&text, path))
         .collect();
     if missing.is_empty() {
         return text;
     }
     format!("Images this result saved: {}\n{text}", missing.join(", "))
+}
+
+/// Whether `text` names `path` whole, not only as part of a longer path
+/// such as `shot.png.backup` or `/cache/out/shot.png`. Any character but
+/// whitespace, a quote or a bracketing delimiter counts as continuing a
+/// path, so an unusual neighbour leads to the path being named again
+/// rather than left out.
+fn names_path(text: &str, path: &str) -> bool {
+    let continues_path = |c: char| {
+        !(c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            ))
+    };
+    text.match_indices(path).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + path.len()..].chars().next();
+        !before.is_some_and(continues_path) && !after.is_some_and(continues_path)
+    })
+}
+
+/// The images a stored call's replay may carry: none where the result is
+/// withheld as [`REDACTED_SECRET`], and never one whose path now holds a
+/// registered secret.
+fn replayable_images(
+    record: &ToolCallRecord,
+    replayed: &str,
+    secret_values: Option<&[String]>,
+) -> Vec<swage_core::ToolResultImage> {
+    if replayed == REDACTED_SECRET {
+        return Vec::new();
+    }
+    record_result_images(record)
+        .into_iter()
+        .filter(|image| {
+            let mut path = image.path.clone();
+            !secret_values.is_some_and(|values| mask_record_text(&mut path, values))
+        })
+        .collect()
 }
 
 /// The images a stored call's result names, as its turn took them.

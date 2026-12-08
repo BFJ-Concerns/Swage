@@ -340,8 +340,10 @@ The copy resolved at startup from the default provider's protocol
 (`for_protocol`, the adapter's ceiling, never narrowed by one model's
 answer) and held in `AppState.workflow_capabilities` serves the
 capabilities route and material-attachment classification
-(`attachment.rs`), not image admission: an upload is kept for whichever
-model a session uses.
+(`attachment.rs`), not image admission. An image upload is therefore not
+refused because the default model reads no images, but it is refused
+where the default provider's protocol carries none (Codex, a plugin),
+whatever model a session selects.
 
 ### Models that read images
 
@@ -1701,16 +1703,25 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   `save_inline_result_images` (`tool/result_images.rs`) after every call,
   built-in or plugin: each `{data}` entry is decoded, sniffed and written
   through `create_pending_tool_output_artifact` as `image-<n>.<ext>` in the
-  call's tool-output directory (removed unless the write completes), and
-  the entry becomes `{path}`.
+  call's tool-output directory, and the entry becomes `{path}`. A write
+  that fails or is dropped removes its file where it can
+  (`PendingToolOutput`'s drop); a gateway killed mid-write leaves it.
 - The agent loop (`swage-agent/src/agent.rs`, `take_result_images`)
   resolves each path against the turn's reach (`Agent::image_reach` →
-  `ImageReach`): the working directory, `allowed_paths` and
-  `<tool_output_directory>/.swage/tool-output` (`TOOL_OUTPUT_ROOT`), less
-  `AgentConfig.private_places` — the sandbox's masked paths
-  (`tool::workspace::private_place_paths`, set in `runtime_launch.rs`),
-  open only through a root at or beneath them. It canonicalises it, sniffs the
-  bytes (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB) and
+  `ImageReach`): the working directory, `allowed_paths`, the session's
+  remembered location answers, the roots this turn's calls were granted
+  (`Agent::grant_image_roots`, kept as each granted call is dispatched in
+  `dispatch_into_locations`) and `<tool_output_directory>/.swage/tool-output`
+  (`TOOL_OUTPUT_ROOT`, resolved through `tool_output_directory` alone, so a
+  link in its place reaches nothing), less `AgentConfig.private_places` —
+  the sandbox's masked paths (`tool::workspace::private_place_paths`, set in
+  `runtime_launch.rs` and `build_agent_config_for_topic_workspace`), open
+  only through a root at or beneath them, by its configured or its
+  canonical spelling. A path holding `..` is refused; any other is made
+  absolute, placed beneath the root's canonical path with nothing below the
+  root resolved, so the component-by-component open refuses a link anywhere
+  below it. A root that cannot be resolved keeps its configured spelling,
+  so a file under it reads as missing, not as ungranted. It sniffs the bytes (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB) and
   rewrites the entry to `{path, media_type, width?, height?}`; a refused
   entry gains `not_attached: <reason>`. The rewritten result is the stored
   record and the `ToolEnd` content; a record that cannot be settled drops
@@ -1719,10 +1730,15 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   `data: None`), attached by `ChatMessage::with_result_images`.
 - History rebuild (`turn/history.rs`, `record_result_images`) recovers the
   same entries from each stored record's result, and `with_image_paths`
-  names on a line before the replay any path its stored preview cut off.
+  names on a line before the replay any path its stored preview cut off
+  (`names_path`: a whole path, not the start of a longer one). A result
+  replayed as `REDACTED_SECRET` carries no images, and an image whose path
+  now holds a registered secret is left out.
 - In the main agent loop only (not turn-graph tool steps or plugin slot
   calls), `Agent::carry_recent_result_images` runs on the assembled context
-  before the compaction threshold check, and in `consume_provider_stream`
+  before the compaction threshold check (where `AgentConfig.reads_images` is
+  false — `turn_reads_images`, the routed model answering no — the context
+  is measured as `ChatMessage::without_images` instead), and in `consume_provider_stream`
   on the messages each request sends, after the before-model steps. It
   calls `swage_core::carry_recent_result_images`, which loads the newest
   `AgentConfig.recent_result_images` images (`ImageReach::load`: re-resolved
