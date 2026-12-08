@@ -437,8 +437,8 @@ starts after setup.
 
 `models.entries.<id>.capabilities.reasoning_replay` (`ReasoningReplay` in
 `swage-protocol/src/client/settings.rs`) sets how far a model's earlier
-reasoning is sent back to it. Settings → Providers shows it on each model
-row as **Earlier reasoning**.
+reasoning is sent back to it. Settings → Providers shows **Earlier
+reasoning** on rows for providers that support replay.
 
 | Value | Settings choice | Sent back |
 |---|---|---|
@@ -448,9 +448,9 @@ row as **Earlier reasoning**.
 | `off` | Not sent back | Never |
 
 - Resolution per turn (`turn_reasoning_replay` in
-  `turn/configuration.rs`): the model's own value; else the session's draw
-  at `turn.reasoning_replay_default`; else the protocol default. A model
-  whose `provider_id` names no configured provider gets `off`.
+  `turn/configuration.rs`): `off` for Codex, plugin and missing providers.
+  For the other providers, use the model's own value, then the session's
+  draw at `turn.reasoning_replay_default`, then the protocol default.
 - Reasoning is kept as `NativeReasoning` (`format`, `provider`, `model`,
   `item`) and goes back only where all three match the turn's model entry's
   provider id, upstream `model_id` and protocol form. Another model's
@@ -467,6 +467,11 @@ row as **Earlier reasoning**.
   [Effort](agents-and-permissions.md#effort).
 - A Settings save or a `model_provider` `update` applies from each
   session's next turn; a hand edit of `config.toml` needs a restart.
+- `model_provider` gives a model on a `codex` or `plugin` provider as `off`
+  from `provider_default` and refuses a `reasoning_replay` argument for it,
+  `null` included; on the other protocols `null` clears the model's own
+  value (see
+  [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
 ## Provider credentials
 

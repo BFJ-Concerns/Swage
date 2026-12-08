@@ -2,6 +2,7 @@
 import type { AttachmentsConfig } from "./AttachmentsConfig";
 import type { CommunicationConfig } from "./CommunicationConfig";
 import type { ContextConfig } from "./ContextConfig";
+import type { Effort } from "./Effort";
 import type { GenerationPresetConfig } from "./GenerationPresetConfig";
 import type { HitlConfig } from "./HitlConfig";
 import type { JudgeConfig } from "./JudgeConfig";
@@ -15,4 +16,8 @@ import type { SessionsConfig } from "./SessionsConfig";
 import type { ToolConfig } from "./ToolConfig";
 import type { VoiceConfig } from "./VoiceConfig";
 
-export type SettingsResponse = { providers: { [key in string]: ProviderSettings }, default_provider: string, models: { [key in string]: ModelSettings }, default_model: string, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };
+export type SettingsResponse = { providers: { [key in string]: ProviderSettings }, default_provider: string, models: { [key in string]: ModelSettings },
+/**
+ * Effort levels the configured provider serves for each catalogue entry.
+ */
+model_effort_levels: { [key in string]: Array<Effort> }, default_model: string, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };

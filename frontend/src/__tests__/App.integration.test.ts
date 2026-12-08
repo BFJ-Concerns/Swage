@@ -234,6 +234,7 @@ function makeSettings(
       : {},
     default_provider: defaultModel ? "local" : "",
     models,
+    model_effort_levels: {},
     default_model: defaultModel,
     generation_presets: {},
     tools: {

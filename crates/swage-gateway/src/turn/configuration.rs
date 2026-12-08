@@ -211,22 +211,19 @@ pub(crate) fn build_agent_config_with_workspace(
 /// How far `model`'s earlier reasoning is sent back on a turn `config` runs:
 /// its own setting; where it sets none, the reach a session's draw names in
 /// place of the default (`drawn`); otherwise its provider's default. A model
-/// whose provider is not configured is sent none.
+/// whose provider is missing or cannot replay reasoning is sent none.
 pub(crate) fn turn_reasoning_replay(
     config: &swage_config::ResolvedConfig,
     model: &swage_config::ModelEndpointConfig,
     drawn: Option<swage_core::ReasoningReplay>,
 ) -> swage_core::ReasoningReplay {
-    config.providers.entries.get(&model.provider_id).map_or(
-        swage_core::ReasoningReplay::Off,
-        |provider| {
-            model
-                .capabilities
-                .reasoning_replay
-                .or(drawn)
-                .unwrap_or_else(|| provider.protocol.default_reasoning_replay())
-        },
-    )
+    config
+        .providers
+        .entries
+        .get(&model.provider_id)
+        .map_or(swage_core::ReasoningReplay::Off, |provider| {
+            model.reasoning_replay(&provider.protocol, drawn)
+        })
 }
 
 pub(crate) async fn build_agent_config_for_topic_workspace(
@@ -876,7 +873,7 @@ mod tests {
     /// A model's own setting decides how far its reasoning is sent back,
     /// whatever a session's draw names; a draw decides only for a model that
     /// sets none; with neither, the provider's default applies, and a model
-    /// whose provider is not configured is sent none.
+    /// whose provider is missing or cannot replay reasoning is sent none.
     #[test]
     fn a_draw_moves_only_the_default_reach_and_never_a_models_own_setting() {
         use swage_core::ReasoningReplay::{EveryRequest, Off, ToolRounds};
@@ -913,6 +910,22 @@ mod tests {
             turn_reasoning_replay(&config, &model("elsewhere", None), Some(EveryRequest)),
             Off
         );
+        for protocol in [
+            swage_config::Protocol::Codex,
+            swage_config::Protocol::Plugin,
+        ] {
+            config.providers.entries.get_mut("house").unwrap().protocol = protocol;
+            for override_reach in [None, Some(EveryRequest)] {
+                assert_eq!(
+                    turn_reasoning_replay(
+                        &config,
+                        &model("house", override_reach),
+                        Some(ToolRounds)
+                    ),
+                    Off,
+                );
+            }
+        }
     }
 
     #[test]
