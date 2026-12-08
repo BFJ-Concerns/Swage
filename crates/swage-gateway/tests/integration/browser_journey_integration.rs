@@ -109,6 +109,43 @@ async fn browser_follows_contents_links_on_an_over_budget_page() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_navigate_returns_the_page_after_a_fragment_change() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let browser = host.turn("fragment-navigation");
+    let url = fixture.url("/article-contents");
+    let opened = browser.navigate(&url).await.expect("open article");
+    let toggle = extract_ref_for_name(&opened.output, "Show contents").expect("contents toggle");
+    browser.click(&toggle).await.expect("show the contents");
+
+    for fragment in ["#nests", "#other"] {
+        let address = format!("{url}{fragment}");
+        let observation = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            browser.navigate(&address),
+        )
+        .await
+        .expect("fragment navigation should return promptly")
+        .expect("open the fragment");
+        assert_eq!(observation.url, address);
+        assert_eq!(observation.title, "Local wildlife");
+        assert!(observation.output.contains(r#"heading "Local wildlife""#));
+        assert!(extract_ref_for_name(&observation.output, "Nesting sites").is_some());
+    }
+    let loaded = browser
+        .navigate(&fixture.url("/article"))
+        .await
+        .expect("open a new document after the fragment moves");
+    assert_eq!(loaded.title, "Herons");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_records_the_snapshot_policy_once_per_session() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {

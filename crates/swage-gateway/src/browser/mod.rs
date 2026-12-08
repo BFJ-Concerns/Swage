@@ -22,7 +22,8 @@ use chromiumoxide::cdp::browser_protocol::dom::{
     BackendNodeId, DescribeNodeParams, GetDocumentParams, QuerySelectorParams, ResolveNodeParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, GetFrameTreeParams, NavigateParams,
+    CaptureScreenshotFormat, CaptureScreenshotParams, EventNavigatedWithinDocument, FrameId,
+    GetFrameTreeParams, NavigateParams, SetLifecycleEventsEnabledParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams};
 use chromiumoxide::error::CdpError;
@@ -722,12 +723,7 @@ impl BrowserTurn {
                     self.refresh_site_settings(page);
                     let _hold = self.install_site_decisions(sites);
                     let url = current_url(&page.page).await?;
-                    let hop = Hop {
-                        gate: Arc::clone(&page.sites),
-                        session_id: self.session_id.clone(),
-                        authorities: Arc::clone(&self.host.sites),
-                    };
-                    if let Some(stopped) = hop.decide(&url).await {
+                    if let Some(stopped) = self.site_hop(page).decide(&url).await {
                         page.refs.clear();
                         return Err(stopped.into_error(tool).before_execution());
                     }
@@ -772,21 +768,31 @@ impl BrowserTurn {
                 };
                 page.release_unfinished_navigation().await;
                 self.refresh_site_settings(page);
-                let host_before = current_url(&page.page)
-                    .await
-                    .ok()
-                    .as_deref()
-                    .and_then(host_of);
+                let url_before = current_url(&page.page).await.ok();
+                let host_before = url_before.as_deref().and_then(host_of);
                 let mut hold = self.install_site_decisions(sites);
                 if let (Some(hold), Some(host)) = (hold.as_mut(), host_before.as_deref()) {
                     hold.keep(host);
                 }
-                let previous_loader = page
+                let previous_frame = page
                     .page
                     .execute(GetFrameTreeParams::default())
                     .await
                     .ok()
-                    .map(|tree| tree.result.frame_tree.frame.loader_id);
+                    .map(|tree| tree.result.frame_tree.frame);
+                let is_fragment_move = parsed.fragment().is_some()
+                    && url_before.as_deref().is_some_and(|before| {
+                        before.split('#').next() == Some(&parsed[..url::Position::AfterQuery])
+                    });
+                // A fragment move may cause no intercepted request, so apply
+                // the same site policy as a read of the current document here.
+                if is_fragment_move
+                    && let Some(stopped) = self.site_hop(page).decide(parsed.as_str()).await
+                {
+                    page.refs.clear();
+                    return Err(stopped.into_error("browser_navigate").before_execution());
+                }
+                let fragment_frame = previous_frame.as_ref().filter(|_| is_fragment_move);
                 let call = CallOnPage::begin(&page.sites, false);
                 let released = {
                     let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
@@ -797,7 +803,7 @@ impl BrowserTurn {
                 // document but brings no new one for the navigation to
                 // finish on, so the refusal, taken below, ends the wait.
                 let went = tokio::select! {
-                    went = page.page.goto(NavigateParams::new(parsed.as_str())) => went.map(drop),
+                    went = page.navigate_and_wait(&parsed, fragment_frame.map(|frame| &frame.id)) => went,
                     () = refused_during(&page.sites, call.call) => {
                         page.release_abandoned_navigation().await;
                         Ok(())
@@ -817,9 +823,9 @@ impl BrowserTurn {
                 // timeout is recovered only when a new document has loaded.
                 let recovered = matches!(went, Err(CdpError::Timeout))
                     && approved
-                    && match &previous_loader {
-                        Some(previous_loader) => {
-                            page.wait_for_approved_document(previous_loader, call.call)
+                    && match &previous_frame {
+                        Some(frame) => {
+                            page.wait_for_approved_document(&frame.loader_id, call.call)
                                 .await
                         }
                         None => false,
@@ -841,8 +847,18 @@ impl BrowserTurn {
                     hold.left_kept(landed.as_deref().and_then(host_of).as_deref());
                 }
                 page.refs.clear();
-                page.masked_backend_nodes.clear();
-                page.masked_selectors.clear();
+                let same_document = match fragment_frame {
+                    Some(frame) => page
+                        .page
+                        .execute(GetFrameTreeParams::default())
+                        .await
+                        .is_ok_and(|tree| tree.result.frame_tree.frame.loader_id == frame.loader_id),
+                    None => false,
+                };
+                if !same_document {
+                    page.masked_backend_nodes.clear();
+                    page.masked_selectors.clear();
+                }
                 self.observe_locked(page, BrowserActionKind::Read).await
             })
             .await
@@ -1445,6 +1461,14 @@ impl BrowserTurn {
         }
     }
 
+    fn site_hop(&self, page: &PageSession) -> Hop {
+        Hop {
+            gate: Arc::clone(&page.sites),
+            session_id: self.session_id.clone(),
+            authorities: Arc::clone(&self.host.sites),
+        }
+    }
+
     fn install_site_decisions(&self, sites: SiteDecisions) -> Option<SiteHold> {
         self.host.install_site_decisions(&self.session_id, sites)
     }
@@ -1860,9 +1884,7 @@ impl PageSession {
     /// cannot reach; enabling lifecycle events again has Chromium report the
     /// document's `load` once more.
     async fn release_abandoned_navigation(&self) {
-        use chromiumoxide::cdp::browser_protocol::page::{
-            CreateIsolatedWorldParams, SetLifecycleEventsEnabledParams,
-        };
+        use chromiumoxide::cdp::browser_protocol::page::CreateIsolatedWorldParams;
         use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
         let released = async {
             let frame = self
@@ -1895,6 +1917,43 @@ impl PageSession {
         };
         if let Err(error) = released.await {
             debug!(%error, "a refused navigation could not be released");
+        }
+    }
+
+    async fn navigate_and_wait(
+        &self,
+        url: &Url,
+        fragment_frame: Option<&FrameId>,
+    ) -> Result<(), CdpError> {
+        let navigate = self.page.goto(NavigateParams::new(url.as_str()));
+        let Some(frame) = fragment_frame else {
+            return navigate.await.map(drop);
+        };
+        let mut events = self
+            .page
+            .event_listener::<EventNavigatedWithinDocument>()
+            .await?;
+        // Chromiumoxide clears the frame's load state when navigation starts.
+        // A fragment move has no new load event. Replay the current document's
+        // lifecycle after the browser confirms the move so its wait can finish.
+        let replay_lifecycle = async {
+            while let Some(event) = events.next().await {
+                if &event.frame_id == frame {
+                    if let Err(error) = self
+                        .page
+                        .execute(SetLifecycleEventsEnabledParams::new(true))
+                        .await
+                    {
+                        debug!(%error, "the fragment navigation lifecycle could not be replayed");
+                    }
+                    break;
+                }
+            }
+        };
+        tokio::pin!(navigate);
+        tokio::select! {
+            result = &mut navigate => result.map(drop),
+            () = replay_lifecycle => navigate.await.map(drop),
         }
     }
 
