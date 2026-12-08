@@ -94,24 +94,56 @@ struct AnthropicThinkingConfig {
     display: Option<&'static str>,
 }
 
-/// The effort control Anthropic documents for the Messages API: named
-/// levels on `output_config.effort` from `low` to `max`, with adaptive
-/// thinking beside them, and `thinking.type = "disabled"` as a true off.
-/// Declared for Claude models only — the adapter vouches for the models
-/// Anthropic documents, and answers `None` for anything else routed to it.
-pub(crate) fn anthropic_effort_capability() -> EffortCapability {
-    EffortCapability::Levels {
-        levels: vec![Effort::Low, Effort::Medium, Effort::High, Effort::Max],
-        can_disable: true,
-    }
-}
-
+/// The effort control Anthropic documents for the Messages API, per model:
+/// named levels on `output_config.effort`, with adaptive thinking beside
+/// them, and `thinking.type = "disabled"` as a true off where the model has
+/// one. The levels are those platform.claude.com/docs/en/build-with-claude/effort
+/// gives each model (read 2026-12-08): `low`, `medium` and `high` on every
+/// model that takes effort, `max` on Opus 4.6 and later, Sonnet 4.6 and
+/// later and Haiku 5.5, and `xhigh` on the same models less Opus 4.6,
+/// Sonnet 4.6 and Mythos Preview. Opus 5.5 always thinks and refuses a
+/// disabled `thinking`. An id matches exactly or with a dated snapshot
+/// suffix, as `anthropic_output_limit` matches it. `None` for a model the
+/// page does not list, whose effort the adapter cannot vouch for.
 pub(crate) fn model_effort_capability(model: &str) -> Option<EffortCapability> {
-    model
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("claude")
-        .then(anthropic_effort_capability)
+    const TO_XHIGH_AND_MAX: &[Effort] = &[
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::Xhigh,
+        Effort::Max,
+    ];
+    const TO_MAX: &[Effort] = &[Effort::Low, Effort::Medium, Effort::High, Effort::Max];
+    const TO_HIGH: &[Effort] = &[Effort::Low, Effort::Medium, Effort::High];
+    // Longer ids first, so `claude-opus-5-5` is not read as `claude-opus-5`.
+    const DOCUMENTED: &[(&str, &[Effort], bool)] = &[
+        ("claude-fable-5-2", TO_XHIGH_AND_MAX, true),
+        ("claude-mythos-5-2", TO_XHIGH_AND_MAX, true),
+        ("claude-fable-5-1", TO_XHIGH_AND_MAX, true),
+        ("claude-mythos-5-1", TO_XHIGH_AND_MAX, true),
+        ("claude-mythos-preview", TO_MAX, true),
+        ("claude-fable-5", TO_XHIGH_AND_MAX, true),
+        ("claude-mythos-5", TO_XHIGH_AND_MAX, true),
+        ("claude-opus-5-5", TO_XHIGH_AND_MAX, false),
+        ("claude-opus-5", TO_XHIGH_AND_MAX, true),
+        ("claude-sonnet-5-5", TO_XHIGH_AND_MAX, true),
+        ("claude-sonnet-5", TO_XHIGH_AND_MAX, true),
+        ("claude-haiku-5-5", TO_XHIGH_AND_MAX, true),
+        ("claude-opus-4-8", TO_XHIGH_AND_MAX, true),
+        ("claude-opus-4-7", TO_XHIGH_AND_MAX, true),
+        ("claude-opus-4-6", TO_MAX, true),
+        ("claude-sonnet-4-6", TO_MAX, true),
+        ("claude-opus-4-5", TO_HIGH, true),
+        ("claude-opus-4-5@20251101", TO_HIGH, true),
+    ];
+    let model = model.trim().to_ascii_lowercase();
+    DOCUMENTED
+        .iter()
+        .find(|(id, _, _)| matches_anthropic_model_id(&model, id))
+        .map(|(_, levels, can_disable)| EffortCapability::Levels {
+            levels: levels.to_vec(),
+            can_disable: *can_disable,
+        })
 }
 
 /// The Messages API's largest `max_tokens` for the model ids and aliases
@@ -2533,7 +2565,11 @@ mod tests {
     }
 
     fn resolved(level: Effort) -> swage_core::ResolvedEffort {
-        swage_core::resolve_effort(level, &anthropic_effort_capability())
+        resolved_for("claude-opus-4-6", level)
+    }
+
+    fn resolved_for(model: &str, level: Effort) -> swage_core::ResolvedEffort {
+        swage_core::resolve_effort(level, &model_effort_capability(model).unwrap())
     }
 
     fn effort_request(effort: Option<swage_core::ResolvedEffort>) -> CompletionRequest {
@@ -2661,34 +2697,70 @@ mod tests {
         }
     }
 
-    /// The declaration is bound to the documented control: every level the
-    /// wire accepts is declared, and the wire accepts every declared level.
+    /// The declaration is bound to the documented control: each model is
+    /// offered the levels Anthropic's effort page gives it, and the wire
+    /// sends every declared level as itself.
     #[test]
-    fn the_declared_capability_matches_the_documented_control() {
-        let capability = anthropic_effort_capability();
-        capability.validate().unwrap();
-        let EffortCapability::Levels {
-            levels,
-            can_disable,
-        } = capability
-        else {
-            panic!("Anthropic declares named levels");
-        };
-        assert!(can_disable, "thinking.type = disabled is a true off");
-        let mut declared = levels.clone();
-        declared.sort();
-        assert_eq!(
-            declared,
-            vec![Effort::Low, Effort::Medium, Effort::High, Effort::Max]
-        );
-        for level in levels {
-            let (output_config, _) = anthropic_effort_controls(EffortControl::Level { level });
-            assert_eq!(
-                output_config.map(|config| config.effort),
-                Some(level.as_str()),
-                "{level} is sent as itself"
-            );
+    fn each_documented_model_is_offered_its_documented_levels() {
+        let to_high = vec![Effort::Low, Effort::Medium, Effort::High];
+        let to_max = vec![Effort::Low, Effort::Medium, Effort::High, Effort::Max];
+        let to_xhigh_and_max = vec![
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+            Effort::Xhigh,
+            Effort::Max,
+        ];
+        for (model, expected, expected_disable) in [
+            ("claude-fable-5-2", &to_xhigh_and_max, true),
+            ("claude-opus-5-5", &to_xhigh_and_max, false),
+            ("claude-opus-5", &to_xhigh_and_max, true),
+            ("claude-opus-5-20261001", &to_xhigh_and_max, true),
+            ("claude-sonnet-5-5", &to_xhigh_and_max, true),
+            ("claude-haiku-5-5", &to_xhigh_and_max, true),
+            ("claude-opus-4-7", &to_xhigh_and_max, true),
+            ("claude-opus-4-6", &to_max, true),
+            ("claude-sonnet-4-6", &to_max, true),
+            ("claude-mythos-preview", &to_max, true),
+            ("claude-opus-4-5-20251101", &to_high, true),
+        ] {
+            let capability = model_effort_capability(model).unwrap();
+            capability.validate().unwrap();
+            let EffortCapability::Levels {
+                mut levels,
+                can_disable,
+            } = capability
+            else {
+                panic!("Anthropic declares named levels");
+            };
+            assert_eq!(can_disable, expected_disable, "{model}");
+            levels.sort();
+            assert_eq!(&levels, expected, "{model}");
+            for level in levels {
+                let (output_config, _) =
+                    anthropic_effort_controls(EffortControl::Level { level });
+                assert_eq!(
+                    output_config.map(|config| config.effort),
+                    Some(level.as_str()),
+                    "{level} is sent as itself"
+                );
+            }
         }
+        for model in ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-3-7-sonnet"] {
+            assert!(model_effort_capability(model).is_none(), "{model}");
+        }
+    }
+
+    #[test]
+    fn xhigh_reaches_the_wire_as_itself_where_the_model_takes_it() {
+        let provider = AnthropicProvider::new("key", "claude-opus-5-5");
+        let level = resolved_for("claude-opus-5-5", Effort::Xhigh);
+        assert_eq!(level.clamped_to, None);
+        let body = serde_json::to_value(
+            provider.build_request_for_completion(&effort_request(Some(level)), false),
+        )
+        .unwrap();
+        assert_eq!(body["output_config"]["effort"], "xhigh");
     }
 
     #[test]
