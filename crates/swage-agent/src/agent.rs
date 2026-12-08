@@ -148,6 +148,41 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_call_reads_as_not_run_with_the_refuser_s_reason_whole() {
+        let refused = |reason: Option<&str>| ToolError::Refused {
+            name: "shell".to_string(),
+            reason: reason.map(str::to_string),
+        };
+
+        let formatted = format_tool_error_for_model(&refused(Some(
+            "Cannot proceed\n\nAccepted: commands under /srv/app\n",
+        )));
+        assert_eq!(
+            formatted,
+            "Tool error: `shell` did not run. A check configured on this installation refused the call before it started, so none of it took effect. The reason it gave:\nCannot proceed\n\nAccepted: commands under /srv/app"
+        );
+        // The executor's wrapping of whatever a dispatch returns changes
+        // neither the wording nor the record.
+        assert_eq!(
+            format_tool_error_for_model(
+                &refused(Some(
+                    "Cannot proceed\n\nAccepted: commands under /srv/app\n"
+                ))
+                .execution_uncertain()
+            ),
+            formatted
+        );
+        assert!(!formatted.contains("may have run"), "{formatted}");
+
+        for unexplained in [None, Some(" \n")] {
+            assert_eq!(
+                format_tool_error_for_model(&refused(unexplained)),
+                "Tool error: `shell` did not run. A check configured on this installation refused the call before it started, so none of it took effect. It gave no reason."
+            );
+        }
+    }
+
+    #[test]
     fn format_tool_error_for_model_labels_timeout() {
         let error = ToolError::Timeout {
             name: "web_search".to_string(),
@@ -3345,6 +3380,22 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         ToolError::PermissionDenied { name, reason } => format!(
             "Tool error: `{name}` is not permitted for this turn ({reason}). Choose an allowed tool or ask for access."
         ),
+        // The refuser's reason is its own account of what it will and will
+        // not let through, so it reaches the model whole: every line, and
+        // last, where nothing of the platform's follows it. The sentence
+        // before it says what the reason cannot: that the call never
+        // started. It names the refuser by what it does and no further.
+        ToolError::Refused { name, reason } => {
+            let refused = format!(
+                "Tool error: `{name}` did not run. A check configured on this installation refused the call before it started, so none of it took effect."
+            );
+            match reason.as_deref().map(str::trim) {
+                Some(reason) if !reason.is_empty() => {
+                    format!("{refused} The reason it gave:\n{reason}")
+                }
+                _ => format!("{refused} It gave no reason."),
+            }
+        }
         ToolError::RequiresApproval { name, .. } => {
             format!("Tool error: `{name}` requires approval before it can run.")
         }

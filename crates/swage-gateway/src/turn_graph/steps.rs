@@ -158,9 +158,13 @@ pub(crate) struct StepSecrets {
 
 impl StepSecrets {
     pub(crate) fn mask(state: &AppState, original: Value) -> Self {
+        Self::mask_with(&state.storage.registered_secret_values(), original)
+    }
+
+    /// As [`Self::mask`], against the values `secrets` holds now.
+    pub(crate) fn mask_with(secrets: &swage_core::RegisteredSecretValues, original: Value) -> Self {
         let mut masked = original.clone();
-        let secrets = state.storage.registered_secret_values().current();
-        swage_core::secret_masking::mask_json_strings(&mut masked, &secrets);
+        swage_core::secret_masking::mask_json_strings(&mut masked, &secrets.current());
         Self { original, masked }
     }
 

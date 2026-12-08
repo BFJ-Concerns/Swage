@@ -178,6 +178,21 @@ describe("ConversationChannel thread controls", () => {
     consoleError.mockRestore();
   });
 
+  it("offers to reread the selected thread when history could not be recovered and no rows are visible", () => {
+    const store = Object.assign(makeConversationStore([makeBranch()], "branch-1"), {
+      historyRecoveryIncomplete: true,
+    });
+    component = mountChannel(store);
+
+    expect(document.body.textContent).toContain("Could not recover the complete conversation");
+    expect(document.body.textContent).not.toContain("No messages");
+    const retry = Array.from(document.querySelectorAll("button"))
+      .find((button) => button.textContent?.trim() === "Retry reading thread");
+    expect(retry).toBeDefined();
+    retry!.click();
+    expect(store.selectThread).toHaveBeenCalledWith("branch-1");
+  });
+
   it("offers to abandon the active branch and calls the store when asked", () => {
     const store = makeConversationStore([makeBranch()], "branch-1");
     component = mountChannel(store);
@@ -208,6 +223,26 @@ describe("ConversationChannel thread controls", () => {
     streamingStore.startTurn("still thinking");
     flushSync();
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
+  });
+
+  it("lets a person clear a waiting send on an abandoned branch without offering to resend it", () => {
+    const store = makeConversationStore([makeBranch({ state: "abandoned" })], "branch-1");
+    const sendMessage = vi.fn();
+    const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage } });
+    streaming.startTurn("first send");
+    streaming.startTurn("left waiting on the branch");
+    streaming.handleServerEvent({
+      type: "error", code: "not_connected", message: "The send could not be confirmed.",
+      deliveryClientId: sendMessage.mock.lastCall![5],
+    }, store.activeConversation!.id);
+    component = mountChannel(store, streaming);
+    const row = document.querySelector('[aria-label="Waiting message"]');
+    const actions = Array.from(row?.querySelectorAll("button") ?? []);
+    expect(row?.textContent).toContain("left waiting on the branch");
+    expect(actions.map((action) => action.textContent)).toEqual(["Clear"]);
+    flushSync(() => actions[0].click());
+    expect(document.querySelector('[aria-label="Waiting message"]')).toBeNull();
+    expect(sendMessage).toHaveBeenCalledTimes(2);
   });
 
   it("replaces the composer with a notice on an abandoned branch", () => {

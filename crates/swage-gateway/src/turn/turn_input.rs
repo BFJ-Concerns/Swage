@@ -28,6 +28,11 @@ use super::{
 pub struct TurnInput {
     /// Correlates this send with its client's optimistic row.
     pub client_id: Option<Uuid>,
+    /// The instructions the session's agent works under for this turn, in
+    /// place of the ones its definition holds; the rest of the definition
+    /// — its tools, its model — stands. Set only by a plugin's turn that
+    /// names its own (`swage.runTurn`).
+    pub instructions: Option<String>,
     pub text: String,
     pub attachments: Vec<MessageAttachment>,
     pub origin: MessageOrigin,
@@ -46,6 +51,7 @@ impl TurnInput {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             client_id: None,
+            instructions: None,
             text: text.into(),
             attachments: Vec::new(),
             origin: MessageOrigin::User,
@@ -56,6 +62,7 @@ impl TurnInput {
     pub fn with_attachments(text: impl Into<String>, attachments: Vec<MessageAttachment>) -> Self {
         Self {
             client_id: None,
+            instructions: None,
             text: text.into(),
             attachments,
             origin: MessageOrigin::User,
@@ -65,6 +72,13 @@ impl TurnInput {
 
     pub fn with_client_id(mut self, client_id: Option<Uuid>) -> Self {
         self.client_id = client_id;
+        self
+    }
+
+    /// Run this turn under `instructions` in place of the agent
+    /// definition's own.
+    pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
         self
     }
 
@@ -222,13 +236,14 @@ pub(crate) async fn resolve_turn_admission_config(
     state: &AppState,
     scope: &swage_core::ScopeLocation,
     session: &swage_storage::Session,
+    instructions: Option<&str>,
 ) -> Result<(swage_config::ResolvedConfig, bool), GatewayError> {
     let topic_id = session.topic_id;
     let session_id = session.id;
     // The session's topic and agent layers overlaid on the running
     // configuration, with its durable agent definition on top. A present but
     // invalid scope file fails admission before any user message is written.
-    let config = load_agent_config(state, scope, &session.agent_id, topic_id).await?;
+    let config = load_agent_config(state, scope, &session.agent_id, topic_id, instructions).await?;
 
     // A worker session carries the full lineage of dispatching contexts in
     // its session record: the worker's grants are the intersection of its own

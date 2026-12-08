@@ -1,0 +1,8 @@
+name = "memory-curator"
+version = "1.0.0"
+description = "Records what the operator states into their memory, after a conversation falls quiet or on an instruction from Settings."
+script = "plugin.js"
+grants = ["run_turn"]
+
+[[provides.slots]]
+name = "curator"

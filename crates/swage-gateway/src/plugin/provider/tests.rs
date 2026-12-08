@@ -888,6 +888,94 @@ swage.provide.tool("summarise", async (input) => {{
     assert_eq!(turn.state, TurnState::Completed, "events: {events:?}");
 }
 
+/// A curator plugin whose pass's turn would be served by its own adapter:
+/// the plugin waits on the turn, so the turn's round is refused at once
+/// rather than queued behind the invocation waiting for it, and the pass
+/// settles failed with nothing sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_curator_whose_turn_would_reach_its_own_adapter_is_refused_not_left_waiting() {
+    curator_on_its_own_adapter("const turn = await swage.runTurn({ message: input.brief });").await;
+}
+
+/// As above, with the handler asking for a second turn while the first
+/// runs: refusing the second leaves the first still marked as awaited.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_second_turn_leaves_the_first_refused_its_own_adapter() {
+    curator_on_its_own_adapter(
+        r#"const settled = await Promise.allSettled([
+        swage.runTurn({ message: input.brief }),
+        swage.runTurn({ message: input.brief }),
+    ]);
+    const ran = settled.find((each) => each.status === "fulfilled");
+    if (!ran) throw settled[0].reason;
+    const turn = ran.value;"#,
+    )
+    .await;
+}
+
+async fn curator_on_its_own_adapter(asks: &str) {
+    use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnSlot};
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), true, "echo").await;
+    let manifest = format!(
+        "{}\n[[provides.slots]]\nname = \"curator\"\n",
+        MANIFEST.replacen(
+            "script = \"plugin.js\"",
+            "script = \"plugin.js\"\ngrants = [\"run_turn\"]",
+            1
+        )
+    );
+    let script = format!(
+        r#"{SCRIPT}
+swage.provide.slot("curator", async (input) => {{
+    {asks}
+    return {{
+        curator_session_id: turn.session_id,
+        turn_id: turn.turn_id,
+        reply: turn.reply,
+        entries_written: [],
+    }};
+}});"#
+    );
+    let (state, storage, session_id) = gateway_with_package(&base_url, &manifest, &script).await;
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = if step.slot == TurnSlot::Curator {
+            StepFiller::Plugin {
+                name: "catalogue-provider".into(),
+            }
+        } else {
+            StepFiller::Builtin
+        };
+    }
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+    let topic_id = storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+
+    let pass = tokio::time::timeout(
+        Duration::from_secs(60),
+        crate::memory_curation::apply_instruction(&state, topic_id, "Remember hello."),
+    )
+    .await
+    .expect("the pass settles rather than waiting on the plugin's own queue");
+
+    assert!(pass.is_err(), "the pass's turn had no model to serve it");
+    assert!(
+        seen.lock().unwrap().bodies.is_empty(),
+        "nothing was sent through the waiting plugin's adapter"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_provider_and_tool_serve_the_recorded_topic_choices() {
     use axum::extract::Path;
@@ -1238,5 +1326,43 @@ deny = ["variant_hidden"]
             .any(|event| event.entity_id == "providers.catalogue"
                 && event.metadata["reason"] == "disabled"
                 && event.metadata["variant"] == "catalogue-provider")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_of_the_wrong_shape_fails_the_round_naming_what_was_wrong() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_fixed_endpoint(
+        Arc::clone(&seen),
+        axum::http::StatusCode::OK,
+        json!({ "pieces": [{ "type": "words", "value": "hello" }], "ending": "complete" }),
+    )
+    .await;
+    let misnamed = SCRIPT.replace(
+        r#"return { kind: "text", content: piece.value };"#,
+        r#"return { kind: "text", text: piece.value };"#,
+    );
+    assert_ne!(misnamed, SCRIPT, "the fixture's text item is renamed");
+    let (state, _, _) = gateway_with_package(&base_url, MANIFEST, &misnamed).await;
+
+    let error = state
+        .active_provider()
+        .complete(swage_core::CompletionRequest {
+            messages: vec![swage_core::ChatMessage::new(swage_core::Role::User, "hi")],
+            model: None,
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: Vec::new(),
+        })
+        .await
+        .expect_err("a text item without its content cannot be read");
+    let error = error.to_string();
+    assert!(error.contains("could not read the reply"), "{error}");
+    assert!(
+        error.contains("missing field `content`"),
+        "the failure names what the reply lacked: {error}"
     );
 }

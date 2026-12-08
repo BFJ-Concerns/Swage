@@ -211,7 +211,7 @@ async fn plugin_secret_grants_follow_the_serving_revision_and_are_audited() {
 
     assert_eq!(
         invoke().await,
-        "This invocation has read a secret and cannot call host tools, models or context operations. [REDACTED_SECRET]",
+        "This invocation has read a secret and cannot call host tools, models, turns or context operations. [REDACTED_SECRET]",
     );
     let (status, summary) = http(&router, "PUT", BINDINGS, revoke(1)).await;
     assert_eq!(status, StatusCode::OK, "{summary}");

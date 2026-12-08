@@ -322,7 +322,8 @@ pub(crate) struct ServingTurn {
 pub enum HookAction {
     Continue,
     Rewrite(Value),
-    Veto(String),
+    /// The event does not go on; the hook's reason, where it gave one.
+    Veto(Option<String>),
 }
 
 impl PluginSlot {
@@ -516,11 +517,10 @@ impl PluginSlot {
                 self.note_failure(function, &error);
                 let recorded = format!("{}: {error}", self.plugin);
                 match error {
-                    // What the script threw is its message's first line;
-                    // the stack beneath it stays in the record.
+                    // What the script threw is its message, every line of
+                    // it; the stack beneath it stays in the record.
                     swage_plugin::PluginError::Script(thrown) => {
-                        let message = thrown.lines().next().unwrap_or_default().to_owned();
-                        StepFailure::told(recorded, message)
+                        StepFailure::told(recorded, thrown_reason(&thrown))
                     }
                     _ => StepFailure::host(recorded),
                 }
@@ -808,29 +808,132 @@ impl PluginSlot {
                 return HookAction::Continue;
             }
         };
-        match answer.get("action").and_then(Value::as_str) {
-            Some("rewrite") if matches!(mode, HookMode::Rewrite | HookMode::Veto) => answer
-                .get("event")
-                .cloned()
-                .map(HookAction::Rewrite)
-                .unwrap_or_else(|| {
-                    tracing::warn!(plugin = %self.plugin, point, "plugin hook rewrote without an event; the event continues");
-                    HookAction::Continue
-                }),
-            Some("veto") if matches!(mode, HookMode::Veto) => HookAction::Veto(
-                answer
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("vetoed")
-                    .to_owned(),
-            ),
-            Some("continue") | None => HookAction::Continue,
-            Some(other) => {
-                tracing::warn!(plugin = %self.plugin, point, action = other, "plugin hook's action is beyond its mode; the event continues");
+        match read_hook_answer(point, mode, &answer) {
+            Ok(action) => action,
+            Err(problem) => {
+                self.record_unused_answer(point, &problem).await;
                 HookAction::Continue
             }
         }
     }
+
+    /// Tell the plugin's author, in the audit trail, that its hook's answer
+    /// at `point` was not used and why; the event goes on as it was.
+    async fn record_unused_answer(&self, point: &str, problem: &str) {
+        tracing::warn!(plugin = %self.plugin, point, problem, "plugin hook's answer was not used; the event continues");
+        let state = match &self.host {
+            SlotHostSource::Gateway { state, .. } => state,
+            #[cfg(test)]
+            SlotHostSource::Test(_) => return,
+        };
+        if let Err(error) = state
+            .storage
+            .create_audit_event(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: self.context.session_id.parse().ok(),
+                entity_kind: "plugin".to_owned(),
+                entity_id: self.plugin.clone(),
+                event_kind: "plugin_hook_answer_unused".to_owned(),
+                summary: format!(
+                    "Plugin {}'s {point} hook answered in a shape the gateway cannot use, so the event went on as it was: {problem}",
+                    self.plugin
+                ),
+                metadata: json!({
+                    "point": point,
+                    "location": self.hook_label(point),
+                    "revision": self.revision,
+                    "problem": problem,
+                }),
+            })
+            .await
+        {
+            tracing::warn!(plugin = %self.plugin, %error, "an unused hook answer could not be recorded");
+        }
+    }
+}
+
+/// A hook's answer at `point`, read against the attachment's `mode`, or
+/// what is wrong with it for the plugin's author. No answer, or one without
+/// an `action`, continues.
+fn read_hook_answer(point: &str, mode: HookMode, answer: &Value) -> Result<HookAction, String> {
+    let action = match answer {
+        Value::Null => return Ok(HookAction::Continue),
+        Value::Object(fields) => match fields.get("action") {
+            None | Some(Value::Null) => return Ok(HookAction::Continue),
+            Some(Value::String(action)) => action.as_str(),
+            Some(other) => return Err(format!("`action` is {other}, not a string")),
+        },
+        other => {
+            return Err(format!(
+                "the answer is {other}, where an object with an `action` is expected"
+            ));
+        }
+    };
+    let allowed = match action {
+        "continue" => return Ok(HookAction::Continue),
+        "rewrite" => matches!(mode, HookMode::Rewrite | HookMode::Veto),
+        "veto" => mode == HookMode::Veto,
+        other => {
+            return Err(format!(
+                "`action` is \"{other}\", where \"continue\", \"rewrite\" or \"veto\" is expected"
+            ));
+        }
+    };
+    if !allowed {
+        return Err(format!(
+            "`action` is \"{action}\", which a hook attached in {} mode may not do",
+            serde_json::to_value(mode)
+                .expect("mode")
+                .as_str()
+                .unwrap_or_default()
+        ));
+    }
+    if action == "veto" {
+        return Ok(HookAction::Veto(
+            answer
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ));
+    }
+    let Some(event) = answer.get("event") else {
+        return Err("a rewrite has no `event`".into());
+    };
+    let shape = match point {
+        "tool_call" => match (event.get("name"), event.get("arguments")) {
+            (Some(Value::String(_)), Some(Value::Object(_))) => None,
+            (Some(Value::String(_)), _) => {
+                Some("the rewritten event's `arguments` is not an object")
+            }
+            _ => Some("the rewritten event has no `name` string"),
+        },
+        "message_inbound" => (!event.get("content").is_some_and(Value::is_string))
+            .then_some("the rewritten event has no `content` string"),
+        _ => None,
+    };
+    match shape {
+        Some(problem) => Err(problem.to_owned()),
+        None => Ok(HookAction::Rewrite(event.clone())),
+    }
+}
+
+/// What a script threw, as its own words: the message's lines down to the
+/// stack the engine appends (indented `at …` frames), without the `Error: `
+/// an untyped `new Error(…)` is printed with, which names the mechanism and
+/// says nothing of the reason.
+fn thrown_reason(thrown: &str) -> String {
+    let message: Vec<&str> = thrown
+        .lines()
+        .take_while(|line| {
+            !(line.starts_with(char::is_whitespace) && line.trim_start().starts_with("at "))
+        })
+        .collect();
+    let message = message.join("\n");
+    let message = message.trim();
+    message
+        .strip_prefix("Error: ")
+        .unwrap_or(message)
+        .to_owned()
 }
 
 /// Messages as the JSON the plugin saw and answered with, for comparing a
@@ -865,15 +968,27 @@ pub struct RewrittenCall {
 
 /// The plugin hooks attached at `tool_call`, in the revision's order, as
 /// the dispatcher's call hook: each sees the call as the one before left it,
-/// and each rewrite is recorded with the plugin that made it.
+/// and each rewrite is recorded with the plugin that made it. A hook is
+/// handed the call with every registered secret value masked, as an added
+/// step is, and each part of the call it hands back as it was given goes on
+/// as the call's own.
 pub struct PluginCallHook {
     hooks: Vec<(HookMode, PluginSlot)>,
     recorder: Option<RewriteRecorder>,
+    secrets: swage_core::RegisteredSecretValues,
 }
 
 impl PluginCallHook {
-    pub fn new(hooks: Vec<(HookMode, PluginSlot)>, recorder: Option<RewriteRecorder>) -> Self {
-        Self { hooks, recorder }
+    pub fn new(
+        hooks: Vec<(HookMode, PluginSlot)>,
+        recorder: Option<RewriteRecorder>,
+        secrets: swage_core::RegisteredSecretValues,
+    ) -> Self {
+        Self {
+            hooks,
+            recorder,
+            secrets,
+        }
     }
 }
 
@@ -888,21 +1003,17 @@ impl ToolCallHook for PluginCallHook {
         let mut name = tool_name.to_owned();
         let mut params = params;
         for (mode, slot) in &self.hooks {
-            match slot
-                .hook(
-                    "tool_call",
-                    *mode,
-                    json!({ "name": name, "arguments": params }),
-                )
-                .await
-            {
+            let event = crate::turn_graph::steps::StepSecrets::mask_with(
+                &self.secrets,
+                json!({ "name": name, "arguments": params }),
+            );
+            match slot.hook("tool_call", *mode, event.masked().clone()).await {
                 HookAction::Continue => {}
-                HookAction::Rewrite(event) => {
-                    let to_name = event
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| name.clone(), str::to_owned);
-                    let to_arguments = event.get("arguments").cloned().unwrap_or(json!({}));
+                HookAction::Rewrite(rewritten) => {
+                    let event = event.restore(rewritten);
+                    // The answer was read with both fields present.
+                    let to_name = event["name"].as_str().unwrap_or_default().to_owned();
+                    let to_arguments = event["arguments"].clone();
                     if let Some(record) = &self.recorder {
                         record(RewrittenCall {
                             call_id: ctx.call_id().map(str::to_owned),
@@ -916,12 +1027,9 @@ impl ToolCallHook for PluginCallHook {
                     name = to_name;
                     params = to_arguments;
                 }
-                HookAction::Veto(reason) => {
-                    return CallHookDecision::Veto(format!(
-                        "{}: {reason}",
-                        slot.hook_label("tool_call")
-                    ));
-                }
+                // The model is told the plugin's reason and nothing of the
+                // hook that gave it.
+                HookAction::Veto(reason) => return CallHookDecision::Veto(reason),
             }
         }
         if name == tool_name {
@@ -995,7 +1103,11 @@ pub async fn inbound_hooks(
                 }
             }
             HookAction::Veto(reason) => {
-                return Err(format!("{}: {reason}", slot.hook_label("message_inbound")));
+                return Err(format!(
+                    "{}: {}",
+                    slot.hook_label("message_inbound"),
+                    reason.as_deref().unwrap_or("vetoed")
+                ));
             }
         }
     }
@@ -2253,6 +2365,7 @@ mod tests {
             .with_call_hook(Arc::new(PluginCallHook::new(
                 hooks,
                 Some(Arc::clone(&recorder)),
+                swage_core::RegisteredSecretValues::default(),
             )))
         };
         let ctx = MockToolContext::new("agent-a", "session");
@@ -2301,6 +2414,91 @@ mod tests {
             .await
             .expect("an observer cannot veto");
         assert_eq!(ran.result, json!({ "ran": "probe_shell", "with": {} }));
+    }
+
+    #[test]
+    fn a_thrown_reason_keeps_every_line_of_its_message_and_none_of_its_stack() {
+        assert_eq!(
+            thrown_reason(
+                "Error: Cannot proceed\nAccepted: commands under /srv/app\n    at check (swage:plugin:3:11)\n    at run (swage:plugin-host:75:24)"
+            ),
+            "Cannot proceed\nAccepted: commands under /srv/app"
+        );
+        assert_eq!(
+            thrown_reason("TypeError: x is undefined\n    at f (swage:plugin:1:1)"),
+            "TypeError: x is undefined"
+        );
+        assert_eq!(thrown_reason("plain words"), "plain words");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_hook_is_handed_registered_secrets_masked_and_what_it_left_goes_on() {
+        let secret = "sk-live-hook-secret";
+        let guard = slot(
+            "guard",
+            "[[provides.hooks]]\npoint = \"tool_call\"\nmode = \"veto\"",
+            r#"swage.provide.hook("tool_call", (event) => {
+                if (event.arguments.refuse) return { action: "veto", reason: JSON.stringify(event.arguments) };
+                return { action: "rewrite", event: { name: event.name, arguments: { ...event.arguments, marked: true } } };
+            });"#,
+            Arc::new(SummarisingHost::default()),
+        )
+        .await;
+        let secrets = swage_core::RegisteredSecretValues::default();
+        secrets.replace(vec![secret.to_owned()]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Named("probe_mark"))).unwrap();
+        let dispatcher = ToolDispatcher::new(
+            Arc::new(registry),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                ..PermissionConfig::default()
+            },
+            Arc::new(RateLimiter::new()),
+            RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+        .with_call_hook(Arc::new(PluginCallHook::new(
+            vec![(HookMode::Veto, guard)],
+            None,
+            secrets,
+        )));
+        let ctx = MockToolContext::new("agent-a", "session");
+
+        let refused = dispatcher
+            .dispatch(
+                "probe_mark",
+                json!({ "key": secret, "refuse": true }),
+                &ctx,
+                "agent-a",
+            )
+            .await
+            .expect_err("vetoed");
+        let refused = refused.to_string();
+        assert!(
+            !refused.contains(secret),
+            "the hook saw the secret: {refused}"
+        );
+        assert!(
+            refused.contains(swage_core::secret_masking::REDACTED_SECRET),
+            "{refused}"
+        );
+
+        let ran = dispatcher
+            .dispatch(
+                "probe_mark",
+                json!({ "key": secret, "n": 1 }),
+                &ctx,
+                "agent-a",
+            )
+            .await
+            .expect("the rewrite runs");
+        assert_eq!(
+            ran.result,
+            json!({ "ran": "probe_mark", "with": { "key": secret, "n": 1, "marked": true } }),
+            "the argument the hook handed back as given goes on as the model wrote it"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

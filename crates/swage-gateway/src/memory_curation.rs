@@ -27,7 +27,12 @@ use swage_storage::{
     model::Message,
 };
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::memory::{MEMORY_CURATOR_AGENT_ID, MemoryReference, MemoryScope};
+use crate::plugin::curation::PluginCuration;
+use crate::plugin::slot::PluginSlot;
 use crate::service::{PlatformMessage, append_platform_message};
 use crate::state::AppState;
 use crate::thread_selection::resolve_thread_for_session;
@@ -39,7 +44,8 @@ pub const CURATION_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// Whether the curator runs passes nobody asked for: the operator has not
 /// switched it off in Settings, and the serving turn graph still carries its
 /// step. Either one stops every idle pass; an instruction the operator gives
-/// is asked for, and runs regardless.
+/// is asked for, and runs regardless. Where the curator's plugin is switched
+/// off ([`curator_switched_off_in`]), neither runs in that scope.
 pub fn curator_runs_unasked(state: &AppState) -> bool {
     state.active_config().runtime.memory.curator
         && state
@@ -50,9 +56,34 @@ pub fn curator_runs_unasked(state: &AppState) -> bool {
             .is_some()
 }
 
-/// Session metadata: the last message position of an attended conversation
-/// the curator has read. Absent means nothing read yet.
-pub const CURATION_POSITION_METADATA_KEY: &str = "memory_curation_position";
+/// Why the curator does not run in `topic_id`, when it does not: the
+/// serving turn graph names a plugin to fill the curator slot, and the
+/// person has switched that plugin off there. Enablement is their one
+/// switch for a plugin, so the built-in curator does not run in its place,
+/// asked or unasked. A plugin that is on and fails to serve still gives way
+/// to the built-in, which says why in the pass's record.
+pub fn curator_switched_off_in(state: &AppState, topic_id: Uuid) -> Option<String> {
+    use swage_protocol::client::turn_graph::{StepFiller, TurnSlot};
+    let graph = state.turn_graph.active();
+    let StepFiller::Plugin { name } = graph.graph.filler_for(TurnSlot::Curator) else {
+        return None;
+    };
+    curator_plugin_switched_off(state, &name, topic_id)
+}
+
+/// Why `plugin`, filling the curator slot, does not curate in `topic_id`:
+/// the person has switched it off there.
+fn curator_plugin_switched_off(state: &AppState, plugin: &str, topic_id: Uuid) -> Option<String> {
+    state
+        .plugins
+        .switched_off_for(plugin, Some(topic_id))
+        .then(|| format!("the memory curator's plugin '{plugin}' is switched off here"))
+}
+
+/// Session metadata: for each thread of an attended conversation — its
+/// first line and each branch — the last message position the curator has
+/// read there, keyed by thread id. A thread absent has nothing read yet.
+pub const CURATION_POSITIONS_METADATA_KEY: &str = "memory_curation_positions";
 
 /// Session metadata: the curator session that follows an attended
 /// conversation, so successive passes share one context.
@@ -148,6 +179,18 @@ pub struct CurationPass {
     pub reply: String,
     /// Every entry `memory_write` recorded during the pass, in call order.
     pub entries_written: Vec<MemoryReference>,
+    /// What filled the curator slot for the pass.
+    pub served: CuratorServing,
+}
+
+/// The curator slot's account for one pass: the revision's filler, what
+/// served (`builtin` or `plugin <name>`), and why the filler did not serve
+/// as chosen, when it did not.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CuratorServing {
+    pub filler: swage_protocol::client::turn_graph::StepFiller,
+    pub served: String,
+    pub fallback: Option<String>,
 }
 
 /// The conversations due a pass at `now`: those a person is in (opened
@@ -186,16 +229,25 @@ pub async fn sessions_due_for_curation(
                 && activity.session.agent_id != MEMORY_CURATOR_AGENT_ID
                 && !executing.contains(&activity.session.id)
                 && activity.last_activity <= quiet_since
+                && curator_switched_off_in(state, activity.session.topic_id).is_none()
         })
         .map(|activity| activity.session)
         .collect())
 }
 
-fn metadata_position(session: &Session) -> Option<i32> {
+fn metadata_positions(session: &Session) -> serde_json::Map<String, serde_json::Value> {
     session
         .metadata
         .as_ref()
-        .and_then(|metadata| metadata.get(CURATION_POSITION_METADATA_KEY))
+        .and_then(|metadata| metadata.get(CURATION_POSITIONS_METADATA_KEY))
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn metadata_position(session: &Session, thread_id: Uuid) -> Option<i32> {
+    metadata_positions(session)
+        .get(&thread_id.to_string())
         .and_then(serde_json::Value::as_i64)
         .and_then(|position| i32::try_from(position).ok())
 }
@@ -364,8 +416,15 @@ async fn curator_session_config(
     crate::turn::load_session_config(state, &topic.location(), MEMORY_CURATOR_AGENT_ID)
 }
 
-/// Run one curator turn over a brief in a curator session; the entries its
-/// `memory_write` calls recorded are read from the turn's tool calls.
+/// Run one curation pass over a brief in a curator session: the steps
+/// before the pass, the curator slot's body, and the steps after it. The
+/// body is the revision's filler for the curator slot, drawn at
+/// `slot.curator`: a plugin is handed the brief and has the host run the
+/// pass's one turn ([`CuratorPassTurn`]); the built-in runs that turn over
+/// the brief itself. A plugin that cannot serve, or that ends before the
+/// turn starts, gives way to the built-in with its reason; once the turn has
+/// started nothing runs it again. Either way the pages written are read off
+/// the turn's recorded tool calls.
 async fn run_curator_turn(
     state: &AppState,
     curator_session_id: Uuid,
@@ -387,10 +446,11 @@ async fn run_curator_turn(
             Some(steps) => steps.before(brief).await?,
             None => brief,
         };
-        Ok::<_, GatewayError>((steps, brief))
+        let config = curator_session_config(state, curator_session_id).await?;
+        Ok::<_, GatewayError>((steps, brief, config))
     }
     .await;
-    let (steps, brief) = match prepared {
+    let (steps, brief, config) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             crate::turn::turn_release::settle_failed_turn(
@@ -404,44 +464,99 @@ async fn run_curator_turn(
             return Err(error);
         }
     };
-    let input = crate::turn::TurnInput::text(brief).with_origin(MessageOrigin::Platform);
-    // The curator's session belongs to the conversation's topic, so the
-    // draw follows that topic's experimentation switches and pins. A topic
-    // whose configuration cannot be read fails this turn, which then no
-    // longer holds the curator session against the next pass.
-    let drawn = async {
-        let config = curator_session_config(state, curator_session_id).await?;
-        crate::experimentation::select_session_variant(
-            state,
-            &config.experimentation,
-            crate::experimentation::LOCATION_MEMORY_CURATOR_PROMPT,
-            &[],
-            "default",
-            curator_session_id,
-            Some(turn_id),
-        )
-        .await
-        .map_err(|error| GatewayError::ConfigError(error.to_string()))
+    // The curator's plugin can be switched off after the pass was admitted;
+    // the built-in does not run in its place then either.
+    let (body, mut served) = match curator_body(state, &config, curator_session_id, turn_id).await {
+        Ok(body) => body,
+        Err(reason) => {
+            let error = GatewayError::ValidationError(reason);
+            crate::turn::turn_release::settle_failed_turn(
+                state,
+                curator_session_id,
+                turn_id,
+                &error,
+                None,
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    let turn = Arc::new(CuratorPassTurn {
+        state: state.clone(),
+        session_id: curator_session_id,
+        turn_id,
+        experimentation: config.experimentation.clone(),
+        plugin: body.as_ref().map(|slot| slot.plugin.clone()),
+        consumed: AtomicBool::new(false),
+    });
+    let answered = match body {
+        Some(slot) => {
+            let input = swage_protocol::plugin::isolate::CuratorInput {
+                brief: brief.clone(),
+            };
+            match slot
+                .curate(
+                    &input,
+                    Arc::clone(&turn) as Arc<dyn crate::plugin::curation::PassTurn>,
+                )
+                .await
+            {
+                PluginCuration::Answered(output) => Some(output),
+                PluginCuration::FailedAfterTurn(reason) => {
+                    return Err(GatewayError::RuntimeError(reason));
+                }
+                PluginCuration::NoTurn(reason) => {
+                    tracing::warn!(%reason, "the curator slot's plugin ran no pass; the built-in curator runs it");
+                    served.served = "builtin".into();
+                    served.fallback = Some(match served.fallback.take() {
+                        Some(earlier) => format!("{earlier}; {reason}"),
+                        None => reason,
+                    });
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let reply = match &answered {
+        Some(output) => output.reply.clone(),
+        None => turn.run_pass(brief, None, None).await?,
+    };
+    let pass = pass_from_record(state, curator_session_id, turn_id, reply, served).await?;
+    if let Some(output) = answered {
+        let entries: Option<Vec<MemoryReference>> = output
+            .entries_written
+            .iter()
+            .map(|reference| MemoryReference::parse(reference).ok())
+            .collect();
+        if output.curator_session_id != curator_session_id
+            || output.turn_id != turn_id
+            || entries.as_ref() != Some(&pass.entries_written)
+        {
+            return Err(GatewayError::ValidationError(format!(
+                "{}: the curator slot's answer does not match the pass its turn recorded",
+                pass.served.served
+            )));
+        }
     }
-    .await;
-    if let Err(error) = drawn {
-        crate::turn::turn_release::settle_failed_turn(
-            state,
-            curator_session_id,
-            turn_id,
-            &error,
-            Some(&input),
-        )
-        .await;
-        return Err(error);
-    }
-    let reply =
-        crate::automated_turn::run_placeholder_turn(state, curator_session_id, input, turn_id)
-            .await?;
+    Ok(match &steps {
+        Some(steps) => steps.after(pass).await,
+        None => pass,
+    })
+}
+
+/// The pass as its turn recorded it: `reply`, and every entry the turn's
+/// `memory_write` calls recorded, in call order. A write the curator
+/// attempted and the store refused is a fact lost if the position advances
+/// past it: the pass fails here, and the stretch stays unread for the next.
+async fn pass_from_record(
+    state: &AppState,
+    curator_session_id: Uuid,
+    turn_id: Uuid,
+    reply: String,
+    served: CuratorServing,
+) -> Result<CurationPass, GatewayError> {
     let writes = state.storage.list_tool_calls_by_turn(turn_id).await?;
-    // A write the curator attempted and the store refused is a fact lost if
-    // the position advances past it: the pass fails here, and the stretch
-    // stays unread for the next one.
     if let Some(failed) = writes
         .iter()
         .find(|call| call.tool == "memory_write" && call.status.as_deref() != Some("success"))
@@ -464,21 +579,228 @@ async fn run_curator_turn(
                 })
         })
         .collect();
-    let pass = CurationPass {
+    Ok(CurationPass {
         curator_session_id,
         turn_id,
         reply,
         entries_written,
-    };
-    Ok(match &steps {
-        Some(steps) => steps.after(pass).await,
-        None => pass,
+        served,
     })
 }
 
-/// The serving revision's steps around a curation pass. The pass itself is
-/// always the curator definition's turn: memory is written by that
-/// definition alone, so no other filler takes the curator's body. A before
+/// What fills the curator slot for a pass, with the account of it: the
+/// revision's plugin, drawn at `slot.curator` over the curator session's
+/// topic, when it serves; otherwise the built-in, with the reason the
+/// plugin does not.
+async fn curator_body(
+    state: &AppState,
+    config: &swage_config::ResolvedConfig,
+    curator_session_id: Uuid,
+    turn_id: Uuid,
+) -> Result<(Option<PluginSlot>, CuratorServing), String> {
+    use swage_protocol::client::turn_graph::{StepFiller, TurnSlot};
+    let graph = state.turn_graph.active();
+    let filler = graph.graph.filler_for(TurnSlot::Curator);
+    let mut served = CuratorServing {
+        filler: filler.clone(),
+        served: "builtin".into(),
+        fallback: None,
+    };
+    let StepFiller::Plugin { name } = &filler else {
+        return Ok((None, served));
+    };
+    let topic_id = match state.storage.get_session(curator_session_id).await {
+        Ok(Some(session)) => session.topic_id,
+        Ok(None) => {
+            served.fallback = Some("the curator session is gone".into());
+            return Ok((None, served));
+        }
+        Err(error) => {
+            served.fallback = Some(format!("the curator session could not be read: {error}"));
+            return Ok((None, served));
+        }
+    };
+    if let Some(reason) = curator_plugin_switched_off(state, name, topic_id) {
+        return Err(reason);
+    }
+    let draw = crate::plugin::slot::slot_variant(
+        state,
+        &config.experimentation,
+        TurnSlot::Curator.as_str(),
+        name,
+        curator_session_id,
+        Some(turn_id),
+        Some(topic_id),
+    )
+    .await;
+    let context = crate::plugin::slot::slot_context(
+        Some(curator_session_id),
+        MEMORY_CURATOR_AGENT_ID,
+        &state.config_root,
+    );
+    match crate::plugin::slot::slot_for_plugin(state, &draw.name, &context, Some(topic_id)) {
+        Ok(mut slot) => {
+            slot.serve_turn(&crate::plugin::slot::ServingTurn {
+                turn_id,
+                topic_id,
+                graph_revision: graph.revision,
+                default_model: None,
+                session_model: None,
+                stop: None,
+            });
+            served.served = format!("plugin {}", slot.plugin);
+            served.fallback = draw.refusal;
+            Ok((Some(slot), served))
+        }
+        Err(reason) => {
+            served.fallback = Some(match draw.refusal {
+                Some(earlier) => format!("{earlier}; {reason}"),
+                None => reason,
+            });
+            Ok((None, served))
+        }
+    }
+}
+
+/// The one turn a curation pass is: its recorded turn, run in the curator
+/// session as the curator's definition, over the message it is given and
+/// under the definition's instructions unless others are named. The
+/// `prompts.memory_curator` draw is recorded only for a turn the
+/// definition's own instructions serve.
+struct CuratorPassTurn {
+    state: AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    experimentation: swage_config::model::ExperimentationConfig,
+    /// The plugin filling the curator slot, whose requests for the turn
+    /// come through [`crate::plugin::curation::PassTurn`].
+    plugin: Option<String>,
+    consumed: AtomicBool,
+}
+
+impl CuratorPassTurn {
+    /// Run the pass's turn and give its closing reply. A turn that would
+    /// call back into the plugin `asking` for it is refused before it starts.
+    async fn run_pass(
+        &self,
+        message: String,
+        instructions: Option<String>,
+        asking: Option<&str>,
+    ) -> Result<String, GatewayError> {
+        let state = &self.state;
+        if let Some(plugin) = asking {
+            let topic_id = state
+                .storage
+                .get_session(self.session_id)
+                .await?
+                .ok_or(GatewayError::ConversationNotFound {
+                    id: self.session_id,
+                })?
+                .topic_id;
+            if let Some(reason) =
+                crate::plugin::curation::turn_would_reenter(state, plugin, topic_id)
+            {
+                return Err(GatewayError::ValidationError(format!(
+                    "the pass's turn cannot run for this plugin: {reason}"
+                )));
+            }
+        }
+        if self.consumed.swap(true, Ordering::SeqCst) {
+            return Err(GatewayError::ValidationError(
+                "a curation pass is one turn, and it has already run".into(),
+            ));
+        }
+        // The asking plugin's invocation waits on this turn, so a round its
+        // own provider adapter would serve is refused rather than queued
+        // behind it. Marked only once the turn is admitted: a refused second
+        // request must not clear the running turn's mark.
+        let _awaited =
+            asking.map(|plugin| state.plugin_invocations.awaiting_turn(plugin, self.turn_id));
+        let input = crate::turn::TurnInput::text(message)
+            .with_origin(MessageOrigin::Platform)
+            .with_instructions(instructions);
+        if input.instructions.is_none() {
+            // The draw follows the curator session's topic's experimentation
+            // switches and pins; a draw that fails settles the turn, so it no
+            // longer holds the curator session against the next pass.
+            let drawn = crate::experimentation::select_session_variant(
+                state,
+                &self.experimentation,
+                crate::experimentation::LOCATION_MEMORY_CURATOR_PROMPT,
+                &[],
+                "default",
+                self.session_id,
+                Some(self.turn_id),
+            )
+            .await
+            .map_err(|error| GatewayError::ConfigError(error.to_string()));
+            if let Err(error) = drawn {
+                crate::turn::turn_release::settle_failed_turn(
+                    state,
+                    self.session_id,
+                    self.turn_id,
+                    &error,
+                    Some(&input),
+                )
+                .await;
+                return Err(error);
+            }
+        }
+        crate::automated_turn::run_placeholder_turn(state, self.session_id, input, self.turn_id)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::plugin::curation::PassTurn for CuratorPassTurn {
+    async fn run(
+        &self,
+        request: swage_protocol::plugin::isolate::PluginTurnRequest,
+    ) -> Result<swage_protocol::plugin::isolate::PluginTurnReply, swage_plugin::HostCallFailure>
+    {
+        use swage_protocol::plugin::isolate::{PluginTurnReply, PluginTurnToolCall};
+        let failure = |error: GatewayError| swage_plugin::HostCallFailure {
+            name: "TurnError".into(),
+            message: error.to_string(),
+        };
+        let reply = self
+            .run_pass(
+                request.message,
+                request.instructions,
+                self.plugin.as_deref(),
+            )
+            .await
+            .map_err(failure)?;
+        let tool_calls = self
+            .state
+            .storage
+            .list_tool_calls_by_turn(self.turn_id)
+            .await
+            .map_err(|error| failure(error.into()))?
+            .into_iter()
+            .map(|call| PluginTurnToolCall {
+                succeeded: call.status.as_deref() == Some("success"),
+                arguments: serde_json::from_str(&call.arguments)
+                    .unwrap_or(serde_json::Value::String(call.arguments)),
+                name: call.tool,
+            })
+            .collect();
+        Ok(PluginTurnReply {
+            session_id: self.session_id,
+            turn_id: self.turn_id,
+            reply,
+            tool_calls,
+        })
+    }
+
+    fn started(&self) -> bool {
+        self.consumed.load(Ordering::SeqCst)
+    }
+}
+
+/// The serving revision's steps around a curation pass. Whatever fills the
+/// body, the pass is a turn of the curator definition: memory is written by
+/// that definition alone, whose tools a plugin's turn cannot widen. A before
 /// step receives the brief as `CuratorInput` and returns the brief the
 /// curator reads; one that fails fails the pass, leaving the stretch unread.
 /// An after step receives the pass as `CuratorOutput` and returns the reply;
@@ -612,12 +934,20 @@ impl CuratorSteps {
     }
 }
 
+/// The stretch of an attended conversation a pass read: the thread it was
+/// said on, and the first and last message positions read there.
+struct ReadStretch {
+    thread_id: Uuid,
+    from: i32,
+    to: i32,
+}
+
 async fn record_pass(
     state: &AppState,
     attended_session_id: Option<Uuid>,
     pass: &CurationPass,
     trigger: CurationTrigger,
-    positions: Option<(i32, i32)>,
+    stretch: Option<&ReadStretch>,
 ) -> Result<(), GatewayError> {
     let entity_id = attended_session_id
         .map(|id| id.to_string())
@@ -637,6 +967,7 @@ async fn record_pass(
             ),
             metadata: json!({
                 "trigger": trigger.label(),
+                "curator": pass.served,
                 "curator_session_id": pass.curator_session_id,
                 "turn_id": pass.turn_id,
                 "pages_changed": pass
@@ -644,8 +975,9 @@ async fn record_pass(
                     .iter()
                     .map(|reference| reference.to_string())
                     .collect::<Vec<_>>(),
-                "from_position": positions.map(|(from, _)| from),
-                "to_position": positions.map(|(_, to)| to),
+                "thread_id": stretch.map(|stretch| stretch.thread_id),
+                "from_position": stretch.map(|stretch| stretch.from),
+                "to_position": stretch.map(|stretch| stretch.to),
             }),
         })
         .await?;
@@ -653,25 +985,66 @@ async fn record_pass(
 }
 
 /// Run a pass over everything an attended conversation has said since the
-/// curator's last position. `None` when there is nothing new to read.
+/// curator last read it: its first line, then each branch in the order the
+/// branches were made, one pass for each thread with something unread. A
+/// branch is read from where it parted, since what it holds before that is
+/// a copy of what its parent said, read on the parent. A pass that fails
+/// leaves its thread's stretch, and every thread after it, unread for the
+/// next sweep, as does switching the curator off between passes.
 pub async fn curate_attended_session(
     state: &AppState,
     attended: &Session,
-) -> Result<Option<CurationPass>, GatewayError> {
+) -> Result<Vec<CurationPass>, GatewayError> {
     let mut attended = attended.clone();
-    let thread = resolve_thread_for_session(state.storage.as_ref(), attended.id, None).await?;
-    let read_through = metadata_position(&attended).unwrap_or(-1);
+    let first_line = resolve_thread_for_session(state.storage.as_ref(), attended.id, None).await?;
+    let mut threads = vec![(first_line.id, None)];
+    threads.extend(
+        ThreadStore::list_branches_by_session(state.storage.as_ref(), attended.id)
+            .await?
+            .into_iter()
+            .map(|branch| (branch.child_thread_id, Some(branch.created_at))),
+    );
+    let mut passes = Vec::new();
+    for (thread_id, parted_at) in threads {
+        // The curator can be switched off while one thread's pass runs: no
+        // pass on a later thread begins.
+        if !curator_runs_unasked(state) {
+            break;
+        }
+        if let Some(reason) = curator_switched_off_in(state, attended.topic_id) {
+            tracing::info!(session = %attended.id, %reason, "no further memory curation pass");
+            break;
+        }
+        if let Some(pass) = curate_thread(state, &mut attended, thread_id, parted_at).await? {
+            passes.push(pass);
+        }
+    }
+    Ok(passes)
+}
+
+/// Run a pass over what one thread of an attended conversation has said
+/// since the curator's last position on it; for a branch, only what was
+/// said on it after `parted_at`. `None` when there is nothing new to read.
+async fn curate_thread(
+    state: &AppState,
+    attended: &mut Session,
+    thread_id: Uuid,
+    parted_at: Option<DateTime<Utc>>,
+) -> Result<Option<CurationPass>, GatewayError> {
+    let read_through = metadata_position(attended, thread_id).unwrap_or(-1);
     let unread: Vec<Message> = state
         .storage
-        .list_messages_by_thread(thread.id)
+        .list_messages_by_thread(thread_id)
         .await?
         .into_iter()
         // What was said: the operator's words and the assistant's. A brief or
         // notice the platform composed is not a statement of either, and an
         // input kept only for the transcript was never admitted to the
-        // conversation, so memory must not carry it to later turns.
+        // conversation, so memory must not carry it to later turns. A branch
+        // keeps the time of each message it copied, all before it parted.
         .filter(|message| {
             message.position > read_through
+                && parted_at.is_none_or(|parted| message.created_at > parted)
                 && message.history != swage_storage::MessageHistory::TranscriptOnly
                 && matches!(
                     message.origin,
@@ -679,22 +1052,34 @@ pub async fn curate_attended_session(
                 )
         })
         .collect();
-    let Some(last) = unread.last() else {
+    let (Some(first), Some(last)) = (unread.first(), unread.last()) else {
         return Ok(None);
     };
-    let to_position = last.position;
-    let brief = transcript_brief(&attended, &unread);
-    let curator_session_id = curator_session_for(state, &mut attended).await?;
+    let stretch = ReadStretch {
+        thread_id,
+        from: first.position,
+        to: last.position,
+    };
+    let brief = transcript_brief(attended, &unread);
+    let curator_session_id = curator_session_for(state, attended).await?;
     let pass = run_curator_turn(state, curator_session_id, brief).await?;
 
     // The position advances only once the pass has run: a pass that fails
-    // leaves the stretch unread for the next one.
-    state
+    // leaves the stretch unread for the next one. The positions are one key
+    // the curator alone writes, so it is read fresh and written whole.
+    let mut positions = state
+        .storage
+        .get_session(attended.id)
+        .await?
+        .map(|session| metadata_positions(&session))
+        .unwrap_or_default();
+    positions.insert(thread_id.to_string(), json!(stretch.to));
+    *attended = state
         .storage
         .set_session_metadata_key(
             attended.id,
-            CURATION_POSITION_METADATA_KEY,
-            json!(to_position),
+            CURATION_POSITIONS_METADATA_KEY,
+            serde_json::Value::Object(positions),
         )
         .await?;
     record_pass(
@@ -702,7 +1087,7 @@ pub async fn curate_attended_session(
         Some(attended.id),
         &pass,
         CurationTrigger::Idle,
-        Some((read_through + 1, to_position)),
+        Some(&stretch),
     )
     .await?;
 
@@ -711,7 +1096,7 @@ pub async fn curate_attended_session(
             state,
             PlatformMessage {
                 session_id: attended.id,
-                thread_id: thread.id,
+                thread_id,
                 turn_id: None,
                 agent_id: attended.agent_id.clone(),
                 origin: MessageOrigin::Platform,
@@ -734,6 +1119,9 @@ pub async fn apply_instruction(
         return Err(GatewayError::ValidationError(
             "an instruction to the curator must say something".into(),
         ));
+    }
+    if let Some(reason) = curator_switched_off_in(state, topic_id) {
+        return Err(GatewayError::ValidationError(reason));
     }
     let curator_session_id = create_curator_session(state, topic_id, None).await?;
     let pass = run_curator_turn(state, curator_session_id, instruction_brief(instruction)).await?;
@@ -768,9 +1156,10 @@ pub async fn curate_due_sessions(
     Ok(curate_sessions(state, due).await)
 }
 
-/// Pass over `due` in turn. The curator can be switched off or removed from
-/// the graph while a sweep runs, so each pass asks again before it starts:
-/// the pass already running finishes, and none after it begins.
+/// Pass over `due` in turn. The curator can be switched off, in Settings or
+/// by its plugin's enablement, or removed from the graph while a sweep runs,
+/// so each pass asks again before it starts: the pass already running
+/// finishes, and none after it begins where the curator is off.
 async fn curate_sessions(state: &AppState, due: Vec<Session>) -> usize {
     let mut passes = 0;
     for session in due {
@@ -778,16 +1167,21 @@ async fn curate_sessions(state: &AppState, due: Vec<Session>) -> usize {
             tracing::info!("memory curator switched off; the sweep stops");
             break;
         }
+        if let Some(reason) = curator_switched_off_in(state, session.topic_id) {
+            tracing::info!(session = %session.id, %reason, "no memory curation pass");
+            continue;
+        }
         match curate_attended_session(state, &session).await {
-            Ok(Some(pass)) => {
-                passes += 1;
-                tracing::info!(
-                    session = %session.id,
-                    pages = pass.entries_written.len(),
-                    "memory curated"
-                );
+            Ok(done) => {
+                for pass in &done {
+                    tracing::info!(
+                        session = %session.id,
+                        pages = pass.entries_written.len(),
+                        "memory curated"
+                    );
+                }
+                passes += done.len();
             }
-            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(session = %session.id, %error, "memory curation pass failed")
             }
@@ -813,6 +1207,9 @@ pub fn spawn_curation_loop_until_cancelled(
         },
     )
 }
+
+#[cfg(test)]
+mod slot_tests;
 
 #[cfg(test)]
 mod tests {
@@ -856,7 +1253,10 @@ mod tests {
         (state, storage)
     }
 
-    async fn attended_conversation(storage: &SqliteStorage, said: &[(Role, &str)]) -> Session {
+    pub(super) async fn attended_conversation(
+        storage: &SqliteStorage,
+        said: &[(Role, &str)],
+    ) -> Session {
         let topic = storage.general_scope().await.expect("general scope");
         let session = storage
             .create_session(NewSession {
@@ -954,6 +1354,7 @@ mod tests {
         let pass = curate_attended_session(&state, &attended)
             .await
             .expect("pass")
+            .pop()
             .expect("there was something to read");
         assert_eq!(pass.entries_written.len(), 1);
         assert_eq!(pass.entries_written[0].to_string(), "general/people/alice");
@@ -980,7 +1381,10 @@ mod tests {
 
         // The position advanced and the curator session is remembered.
         let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
-        assert_eq!(metadata_position(&attended_now), Some(1));
+        let first_line = resolve_thread_for_session(storage.as_ref(), attended.id, None)
+            .await
+            .unwrap();
+        assert_eq!(metadata_position(&attended_now, first_line.id), Some(1));
         assert_eq!(
             metadata_curator_session(&attended_now),
             Some(pass.curator_session_id)
@@ -1041,7 +1445,7 @@ mod tests {
             curate_attended_session(&state, &attended_now)
                 .await
                 .expect("second pass")
-                .is_none()
+                .is_empty()
         );
     }
 
@@ -1072,9 +1476,131 @@ mod tests {
         assert!(error.to_string().contains("memory write failed"), "{error}");
         let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
         assert_eq!(
-            metadata_position(&attended_now),
-            None,
+            metadata_positions(&attended_now),
+            serde_json::Map::new(),
             "the position did not advance past the lost fact"
+        );
+    }
+
+    fn reply_only(reply: &str) -> Vec<StreamChunk> {
+        vec![
+            StreamChunk::Delta {
+                content: reply.into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]
+    }
+
+    /// What a person says on a branch reaches the next pass as what they say
+    /// on the first line does, and what the branch copied from its parent is
+    /// not read a second time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_reads_what_was_said_on_each_branch_once() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(
+            vec![
+                reply_only("Nothing new."),
+                reply_only("Nothing new."),
+                reply_only("Nothing new."),
+            ],
+            root.path(),
+        )
+        .await;
+        let attended = attended_conversation(
+            &storage,
+            &[(Role::User, "I live in York."), (Role::Assistant, "Noted.")],
+        )
+        .await;
+        assert_eq!(
+            curate_attended_session(&state, &attended)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let first_line = resolve_thread_for_session(storage.as_ref(), attended.id, None)
+            .await
+            .unwrap();
+        let said = storage
+            .list_messages_by_thread(first_line.id)
+            .await
+            .unwrap();
+        let branch = ThreadStore::create_branch(storage.as_ref(), first_line.id, said[0].id, false)
+            .await
+            .unwrap();
+        let say = |thread_id: Uuid, content: &'static str| {
+            let storage = Arc::clone(&storage);
+            async move {
+                storage
+                    .append_message(AppendMessage {
+                        client_id: None,
+                        thread_id,
+                        turn_id: None,
+                        role: Role::User,
+                        origin: MessageOrigin::User,
+                        delivered: false,
+                        content: content.into(),
+                        attachments: Vec::new(),
+                        agent_id: "gateway".into(),
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let on_branch = say(branch.child_thread_id, "My cat is called Tom.").await;
+        let on_first_line = say(first_line.id, "I work as a baker.").await;
+
+        let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
+        let passes = curate_attended_session(&state, &attended_now)
+            .await
+            .unwrap();
+        assert_eq!(
+            passes.len(),
+            2,
+            "one pass for each thread with something new"
+        );
+
+        let curator_thread =
+            resolve_thread_for_session(storage.as_ref(), passes[0].curator_session_id, None)
+                .await
+                .unwrap();
+        let briefs: Vec<String> = storage
+            .list_messages_by_thread(curator_thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.origin == MessageOrigin::Platform)
+            .map(|message| message.content)
+            .collect();
+        let [.., first_line_brief, branch_brief] = briefs.as_slice() else {
+            panic!("two briefs after the first: {briefs:?}");
+        };
+        assert!(first_line_brief.contains("I work as a baker."));
+        assert!(!first_line_brief.contains("Tom"));
+        assert!(branch_brief.contains("My cat is called Tom."));
+        assert!(
+            !branch_brief.contains("York"),
+            "the copy of what the first line said is not read again: {branch_brief}"
+        );
+
+        let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
+        assert_eq!(
+            metadata_position(&attended_now, first_line.id),
+            Some(on_first_line.position)
+        );
+        assert_eq!(
+            metadata_position(&attended_now, branch.child_thread_id),
+            Some(on_branch.position)
+        );
+        assert!(
+            curate_attended_session(&state, &attended_now)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing is read twice"
         );
     }
 
@@ -1087,7 +1613,7 @@ mod tests {
             curate_attended_session(&state, &attended)
                 .await
                 .expect("pass")
-                .is_none()
+                .is_empty()
         );
         let sessions = storage.list_by_topic(attended.topic_id).await.unwrap();
         assert_eq!(
@@ -1130,7 +1656,7 @@ mod tests {
             curate_attended_session(&state, &attended)
                 .await
                 .expect("pass")
-                .is_none(),
+                .is_empty(),
             "the refused input is nothing new to curate"
         );
     }
@@ -1203,6 +1729,7 @@ mod tests {
         let pass = curate_attended_session(&state, &attended)
             .await
             .expect("pass")
+            .pop()
             .expect("the admitted message is new to curate");
         let curator_thread = crate::thread_selection::resolve_thread_for_session(
             storage.as_ref(),

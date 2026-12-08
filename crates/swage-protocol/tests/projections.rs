@@ -38,6 +38,8 @@ fn typescript_bindings_are_regenerated() {
     ReplyControlInput::export_all(&cfg).expect("export reply control input");
     PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
     PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");
+    plugin::isolate::PluginTurnRequest::export_all(&cfg).expect("export plugin turn request");
+    plugin::isolate::PluginTurnReply::export_all(&cfg).expect("export plugin turn reply");
     CuratorInput::export_all(&cfg).expect("export curator input");
     CuratorOutput::export_all(&cfg).expect("export curator output");
     swage_protocol::provider::ToolResult::export_all(&cfg).expect("export tool dispatch output");

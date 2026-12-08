@@ -1982,12 +1982,11 @@ pub(crate) async fn record_sandbox_setup_failure(
     Ok(())
 }
 
-/// The dispatcher's call hook over the `tool_call` attachments a turn
-/// resolved, in the revision's order, each rewrite recorded to the audit
-/// trail under `session_id`; none when nothing attached serves.
 /// The dispatcher's call hook for a turn: the plugin hooks attached at
-/// `tool_call`, each rewrite recorded, and the captured revision's steps
-/// around tool dispatch, bound to `turn` when the turn is known.
+/// `tool_call`, in the revision's order, each handed the call with
+/// registered secrets masked and each rewrite recorded to the audit trail
+/// under `session_id`, and the captured revision's steps around tool
+/// dispatch, bound to `turn` when the turn is known.
 pub(crate) fn call_hook_for(
     state: &AppState,
     hooks: Vec<(
@@ -2005,6 +2004,7 @@ pub(crate) fn call_hook_for(
                 state.clone(),
                 session_id,
             )),
+            state.storage.registered_secret_values(),
         )) as Arc<dyn swage_tool::dispatch::ToolCallHook>
     });
     match turn {

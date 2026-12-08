@@ -17,6 +17,7 @@ mod completion;
 mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
+pub(crate) mod curation;
 pub(crate) mod function;
 pub(crate) mod invocation;
 pub mod process;
@@ -1054,6 +1055,15 @@ impl PluginService {
             plugin.active.revision,
             plugin.eligible_execution(topic_id)?.clone(),
         ))
+    }
+
+    /// Whether `plugin` is installed and switched off for a session in
+    /// `topic_id` (none: the general scope). A plugin that is on but not
+    /// serving is not switched off.
+    pub fn switched_off_for(&self, plugin: &str, topic_id: Option<Uuid>) -> bool {
+        self.read()
+            .get(plugin)
+            .is_some_and(|installed| !installed.enabled_for(topic_id))
     }
 
     /// Whether `tool_name` is provided by an installed plugin.
