@@ -34,6 +34,63 @@ use crate::workflow::test_support::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+async fn worktree_finish_failure_keeps_the_completed_workers_spend() {
+    use crate::workflow::staged_pauses::{
+        PAUSE_BEFORE_WORKER_WORKTREE_FINISH, workflow_pause_test_hook,
+    };
+    use crate::workflow::test_support::{fallback_test_state, scripted_text_output_with_usage};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    seed_git_repo(&repo);
+    let (state, storage, provider, topic_id) =
+        fallback_test_state(vec![scripted_text_output_with_usage(
+            "worker completed",
+            4,
+            3,
+        )])
+        .await;
+    grant_workspace(storage.as_ref(), topic_id, &repo).await;
+    let state = state.with_worktree_root(fixture.path().join("workers"));
+    let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_WORKER_WORKTREE_FINISH, topic_id);
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                try { await agent("work in checkout", {model: "pinned", cwd: args.repo, isolation: "worktree"}); }
+                catch (error) { return {failure: error.message, budget: await budgetSnapshot()}; }
+                throw new Error("expected worktree finish to fail");
+            "#.into(),
+            args: serde_json::json!({ "repo": repo }),
+            budget: Some(WorkflowBudget { max_total_tokens: Some(100), ..Default::default() }),
+        }),
+    ).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let worktrees = state.worktree_host.list_owner(started.id).await;
+    assert_eq!(worktrees.len(), 1);
+    std::fs::remove_file(worktrees[0].path.join(".git")).unwrap();
+    pause.release.add_permits(1);
+
+    let run = wait_for_run_state(&storage, started.id, "completed").await;
+    let output = run.final_output.unwrap();
+    assert!(
+        output["failure"]
+            .as_str()
+            .unwrap()
+            .contains("not a git repository"),
+        "{output}"
+    );
+    assert_eq!(output["budget"]["spent"], 7);
+    assert_eq!(output["budget"]["usage_unavailable_calls"], 0);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn workflow_launched_by_a_placed_worker_keeps_its_exact_filesystem_authority() {
     let fixture = tempfile::tempdir().expect("workspace fixture");
     let workspace = fixture.path().join("workspace");

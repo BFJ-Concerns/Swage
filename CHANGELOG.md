@@ -217,6 +217,11 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- Failed workflow workers count their reported tokens against the run's
+  budget, including when worktree completion fails. Workers that fail
+  before calling a provider leave the budget complete.
+- Stopping a turn during workflow preparation leaves no run behind. A
+  stop after the run is recorded cancels it.
 - `workflow_save` explains when the script header supplies the name or
   description, which metadata an update keeps, and how to save a copy.
 - A turn that ended without a reply can be opened in the turn inspector from its last message, so a turn that failed before the model answered can still be looked into.

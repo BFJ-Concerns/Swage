@@ -332,6 +332,14 @@ calls on the route are checked against the closing limit.
 `budgetSnapshot()` reports these route balances. Only an agent call can
 start wind-down on an explicit route.
 
+The top-level budget includes tokens reported for failed worker calls.
+This includes usage from replies rejected by an output schema and usage
+from a successful turn whose worktree could not be finished. A worker
+that fails during setup before requesting a provider costs zero. When a
+failed call makes a provider request and usage is missing, the known
+spend still counts and the budget reading records the call as incomplete.
+The journal preserves that accounting when the run resumes.
+
 Declared fallback models that resolve to a routed provider entry are admitted
 against that entry's ledger. When a provider reports no usage, the ledger
 adds no tokens, increments `usage_unavailable_calls` and reports unknown balances.
@@ -385,7 +393,7 @@ run had already committed to.
 During replay, a working call may settle before the replay cursor reaches the
 recorded wind-down transition. A `replayed_working_credit` accumulator holds
 this spend until `closing_limit` is constructed. Replay computes the limit from
-the journal's completed agent-call token counts before the transition sequence
+the journal's settled agent-call token counts before the transition sequence
 (not the live spent counter), plus the reserved closing tokens and any
 accumulated replay credit.
 
