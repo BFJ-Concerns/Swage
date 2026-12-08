@@ -46,7 +46,11 @@ pub enum AgentError {
 
     /// Output schema validation failed after all retry attempts were exhausted.
     #[error("output schema validation failed after {attempts} attempt(s)")]
-    OutputSchemaFailed { attempts: u32 },
+    OutputSchemaFailed {
+        attempts: u32,
+        /// The final reply with credential values masked.
+        final_reply: String,
+    },
 
     /// Approval expired before execution under the interrupt policy.
     #[error("approval timed out before tool execution; turn interrupted")]
@@ -310,13 +314,19 @@ mod tests {
 
     #[test]
     fn output_schema_failed_not_retriable() {
-        let err = AgentError::OutputSchemaFailed { attempts: 3 };
+        let err = AgentError::OutputSchemaFailed {
+            attempts: 3,
+            final_reply: String::new(),
+        };
         assert!(!err.is_retriable());
     }
 
     #[test]
     fn display_output_schema_failed() {
-        let err = AgentError::OutputSchemaFailed { attempts: 3 };
+        let err = AgentError::OutputSchemaFailed {
+            attempts: 3,
+            final_reply: String::new(),
+        };
         assert_eq!(
             err.to_string(),
             "output schema validation failed after 3 attempt(s)"

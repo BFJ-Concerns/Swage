@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use swage_agent::event::SchemaValidationError;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
 use swage_agent::{
-    AgentConfig, AgentError, AgentEvent, OutboundMessage, extraction::extract_json_values,
+    AgentConfig, AgentError, AgentEvent, OutboundMessage,
+    extraction::{extract_json_values, mask_reply_secrets},
 };
 use swage_codex::{AppServerClient, ClientError, ContentItem, DynamicToolSpec, ToolCallResponse};
 use swage_core::{
@@ -682,6 +683,8 @@ async fn run_turn_inner(
             break;
         }
         if attempt == request.agent_config.max_output_retries {
+            let secrets = state.storage.registered_secret_values().current();
+            response_text = mask_reply_secrets(&response_text, &secrets);
             let errors = vec![SchemaValidationError {
                 path: String::new(),
                 message: "Codex output did not match the required JSON schema".into(),
@@ -720,7 +723,10 @@ async fn run_turn_inner(
                 attempts,
                 errors,
             });
-            return Err(AgentError::OutputSchemaFailed { attempts });
+            return Err(AgentError::OutputSchemaFailed {
+                attempts,
+                final_reply: response_text,
+            });
         }
         let _ = request.event_tx.send(AgentEvent::OutputSchemaRetry {
             turn_id: request.turn_id,
@@ -1857,7 +1863,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(AgentError::OutputSchemaFailed { attempts: 2 })
+            Err(AgentError::OutputSchemaFailed { attempts: 2, .. })
         ));
         assert_eq!(
             events

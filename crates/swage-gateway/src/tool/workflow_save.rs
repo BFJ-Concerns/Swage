@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use swage_core::ToolError;
+use swage_core::{GatewayError, ToolError};
 use swage_tool::context::ToolContext;
 
 use crate::service::{WorkflowScriptDraft, WorkflowScriptEdit};
@@ -207,7 +207,12 @@ impl Tool for WorkflowSaveTool {
                 .await
             }
         }
-        .map_err(failed)?;
+        .map_err(|error| match error {
+            GatewayError::ValidationError(message) | GatewayError::TopicConflict(message) => {
+                invalid(message)
+            }
+            other => failed(other),
+        })?;
 
         Ok(json!({
             "name": change.name,
@@ -367,6 +372,41 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_drafts_fail_validation_before_a_write() {
+        let (state, storage) = state();
+        let (topic_id, session_id) = saving_session(&state, &storage).await;
+        let (context, _ws) = host_context(&state, &storage, session_id);
+
+        for (params, expected) in [
+            (
+                json!({"action": "save", "name": "keeper", "source": "  "}),
+                "needs source",
+            ),
+            (
+                json!({"action": "save", "name": "bad name", "source": "return 1;"}),
+                "names are ASCII",
+            ),
+        ] {
+            let error = WorkflowSaveTool
+                .execute(params, &context)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ToolError::InvalidParameters { ref message, .. }
+                    if message.contains(expected)),
+                "unexpected error: {error}"
+            );
+        }
+        assert!(
+            storage
+                .list_workflow_scripts(topic_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_saved_workflow_runs_by_name_and_can_never_deliver() {
         let (state, storage) = state();
         let (topic_id, session_id) = saving_session(&state, &storage).await;
@@ -448,11 +488,16 @@ mod tests {
             .expect("operator grants the store read");
         let updated = WorkflowSaveTool
             .execute(
-                json!({"action": "update", "name": "keeper", "source": "return 2;"}),
+                json!({
+                    "action": "update",
+                    "name": "keeper",
+                    "source": r#"export const meta = {name: "another-name"}; return 2;"#
+                }),
                 &context,
             )
             .await
             .expect("the workflow updates");
+        assert_eq!(updated["name"], "keeper");
         assert_eq!(updated["version"], 2);
         assert_eq!(updated["created"], false);
         assert_eq!(

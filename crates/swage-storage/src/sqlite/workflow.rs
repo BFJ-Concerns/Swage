@@ -1413,7 +1413,8 @@ impl WorkflowStore for SqliteStorage {
             )?;
             tx.execute(
                 "UPDATE workflow_journal SET status='failed', error_message=?2, \
-                 termination_json=?3, completed_order=?4, completed_at=?5 WHERE id=?1",
+                 termination_json=?3, completed_order=?4, completed_at=?5 \
+                 WHERE id=?1 AND status='started'",
                 params![
                     id.to_string(),
                     error_message,
