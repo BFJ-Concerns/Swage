@@ -1599,6 +1599,10 @@ revision that no longer serves is refused with 409. The gateway then calls
 the handler with the reply's `content` and the `text`; the plugin's
 settings arrive in its context, as for every handler.
 
+| Endpoint | Request → Response | Errors |
+|---|---|---|
+| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
+
 A `swage.callTool` from the handler runs on the reply's session with the
 session's registry, grants, deny list, sandbox and file-location checks,
 the same gates a turn's calls meet, the session agent's stored
@@ -1665,22 +1669,22 @@ started. In either case the control is shown as failed, with the handler's
 message and why the reply was not started; whatever else the handler did
 stands.
 
-Each invocation is recorded in the session's audit trail before anything
-can take effect: a `plugin_reply_control_started` event, then a
-`plugin_reply_control_call` event for each tool call before it runs and a
-`plugin_reply_control_call_settled` event with its outcome after; a call
-from a Python program carries the program's call as its `parent_call_id`.
-A call whose start cannot be written does not run. A call whose outcome
-cannot be written has still run, but the handler is told it failed. A question the action asks is recorded as any
-question is, with the reply it belongs to. When the handler finishes, a
-`plugin_reply_control_invoked` event carries the revision, control, message
-and its thread, text, every tool call with its arguments and outcome, and
-the handler's message or error, and its outcome: `succeeded`, `failed` or
-`interrupted`. Where the handler asked for a fresh reply, the event's
-`fresh_reply` carries its `data` with the branch's `thread_id` and the
-`turn_id`, or why it was not started (`not_started`). If that last event
-cannot be written, what the action did stands without it, and the request
-that ran the control reports the failure.
+The session's audit trail records each invocation and its tool calls.
+
+| Event | When | Write failure |
+|---|---|---|
+| `plugin_reply_control_started` | Before the handler runs | The handler does not run. The request returns 500. |
+| `plugin_reply_control_call` | Before each tool call. A Python program's call records the program's call as its `parent_call_id`. | The call does not run. The handler receives the failure. |
+| `plugin_reply_control_call_handed_over` | Before work starts when execution receives a changed call, such as a hook rewrite or normalised arguments. `admitted_as` records the change. It is `null` if the call returns to wait for a location question. | The gateway logs the write failure and the call goes on. |
+| `plugin_reply_control_call_settled` | After each tool call, with its outcome and `admitted_as` if it ran as a changed call. | The call has run. The handler receives `HostUnavailableError`. |
+| `plugin_reply_control_invoked` | After the handler. Records the revision, control, message and thread IDs, text, tool calls with their arguments and outcomes, and the handler's message or error. | The action's effects stand without this record. The request returns 500. |
+
+The invocation outcome is `succeeded`, `fresh_reply_not_started` (the
+handler finished and the gateway refused the fresh reply), `failed`, or
+`interrupted`. When the handler asks for a fresh reply, `fresh_reply`
+records its `data` and either the new branch's `thread_id` and `turn_id` or
+the reason the reply did not start in `not_started`. The audit trail
+records questions against the reply the control was used on.
 
 ### The turn graph
 
