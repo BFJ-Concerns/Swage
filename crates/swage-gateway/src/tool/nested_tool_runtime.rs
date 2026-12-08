@@ -152,7 +152,14 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         // execution strategy before it runs anywhere else.
         let admission = swage_tool::admission::Admission::default();
         let dispatched = self
-            .dispatch_reviewed(&ctx, tool_name, arguments.clone(), &agent_id, &admission)
+            .dispatch_reviewed(
+                &ctx,
+                tool_name,
+                arguments.clone(),
+                &agent_id,
+                &admission,
+                record.id,
+            )
             .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let admitted_as = |execution: &swage_protocol::client::conversation::ToolExecution| {
@@ -354,7 +361,13 @@ impl NestedToolRuntime {
     /// answered passes, and otherwise the person is asked through the
     /// running call; a location the session has answered for, or that its
     /// preset allows unanswered, is reached, and otherwise asked about. A
-    /// question nobody can answer, or a refusal, ends the call.
+    /// question nobody can answer, or a refusal, ends the call as refused:
+    /// it ran nothing, so it records no invocation handed over.
+    ///
+    /// What the call is handed to execution as is written onto its record
+    /// (`record_id`) at the handover, so a Stop that drops the call still
+    /// leaves its record saying what it ran as; while the call waits on a
+    /// location question, having done nothing, the record holds none.
     ///
     /// The dispatcher's hook sees the call once, on its first dispatch.
     /// Every question after that is about the call as the hook left it —
@@ -368,7 +381,13 @@ impl NestedToolRuntime {
         arguments: Value,
         agent_id: &str,
         admission: &swage_tool::admission::Admission,
+        record_id: Uuid,
     ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
+        let raised = crate::tool_executor::RaisedCall {
+            id: record_id,
+            tool: tool_name.to_owned(),
+            arguments: arguments.clone(),
+        };
         let mut reached = ctx.clone();
         let mut opened: Vec<std::path::PathBuf> = Vec::new();
         let mut action = (tool_name.to_owned(), arguments);
@@ -376,7 +395,8 @@ impl NestedToolRuntime {
         loop {
             let gateway_ctx = self
                 .gateway_context(&reached)
-                .with_call_admission(admission.clone());
+                .with_call_admission(admission.clone())
+                .with_call_record(raised.clone());
             let (tool_name, arguments) = (action.0.as_str(), &action.1);
             let result = if reviewed {
                 self.dispatcher
@@ -410,7 +430,8 @@ impl NestedToolRuntime {
                                 timeout_secs,
                                 timeout_policy,
                             })
-                            .await?;
+                            .await
+                            .map_err(swage_core::ToolError::before_execution)?;
                     }
                     action = (gated_name, gated_arguments);
                     reviewed = true;
@@ -451,6 +472,17 @@ impl NestedToolRuntime {
                         action = (admitted.tool, admitted.arguments);
                     }
                     reviewed = true;
+                    // It came back from execution having done nothing, and
+                    // waits on the location: a Stop now settles a call that
+                    // did not run, so its record holds no handover until it
+                    // is handed over again.
+                    if let Err(error) = self
+                        .storage
+                        .record_tool_call_handover(record_id, None)
+                        .await
+                    {
+                        tracing::warn!(%error, %record_id, "could not withdraw a waiting call's handover");
+                    }
                     let root = self
                         .reach_location(
                             ctx,
@@ -463,7 +495,10 @@ impl NestedToolRuntime {
                             within_private,
                             (timeout_secs, timeout_policy),
                         )
-                        .await?;
+                        .await
+                        // The tool asked before it did any of its work, so a
+                        // question refused or left unanswered ran nothing.
+                        .map_err(swage_core::ToolError::before_execution)?;
                     match root {
                         Some(root) => {
                             opened.push(root.clone());
@@ -1199,6 +1234,340 @@ mod tests {
                 assert!(!read_only.join("moved.txt").exists());
             }
         }
+    }
+
+    /// A nested call a hook rewrote, whose rewritten form then asks for a
+    /// location nobody answers, ran nothing: its record is refused and names
+    /// no invocation handed over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rewritten_nested_call_whose_location_goes_unanswered_is_recorded_as_not_run() {
+        use swage_protocol::client::conversation::ToolExecution;
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        struct ReadElsewhere(PathBuf);
+
+        #[async_trait::async_trait]
+        impl swage_tool::dispatch::ToolCallHook for ReadElsewhere {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: "file_read".into(),
+                    params: json!({ "path": self.0 }),
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (workspace, outside) = (root.join("ws"), root.join("outside"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(workspace.join("raised.txt"), "raised").unwrap();
+        std::fs::write(outside.join("notes.txt"), "elsewhere").unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let dispatcher = crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
+            &swage_config::ResolvedConfig::default(),
+            crate::tool::shell::ShellEnvironment::Constructed,
+        ))
+        .with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: PermissionPreset::Workspace,
+                sandbox_enabled: false,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed: false,
+        })
+        .with_call_hook(Arc::new(ReadElsewhere(outside.join("notes.txt"))));
+        let mut context = parent_context(turn_id);
+        context.working_directory = workspace.clone();
+        context.allowed_paths = vec![workspace.clone()];
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&context),
+        );
+
+        runtime
+            .dispatch_tool("file_read", json!({ "path": workspace.join("raised.txt") }))
+            .await
+            .expect_err("nobody can answer for the location");
+
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(call.execution, Some(ToolExecution::refused()));
+        assert_eq!(
+            call.admitted_as, None,
+            "a call that ran nothing names no invocation handed over"
+        );
+    }
+
+    /// A nested call a hook rewrote, stopped while the rewrite runs, keeps
+    /// what it was handed over as when its stopped turn settles it: the
+    /// handover is on its record before any work starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rewritten_nested_call_stopped_mid_run_keeps_what_it_ran_as() {
+        use swage_protocol::client::conversation::ToolInvocation;
+
+        struct Blocks(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl Tool for Blocks {
+            fn name(&self) -> &str {
+                "slow_shell"
+            }
+            fn description(&self) -> &str {
+                "runs until stopped (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        struct Raised;
+
+        #[async_trait]
+        impl Tool for Raised {
+            fn name(&self) -> &str {
+                "read_it"
+            }
+            fn description(&self) -> &str {
+                "the call the program raised (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                Ok(json!("read"))
+            }
+        }
+
+        struct ToSlowShell;
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolCallHook for ToSlowShell {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: "slow_shell".into(),
+                    params: json!({ "command": "sleep" }),
+                }
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher = crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(Blocks(Arc::clone(&started))) as Arc<dyn Tool>,
+            Arc::new(Raised),
+        ])
+        .with_execution_strategy(Arc::new(
+            crate::tool_executor::GatewayExecutionStrategy::new(
+                None,
+                ws_tx.clone(),
+                None,
+                Arc::new(crate::secret::SecretManager::new(
+                    Arc::clone(&storage) as Arc<dyn Storage>
+                )),
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                None,
+            ),
+        ))
+        .with_call_hook(Arc::new(ToSlowShell));
+        let runtime = NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        );
+
+        let call = tokio::spawn(async move {
+            runtime
+                .dispatch_tool("read_it", json!({ "path": "probe.txt" }))
+                .await
+        });
+        started.notified().await;
+        // Stop drops the running program, and the call with it.
+        call.abort();
+        let _ = call.await;
+        storage
+            .settle_started_tool_calls(
+                turn_id,
+                swage_storage::store::CANCELLED_TOOL_RESULT,
+                swage_storage::store::CANCELLED_TOOL_STATUS,
+            )
+            .await
+            .unwrap();
+
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(call.status.as_deref(), Some("cancelled"));
+        assert_eq!(
+            call.admitted_as,
+            Some(ToolInvocation {
+                tool: "slow_shell".into(),
+                arguments: json!({ "command": "sleep" }),
+            }),
+            "the stopped call says what it ran as"
+        );
+    }
+
+    /// A nested call a hook rewrote, stopped while its rewrite waits on a
+    /// location question, did nothing: its stopped turn settles it with no
+    /// invocation handed over, and the audit does not say it ran.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rewritten_nested_call_stopped_at_its_location_question_did_not_run() {
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_storage::store::AuditStore;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        struct ReadElsewhere(PathBuf);
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolCallHook for ReadElsewhere {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: "file_read".into(),
+                    params: json!({ "path": self.0 }),
+                }
+            }
+        }
+
+        /// Never answers, and says when it is asked.
+        struct Unanswered(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl swage_tool::question::AskQuestion for Unanswered {
+            async fn ask(
+                &self,
+                _: swage_tool::question::ToolQuestion,
+            ) -> Result<
+                swage_protocol::client::question::AnswerScope,
+                swage_tool::question::QuestionError,
+            > {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (workspace, outside) = (root.join("ws"), root.join("outside"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("notes.txt"), "elsewhere").unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher = crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
+            &swage_config::ResolvedConfig::default(),
+            crate::tool::shell::ShellEnvironment::Constructed,
+        ))
+        .with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: PermissionPreset::Workspace,
+                sandbox_enabled: false,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed: false,
+        })
+        .with_execution_strategy(Arc::new(
+            crate::tool_executor::GatewayExecutionStrategy::new(
+                None,
+                ws_tx.clone(),
+                None,
+                Arc::new(crate::secret::SecretManager::new(
+                    Arc::clone(&storage) as Arc<dyn Storage>
+                )),
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                None,
+            ),
+        ))
+        .with_call_hook(Arc::new(ReadElsewhere(outside.join("notes.txt"))));
+        let mut context = parent_context(turn_id);
+        context.working_directory = workspace.clone();
+        context.allowed_paths = vec![workspace.clone()];
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let runtime = NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&context),
+        )
+        .with_questions(Some(Arc::new(Unanswered(Arc::clone(&asked)))));
+
+        let call = tokio::spawn(async move {
+            runtime
+                .dispatch_tool("file_list", json!({ "path": workspace }))
+                .await
+        });
+        asked.notified().await;
+        // Stop drops the running program, and the call with it.
+        call.abort();
+        let _ = call.await;
+        storage
+            .settle_started_tool_calls(
+                turn_id,
+                swage_storage::store::CANCELLED_TOOL_RESULT,
+                swage_storage::store::CANCELLED_TOOL_STATUS,
+            )
+            .await
+            .unwrap();
+
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(call.status.as_deref(), Some("cancelled"));
+        assert_eq!(
+            call.admitted_as, None,
+            "a call stopped while it waited on its location ran nothing"
+        );
+        let summaries: Vec<_> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "tool_call")
+            .map(|event| event.summary)
+            .collect();
+        assert_eq!(summaries, ["tool file_list cancelled"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
