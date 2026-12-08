@@ -9,8 +9,10 @@
 //! Settings route runs one for an instruction. Each pass runs in a curator
 //! session whose origin names the conversation it curated (or none, for an
 //! instruction), so the recent list files it beneath that conversation and
-//! the unified record holds the turn, its tool calls and a `memory_curated`
-//! event naming which pages changed from which conversation. A pass that
+//! the unified record holds the turn, its tool calls, the visit to the
+//! curator slot's body as a `turn_graph_step`, whether the pass finished or
+//! failed, and a `memory_curated` event naming which pages changed from
+//! which conversation. A pass that
 //! changed a page tells the live conversation so with a platform message
 //! naming the page.
 
@@ -440,8 +442,9 @@ async fn run_curator_turn(
     // Setting the steps up reads the topic's configuration, which can fail
     // like a step can; either failure settles the turn, so it no longer
     // holds the curator session against the next pass.
+    let graph = state.turn_graph.active();
     let prepared = async {
-        let steps = CuratorSteps::for_pass(state, curator_session_id, turn_id).await?;
+        let steps = CuratorSteps::for_pass(state, &graph, curator_session_id, turn_id).await?;
         let brief = match &steps {
             Some(steps) => steps.before(brief).await?,
             None => brief,
@@ -466,21 +469,22 @@ async fn run_curator_turn(
     };
     // The curator's plugin can be switched off after the pass was admitted;
     // the built-in does not run in its place then either.
-    let (body, mut served) = match curator_body(state, &config, curator_session_id, turn_id).await {
-        Ok(body) => body,
-        Err(reason) => {
-            let error = GatewayError::ValidationError(reason);
-            crate::turn::turn_release::settle_failed_turn(
-                state,
-                curator_session_id,
-                turn_id,
-                &error,
-                None,
-            )
-            .await;
-            return Err(error);
-        }
-    };
+    let (body, mut served) =
+        match curator_body(state, &graph, &config, curator_session_id, turn_id).await {
+            Ok(body) => body,
+            Err(reason) => {
+                let error = GatewayError::ValidationError(reason);
+                crate::turn::turn_release::settle_failed_turn(
+                    state,
+                    curator_session_id,
+                    turn_id,
+                    &error,
+                    None,
+                )
+                .await;
+                return Err(error);
+            }
+        };
     let turn = Arc::new(CuratorPassTurn {
         state: state.clone(),
         session_id: curator_session_id,
@@ -489,60 +493,137 @@ async fn run_curator_turn(
         plugin: body.as_ref().map(|slot| slot.plugin.clone()),
         consumed: AtomicBool::new(false),
     });
-    let answered = match body {
-        Some(slot) => {
-            let input = swage_protocol::plugin::isolate::CuratorInput {
-                brief: brief.clone(),
-            };
-            match slot
-                .curate(
-                    &input,
-                    Arc::clone(&turn) as Arc<dyn crate::plugin::curation::PassTurn>,
-                )
-                .await
-            {
-                PluginCuration::Answered(output) => Some(output),
-                PluginCuration::FailedAfterTurn(reason) => {
-                    return Err(GatewayError::RuntimeError(reason));
-                }
-                PluginCuration::NoTurn(reason) => {
-                    tracing::warn!(%reason, "the curator slot's plugin ran no pass; the built-in curator runs it");
-                    served.served = "builtin".into();
-                    served.fallback = Some(match served.fallback.take() {
-                        Some(earlier) => format!("{earlier}; {reason}"),
-                        None => reason,
-                    });
-                    None
+    let input = swage_protocol::plugin::isolate::CuratorInput {
+        brief: brief.clone(),
+    };
+    let visited = async {
+        let answered = match body {
+            Some(slot) => {
+                match slot
+                    .curate(
+                        &input,
+                        Arc::clone(&turn) as Arc<dyn crate::plugin::curation::PassTurn>,
+                    )
+                    .await
+                {
+                    PluginCuration::Answered(output) => Some(output),
+                    PluginCuration::FailedAfterTurn(reason) => {
+                        return Err(GatewayError::RuntimeError(reason));
+                    }
+                    PluginCuration::NoTurn(reason) => {
+                        tracing::warn!(%reason, "the curator slot's plugin ran no pass; the built-in curator runs it");
+                        served.served = "builtin".into();
+                        served.fallback = Some(match served.fallback.take() {
+                            Some(earlier) => format!("{earlier}; {reason}"),
+                            None => reason,
+                        });
+                        None
+                    }
                 }
             }
+            None => None,
+        };
+        let reply = match &answered {
+            Some(output) => output.reply.clone(),
+            None => turn.run_pass(brief, None, None).await?,
+        };
+        let pass =
+            pass_from_record(state, curator_session_id, turn_id, reply, served.clone()).await?;
+        if let Some(output) = answered {
+            let entries: Option<Vec<MemoryReference>> = output
+                .entries_written
+                .iter()
+                .map(|reference| MemoryReference::parse(reference).ok())
+                .collect();
+            if output.curator_session_id != curator_session_id
+                || output.turn_id != turn_id
+                || entries.as_ref() != Some(&pass.entries_written)
+            {
+                return Err(GatewayError::ValidationError(format!(
+                    "{}: the curator slot's answer does not match the pass its turn recorded",
+                    pass.served.served
+                )));
+            }
         }
-        None => None,
-    };
-    let reply = match &answered {
-        Some(output) => output.reply.clone(),
-        None => turn.run_pass(brief, None, None).await?,
-    };
-    let pass = pass_from_record(state, curator_session_id, turn_id, reply, served).await?;
-    if let Some(output) = answered {
-        let entries: Option<Vec<MemoryReference>> = output
-            .entries_written
-            .iter()
-            .map(|reference| MemoryReference::parse(reference).ok())
-            .collect();
-        if output.curator_session_id != curator_session_id
-            || output.turn_id != turn_id
-            || entries.as_ref() != Some(&pass.entries_written)
-        {
-            return Err(GatewayError::ValidationError(format!(
-                "{}: the curator slot's answer does not match the pass its turn recorded",
-                pass.served.served
-            )));
-        }
+        Ok(pass)
     }
+    .await;
+    record_body_visit(
+        state,
+        &graph,
+        PassIds {
+            session_id: curator_session_id,
+            turn_id,
+        },
+        &input,
+        &served,
+        &visited,
+    )
+    .await;
+    let pass = visited?;
     Ok(match &steps {
         Some(steps) => steps.after(pass).await,
         None => pass,
     })
+}
+
+/// Record the pass's visit to the curator slot's body as a
+/// `turn_graph_step` under the captured revision, as every step visit is:
+/// what served it, why the revision's filler did not where it did not, the
+/// brief it was handed, and the pass it made or why it failed — a plugin
+/// that threw or answered in the wrong shape included. A revision with no
+/// live curator step has no body to record.
+async fn record_body_visit(
+    state: &AppState,
+    graph: &crate::turn_graph::ActiveGraph,
+    pass: PassIds,
+    input: &swage_protocol::plugin::isolate::CuratorInput,
+    served: &CuratorServing,
+    visited: &Result<CurationPass, GatewayError>,
+) {
+    use swage_protocol::client::turn_graph::TurnSlot;
+    let Some(step) = graph.graph.live_step(TurnSlot::Curator) else {
+        return;
+    };
+    let result = visited
+        .as_ref()
+        .map(|pass| {
+            json!(swage_protocol::plugin::isolate::CuratorOutput {
+                curator_session_id: pass.curator_session_id,
+                turn_id: pass.turn_id,
+                reply: pass.reply.clone(),
+                entries_written: pass
+                    .entries_written
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            })
+        })
+        .map_err(ToString::to_string);
+    crate::turn_graph::steps::record_step(
+        state,
+        crate::turn_graph::execution::StepInvocation {
+            graph_revision: graph.revision,
+            step,
+        },
+        crate::turn_graph::steps::StepRecord {
+            session_id: pass.session_id,
+            turn_id: pass.turn_id,
+            site: TurnSlot::Curator.as_str(),
+            implementation: Some(&served.served),
+            fallback: served.fallback.as_deref(),
+            input: Some(&json!(input)),
+        },
+        result,
+    )
+    .await;
+}
+
+/// The curator session and turn a pass runs in.
+#[derive(Clone, Copy)]
+struct PassIds {
+    session_id: Uuid,
+    turn_id: Uuid,
 }
 
 /// The pass as its turn recorded it: `reply`, and every entry the turn's
@@ -594,12 +675,12 @@ async fn pass_from_record(
 /// plugin does not.
 async fn curator_body(
     state: &AppState,
+    graph: &crate::turn_graph::ActiveGraph,
     config: &swage_config::ResolvedConfig,
     curator_session_id: Uuid,
     turn_id: Uuid,
 ) -> Result<(Option<PluginSlot>, CuratorServing), String> {
     use swage_protocol::client::turn_graph::{StepFiller, TurnSlot};
-    let graph = state.turn_graph.active();
     let filler = graph.graph.filler_for(TurnSlot::Curator);
     let mut served = CuratorServing {
         filler: filler.clone(),
@@ -814,11 +895,11 @@ struct CuratorSteps {
 impl CuratorSteps {
     async fn for_pass(
         state: &AppState,
+        graph: &std::sync::Arc<crate::turn_graph::ActiveGraph>,
         curator_session_id: Uuid,
         turn_id: Uuid,
     ) -> Result<Option<Self>, GatewayError> {
         use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
-        let graph = state.turn_graph.active();
         if !graph
             .graph
             .steps
@@ -853,7 +934,10 @@ impl CuratorSteps {
                 stop: None,
             },
         );
-        Ok(Some(Self { graph, runner }))
+        Ok(Some(Self {
+            graph: std::sync::Arc::clone(graph),
+            runner,
+        }))
     }
 
     fn steps(
@@ -1982,7 +2066,8 @@ mod tests {
             .into_iter()
             .filter(|event| event.event_kind == "turn_graph_step")
             .collect();
-        assert_eq!(steps.len(), 2, "{steps:?}");
+        // The step before, the body's visit and the step after.
+        assert_eq!(steps.len(), 3, "{steps:?}");
         assert!(steps.iter().all(|event| event.metadata["site"] == "curator"
             && event.metadata["revision"] == revision.revision
             && event.metadata["turn_id"] == json!(pass.turn_id)));
