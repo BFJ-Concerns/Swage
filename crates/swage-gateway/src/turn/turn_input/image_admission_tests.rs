@@ -219,13 +219,27 @@ async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() 
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let mut buffer = [0; 8192];
-        while !String::from_utf8_lossy(&request).contains("cG5nLWJ5dGVz") {
+        loop {
+            let text = String::from_utf8_lossy(&request);
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .expect("the request states its length");
+                if body.len() >= length {
+                    return serde_json::from_str::<serde_json::Value>(body)
+                        .expect("the request body is JSON");
+                }
+            }
             match stream.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => panic!("the request ended early: {text}"),
                 Ok(read) => request.extend_from_slice(&buffer[..read]),
             }
         }
-        String::from_utf8_lossy(&request).into_owned()
     });
     let (state, session_id) =
         make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
@@ -287,9 +301,24 @@ async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() 
         .expect("the selected model is asked")
         .unwrap();
     assert!(
-        request.contains("cG5nLWJ5dGVz"),
-        "the request carries the image: {request}"
+        carries_image_part(&request, "data:image/png;base64,cG5nLWJ5dGVz"),
+        "the request carries the image as an image part: {request}"
     );
+}
+
+/// Whether `value` holds an image part whose `image_url`, given as a string
+/// or as an object's `url`, is `url`.
+fn carries_image_part(value: &serde_json::Value, url: &str) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            object.get("image_url").is_some_and(|image| {
+                image.as_str() == Some(url)
+                    || image.get("url").and_then(|u| u.as_str()) == Some(url)
+            }) || object.values().any(|inner| carries_image_part(inner, url))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|inner| carries_image_part(inner, url)),
+        _ => false,
+    }
 }
 
 fn google_vision_config() -> swage_config::ResolvedConfig {
