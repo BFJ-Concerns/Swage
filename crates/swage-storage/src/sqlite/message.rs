@@ -1151,11 +1151,14 @@ mod tests {
             4,
         )
         .await;
+        record_compaction(&storage, earlier, "history", 1).await;
+        record_compaction(&storage, later, "history", 1).await;
 
         let position = storage
             .conversation_position(thread_id, None, Some(2))
             .await
             .unwrap();
         assert_eq!(position.prior_assistant_replies, 1);
+        assert_eq!(position.prior_compacted_turns, 1);
     }
 }
