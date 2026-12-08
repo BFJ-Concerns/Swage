@@ -853,7 +853,9 @@ mod tests {
                 hook_name: None,
                 prompt: CONFIRMATION_PROMPT.to_owned(),
                 context: None,
-                timeout_at: Some(chrono::Utc::now() + chrono::Duration::seconds(1)),
+                // Far enough off that recovery on a loaded machine still
+                // finds the question in time.
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
                 timeout_policy: swage_core::ApprovalTimeoutPolicy::Interrupt,
             })
             .await
@@ -871,6 +873,18 @@ mod tests {
                 .state,
             ApprovalState::Pending
         );
+        // The deadline falls due while the gateway is down: the restored
+        // timer settles it from the persisted deadline, with no client asking.
+        let due = (chrono::Utc::now() + chrono::Duration::milliseconds(200)).to_rfc3339();
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE approval_requests SET timeout_at = ?1 WHERE id = ?2",
+                    rusqlite::params![due, persisted.id.to_string()],
+                )
+            })
+            .await
+            .unwrap();
         let mut events = state.broadcast.subscribe();
         deadline::restore_timers(&state).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(4), events.recv())
