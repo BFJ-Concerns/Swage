@@ -1208,11 +1208,19 @@ async fn a_step_before_the_model_call_edits_what_each_round_sends() {
         let returned = listed.metadata["result"]["messages"].as_array().unwrap();
         let carrying: Vec<_> = given
             .iter()
-            .map(ToString::to_string)
-            .filter(|message| message.contains(&image))
+            .filter(|message| message.to_string().contains(&image))
             .collect();
         assert_eq!(carrying.len(), 1, "{given:?}");
-        assert!(carrying[0].contains("Hello"), "{given:?}");
+        assert_eq!(carrying[0]["role"], "user", "{given:?}");
+        let parts = carrying[0]["content"].as_array().unwrap();
+        assert!(
+            parts.contains(&serde_json::json!({"type": "image_url", "url": image})),
+            "{given:?}"
+        );
+        assert!(
+            parts.contains(&serde_json::json!({"type": "text", "text": "Hello"})),
+            "{given:?}"
+        );
         assert_eq!(returned.len(), given.len() + 1);
         assert_eq!(&returned[..given.len()], &given[..]);
         assert!(
