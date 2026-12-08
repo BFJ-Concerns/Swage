@@ -50,9 +50,10 @@ pub fn curator_runs_unasked(state: &AppState) -> bool {
             .is_some()
 }
 
-/// Session metadata: the last message position of an attended conversation
-/// the curator has read. Absent means nothing read yet.
-pub const CURATION_POSITION_METADATA_KEY: &str = "memory_curation_position";
+/// Session metadata: for each thread of an attended conversation — its
+/// first line and each branch — the last message position the curator has
+/// read there, keyed by thread id. A thread absent has nothing read yet.
+pub const CURATION_POSITIONS_METADATA_KEY: &str = "memory_curation_positions";
 
 /// Session metadata: the curator session that follows an attended
 /// conversation, so successive passes share one context.
@@ -191,11 +192,19 @@ pub async fn sessions_due_for_curation(
         .collect())
 }
 
-fn metadata_position(session: &Session) -> Option<i32> {
+fn metadata_positions(session: &Session) -> serde_json::Map<String, serde_json::Value> {
     session
         .metadata
         .as_ref()
-        .and_then(|metadata| metadata.get(CURATION_POSITION_METADATA_KEY))
+        .and_then(|metadata| metadata.get(CURATION_POSITIONS_METADATA_KEY))
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn metadata_position(session: &Session, thread_id: Uuid) -> Option<i32> {
+    metadata_positions(session)
+        .get(&thread_id.to_string())
         .and_then(serde_json::Value::as_i64)
         .and_then(|position| i32::try_from(position).ok())
 }
@@ -612,12 +621,20 @@ impl CuratorSteps {
     }
 }
 
+/// The stretch of an attended conversation a pass read: the thread it was
+/// said on, and the first and last message positions read there.
+struct ReadStretch {
+    thread_id: Uuid,
+    from: i32,
+    to: i32,
+}
+
 async fn record_pass(
     state: &AppState,
     attended_session_id: Option<Uuid>,
     pass: &CurationPass,
     trigger: CurationTrigger,
-    positions: Option<(i32, i32)>,
+    stretch: Option<&ReadStretch>,
 ) -> Result<(), GatewayError> {
     let entity_id = attended_session_id
         .map(|id| id.to_string())
@@ -644,8 +661,9 @@ async fn record_pass(
                     .iter()
                     .map(|reference| reference.to_string())
                     .collect::<Vec<_>>(),
-                "from_position": positions.map(|(from, _)| from),
-                "to_position": positions.map(|(_, to)| to),
+                "thread_id": stretch.map(|stretch| stretch.thread_id),
+                "from_position": stretch.map(|stretch| stretch.from),
+                "to_position": stretch.map(|stretch| stretch.to),
             }),
         })
         .await?;
@@ -653,25 +671,57 @@ async fn record_pass(
 }
 
 /// Run a pass over everything an attended conversation has said since the
-/// curator's last position. `None` when there is nothing new to read.
+/// curator last read it: its first line, then each branch in the order the
+/// branches were made, one pass for each thread with something unread. A
+/// branch is read from where it parted, since what it holds before that is
+/// a copy of what its parent said, read on the parent. A pass that fails
+/// leaves its thread's stretch, and every thread after it, unread for the
+/// next sweep.
 pub async fn curate_attended_session(
     state: &AppState,
     attended: &Session,
-) -> Result<Option<CurationPass>, GatewayError> {
+) -> Result<Vec<CurationPass>, GatewayError> {
     let mut attended = attended.clone();
-    let thread = resolve_thread_for_session(state.storage.as_ref(), attended.id, None).await?;
-    let read_through = metadata_position(&attended).unwrap_or(-1);
+    let first_line = resolve_thread_for_session(state.storage.as_ref(), attended.id, None).await?;
+    let mut threads = vec![(first_line.id, None)];
+    threads.extend(
+        ThreadStore::list_branches_by_session(state.storage.as_ref(), attended.id)
+            .await?
+            .into_iter()
+            .map(|branch| (branch.child_thread_id, Some(branch.created_at))),
+    );
+    let mut passes = Vec::new();
+    for (thread_id, parted_at) in threads {
+        if let Some(pass) = curate_thread(state, &mut attended, thread_id, parted_at).await? {
+            passes.push(pass);
+        }
+    }
+    Ok(passes)
+}
+
+/// Run a pass over what one thread of an attended conversation has said
+/// since the curator's last position on it; for a branch, only what was
+/// said on it after `parted_at`. `None` when there is nothing new to read.
+async fn curate_thread(
+    state: &AppState,
+    attended: &mut Session,
+    thread_id: Uuid,
+    parted_at: Option<DateTime<Utc>>,
+) -> Result<Option<CurationPass>, GatewayError> {
+    let read_through = metadata_position(attended, thread_id).unwrap_or(-1);
     let unread: Vec<Message> = state
         .storage
-        .list_messages_by_thread(thread.id)
+        .list_messages_by_thread(thread_id)
         .await?
         .into_iter()
         // What was said: the operator's words and the assistant's. A brief or
         // notice the platform composed is not a statement of either, and an
         // input kept only for the transcript was never admitted to the
-        // conversation, so memory must not carry it to later turns.
+        // conversation, so memory must not carry it to later turns. A branch
+        // keeps the time of each message it copied, all before it parted.
         .filter(|message| {
             message.position > read_through
+                && parted_at.is_none_or(|parted| message.created_at > parted)
                 && message.history != swage_storage::MessageHistory::TranscriptOnly
                 && matches!(
                     message.origin,
@@ -679,22 +729,34 @@ pub async fn curate_attended_session(
                 )
         })
         .collect();
-    let Some(last) = unread.last() else {
+    let (Some(first), Some(last)) = (unread.first(), unread.last()) else {
         return Ok(None);
     };
-    let to_position = last.position;
-    let brief = transcript_brief(&attended, &unread);
-    let curator_session_id = curator_session_for(state, &mut attended).await?;
+    let stretch = ReadStretch {
+        thread_id,
+        from: first.position,
+        to: last.position,
+    };
+    let brief = transcript_brief(attended, &unread);
+    let curator_session_id = curator_session_for(state, attended).await?;
     let pass = run_curator_turn(state, curator_session_id, brief).await?;
 
     // The position advances only once the pass has run: a pass that fails
-    // leaves the stretch unread for the next one.
-    state
+    // leaves the stretch unread for the next one. The positions are one key
+    // the curator alone writes, so it is read fresh and written whole.
+    let mut positions = state
+        .storage
+        .get_session(attended.id)
+        .await?
+        .map(|session| metadata_positions(&session))
+        .unwrap_or_default();
+    positions.insert(thread_id.to_string(), json!(stretch.to));
+    *attended = state
         .storage
         .set_session_metadata_key(
             attended.id,
-            CURATION_POSITION_METADATA_KEY,
-            json!(to_position),
+            CURATION_POSITIONS_METADATA_KEY,
+            serde_json::Value::Object(positions),
         )
         .await?;
     record_pass(
@@ -702,7 +764,7 @@ pub async fn curate_attended_session(
         Some(attended.id),
         &pass,
         CurationTrigger::Idle,
-        Some((read_through + 1, to_position)),
+        Some(&stretch),
     )
     .await?;
 
@@ -711,7 +773,7 @@ pub async fn curate_attended_session(
             state,
             PlatformMessage {
                 session_id: attended.id,
-                thread_id: thread.id,
+                thread_id,
                 turn_id: None,
                 agent_id: attended.agent_id.clone(),
                 origin: MessageOrigin::Platform,
@@ -779,15 +841,16 @@ async fn curate_sessions(state: &AppState, due: Vec<Session>) -> usize {
             break;
         }
         match curate_attended_session(state, &session).await {
-            Ok(Some(pass)) => {
-                passes += 1;
-                tracing::info!(
-                    session = %session.id,
-                    pages = pass.entries_written.len(),
-                    "memory curated"
-                );
+            Ok(done) => {
+                for pass in &done {
+                    tracing::info!(
+                        session = %session.id,
+                        pages = pass.entries_written.len(),
+                        "memory curated"
+                    );
+                }
+                passes += done.len();
             }
-            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(session = %session.id, %error, "memory curation pass failed")
             }
@@ -954,6 +1017,7 @@ mod tests {
         let pass = curate_attended_session(&state, &attended)
             .await
             .expect("pass")
+            .pop()
             .expect("there was something to read");
         assert_eq!(pass.entries_written.len(), 1);
         assert_eq!(pass.entries_written[0].to_string(), "general/people/alice");
@@ -980,7 +1044,10 @@ mod tests {
 
         // The position advanced and the curator session is remembered.
         let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
-        assert_eq!(metadata_position(&attended_now), Some(1));
+        let first_line = resolve_thread_for_session(storage.as_ref(), attended.id, None)
+            .await
+            .unwrap();
+        assert_eq!(metadata_position(&attended_now, first_line.id), Some(1));
         assert_eq!(
             metadata_curator_session(&attended_now),
             Some(pass.curator_session_id)
@@ -1041,7 +1108,7 @@ mod tests {
             curate_attended_session(&state, &attended_now)
                 .await
                 .expect("second pass")
-                .is_none()
+                .is_empty()
         );
     }
 
@@ -1072,9 +1139,131 @@ mod tests {
         assert!(error.to_string().contains("memory write failed"), "{error}");
         let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
         assert_eq!(
-            metadata_position(&attended_now),
-            None,
+            metadata_positions(&attended_now),
+            serde_json::Map::new(),
             "the position did not advance past the lost fact"
+        );
+    }
+
+    fn reply_only(reply: &str) -> Vec<StreamChunk> {
+        vec![
+            StreamChunk::Delta {
+                content: reply.into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]
+    }
+
+    /// What a person says on a branch reaches the next pass as what they say
+    /// on the first line does, and what the branch copied from its parent is
+    /// not read a second time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_reads_what_was_said_on_each_branch_once() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(
+            vec![
+                reply_only("Nothing new."),
+                reply_only("Nothing new."),
+                reply_only("Nothing new."),
+            ],
+            root.path(),
+        )
+        .await;
+        let attended = attended_conversation(
+            &storage,
+            &[(Role::User, "I live in York."), (Role::Assistant, "Noted.")],
+        )
+        .await;
+        assert_eq!(
+            curate_attended_session(&state, &attended)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let first_line = resolve_thread_for_session(storage.as_ref(), attended.id, None)
+            .await
+            .unwrap();
+        let said = storage
+            .list_messages_by_thread(first_line.id)
+            .await
+            .unwrap();
+        let branch = ThreadStore::create_branch(storage.as_ref(), first_line.id, said[0].id, false)
+            .await
+            .unwrap();
+        let say = |thread_id: Uuid, content: &'static str| {
+            let storage = Arc::clone(&storage);
+            async move {
+                storage
+                    .append_message(AppendMessage {
+                        client_id: None,
+                        thread_id,
+                        turn_id: None,
+                        role: Role::User,
+                        origin: MessageOrigin::User,
+                        delivered: false,
+                        content: content.into(),
+                        attachments: Vec::new(),
+                        agent_id: "gateway".into(),
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let on_branch = say(branch.child_thread_id, "My cat is called Tom.").await;
+        let on_first_line = say(first_line.id, "I work as a baker.").await;
+
+        let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
+        let passes = curate_attended_session(&state, &attended_now)
+            .await
+            .unwrap();
+        assert_eq!(
+            passes.len(),
+            2,
+            "one pass for each thread with something new"
+        );
+
+        let curator_thread =
+            resolve_thread_for_session(storage.as_ref(), passes[0].curator_session_id, None)
+                .await
+                .unwrap();
+        let briefs: Vec<String> = storage
+            .list_messages_by_thread(curator_thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.origin == MessageOrigin::Platform)
+            .map(|message| message.content)
+            .collect();
+        let [.., first_line_brief, branch_brief] = briefs.as_slice() else {
+            panic!("two briefs after the first: {briefs:?}");
+        };
+        assert!(first_line_brief.contains("I work as a baker."));
+        assert!(!first_line_brief.contains("Tom"));
+        assert!(branch_brief.contains("My cat is called Tom."));
+        assert!(
+            !branch_brief.contains("York"),
+            "the copy of what the first line said is not read again: {branch_brief}"
+        );
+
+        let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
+        assert_eq!(
+            metadata_position(&attended_now, first_line.id),
+            Some(on_first_line.position)
+        );
+        assert_eq!(
+            metadata_position(&attended_now, branch.child_thread_id),
+            Some(on_branch.position)
+        );
+        assert!(
+            curate_attended_session(&state, &attended_now)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing is read twice"
         );
     }
 
@@ -1087,7 +1276,7 @@ mod tests {
             curate_attended_session(&state, &attended)
                 .await
                 .expect("pass")
-                .is_none()
+                .is_empty()
         );
         let sessions = storage.list_by_topic(attended.topic_id).await.unwrap();
         assert_eq!(
@@ -1130,7 +1319,7 @@ mod tests {
             curate_attended_session(&state, &attended)
                 .await
                 .expect("pass")
-                .is_none(),
+                .is_empty(),
             "the refused input is nothing new to curate"
         );
     }
@@ -1203,6 +1392,7 @@ mod tests {
         let pass = curate_attended_session(&state, &attended)
             .await
             .expect("pass")
+            .pop()
             .expect("the admitted message is new to curate");
         let curator_thread = crate::thread_selection::resolve_thread_for_session(
             storage.as_ref(),
