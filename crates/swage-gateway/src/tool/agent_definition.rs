@@ -370,7 +370,7 @@ impl Tool for AgentDefinitionTool {
                     "tool_permissions",
                     "skills",
                     "output_schema",
-                    "max_schema_retries",
+                    "output_max_retries",
                 ],
             }],
         )
@@ -787,7 +787,13 @@ mod tests {
         let padded = dispatcher
             .dispatch(
                 NAME,
-                json!({"action": "list", "scope": "", "tool_permissions": {}, "id": null}),
+                json!({
+                    "action": "list",
+                    "scope": "",
+                    "tool_permissions": {},
+                    "id": null,
+                    "output_max_retries": "",
+                }),
                 &ctx,
                 "gateway",
             )
@@ -796,7 +802,7 @@ mod tests {
         assert_eq!(padded.result, plain.result);
 
         for params in [
-            json!({"action": "list", "unknown": ""}),
+            json!({"action": "list", "max_schema_retries": ""}),
             json!({"action": "update", "id": "heron", "scope": ""}),
         ] {
             assert!(
