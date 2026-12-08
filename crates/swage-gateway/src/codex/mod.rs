@@ -905,45 +905,6 @@ async fn handle_tool_call(
     .with_turn_id(request.turn_id)
     .with_thread_id(request.thread_id);
     context.allowed_paths = request.agent_config.allowed_paths.clone();
-    // The call's record opens before it runs, so what the dispatcher hands
-    // to execution is written onto it at the handover, as for any other
-    // model's call (`swage_tool::admission`); it is settled when the call
-    // returns. A record that cannot be opened leaves the call unrecorded.
-    let record = state
-        .storage
-        .create_tool_call(NewToolCall {
-            execution: None,
-            turn_id: request.turn_id,
-            agent_id: request.agent_id.clone(),
-            call_id: call_id.clone(),
-            tool: tool.clone(),
-            arguments: arguments.to_string(),
-            result: None,
-            model_result: None,
-            status: None,
-            duration_ms: None,
-            truncated: false,
-            total_bytes: None,
-            provider_round,
-            position: i32::try_from(position.saturating_sub(1)).unwrap_or(i32::MAX),
-            parent_call_id: None,
-            display_summary,
-        })
-        .await;
-    match &record {
-        Ok(record) => {
-            context.tool_call_record_id = Some(record.id);
-            context.admission = swage_agent::context::recorded_admission(
-                Arc::clone(&state.storage),
-                record.id,
-                &tool,
-                &arguments,
-            );
-        }
-        Err(error) => {
-            tracing::warn!(%error, %call_id, "could not open the record of a Codex tool call");
-        }
-    }
     let result = request
         .dispatcher
         .dispatch(&tool, arguments.clone(), &context, &request.agent_id)
@@ -982,34 +943,29 @@ async fn handle_tool_call(
             )
         }
     };
-    let admitted_as = context
-        .admission
-        .admitted_as(&tool, &arguments, &execution)
-        .map(|invocation| {
-            swage_tool::admission::masked(invocation, &state.storage.registered_secret_values())
-        });
-    if let Ok(record) = &record {
-        let stored = result_json.to_string();
-        if let Err(error) = state
-            .storage
-            .update_tool_call_result(
-                record.id,
-                &stored,
-                &stored,
-                status,
-                duration_ms,
-                false,
-                None,
-                Some(execution),
-                admitted_as.clone(),
-            )
-            .await
-        {
-            tracing::warn!(%error, %call_id, "could not settle the record of a Codex tool call");
-        }
-    }
+    let _ = state
+        .storage
+        .create_tool_call(NewToolCall {
+            execution: Some(execution),
+            turn_id: request.turn_id,
+            agent_id: request.agent_id.clone(),
+            call_id: call_id.clone(),
+            tool: tool.clone(),
+            arguments: arguments.to_string(),
+            result: Some(result_json.to_string()),
+            model_result: Some(result_json.to_string()),
+            status: Some(status.to_string()),
+            duration_ms: Some(duration_ms),
+            truncated: false,
+            total_bytes: None,
+            provider_round,
+            position: i32::try_from(position.saturating_sub(1)).unwrap_or(i32::MAX),
+            parent_call_id: None,
+            display_summary,
+        })
+        .await;
     let _ = request.event_tx.send(AgentEvent::ToolEnd {
-        admitted_as,
+        admitted_as: None,
         execution: Some(execution),
         call_id,
         tool_name: tool,
@@ -2143,76 +2099,6 @@ mod tests {
         let output = result.expect("scripted tool turn succeeds");
         assert_eq!(output.response, "done");
         assert_eq!(output.tool_calls_count, 1);
-    }
-
-    /// A Codex tool call handed to execution as other than it was raised —
-    /// here with an argument the tool never reads discarded — is settled
-    /// with what it ran as beside the arguments raised.
-    #[tokio::test]
-    async fn a_codex_tool_call_records_what_it_was_handed_over_as() {
-        struct Trimming;
-
-        #[async_trait::async_trait]
-        impl Tool for Trimming {
-            fn name(&self) -> &str {
-                "file_read"
-            }
-            fn description(&self) -> &str {
-                "Test tool"
-            }
-            fn parameters(&self) -> Value {
-                json!({ "type": "object" })
-            }
-            fn normalise_call(&self, mut params: Value) -> Value {
-                if let Some(fields) = params.as_object_mut() {
-                    fields.remove("unread");
-                }
-                params
-            }
-            async fn execute(
-                &self,
-                params: Value,
-                _: &dyn swage_tool::context::ToolContext,
-            ) -> Result<Value, swage_core::ToolError> {
-                Ok(params)
-            }
-        }
-
-        let dispatcher = ToolDispatcher::allow_all([Arc::new(Trimming) as Arc<dyn Tool>]);
-        let scenario = json!({"keepOpen":true,"steps":[
-            {
-                "receive":{"method":"thread/start"},
-                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
-            },
-            {
-                "receive":{"method":"turn/start"},
-                "send":[
-                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
-                    {"jsonrpc":"2.0","id":"tool-request","method":"item/tool/call","params":{"tool":"file_read","callId":"call-1","arguments":{"path":"probe.txt","unread":"dropped"}}}
-                ]
-            },
-            {
-                "receiveExact":true,
-                "receive":{"jsonrpc":"2.0","id":"tool-request","result":{"success":true,"contentItems":[{"type":"inputText","text":"{\"path\":\"probe.txt\"}"}]}},
-                "send":successful_turn_notifications()
-            }
-        ]});
-
-        let (result, _, storage, _) =
-            run_scripted_turn(scenario, dispatcher, permissions(&["file_read"], &[])).await;
-        result.expect("scripted tool turn succeeds");
-        let calls = storage.db.lock().await.tool_calls.clone();
-        let [call] = calls.as_slice() else {
-            panic!("one call: {calls:?}");
-        };
-        assert_eq!(call.status.as_deref(), Some("success"));
-        assert_eq!(
-            call.admitted_as,
-            Some(swage_protocol::client::conversation::ToolInvocation {
-                tool: "file_read".into(),
-                arguments: json!({ "path": "probe.txt" }),
-            })
-        );
     }
 
     #[tokio::test]
