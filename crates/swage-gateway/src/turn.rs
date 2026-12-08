@@ -1133,7 +1133,7 @@ async fn coordinate_turn(
         &hierarchy,
         composition.elements.as_deref(),
     );
-    let tokeniser = TiktokenTokeniser::new(config.default_model_id());
+    let tokeniser = assembly_tokeniser(&config);
 
     let mut context_program = ContextProgram::select(
         state,
@@ -1889,6 +1889,18 @@ async fn succession_shadows(
         });
     }
     shadows
+}
+
+/// The tokeniser a turn's context is assembled and budgeted with, for the
+/// model `config` serves the turn with. Reasoning a step supplies is sent
+/// only to a model that accepts it, so only there does it take room in the
+/// budget; a turn whose model is not in the catalogue counts it.
+pub(crate) fn assembly_tokeniser(config: &swage_config::ResolvedConfig) -> TiktokenTokeniser {
+    TiktokenTokeniser::new(config.default_model_id()).for_supplied_reasoning(
+        config
+            .session_model()
+            .is_none_or(|model| model.accepts_supplied_reasoning.answer),
+    )
 }
 
 #[cfg(test)]

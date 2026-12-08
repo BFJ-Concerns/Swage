@@ -34,6 +34,10 @@ pub trait Tokeniser: Send + Sync {
 /// counting a turn does with it.
 pub struct TiktokenTokeniser {
     bpe: &'static CoreBPE,
+    /// Whether reasoning a step supplied counts: it is sent only to a model
+    /// that accepts it, and counting it for any other would drop history
+    /// to make room for text the request leaves out.
+    counts_supplied_reasoning: bool,
 }
 
 impl TiktokenTokeniser {
@@ -49,7 +53,18 @@ impl TiktokenTokeniser {
             // cl100k_base is used for GPT-4, Claude, and unknown models.
             cl100k_base_singleton()
         };
-        Self { bpe }
+        Self {
+            bpe,
+            counts_supplied_reasoning: true,
+        }
+    }
+
+    /// This tokeniser counting reasoning a step supplied only where the
+    /// model it counts for `accepts` it.
+    #[must_use]
+    pub fn for_supplied_reasoning(mut self, accepts: bool) -> Self {
+        self.counts_supplied_reasoning = accepts;
+        self
     }
 }
 
@@ -93,6 +108,9 @@ impl Tokeniser for TiktokenTokeniser {
 
             // Replayed reasoning is opaque, so it is estimated, not encoded.
             total += msg.reasoning_token_estimate();
+            if self.counts_supplied_reasoning {
+                total += msg.supplied_reasoning_token_estimate();
+            }
 
             // An explicit name field occupies its own tokens plus one separator.
             if let Some(name) = msg.name() {
@@ -137,6 +155,24 @@ mod tests {
             t.count_messages(&[reply]) + with_reasoning.reasoning_token_estimate()
         );
         assert!(with_reasoning.reasoning_token_estimate() >= 1000);
+    }
+
+    #[test]
+    fn supplied_reasoning_counts_only_for_a_model_that_accepts_it() {
+        let reply = text_message(Role::Assistant, "Counted.");
+        let supplied = reply
+            .clone()
+            .with_supplied_reasoning(Some("x".repeat(4000)));
+        let accepting = TiktokenTokeniser::new("gpt-4");
+        assert_eq!(
+            accepting.count_messages(std::slice::from_ref(&supplied)),
+            accepting.count_messages(std::slice::from_ref(&reply)) + 1000
+        );
+        let refusing = TiktokenTokeniser::new("gpt-4").for_supplied_reasoning(false);
+        assert_eq!(
+            refusing.count_messages(&[supplied]),
+            refusing.count_messages(&[reply])
+        );
     }
 
     #[test]

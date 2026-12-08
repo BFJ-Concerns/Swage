@@ -183,20 +183,18 @@ pub fn accept_request(returned: ModelRequest) -> Result<Vec<ChatMessage>, String
 }
 
 /// [`accept_request`] for the request a step returned as JSON. Each message
-/// is read on its own, so that a refusal names the message it is about.
+/// is read on its own, so that a refusal names the message it is about;
+/// the request around them is read as [`ModelRequest`] defines it.
 pub fn accept_request_value(returned: serde_json::Value) -> Result<Vec<ChatMessage>, String> {
-    let serde_json::Value::Object(mut fields) = returned else {
-        return Err("the step returned something other than { messages }".into());
+    let accepted = match returned.get("messages") {
+        Some(serde_json::Value::Array(messages)) => {
+            Some(whole_request(messages.iter().map(step_message_value))?)
+        }
+        _ => None,
     };
-    if let Some(field) = fields.keys().find(|field| *field != "messages") {
-        return Err(format!(
-            "the step returned '{field}', which a model request does not have"
-        ));
-    }
-    let Some(serde_json::Value::Array(messages)) = fields.remove("messages") else {
-        return Err("the step returned no list of messages".into());
-    };
-    whole_request(messages.iter().map(step_message_value))
+    serde_json::from_value::<ModelRequest>(returned)
+        .map_err(|error| format!("the step did not return a model request: {error}"))?;
+    Ok(accepted.expect("a model request carries a list of messages"))
 }
 
 /// The messages a step returned, each read or refused in turn, as a round
@@ -369,6 +367,28 @@ mod tests {
             refusal.starts_with("message 4 is a tool result written as text"),
             "{refusal}"
         );
+
+        // A result in the conversation's shape that has lost its id is told
+        // so, not that it is text.
+        let mut unnamed = serde_json::to_value(model_request(&given)).expect("a request");
+        unnamed["messages"][3]
+            .as_object_mut()
+            .expect("the results")
+            .remove("id");
+        let refusal = accept_request_value(unnamed).expect_err("a tool result without its id");
+        assert!(
+            refusal.starts_with("message 3 is a tool result without its `id`"),
+            "{refusal}"
+        );
+
+        // The request around the messages is the protocol's: a field it
+        // does not define is refused by name.
+        let mut widened = serde_json::to_value(model_request(&given)).expect("a request");
+        widened["model"] = json!("another");
+        let refusal = accept_request_value(widened).expect_err("a field a request lacks");
+        assert!(refusal.contains("unknown field `model`"), "{refusal}");
+        let refusal = accept_request_value(json!({})).expect_err("no messages");
+        assert!(refusal.contains("missing field `messages`"), "{refusal}");
     }
 
     /// What a step returns arrives as JSON: a message in the conversation's

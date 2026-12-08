@@ -478,7 +478,9 @@ fn estimated_tokens(messages: &[ChatMessage]) -> usize {
         .sum();
     let reasoning: usize = messages
         .iter()
-        .map(ChatMessage::reasoning_token_estimate)
+        .map(|message| {
+            message.reasoning_token_estimate() + message.supplied_reasoning_token_estimate()
+        })
         .sum();
 
     character_count / 4 + reasoning

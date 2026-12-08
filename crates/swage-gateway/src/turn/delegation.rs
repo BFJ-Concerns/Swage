@@ -20,7 +20,6 @@ use swage_agent::{
     AgentEvent, DelegatedAssembly, DelegatedChildContinuation, DelegationContextAssembler,
     DelegationOutcome, DelegationSnapshotRecorder,
 };
-use swage_context::tokeniser::TiktokenTokeniser;
 use swage_core::DelegateCompletionMode;
 use swage_protocol::client::turn_graph::{HookPoint, TurnGraphAccount, TurnHookAccount};
 use swage_provider::attribution::CompletionAttribution;
@@ -451,7 +450,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             &hierarchy,
             self.composition.elements.as_deref(),
         );
-        let tokeniser = TiktokenTokeniser::new(self.config.default_model_id());
+        let tokeniser = super::assembly_tokeniser(&self.config);
         let scope = self.topic.location();
         let mut context_program = ContextProgram::select(
             &self.state,
