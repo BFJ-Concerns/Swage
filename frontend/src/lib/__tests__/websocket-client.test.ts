@@ -144,20 +144,22 @@ describe("send", () => {
     expect(latestWs().sentMessages).toHaveLength(1);
   });
 
-  it("surfaces frames lost to a handshake rejection as a delivery error", () => {
+  it("identifies each frame lost to a handshake rejection", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const received: ServerEvent[] = [];
     client.onEvent((e) => received.push(e));
 
     client.connect("conv-abc");
-    client.send({ type: "send_message", content: "doomed" });
+    client.send({ type: "send_message", content: "Same text", client_id: "first-id" });
+    client.send({ type: "send_message", content: "Same text", client_id: "second-id" });
     latestWs().simulateUnexpectedClose(1006);
 
-    expect(received).toContainEqual({
+    expect(received).toEqual(["first-id", "second-id"].map((deliveryClientId) => ({
       type: "error",
       code: "not_connected",
       message: "Not connected to the conversation — the message was not sent.",
-    });
+      deliveryClientId,
+    })));
   });
 
   it("emits a delivery error instead of silently dropping a frame sent with no socket", () => {
@@ -165,10 +167,10 @@ describe("send", () => {
     const received: ServerEvent[] = [];
     client.onEvent((e) => received.push(e));
 
-    client.send({ type: "send_message", content: "nowhere to go" });
+    client.send({ type: "send_message", content: "nowhere to go", client_id: "send-id" });
 
     expect(received).toContainEqual(
-      expect.objectContaining({ type: "error", code: "not_connected" }),
+      expect.objectContaining({ type: "error", code: "not_connected", deliveryClientId: "send-id" }),
     );
   });
 });

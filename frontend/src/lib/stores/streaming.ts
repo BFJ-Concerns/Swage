@@ -411,12 +411,6 @@ export function createStreamingStore(
     return taken;
   }
 
-  /** Mark every waiting send as one the gateway may not have received. */
-  function leaveUnconfirmed(stream: InternalStreamState, reason: string): void {
-    stream.waitingSendsStore.update((waiting) => waiting.map((send) =>
-      send.unconfirmed ? send : { ...send, unconfirmed: reason }));
-  }
-
   function setStreamActive(conversationId: string | null, stream: InternalStreamState, active: boolean): void {
     if (!active) {
       stream.stopRequestedStore.set(false);
@@ -694,20 +688,20 @@ export function createStreamingStore(
         case "error":
         case "shutdown": {
           if (event.type === "shutdown" && !get(stream.isStreamingStore)) break;
-          if (event.type === "error" && event.code === "not_connected" &&
-              get(stream.waitingSendsStore).some((send) => !send.unconfirmed)) {
-            // The frame that could not be delivered is a message sent while
-            // the turn runs; the turn itself carries on at the gateway.
-            leaveUnconfirmed(stream, event.message);
-            stream.turnErrorStore.set({ code: event.code, message: event.message });
-            break;
+          if (event.type === "error" && event.code === "not_connected" && event.deliveryClientId) {
+            const { deliveryClientId, message } = event;
+            if (get(stream.waitingSendsStore).some((send) => send.client_id === deliveryClientId)) {
+              stream.waitingSendsStore.update((waiting) => waiting.map((send) =>
+                send.client_id === deliveryClientId ? { ...send, unconfirmed: message } : send));
+              break;
+            }
+            if (stream.pendingRequest?.message.client_id !== deliveryClientId ||
+                stream.pendingRequest.queued || stream.runningTurnId) break;
           }
           if (
             event.type === "error" &&
             (event.code === "request_failed" ||
               event.code === "invalid_frame" ||
-              // A message that could not be delivered to a turn this tab only
-              // reads (another tab holds its socket) started nothing here.
               (event.code === "not_connected" && !get(stream.isStreamingStore)))
           ) {
             // A request this client sent failed, or a frame could not be
@@ -906,6 +900,7 @@ export function createStreamingStore(
           break;
 
         case "message_appended":
+          takeWaitingSend(stream, event.message.client_id);
           adoptEndingRow(stream, event.message, event.session_id, () =>
             options?.conversationStore?.appendRecordedMessage?.(event.message, event.session_id));
           break;
@@ -1042,15 +1037,15 @@ export function createStreamingStore(
 
     reconcileWaitingSends(conversationId, threadId, messages, queued, reportMissing): void {
       const stream = streams.get(conversationId);
-      if (!stream) return;
+      if (!stream || get(stream.waitingSendsStore).length === 0) return;
       const recorded = new Set([...messages, ...(queued ?? [])].flatMap((row) => row.client_id ? [row.client_id] : []));
       // A send the record lacks while a turn still runs may yet be queued or
       // run; one the record lacks once nothing runs, the gateway never took.
       const unconfirmed = reportMissing && !runningStates.has(messages.at(-1)?.turn_state ?? "");
       stream.waitingSendsStore.update((waiting) => waiting.flatMap((send) => {
-        if (send.thread_id !== threadId) return [send];
         if (recorded.has(send.client_id)) return [];
-        return [unconfirmed && !send.unconfirmed ? { ...send, unconfirmed: UNCONFIRMED_SEND } : send];
+        return [unconfirmed && send.thread_id === threadId && !send.unconfirmed
+          ? { ...send, unconfirmed: UNCONFIRMED_SEND } : send];
       }));
     },
 

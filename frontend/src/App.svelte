@@ -54,11 +54,13 @@
   // ---------------------------------------------------------------------------
 
   const topicStore = createTopicStore();
-  const conversationStore = createConversationStore();
+  let streamingStore: ReturnType<typeof createStreamingStore>;
+  const conversationStore = createConversationStore((record, threadId) => {
+    streamingStore.reconcileWaitingSends(record.id, threadId, record.messages, record.queued, false);
+  });
 
   // A turn can outlive its socket and the view that sent it. Keep its
   // thread and generation until the gateway record accounts for the ending.
-  let streamingStore: ReturnType<typeof createStreamingStore>;
   type TurnRecovery = {
     generation: number;
     threadId: string | null;

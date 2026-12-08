@@ -1742,10 +1742,15 @@ describe("an undeliverable message beside a turn this tab only reads", () => {
     });
     store.startTurn("Follow-up");
     expect(sendMessage).toHaveBeenCalled();
-    store.handleServerEvent({ type: "error", code: "not_connected", message: "Not connected to the conversation — the message was not sent." }, "other-tab");
+    const message = "Not connected to the conversation — the message was not sent.";
+    store.handleServerEvent({
+      type: "error", code: "not_connected", message, deliveryClientId: sendMessage.mock.lastCall![5],
+    }, "other-tab");
     expect(settleUnansweredRequest).not.toHaveBeenCalled();
-    expect(store.streamFor!("other-tab").isStreaming).toBe(true);
-    expect(store.streamFor!("other-tab").turnError?.code).toBe("not_connected");
+    const stream = store.streamFor("other-tab");
+    expect(stream.isStreaming).toBe(true);
+    expect(stream.turnError).toBeNull();
+    expect(stream.waitingSends).toEqual([expect.objectContaining({ content: "Follow-up", unconfirmed: message })]);
   });
 
   it("still ends a send this tab started", () => {
@@ -1964,15 +1969,34 @@ describe("a message sent while a turn runs", () => {
     expect(store.streamFor("conv-1").streamedContent).toBe("Answer");
   });
 
-  it("is marked unconfirmed when it could not be delivered, and the turn keeps running", () => {
-    const { store } = runningTurn();
+  it("marks only the follow-up whose delivery failed while a reply streams", () => {
+    const { store, connection, clientId: earlierId } = runningTurn();
     store.handleServerEvent({ type: "token", content: "Partial" }, "conv-1");
+    store.startTurn("Another follow-up");
+    const deliveryClientId = connection.sendMessage.mock.lastCall![5];
     const message = "Not connected to the conversation — the message was not sent.";
-    store.handleServerEvent({ type: "error", code: "not_connected", message }, "conv-1");
+    store.handleServerEvent({ type: "error", code: "not_connected", message, deliveryClientId }, "conv-1");
+    store.handleServerEvent({
+      type: "error", code: "not_connected", message, deliveryClientId: "unknown-send",
+    }, "conv-1");
     const stream = store.streamFor("conv-1");
-    expect(stream.waitingSends).toEqual([expect.objectContaining({ content: "Follow-up", unconfirmed: message })]);
+    expect(stream.waitingSends).toEqual([
+      expect.objectContaining({ client_id: earlierId, content: "Follow-up" }),
+      expect.objectContaining({ client_id: deliveryClientId, content: "Another follow-up", unconfirmed: message }),
+    ]);
+    expect(stream.waitingSends[0]).not.toHaveProperty("unconfirmed");
+    expect(stream.turnError).toBeNull();
     expect(stream.isStreaming).toBe(true);
     expect(stream.streamedContent).toBe("Partial");
+  });
+
+  it("settles a send from the shared queue in a read of another thread", () => {
+    const { store, clientId } = runningTurn();
+    store.reconcileWaitingSends("conv-1", "branch-1", [], [{
+      id: "queued-1", client_id: clientId, thread_id: "root-1", origin: "user",
+      content: "Follow-up", queued_at: "2026-12-08T00:00:00Z",
+    }], false);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
   });
 
   it("settles against the gateway's record after reconnecting", () => {
