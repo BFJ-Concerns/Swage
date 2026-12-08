@@ -8817,6 +8817,16 @@
         "memory": {
           "$ref": "#/$defs/MemoryConfig"
         },
+        "model_effort_levels": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/Effort"
+            },
+            "type": "array"
+          },
+          "description": "Effort levels the configured provider serves for each catalogue entry.",
+          "type": "object"
+        },
         "models": {
           "additionalProperties": {
             "$ref": "#/$defs/ModelSettings"
@@ -8855,6 +8865,7 @@
         "providers",
         "default_provider",
         "models",
+        "model_effort_levels",
         "default_model",
         "generation_presets",
         "sandbox",

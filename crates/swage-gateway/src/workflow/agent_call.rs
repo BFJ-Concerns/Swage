@@ -55,7 +55,7 @@ pub(crate) async fn session_agent_display_name(
 struct WorkflowTurnAttempt {
     outcome: Result<(), GatewayError>,
     events: Vec<ServerEvent>,
-    provider_failure: Option<String>,
+    observations: crate::turn::WorkflowTurnObservations,
 }
 
 #[derive(Clone, Copy)]
@@ -89,7 +89,7 @@ fn fallback_is_eligible(
     )
 }
 
-async fn record_workflow_worker_evidence(
+fn record_workflow_worker_evidence(
     state: &AppState,
     run_id: Uuid,
     entry_id: Uuid,
@@ -106,7 +106,7 @@ async fn record_workflow_worker_evidence(
     ) && let Some(liveness) = state
         .active_workflow_workers
         .lock()
-        .await
+        .expect("workflow worker liveness")
         .get_mut(&entry_id)
         && liveness.first_evidence_at.is_none()
     {
@@ -124,7 +124,7 @@ async fn persist_workflow_worker_liveness(
     let liveness = state
         .active_workflow_workers
         .lock()
-        .await
+        .expect("workflow worker liveness")
         .get(&entry_id)
         .cloned();
     if let Some(liveness) = liveness {
@@ -203,7 +203,7 @@ async fn execute_workflow_agent_turn(
         .send(ServerEvent::WorkflowRunUpdated { run_id });
     let (event_tx, mut events_rx) = mpsc::unbounded_channel::<ServerEvent>();
     let mut events = Vec::new();
-    let provider_failure = Arc::new(std::sync::Mutex::new(None));
+    let observer = crate::turn::WorkflowTurnObserver::default();
     let call_cancellation = cancellation.child_token();
     let mut processing = Box::pin(crate::turn::process_turn_with_composition_and_model(
         state,
@@ -224,7 +224,7 @@ async fn execute_workflow_agent_turn(
         Some(journal_entry_id),
         requested_model,
         Some(Box::new(admitted_workflow_model)),
-        Some(provider_failure.clone()),
+        Some(observer.clone()),
         Some(run_id),
         reuse_persisted_input,
     ));
@@ -240,15 +240,21 @@ async fn execute_workflow_agent_turn(
             biased;
             result = &mut processing => {
                 if cancellation.is_cancelled() {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "cancelled agent turn failed while settling cancellation");
+                    let completed = result.is_ok()
+                        && latest_turn(state, thread_id).await?.is_some_and(|turn| {
+                            turn.state == swage_storage::TurnState::Completed
+                        });
+                    if !completed {
+                        if let Err(error) = result {
+                            tracing::warn!(%error, "cancelled agent turn failed while settling cancellation");
+                        }
+                        return Err("WorkflowCancelledError".into());
                     }
-                    return Err("WorkflowCancelledError".into());
                 }
                 break result;
             }
             Some(event) = events_rx.recv() => {
-                record_workflow_worker_evidence(state, run_id, journal_entry_id, &event).await;
+                record_workflow_worker_evidence(state, run_id, journal_entry_id, &event);
                 events.push(event);
             }
             () = cancellation.cancelled() => {
@@ -294,20 +300,19 @@ async fn execute_workflow_agent_turn(
     while let Ok(Some(event)) =
         tokio::time::timeout(std::time::Duration::from_millis(50), events_rx.recv()).await
     {
-        record_workflow_worker_evidence(state, run_id, journal_entry_id, &event).await;
+        record_workflow_worker_evidence(state, run_id, journal_entry_id, &event);
         events.push(event);
     }
     while let Ok(event) = events_rx.try_recv() {
-        record_workflow_worker_evidence(state, run_id, journal_entry_id, &event).await;
+        record_workflow_worker_evidence(state, run_id, journal_entry_id, &event);
         events.push(event);
     }
     Ok(WorkflowTurnAttempt {
         outcome,
         events,
-        provider_failure: provider_failure
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone(),
+        observations: std::mem::take(
+            &mut *observer.lock().unwrap_or_else(|error| error.into_inner()),
+        ),
     })
 }
 
@@ -322,6 +327,45 @@ async fn latest_turn(
         .map_err(|error| error.to_string())
         .map(|turns| turns.into_iter().max_by_key(|turn| turn.created_at))
         .map_err(Into::into)
+}
+
+fn saw_schema_failure(events: &[ServerEvent], turn_id: Uuid) -> bool {
+    events.iter().any(|event| {
+        matches!(event, ServerEvent::OutputSchemaFailed { turn_id: failed, .. } if *failed == turn_id)
+    })
+}
+
+const SCHEMA_REPLY_SUFFIX_BYTES: usize = 2048;
+
+fn schema_exhausted(
+    state: &AppState,
+    turn: &swage_storage::Turn,
+    final_reply: Option<String>,
+) -> WorkflowHostError {
+    let reply = final_reply
+        .as_deref()
+        .or(turn.assistant_response.as_deref())
+        .unwrap_or_default();
+    let secrets = state.storage.registered_secret_values().current();
+    let reply = swage_agent::extraction::mask_reply_secrets(reply, &secrets);
+    let mut message = format!(
+        "SchemaExhaustedError: agent turn {} produced no schema-valid output",
+        turn.id
+    );
+    if !reply.is_empty() {
+        message.push_str("\nFinal reply:\n");
+        if reply.len() > SCHEMA_REPLY_SUFFIX_BYTES {
+            let start = reply.ceil_char_boundary(reply.len() - SCHEMA_REPLY_SUFFIX_BYTES);
+            message.push_str("[…]");
+            message.push_str(&reply[start..]);
+        } else {
+            message.push_str(&reply);
+        }
+    }
+    WorkflowHostError::SchemaExhausted {
+        host_reference: None,
+        message,
+    }
 }
 
 #[cfg(test)]
@@ -381,12 +425,6 @@ async fn run_ephemeral_agent_call_with_admission(
         .get_workflow_run(run_id)
         .await
         .map_err(|error| error.to_string())?;
-    let dispatching_session_id = match run_models_and_tools.as_ref() {
-        Some(run) => super::dispatching_session(state, run)
-            .await
-            .map_err(|error| error.to_string())?,
-        None => None,
-    };
     let (inherited_workflow_call_tools, run_models) = run_models_and_tools
         .map(|run| (run.workflow_call_tools, run.models))
         .unwrap_or_default();
@@ -630,28 +668,6 @@ async fn run_ephemeral_agent_call_with_admission(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            // A worker of a run a session dispatched, directly or through
-            // the run it was composed from, runs under the preset that
-            // session runs under now, not its own scope's default: a run
-            // holds no more authority than the session that started it.
-            if let Some(dispatching) = dispatching_session_id {
-                let dispatching = state
-                    .storage
-                    .get_session(dispatching)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| {
-                        format!("AgentCallError: calling session {dispatching} no longer exists")
-                    })?;
-                let preset = crate::permission_preset::session_preset(state, &dispatching)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                state
-                    .storage
-                    .initialise_session_permission_preset(session.id, preset)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
             if let Some(model) = primary_model.as_deref().filter(|model| {
                 request.model.is_some() || inherited_model.as_deref() == Some(*model)
             }) {
@@ -760,9 +776,9 @@ async fn run_ephemeral_agent_call_with_admission(
             ServerEvent::ToolStart { .. } | ServerEvent::ToolEnd { .. }
         )
     });
-    let primary_error = match primary.outcome {
+    let primary_error = match &primary.outcome {
         Err(error) => {
-            if let Some(failure) = fallback_failure(&error)
+            if let Some(failure) = fallback_failure(error)
                 && fallback_is_eligible(failure, emitted_output, dispatched_tool)
             {
                 Some((error.to_string(), failure))
@@ -775,24 +791,16 @@ async fn run_ephemeral_agent_call_with_admission(
             if let Some(turn) = turn
                 .as_ref()
                 .filter(|turn| turn.state != swage_storage::TurnState::Completed)
+                && (primary.observations.schema_exhaustion.is_some()
+                    || saw_schema_failure(&primary.events, turn.id))
             {
-                let schema_exhausted = primary.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        ServerEvent::OutputSchemaFailed { turn_id, .. } if *turn_id == turn.id
-                    )
-                });
-                if schema_exhausted {
-                    return Err(WorkflowHostError::SchemaExhausted {
-                        host_reference: None,
-                        message: format!(
-                            "SchemaExhaustedError: agent turn {} produced no schema-valid output",
-                            turn.id
-                        ),
-                    });
-                }
+                return Err(schema_exhausted(
+                    state,
+                    turn,
+                    primary.observations.schema_exhaustion,
+                ));
             }
-            if let Some(message) = primary.provider_failure
+            if let Some(message) = &primary.observations.provider_failure
                 && fallback_is_eligible(FallbackFailure::Provider, emitted_output, dispatched_tool)
             {
                 Some((
@@ -812,8 +820,8 @@ async fn run_ephemeral_agent_call_with_admission(
             }
         }
     };
-    let final_events = match primary_error {
-        None => primary.events,
+    let final_attempt = match primary_error {
+        None => primary,
         Some((error, failure)) => {
             let Some(fallback_model) = request
                 .session
@@ -866,7 +874,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 },
             )
             .await?;
-            fallback.outcome.map_err(|fallback_error| {
+            fallback.outcome.as_ref().map_err(|fallback_error| {
                 format!(
                     "AgentCallError: selected model failed before output ({error}); fallback model {fallback_model:?} failed: {fallback_error}"
                 )
@@ -878,31 +886,25 @@ async fn run_ephemeral_agent_call_with_admission(
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            fallback.events
+            fallback
         }
     };
     let turn = latest_turn(state, thread_id)
         .await?
         .ok_or_else(|| "agent call produced no turn".to_string())?;
-    let schema_exhausted = final_events.iter().any(|event| {
-        matches!(
-            event,
-            ServerEvent::OutputSchemaFailed { turn_id, .. } if *turn_id == turn.id
-        )
-    });
     // The turn's failure must surface as this call's error — the shared turn
     // path reports failures over its event channel, which nobody holds here.
     // Falling through would hand the script raw text (or an empty string)
     // where its schema promised an object, silently.
     if turn.state != swage_storage::TurnState::Completed {
-        if schema_exhausted {
-            return Err(WorkflowHostError::SchemaExhausted {
-                host_reference: None,
-                message: format!(
-                    "SchemaExhaustedError: agent turn {} produced no schema-valid output",
-                    turn.id
-                ),
-            });
+        if final_attempt.observations.schema_exhaustion.is_some()
+            || saw_schema_failure(&final_attempt.events, turn.id)
+        {
+            return Err(schema_exhausted(
+                state,
+                &turn,
+                final_attempt.observations.schema_exhaustion,
+            ));
         }
         return Err(format!(
             "AgentCallError: agent turn {} {}",
@@ -914,19 +916,16 @@ async fn run_ephemeral_agent_call_with_admission(
         )
         .into());
     }
+    if request_schema.is_some() && turn.structured_output.is_none() {
+        return Err(schema_exhausted(
+            state,
+            &turn,
+            final_attempt.observations.schema_exhaustion,
+        ));
+    }
     let output = match (&request_schema, turn.structured_output) {
         (Some(_), Some(structured)) => structured,
-        (Some(_), None) => {
-            // Schema demanded, none produced: the validated-object contract
-            // cannot be met, and unvalidated text must not impersonate it.
-            return Err(WorkflowHostError::SchemaExhausted {
-                host_reference: None,
-                message: format!(
-                    "SchemaExhaustedError: agent turn {} produced no schema-valid output",
-                    turn.id
-                ),
-            });
-        }
+        (Some(_), None) => unreachable!("schema exhaustion handled above"),
         (None, structured) => {
             structured.unwrap_or_else(|| Value::String(turn.assistant_response.unwrap_or_default()))
         }
@@ -1216,13 +1215,32 @@ fn declared_fallback_model(request: &AgentCallRequest) -> Option<&str> {
         .flatten()
 }
 
+struct LiveWorker<'a> {
+    state: &'a AppState,
+    run_id: Uuid,
+    entry_id: Uuid,
+}
+
+impl Drop for LiveWorker<'_> {
+    fn drop(&mut self) {
+        self.state
+            .active_workflow_workers
+            .lock()
+            .expect("workflow worker liveness")
+            .remove(&self.entry_id);
+        let _ = self.state.broadcast.send(ServerEvent::WorkflowRunUpdated {
+            run_id: self.run_id,
+        });
+    }
+}
+
 pub(super) async fn complete_agent_entry(
     state: &AppState,
     run_id: Uuid,
     topic_id: Uuid,
     dispatch_bound_agent_ids: &[String],
     dispatch_bound_task_definition_ids: &[String],
-    entry_id: Uuid,
+    entry: &swage_storage::WorkflowJournalRecord,
     request: AgentCallRequest,
     resolved_working_directory: Option<ResolvedWorkerPlacement>,
     cancellation: CancellationToken,
@@ -1230,13 +1248,23 @@ pub(super) async fn complete_agent_entry(
     admission: Option<AgentCallAdmission>,
     captured_model: Option<&str>,
 ) -> Result<AgentCallResult, WorkflowHostError> {
-    state.active_workflow_workers.lock().await.insert(
+    let entry_id = entry.id;
+    state
+        .active_workflow_workers
+        .lock()
+        .expect("workflow worker liveness")
+        .insert(
+            entry_id,
+            swage_workflow::WorkerLiveness {
+                started_at: entry.started_at.to_rfc3339(),
+                first_evidence_at: None,
+            },
+        );
+    let _live = LiveWorker {
+        state,
+        run_id,
         entry_id,
-        swage_workflow::WorkerLiveness {
-            started_at: chrono::Utc::now().to_rfc3339(),
-            first_evidence_at: None,
-        },
-    );
+    };
     let _ = state
         .broadcast
         .send(ServerEvent::WorkflowRunUpdated { run_id });
@@ -1261,17 +1289,10 @@ pub(super) async fn complete_agent_entry(
     {
         Ok(mut result) => {
             if let Err(error) = persist_workflow_worker_liveness(state, entry_id).await {
-                state.active_workflow_workers.lock().await.remove(&entry_id);
-                return Err(WorkflowHostError::Message(error.to_string()));
+                tracing::warn!(journal_entry_id = %entry_id, %error, "could not persist workflow worker liveness");
             }
             if let Some(worktree_seq) = worktree_seq {
-                let completion = match state.worktree_host.finish(run_id, worktree_seq).await {
-                    Ok(completion) => completion,
-                    Err(error) => {
-                        state.active_workflow_workers.lock().await.remove(&entry_id);
-                        return Err(WorkflowHostError::Message(error));
-                    }
-                };
+                let completion = state.worktree_host.finish(run_id, worktree_seq).await?;
                 result.worktree = Some(swage_workflow::WorktreeCompletion {
                     base_commit: completion.base_commit,
                     tip_commit: completion.tip_commit,
@@ -1285,7 +1306,6 @@ pub(super) async fn complete_agent_entry(
                     serde_json::to_value(&result).expect("agent result serialises"),
                 )
                 .await;
-            state.active_workflow_workers.lock().await.remove(&entry_id);
             completion.map_err(|error| error.to_string())?;
             Ok(result)
         }
@@ -1313,7 +1333,6 @@ pub(super) async fn complete_agent_entry(
                     .fail_workflow_journal_entry(entry_id, &error_message)
                     .await;
             }
-            state.active_workflow_workers.lock().await.remove(&entry_id);
             Err(error)
         }
     }

@@ -212,7 +212,11 @@ async fn assembly_report_persisted_as_context_snapshot() {
     assert_eq!(
         parsed["effective_tool_permissions"],
         serde_json::to_value(crate::turn::effective_tool_permissions_record(
-            &state.active_config(),
+            &crate::turn::build_permission_config(
+                &state.active_config(),
+                &state.active_config(),
+                &crate::question::SessionAnswers::default(),
+            ),
             &[]
         ))
         .unwrap(),

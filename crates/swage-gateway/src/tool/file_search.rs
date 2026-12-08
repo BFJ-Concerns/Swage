@@ -334,6 +334,10 @@ fn search_tree(
             root.display()
         ));
     }
+    // The walk passes over a directory it cannot read; the one the search
+    // was asked for is a failure, so "no matches" never stands for "not
+    // searched".
+    std::fs::read_dir(&canonical).map_err(path_error)?;
     let mut visited = std::collections::HashSet::new();
     search_dir(
         root,
@@ -818,6 +822,40 @@ mod tests {
                 .to_string();
             assert!(error.contains(expected) && error.contains(path), "{error}");
         }
+    }
+
+    /// A directory the search was asked for that cannot be read fails with
+    /// the reason; one inside it that cannot be read is passed over.
+    #[tokio::test]
+    async fn a_requested_directory_that_cannot_be_read_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("notes.txt"), "needle").unwrap();
+        std::fs::write(dir.path().join("open.txt"), "needle").unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&closed).is_ok() {
+            // Running with the privilege to read any directory: nothing to see.
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let requested = tool(&dir)
+            .execute(json!({"path": "closed", "pattern": "needle"}), &ctx(&dir))
+            .await;
+        let walked = tool(&dir)
+            .execute(json!({"pattern": "needle"}), &ctx(&dir))
+            .await;
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = requested.unwrap_err().to_string();
+        assert!(
+            error.contains("Cannot search") && error.contains("closed"),
+            "{error}"
+        );
+        let output = walked.unwrap()["output"].as_str().unwrap().to_owned();
+        assert!(output.contains("open.txt"), "{output}");
     }
 
     #[tokio::test]

@@ -37,7 +37,7 @@ use crate::workflow::start::{source_hash, start_inline_run};
 use crate::workflow::test_support::{
     ScriptedRecordingProvider, WorkflowTestApi, fallback_test_config, fallback_test_state,
     fallback_test_state_with_tools, grant_workspace, journalled_agent_call, only_agent_call,
-    scripted_text_output, scripted_text_output_with_usage, send_worker_call,
+    scripted_state, scripted_text_output, scripted_text_output_with_usage, send_worker_call,
     spawn_worker_call_host, stored_worker_liveness, wait_for_provider_requests, wait_for_run_state,
     wait_for_terminal, wait_for_worker_turn_cancelled, worker_call_record_fixture,
     worker_call_request, workflow_journey, workflow_test_state, workflow_worker_test_config,
@@ -56,6 +56,144 @@ fn schema_exhaustion_marker_is_decoded_only_for_replayed_failures() {
         replayed,
         WorkflowHostError::SchemaExhausted { .. }
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.unwrap();
+    let (state, _) = scripted_state(
+        &storage,
+        vec![
+            scripted_text_output("first"),
+            scripted_text_output("second"),
+        ],
+    );
+    let parent = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    storage
+        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted)
+        .await
+        .unwrap();
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            dispatching_session_id: Some(parent.id),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .unwrap();
+    let (tx, task) = spawn_worker_call_host(state, &run);
+
+    let first = send_worker_call(&tx, worker_call_request("first"), None)
+        .await
+        .unwrap();
+    let session_id = first.session_id.unwrap();
+    let thread_id = first.thread_id.unwrap();
+    assert_eq!(
+        storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .permission_preset,
+        Some(PermissionPreset::Unrestricted),
+    );
+
+    storage
+        .set_session_permission_preset(parent.id, PermissionPreset::ReadOnly)
+        .await
+        .unwrap();
+    let second = send_worker_call(
+        &tx,
+        AgentCallRequest {
+            session: Some(AgentSessionRef {
+                session_id,
+                thread_id,
+            }),
+            ..swage_workflow::fixtures::agent_call_request("second".into())
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.session_id, Some(session_id));
+    assert_eq!(
+        storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .permission_preset,
+        Some(PermissionPreset::ReadOnly),
+    );
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_exhaustion_masks_the_whole_final_reply_before_taking_its_suffix() {
+    let secret = "final-credential-0123456789";
+    let tail = format!("{} end", "é".repeat(1018));
+    let reply = format!("beginning {}{secret}{tail}", ".".repeat(80));
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (state, _provider) = scripted_state(&storage, vec![scripted_text_output(&reply)]);
+    let credentials = tempfile::tempdir().unwrap();
+    for (name, value) in [("short", "final-credential"), ("long", secret)] {
+        let path = credentials.path().join(name);
+        std::fs::write(&path, value).unwrap();
+        state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: name.into(),
+                material_kind: "provider_key".into(),
+                owner_kind: "service".into(),
+                backend_kind: "file".into(),
+                scope_kind: "gateway".into(),
+                scope_id: None,
+                metadata: None,
+                value: None,
+                external_reference: Some(path.to_string_lossy().into_owned()),
+            })
+            .await
+            .unwrap();
+    }
+    let topic = storage.general_scope().await.unwrap();
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"return await agent("reply", {
+                schema: {type: "object"}, maxAttempts: 1, identity: true, label: "worker"
+            });"#
+                .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, started.id).await;
+    let result = storage
+        .get_workflow_run(started.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .final_output
+        .unwrap();
+    let diagnostic = result["failure"]["message"]
+        .as_str()
+        .unwrap()
+        .split_once("\nFinal reply:\n")
+        .unwrap()
+        .1;
+    assert!(diagnostic.starts_with("[…]"));
+    assert!(diagnostic.len() <= super::SCHEMA_REPLY_SUFFIX_BYTES + "[…]".len());
+    assert!(diagnostic.ends_with(&tail));
+    assert!(!diagnostic.contains("23456789"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1198,6 +1336,14 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             .and_then(|value| value["failure"]["message"].as_str())
             .is_some_and(|message| message.starts_with("SchemaExhaustedError: agent turn "))
     );
+    let message = completed.final_output.as_ref().unwrap()["failure"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        message.ends_with("\nFinal reply:\nstill not JSON"),
+        "{message}"
+    );
+    assert!(!message.contains("[…]"), "{message}");
     let journal = storage
         .list_workflow_journal(started.id)
         .await
@@ -1490,7 +1636,7 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let source = r#"return await agent("slow work", {
-        effort: "high", timeoutMs: 10000, maxAttempts: 1
+        effort: "high", timeoutMs: 1000, maxAttempts: 1
     });"#;
     let run = storage
         .create_workflow_run(NewWorkflowRun {
@@ -1534,7 +1680,7 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
         .expect("timed-out agent call");
     assert_eq!(agent_call.status, "failed");
     assert_eq!(agent_call.request["effort"], "high");
-    assert_eq!(agent_call.request["timeout_ms"], 10000);
+    assert_eq!(agent_call.request["timeout_ms"], 1000);
     assert!(
         agent_call
             .error_message
@@ -2652,7 +2798,7 @@ async fn failed_worker_persists_liveness_after_live_overlay_is_evicted() {
         !state
             .active_workflow_workers
             .lock()
-            .await
+            .expect("workflow worker liveness")
             .contains_key(&failed.id),
         "failed call evicts its live overlay"
     );
@@ -2775,7 +2921,7 @@ async fn cancelled_worker_persists_liveness_after_live_overlay_is_evicted() {
             !state
                 .active_workflow_workers
                 .lock()
-                .await
+                .expect("workflow worker liveness")
                 .contains_key(&cancelled.id),
             "cancelled call evicts its live overlay"
         );

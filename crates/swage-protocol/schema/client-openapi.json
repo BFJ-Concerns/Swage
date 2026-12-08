@@ -8830,6 +8830,16 @@
           "memory": {
             "$ref": "#/components/schemas/MemoryConfig"
           },
+          "model_effort_levels": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/Effort"
+              },
+              "type": "array"
+            },
+            "description": "Effort levels the configured provider serves for each catalogue entry.",
+            "type": "object"
+          },
           "models": {
             "additionalProperties": {
               "$ref": "#/components/schemas/ModelSettings"
@@ -8868,6 +8878,7 @@
           "providers",
           "default_provider",
           "models",
+          "model_effort_levels",
           "default_model",
           "generation_presets",
           "sandbox",

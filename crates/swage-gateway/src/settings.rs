@@ -13,6 +13,8 @@ use crate::secret::{
 };
 use crate::state::AppState;
 
+mod anthropic_discovery;
+
 pub use swage_protocol::client::settings::{
     DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProviderSettings,
     RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
@@ -120,8 +122,19 @@ fn settings_from_config(
         })
         .collect::<Result<_, _>>()?;
 
+    let model_effort_levels = config
+        .models
+        .entries
+        .keys()
+        .map(|id| {
+            let levels = crate::turn::effort_capability_for_model(&config, id, None)
+                .levels_served_as_asked();
+            (id.clone(), levels)
+        })
+        .collect();
     Ok(SettingsResponse {
         providers,
+        model_effort_levels,
         default_provider: config.providers.default.clone(),
         models,
         default_model: config.models.default.clone(),
@@ -162,13 +175,10 @@ pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview
     }
 }
 
-/// How far a model served by `provider` has its earlier reasoning sent back
-/// when the model sets nothing: the default of the provider's protocol.
-pub(crate) fn provider_default_reasoning_replay(
-    provider: &ProviderSettings,
-) -> Result<swage_config::ReasoningReplay, ApiError> {
-    config_from_wire::<swage_config::Protocol, _>(&provider.protocol)
-        .map(|protocol| protocol.default_reasoning_replay())
+pub(crate) fn configured_provider_protocol(
+    protocol: &swage_protocol::client::settings::ProviderProtocol,
+) -> Result<swage_config::Protocol, ApiError> {
+    config_from_wire(protocol)
 }
 
 /// A global save can name an assembly used only in a topic or agent scope.
@@ -273,6 +283,7 @@ fn install_snapshot(
     for key in [
         "providers",
         "models",
+        "model_effort_levels",
         "default_provider",
         "can_restart",
         "restart_required",
@@ -811,21 +822,14 @@ pub async fn discover_models(
         swage_config::Protocol::OpenRouter => discover_openrouter_models().await?,
         swage_config::Protocol::OpenAi | swage_config::Protocol::OpenAiResponses => {
             if let Some(base_url) = provider.base_url.as_deref() {
-                let api_key = match draft_api_key {
-                    Some(key) => Some(key),
-                    None => discovery_credential(state, &provider).await,
-                };
-                let verdict = swage_provider::PlaintextCredentialVerdict::judge(
-                    swage_provider::PlaintextExposure::of_request(base_url, api_key.is_some()),
-                    provider.plaintext_credentials,
-                );
-                crate::provider_credential_exposure::judge(
-                    state.storage.as_ref(),
+                let api_key = discovery_credential_for_endpoint(
+                    state,
                     &provider_id,
-                    verdict,
+                    &provider,
+                    base_url,
+                    draft_api_key,
                 )
-                .await
-                .map_err(ApiError::validation)?;
+                .await?;
                 discover_openai_compatible_models(base_url, api_key.as_deref()).await?
             } else {
                 configured_models(&config.models, &provider_id)
@@ -851,21 +855,14 @@ pub async fn discover_models(
                             .to_owned(),
                     )
                 })?;
-            let api_key = match draft_api_key {
-                Some(key) => Some(key),
-                None => discovery_credential(state, &provider).await,
-            };
-            let verdict = swage_provider::PlaintextCredentialVerdict::judge(
-                swage_provider::PlaintextExposure::of_request(base_url, api_key.is_some()),
-                provider.plaintext_credentials,
-            );
-            crate::provider_credential_exposure::judge(
-                state.storage.as_ref(),
+            let api_key = discovery_credential_for_endpoint(
+                state,
                 &provider_id,
-                verdict,
+                &provider,
+                base_url,
+                draft_api_key,
             )
-            .await
-            .map_err(ApiError::validation)?;
+            .await?;
             crate::plugin::provider::discover_models(
                 state,
                 &adapter,
@@ -876,9 +873,23 @@ pub async fn discover_models(
             .await
             .map_err(|error| ApiError::validation(error.to_string()))?
         }
-        swage_config::Protocol::Anthropic | swage_config::Protocol::Google => {
-            configured_models(&config.models, &provider_id)
+        swage_config::Protocol::Anthropic => {
+            let base_url = provider
+                .base_url
+                .as_deref()
+                .filter(|url| !url.trim().is_empty())
+                .unwrap_or(anthropic_discovery::DEFAULT_BASE_URL);
+            let api_key = discovery_credential_for_endpoint(
+                state,
+                &provider_id,
+                &provider,
+                base_url,
+                draft_api_key,
+            )
+            .await?;
+            anthropic_discovery::discover_models(base_url, api_key.as_deref()).await?
         }
+        swage_config::Protocol::Google => configured_models(&config.models, &provider_id),
         swage_config::Protocol::Codex => {
             let response = state
                 .codex_supervisor
@@ -935,7 +946,7 @@ fn save_provider_into_endpoint_config(
         adapter: provider.adapter,
         display_name: provider.display_name.clone(),
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
-        protocol: config_from_wire(provider.protocol)?,
+        protocol: configured_provider_protocol(&provider.protocol)?,
         base_url: provider.base_url,
         api_key_secret_ref: provider.api_key_secret_ref,
         api_key_env: provider.api_key_env,
@@ -987,6 +998,7 @@ fn settings_response_from_saved_config(
         providers,
         default_provider,
         models: models.into_iter().collect(),
+        model_effort_levels: Default::default(),
         default_model,
         generation_presets: wire_from_config(generation_presets),
         sandbox: wire_from_config(sandbox),
@@ -1278,6 +1290,27 @@ fn configured_models(
     models
 }
 
+async fn discovery_credential_for_endpoint(
+    state: &AppState,
+    provider_id: &str,
+    provider: &swage_config::ProviderEndpointConfig,
+    base_url: &str,
+    draft_api_key: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    let api_key = match draft_api_key {
+        Some(key) => Some(key),
+        None => discovery_credential(state, provider).await,
+    };
+    let verdict = swage_provider::PlaintextCredentialVerdict::judge(
+        swage_provider::PlaintextExposure::of_request(base_url, api_key.is_some()),
+        provider.plaintext_credentials,
+    );
+    crate::provider_credential_exposure::judge(state.storage.as_ref(), provider_id, verdict)
+        .await
+        .map_err(ApiError::validation)?;
+    Ok(api_key)
+}
+
 /// Resolve the credential a discovery request should present, mirroring the
 /// runtime order: governed secret reference first, then the legacy
 /// environment-variable fallback. Discovery proceeds unauthenticated when
@@ -1431,6 +1464,67 @@ mod tests {
     use crate::test_support::SwageHomeGuard;
     use swage_storage::store::SecretStore;
 
+    #[test]
+    fn settings_project_effort_levels_from_the_serving_protocol_and_catalogue() {
+        use swage_config::{ModelEndpointConfig, Protocol, ProviderEndpointConfig, ResolvedConfig};
+        use swage_core::{Effort, EffortCapability};
+
+        let mut config = ResolvedConfig::default();
+        config.providers.entries.insert(
+            "provider".into(),
+            ProviderEndpointConfig {
+                protocol: Protocol::OpenAiResponses,
+                ..Default::default()
+            },
+        );
+        for (key, model_id, effort) in [
+            ("gpt", "gpt-6.2-sol", None),
+            ("plain", "plain-model", None),
+            (
+                "declared",
+                "custom-model",
+                Some(EffortCapability::Levels {
+                    levels: vec![Effort::High, Effort::Low],
+                    can_disable: false,
+                }),
+            ),
+        ] {
+            let mut entry = ModelEndpointConfig {
+                provider_id: "provider".into(),
+                model_id: model_id.into(),
+                ..Default::default()
+            };
+            entry.capabilities.effort = effort;
+            config.models.entries.insert(key.into(), entry);
+        }
+
+        let settings = settings_from_config(config, false, false).unwrap();
+        assert_eq!(
+            settings.model_effort_levels["gpt"],
+            [
+                Effort::Off,
+                Effort::Minimal,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::Xhigh,
+            ]
+        );
+        assert_eq!(
+            settings.model_effort_levels["declared"],
+            [Effort::Low, Effort::High]
+        );
+        assert!(settings.model_effort_levels["plain"].is_empty());
+        assert!(settings.models["gpt"].capabilities.effort.is_none());
+        assert!(
+            !install_snapshot(&settings, false)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("model_effort_levels")
+        );
+    }
+
     #[tokio::test]
     async fn model_discovery_uses_configured_entries_for_providers_without_live_discovery() {
         use std::sync::Arc;
@@ -1438,11 +1532,10 @@ mod tests {
 
         let mut config = swage_config::ResolvedConfig::default();
         for (id, protocol) in [
-            ("anthropic", Protocol::Anthropic),
             ("google", Protocol::Google),
             ("openai", Protocol::OpenAi),
             ("responses", Protocol::OpenAiResponses),
-            ("empty", Protocol::Anthropic),
+            ("empty", Protocol::Google),
         ] {
             config.providers.entries.insert(
                 id.into(),
@@ -1480,7 +1573,7 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        for id in ["anthropic", "google", "openai", "responses"] {
+        for id in ["google", "openai", "responses"] {
             let all = discover_models(&state, id.into(), None, None)
                 .await
                 .unwrap();
@@ -1503,6 +1596,63 @@ mod tests {
                 .models
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn model_discovery_queries_anthropic_pages_with_native_authentication() {
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}/prefix/v1/", listener.local_addr().unwrap());
+        let endpoint = axum::Router::new().route(
+            "/prefix/v1/models",
+            axum::routing::get(
+                |headers: axum::http::HeaderMap,
+                 axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+                    assert_eq!(headers["x-api-key"], "fixture-key");
+                    assert_eq!(headers["anthropic-version"], "2023-06-01");
+                    assert!(!headers.contains_key("authorization"));
+                    axum::Json(match query.get("after_id").map(String::as_str) {
+                        None => json!({
+                            "data": [{"id": "first", "display_name": "First Claude"}],
+                            "has_more": true,
+                            "last_id": "first"
+                        }),
+                        Some("first") => json!({
+                            "data": [{"id": "second", "display_name": "Second Claude"}],
+                            "has_more": false,
+                            "last_id": "second"
+                        }),
+                        Some(cursor) => panic!("unexpected cursor: {cursor}"),
+                    })
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let draft = serde_json::from_value(json!({
+            "protocol": "anthropic", "base_url": base_url, "api_key": "fixture-key"
+        }))
+        .unwrap();
+
+        let response = discover_models(&state, "draft".into(), Some("SECOND".into()), Some(draft))
+            .await
+            .unwrap();
+        assert_eq!(response.models.len(), 1);
+        assert_eq!(response.models[0].id, "second");
+        assert_eq!(response.models[0].name, "Second Claude");
+        assert_eq!(response.models[0].context_window, None);
+        server.abort();
     }
 
     #[tokio::test]

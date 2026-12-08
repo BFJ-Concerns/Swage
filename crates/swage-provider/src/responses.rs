@@ -8,6 +8,7 @@
 //! Completions adapter in `openai.rs`, which remains the right envelope for
 //! them.
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 
 use async_trait::async_trait;
@@ -18,13 +19,13 @@ use serde_json::Value;
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
     FinishReason, NativeReasoning, NativeReasoningFormat, ProviderAttemptDestination,
-    ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest, ToolCompletionResponse,
-    ToolReplayPart,
+    ProviderContentBlockWitness, ProviderError, ProviderResponseWitness, Role, StreamChunk,
+    ToolCall, ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
 use crate::openai::{is_openai_reasoning_model, model_effort_capability, openai_reasoning_effort};
 
-use crate::http::{HttpClient, SseEvent, request_destination};
+use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig, ReasoningOrigin,
     spawn_stream_forwarder,
@@ -963,7 +964,7 @@ impl LlmProvider for ResponsesProvider {
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
-            let (_metadata, sse_stream) = match client
+            let (metadata, sse_stream) = match client
                 .post_stream(RESPONSES_PATH, &body, HeaderMap::new())
                 .await
             {
@@ -975,43 +976,221 @@ impl LlmProvider for ResponsesProvider {
                     return;
                 }
             };
-
-            tokio::pin!(sse_stream);
-            let mut saw_tool_call = false;
-            let mut output = ModelOutputWitness::default();
-
-            'events: while let Some(result) = sse_stream.next().await {
-                let event = match result {
-                    Err(e) => {
-                        let _ = tx.send(StreamChunk::Error {
-                            message: e.to_string(),
-                        });
-                        return;
-                    }
-                    Ok(ev) => ev,
-                };
-
-                if let Some(chunk) = ResponsesProvider::native_reasoning_chunk(&event, &origin) {
-                    let _ = tx.send(chunk);
-                }
-                for chunk in
-                    ResponsesProvider::parse_stream_event_chunks(&event, &mut saw_tool_call)
-                {
-                    let Some(chunk) = output.observe(chunk) else {
-                        let _ = tx.send(output.anomaly("Responses"));
-                        return;
-                    };
-                    let is_done = matches!(chunk, StreamChunk::Done { .. });
-                    let _ = tx.send(chunk);
-                    if is_done {
-                        break 'events;
-                    }
-                }
-            }
-            if !output.completed {
-                let _ = tx.send(output.anomaly("Responses"));
-            }
+            forward_responses_stream(metadata, origin, sse_stream, tx).await;
         })
+    }
+}
+
+/// Forward a Responses event stream as chunks, closing it with the
+/// provider's account of the reply ahead of its outcome. `origin` is the
+/// provider and model the request went to, for which the stream's reasoning
+/// is kept.
+async fn forward_responses_stream(
+    metadata: StreamResponseMetadata,
+    origin: ReasoningOrigin,
+    sse_stream: impl Stream<Item = Result<SseEvent, ProviderError>>,
+    tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+) {
+    tokio::pin!(sse_stream);
+    let mut saw_tool_call = false;
+    let mut output = ModelOutputWitness::default();
+    let mut witness = ResponsesStreamWitness::new(metadata);
+    // The account goes out once, ahead of whatever settles the reply: its
+    // completion, a failure the provider reports, a payload that does not
+    // parse, a broken connection or an early end.
+    let mut witness_sent = false;
+
+    'events: while let Some(result) = sse_stream.next().await {
+        let event = match result {
+            Err(e) => {
+                if !witness_sent {
+                    let _ = tx.send(witness.chunk());
+                }
+                let _ = tx.send(StreamChunk::Error {
+                    message: e.to_string(),
+                });
+                return;
+            }
+            Ok(ev) => ev,
+        };
+        witness.observe(&event);
+
+        if let Some(chunk) = ResponsesProvider::native_reasoning_chunk(&event, &origin) {
+            let _ = tx.send(chunk);
+        }
+        for chunk in ResponsesProvider::parse_stream_event_chunks(&event, &mut saw_tool_call) {
+            let settles = matches!(chunk, StreamChunk::Done { .. } | StreamChunk::Error { .. });
+            if settles && !witness_sent {
+                let _ = tx.send(witness.chunk());
+                witness_sent = true;
+            }
+            let Some(chunk) = output.observe(chunk) else {
+                let _ = tx.send(output.anomaly("Responses"));
+                return;
+            };
+            let _ = tx.send(chunk);
+            if settles {
+                break 'events;
+            }
+        }
+    }
+    if !output.completed && !witness_sent {
+        let _ = tx.send(witness.chunk());
+        let _ = tx.send(output.anomaly("Responses"));
+    }
+}
+
+/// The provider's account of a Responses reply, without its content: the
+/// status and transport details, the usage the response reports, and for
+/// each kind of output item how many arrived and how many bytes of content
+/// they carried. An item counts from the moment it opens and its bytes grow
+/// with each delta, so a reply cut short still shows what it had sent; a
+/// finished item's bytes are the whole item's content, so a reasoning item
+/// counts its summary, its readable content and its encrypted content, and
+/// a reply's reasoning shows here whether or not any of it was readable.
+struct ResponsesStreamWitness {
+    witness: ProviderResponseWitness,
+    /// Each output item seen, by its place in the response's output.
+    items: BTreeMap<u64, ItemTally>,
+}
+
+struct ItemTally {
+    item_type: String,
+    bytes: u64,
+}
+
+impl ResponsesStreamWitness {
+    fn new(metadata: StreamResponseMetadata) -> Self {
+        Self {
+            witness: ProviderResponseWitness {
+                http_status: metadata.status,
+                request_id: metadata.request_id,
+                ..ProviderResponseWitness::default()
+            },
+            items: BTreeMap::new(),
+        }
+    }
+
+    /// The item at `payload`'s `output_index`, opened as `item_type` when
+    /// the stream has not named it yet. An event without an index is placed
+    /// after every item seen.
+    fn item(&mut self, payload: &Value, item_type: &str) -> &mut ItemTally {
+        let index = payload
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                self.items
+                    .last_key_value()
+                    .map_or(0, |(index, _)| index + 1)
+            });
+        self.items.entry(index).or_insert_with(|| ItemTally {
+            item_type: item_type.to_owned(),
+            bytes: 0,
+        })
+    }
+
+    fn observe(&mut self, event: &SseEvent) {
+        let Some(kind) = event.event_type.as_deref() else {
+            return;
+        };
+        self.witness.terminal_event = Some(kind.to_owned());
+        let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
+            return;
+        };
+        let item_type = |item: &Value| {
+            item.get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned()
+        };
+        match kind {
+            "response.output_item.added" => {
+                if let Some(item) = payload.get("item") {
+                    let item_type = item_type(item);
+                    self.item(&payload, &item_type)
+                        .item_type
+                        .clone_from(&item_type);
+                }
+            }
+            "response.output_item.done" => {
+                if let Some(item) = payload.get("item") {
+                    let item_type = item_type(item);
+                    let tally = self.item(&payload, &item_type);
+                    tally.item_type = item_type;
+                    tally.bytes = content_bytes(item);
+                }
+            }
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                let Some(response) = payload.get("response") else {
+                    return;
+                };
+                self.witness.stop_reason = response
+                    .pointer("/incomplete_details/reason")
+                    .or_else(|| response.get("status"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
+                    let count =
+                        |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0) as u32;
+                    self.witness.usage = Some(swage_core::TokenUsage {
+                        input_tokens: count("input_tokens"),
+                        output_tokens: count("output_tokens"),
+                    });
+                }
+            }
+            delta if delta.rsplit('.').next() == Some("delta") => {
+                if let Some(text) = payload.get("delta").and_then(Value::as_str) {
+                    self.item(&payload, delta_item_type(delta)).bytes += text.len() as u64;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn chunk(&self) -> StreamChunk {
+        let mut totals: BTreeMap<&str, (u32, u64)> = BTreeMap::new();
+        for tally in self.items.values() {
+            let total = totals.entry(&tally.item_type).or_default();
+            total.0 += 1;
+            total.1 += tally.bytes;
+        }
+        let mut witness = self.witness.clone();
+        witness.content_blocks = totals
+            .into_iter()
+            .map(|(block_type, (count, bytes))| ProviderContentBlockWitness {
+                block_type: block_type.to_owned(),
+                count,
+                bytes,
+            })
+            .collect();
+        StreamChunk::ProviderResponseWitness(witness)
+    }
+}
+
+/// The kind of output item a delta event streams into, for a delta whose
+/// item the stream did not open first.
+fn delta_item_type(event_type: &str) -> &'static str {
+    match event_type {
+        "response.output_text.delta" | "response.refusal.delta" => "message",
+        "response.function_call_arguments.delta" => "function_call",
+        kind if kind.starts_with("response.reasoning") => "reasoning",
+        _ => "unknown",
+    }
+}
+
+/// The bytes of content an output item carries: every string in it other
+/// than the fields that name or place the item.
+fn content_bytes(value: &Value) -> u64 {
+    const IDENTITY: [&str; 6] = ["id", "type", "status", "call_id", "name", "role"];
+    match value {
+        Value::String(text) => text.len() as u64,
+        Value::Array(values) => values.iter().map(content_bytes).sum(),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(key, _)| !IDENTITY.contains(&key.as_str()))
+            .map(|(_, value)| content_bytes(value))
+            .sum(),
+        _ => 0,
     }
 }
 
@@ -1862,5 +2041,281 @@ mod tests {
         let json = r#"{ "status": "completed", "output": [] }"#;
         let response: ResponsesResponse = serde_json::from_str(json).unwrap();
         assert!(response.usage.is_none());
+    }
+
+    // --- The provider's account of a streamed reply ---
+
+    async fn forwarded(events: Vec<Result<SseEvent, ProviderError>>) -> Vec<StreamChunk> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        forward_responses_stream(
+            StreamResponseMetadata {
+                status: 200,
+                request_id: Some("req_fixture".to_owned()),
+            },
+            local_provider_config().reasoning_origin(ADAPTER, "gpt-test"),
+            futures::stream::iter(events),
+            tx,
+        )
+        .await;
+        let mut chunks = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            chunks.push(chunk);
+        }
+        chunks
+    }
+
+    fn item_event(kind: &str, output_index: u64, item: Value) -> SseEvent {
+        event(
+            kind,
+            &serde_json::json!({"type": kind, "output_index": output_index, "item": item})
+                .to_string(),
+        )
+    }
+
+    fn item_done(output_index: u64, item: Value) -> SseEvent {
+        item_event("response.output_item.done", output_index, item)
+    }
+
+    fn delta(kind: &str, output_index: u64, text: &str) -> SseEvent {
+        event(
+            kind,
+            &serde_json::json!({"type": kind, "output_index": output_index, "delta": text})
+                .to_string(),
+        )
+    }
+
+    fn witness_of(chunks: &[StreamChunk]) -> &ProviderResponseWitness {
+        let mut witnesses = chunks.iter().filter_map(|chunk| match chunk {
+            StreamChunk::ProviderResponseWitness(witness) => Some(witness),
+            _ => None,
+        });
+        let witness = witnesses
+            .next()
+            .expect("the stream carries the provider's account");
+        assert!(witnesses.next().is_none(), "the account is given once");
+        witness
+    }
+
+    /// A finished reply's record says what the reply held — each kind of
+    /// item, how many and how many bytes, a reasoning item among them —
+    /// ahead of the outcome, and holds none of the content itself.
+    #[tokio::test]
+    async fn a_finished_reply_is_accounted_for_without_its_content() {
+        let summary = "Weighing the options";
+        let encrypted = "gAAAA-opaque-reasoning";
+        let text = "The answer is four.";
+        let arguments = r#"{"path":"notes.md"}"#;
+        let chunks = forwarded(vec![
+            Ok(item_done(0, serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": summary}],
+                "encrypted_content": encrypted,
+            }))),
+            Ok(delta("response.output_text.delta", 1, text)),
+            Ok(item_done(1, serde_json::json!({
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }))),
+            Ok(item_done(2, serde_json::json!({
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "file_read",
+                "status": "completed",
+                "arguments": arguments,
+            }))),
+            Ok(event(
+                "response.completed",
+                r#"{"response":{"status":"completed","usage":{"input_tokens":21,"output_tokens":9}}}"#,
+            )),
+        ])
+        .await;
+
+        let witness = witness_of(&chunks);
+        assert_eq!(witness.http_status, 200);
+        assert_eq!(witness.request_id.as_deref(), Some("req_fixture"));
+        assert_eq!(
+            witness.terminal_event.as_deref(),
+            Some("response.completed")
+        );
+        assert_eq!(witness.stop_reason.as_deref(), Some("completed"));
+        assert_eq!(
+            witness.usage,
+            Some(swage_core::TokenUsage {
+                input_tokens: 21,
+                output_tokens: 9
+            })
+        );
+        let block = |block_type: &str, bytes: usize| ProviderContentBlockWitness {
+            block_type: block_type.to_owned(),
+            count: 1,
+            bytes: bytes as u64,
+        };
+        assert_eq!(
+            witness.content_blocks,
+            vec![
+                block("function_call", arguments.len()),
+                block("message", text.len()),
+                block("reasoning", summary.len() + encrypted.len()),
+            ]
+        );
+        let recorded = serde_json::to_string(witness).unwrap();
+        for content in [summary, encrypted, text, arguments] {
+            assert!(
+                !recorded.contains(content),
+                "{content} stays out of the account"
+            );
+        }
+        let position = |found: fn(&StreamChunk) -> bool| chunks.iter().position(found).unwrap();
+        assert!(
+            position(|c| matches!(c, StreamChunk::ProviderResponseWitness(_)))
+                < position(|c| matches!(c, StreamChunk::Done { .. }))
+        );
+    }
+
+    /// A reply cut short by its output limit says why in its account.
+    #[tokio::test]
+    async fn an_incomplete_reply_names_its_reason() {
+        let chunks = forwarded(vec![
+            Ok(event("response.output_text.delta", r#"{"delta":"Partial"}"#)),
+            Ok(event(
+                "response.incomplete",
+                r#"{"response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+            )),
+        ])
+        .await;
+        let witness = witness_of(&chunks);
+        assert_eq!(witness.stop_reason.as_deref(), Some("max_output_tokens"));
+        assert_eq!(
+            witness.terminal_event.as_deref(),
+            Some("response.incomplete")
+        );
+    }
+
+    /// A stream that ends or breaks before the reply settles still leaves
+    /// its account, ahead of the failure.
+    #[tokio::test]
+    async fn a_stream_that_ends_early_still_leaves_its_account() {
+        let reasoning = item_done(
+            0,
+            serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "encrypted_content": "gAAAA",
+            }),
+        );
+        for ending in [
+            None,
+            Some(ProviderError::Network {
+                provider: "openai".to_owned(),
+                message: "connection reset".to_owned(),
+            }),
+        ] {
+            let mut events = vec![Ok(reasoning.clone())];
+            events.extend(ending.map(Err));
+            let chunks = forwarded(events).await;
+            let witness = witness_of(&chunks);
+            assert_eq!(witness.content_blocks[0].block_type, "reasoning");
+            assert!(matches!(
+                chunks.last(),
+                Some(StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. })
+            ));
+            assert!(matches!(
+                chunks[chunks.len() - 2],
+                StreamChunk::ProviderResponseWitness(_)
+            ));
+        }
+    }
+
+    /// A reply cut off part-way through an item still shows the item and
+    /// the bytes it had streamed, for its text and for its reasoning alike.
+    #[tokio::test]
+    async fn an_interrupted_reply_counts_what_it_had_streamed() {
+        for (item_type, delta_kind, text) in [
+            ("message", "response.output_text.delta", "Partial reply"),
+            (
+                "reasoning",
+                "response.reasoning_summary_text.delta",
+                "Considering options",
+            ),
+            (
+                "function_call",
+                "response.function_call_arguments.delta",
+                r#"{"pa"#,
+            ),
+        ] {
+            let chunks = forwarded(vec![
+                Ok(item_event(
+                    "response.output_item.added",
+                    0,
+                    serde_json::json!({"type": item_type, "id": "item_1"}),
+                )),
+                Ok(delta(delta_kind, 0, text)),
+            ])
+            .await;
+            let witness = witness_of(&chunks);
+            assert_eq!(
+                witness.content_blocks,
+                vec![ProviderContentBlockWitness {
+                    block_type: item_type.to_owned(),
+                    count: 1,
+                    bytes: text.len() as u64,
+                }],
+                "{item_type}"
+            );
+            assert!(matches!(
+                chunks.last(),
+                Some(StreamChunk::ProviderAnomaly { .. })
+            ));
+        }
+    }
+
+    /// A payload that does not parse ends the reply with its account ahead
+    /// of the error, whichever event carried it.
+    #[tokio::test]
+    async fn a_payload_that_does_not_parse_still_leaves_its_account_first() {
+        let broken_call = item_done(
+            1,
+            serde_json::json!({
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "file_read",
+                "arguments": "{broken",
+            }),
+        );
+        let broken_delta = event("response.output_text.delta", "{not json");
+        for broken in [broken_call, broken_delta] {
+            let chunks = forwarded(vec![
+                Ok(delta("response.output_text.delta", 0, "Before")),
+                Ok(broken),
+                Ok(event(
+                    "response.completed",
+                    r#"{"response":{"status":"completed"}}"#,
+                )),
+            ])
+            .await;
+            let witness = witness_of(&chunks);
+            assert!(
+                witness
+                    .content_blocks
+                    .iter()
+                    .any(|block| block.block_type == "message" && block.bytes == 6)
+            );
+            let error = chunks
+                .iter()
+                .position(|chunk| matches!(chunk, StreamChunk::Error { .. }))
+                .expect("the parse failure is reported");
+            assert!(matches!(
+                chunks[error - 1],
+                StreamChunk::ProviderResponseWitness(_)
+            ));
+            assert_eq!(error, chunks.len() - 1, "the error settles the reply");
+        }
     }
 }

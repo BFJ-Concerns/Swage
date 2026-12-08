@@ -32,10 +32,26 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         },
     ]));
     let storage = Arc::new(MockStorage::new());
+    let endpoint = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["x-api-key"], "fixture-key");
+            assert_eq!(headers["anthropic-version"], "2023-06-01");
+            axum::Json(serde_json::json!({
+                "data": [{"id": "discovered-model", "display_name": "Discovered model"}],
+                "has_more": false
+            }))
+        }),
+    );
+    let (endpoint_url, endpoint_server, _) = serve_test_router(endpoint, storage.clone()).await;
     let mut config = swage_config::ResolvedConfig::default();
     config.providers.entries.insert(
         "anthropic".into(),
-        swage_config::ProviderEndpointConfig::default(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::Anthropic,
+            base_url: Some(endpoint_url.clone()),
+            ..Default::default()
+        },
     );
     config.models.entries.insert(
         "test-model".into(),
@@ -71,10 +87,10 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
             display_name: None,
             protocol: swage_protocol::client::settings::ProviderProtocol::Anthropic,
             worker_staleness_threshold_ms: None,
-            base_url: None,
+            base_url: Some(endpoint_url),
             api_key_secret_ref: None,
             api_key_env: None,
-            api_key: None,
+            api_key: Some("fixture-key".into()),
             command: None,
             state_dir: None,
             plaintext_credentials: None,
@@ -89,7 +105,9 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         .expect("model discovery response matches protocol");
     assert_eq!(discovery.provider_id, "anthropic");
     assert_eq!(discovery.models.len(), 1);
-    assert_eq!(discovery.models[0].id, "test-model-upstream");
+    assert_eq!(discovery.models[0].id, "discovered-model");
+    assert_eq!(discovery.models[0].name, "Discovered model");
+    endpoint_server.abort();
 
     let restart = http
         .get(format!("{base_url}/api/settings/restart-required"))

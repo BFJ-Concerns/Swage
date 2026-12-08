@@ -4921,7 +4921,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "swage-config",
- "swage-workflow",
 ]
 
 [[package]]
