@@ -263,6 +263,70 @@ fn a_replay_names_each_saved_path_its_text_leaves_out() {
         format!("Images this result saved: /out/shot.png, /out/second.png\n{text}")
     );
     assert_eq!(with_image_paths(text.into(), &images[2..]), text);
+
+    for longer in [
+        "/cache/out/shot.png",
+        "/out/shot.png+copy",
+        "backup/out/shot.png",
+    ] {
+        let text = format!(r#"{{"images":[{{"path":"{longer}"}}]}}"#);
+        assert_eq!(
+            with_image_paths(text.clone(), &images[..1]),
+            format!("Images this result saved: /out/shot.png\n{text}"),
+            "{longer} is not /out/shot.png"
+        );
+    }
+}
+
+/// A replayed result carries its saved images by reference, except where
+/// the result itself is withheld for want of secret redaction, and leaves
+/// out an image whose path now holds a registered secret.
+#[test]
+fn a_replay_withholds_images_a_secret_would_expose() {
+    let secret = "registered-fixture-secret-directory-name";
+    let mut record = complete_replay_record("shot");
+    record.tool = "browser".into();
+    record.result = Some(
+        serde_json::json!({"images": [
+            {"path": "/out/kept.png", "media_type": "image/png"},
+            {"path": format!("/out/{secret}/shot.png"), "media_type": "image/png"},
+        ]})
+        .to_string(),
+    );
+    let replay = |secret_values: Option<&[String]>| {
+        let messages = compact_tool_replay_messages_with_retrieval(
+            std::slice::from_ref(&record),
+            None,
+            secret_values,
+            &swage_core::DeliveredMaterialFrame::authored(),
+            RoundReplies {
+                reasoning: &std::collections::BTreeMap::new(),
+                text: &std::collections::BTreeMap::new(),
+                reply: None,
+            },
+        )
+        .unwrap();
+        let paths: Vec<String> = messages
+            .iter()
+            .flat_map(|message| message.result_images())
+            .map(|image| image.path.clone())
+            .collect();
+        let text = format!("{messages:?}");
+        (paths, text)
+    };
+
+    let (paths, _) = replay(Some(&[]));
+    assert_eq!(paths.len(), 2, "{paths:?}");
+
+    let (paths, text) = replay(Some(&[secret.to_owned()]));
+    assert_eq!(paths, ["/out/kept.png"]);
+    assert!(!text.contains(secret), "{text}");
+
+    let (paths, _) = replay(None);
+    assert!(
+        paths.is_empty(),
+        "a withheld result carries no images: {paths:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
