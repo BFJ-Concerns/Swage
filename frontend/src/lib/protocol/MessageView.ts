@@ -38,6 +38,8 @@ attachments?: Array<MessageAttachment>, timestamp: string, turn_state?: TurnStat
  */
 failure_message?: string | null,
 /**
- * Step failures the reply reports while continuing with its fallbacks.
+ * The reasons of failed steps whose caller asked for them to be
+ * reported. Each site falls back as it does for any failure; where that
+ * fallback is to fail, the turn fails too.
  */
 step_failure_notices?: Array<string>, };

@@ -1382,7 +1382,7 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `stopped` and `notice`. The shared step recorder uses
   `StepFailure::told` for public reasons, masks registered secret values,
   and supplies a generic reason for a host failure. The turn stores
-  non-terminal notices in `step_failure_notices` and a required step's
+  a reported failure's reason in `step_failure_notices` and a required step's
   reason in `failure_message`. A plugin step reads a secret its serving revision is granted
   through `swage.readSecret`, as a slot body does, with each delivery
   recorded; an ungranted secret is refused. After reading a secret, a

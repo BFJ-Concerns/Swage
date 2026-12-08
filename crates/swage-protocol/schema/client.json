@@ -3731,7 +3731,7 @@
           "type": "string"
         },
         "step_failure_notices": {
-          "description": "Step failures the reply reports while continuing with its fallbacks.",
+          "description": "The reasons of failed steps whose caller asked for them to be\nreported. Each site falls back as it does for any failure; where that\nfallback is to fail, the turn fails too.",
           "items": {
             "type": "string"
           },

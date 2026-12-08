@@ -146,9 +146,10 @@ impl ContextProgram<'_> {
     }
 
     /// Each after step receives the assembled messages as a
-    /// `ContextProgramOutput` and returns the messages to send. A step that
-    /// fails, or answers messages a provider would refuse, leaves the
-    /// messages as they were; the record says why.
+    /// `ContextProgramOutput` and returns the messages to send. By default a
+    /// step that fails, or answers messages a provider would refuse, leaves
+    /// the messages as they were; the record says why. A failure the reply
+    /// depends on (`stop`) ends assembly with the step's reason instead.
     async fn run_after_steps(&self, mut output: AssemblyOutput) -> Result<AssemblyOutput, String> {
         let Some(after) = &self.steps else {
             return Ok(output);
@@ -236,9 +237,11 @@ impl TurnAssembler for ContextProgram<'_> {
 impl ContextProgram<'_> {
     /// Each step before context assembly receives the assembly's elements as
     /// a `ContextProgramInput` and returns the elements the program
-    /// composes. A step that fails, or returns what the check refuses,
-    /// leaves the elements as it received them. `None` when no step ran, so
-    /// the program composes the turn's own elements.
+    /// composes. By default a step that fails, or returns what the check
+    /// refuses, leaves the elements as it received them; a failure the reply
+    /// depends on (`stop`) ends assembly with the step's reason instead.
+    /// `None` when no step ran, so the program composes the turn's own
+    /// elements.
     async fn run_before_steps(
         &self,
         elements: &[Box<dyn ContextElement>],
