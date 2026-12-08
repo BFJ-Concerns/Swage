@@ -76,11 +76,16 @@ fn follow_row(
 }
 
 /// Bring every catalogue row on `provider_id` in line with what `listing`
-/// declares, recording the change in the audit trail. Returns whether any
-/// row changed; a listing that matches what the rows hold writes nothing.
+/// declares, recording the change in the audit trail. `queried` is the
+/// provider entry the listing was read from: where the saved provider no
+/// longer reaches the same endpoint by the time the rows are edited, the
+/// listing describes another endpoint's models and is dropped. Returns
+/// whether any row changed; a listing that matches what the rows hold
+/// writes nothing.
 pub(crate) async fn follow_listing(
     state: &AppState,
     provider_id: &str,
+    queried: &swage_config::ProviderEndpointConfig,
     listing: &[DiscoveredModel],
 ) -> Result<bool, ApiError> {
     let config = state.active_config();
@@ -96,11 +101,24 @@ pub(crate) async fn follow_listing(
     if !would_change {
         return Ok(false);
     }
-    change_settings(
+    let mut superseded = false;
+    let changed = change_settings(
         state,
         ConfigChangeCaller::MODEL_LISTING,
         SettingsEntity::ModelProvider(provider_id),
         |document| {
+            let saved = document
+                .providers
+                .get(provider_id)
+                .cloned()
+                .map(super::save_provider_into_endpoint_config)
+                .transpose()?;
+            if !saved.is_some_and(|saved| super::same_endpoint(&saved, queried)) {
+                superseded = true;
+                return Err(ApiError::conflict(format!(
+                    "provider {provider_id} changed while its listing was read"
+                )));
+            }
             let mut changes: Vec<String> = Vec::new();
             let mut rows: Vec<_> = document
                 .models
@@ -135,8 +153,12 @@ pub(crate) async fn follow_listing(
             })
         },
     )
-    .await?;
-    Ok(true)
+    .await;
+    match changed {
+        Ok(_) => Ok(true),
+        Err(_) if superseded => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Read the listing of every provider a catalogue row names, and follow
@@ -177,7 +199,7 @@ async fn refresh_listing(state: &AppState, provider_id: &str) -> Result<bool, Ap
     let provider =
         provider_for_discovery(&state.config_root, &config.providers, provider_id).await?;
     let listing = super::list_models(state, provider_id, &provider, None).await?;
-    follow_listing(state, provider_id, &listing).await
+    follow_listing(state, provider_id, &provider, &listing).await
 }
 
 /// Follow every provider's listing as the gateway starts, then every
@@ -377,6 +399,31 @@ mod tests {
         );
         assert!(listing_changes(&state).await.is_empty());
         server.abort();
+    }
+
+    /// A listing read from an endpoint the saved provider no longer reaches
+    /// — the provider was edited while the listing was read — is dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_from_an_endpoint_since_replaced_is_dropped() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        let mut queried = state.active_config().providers.entries["local"].clone();
+        queried.base_url = Some("http://127.0.0.1:10/v1".into());
+        let listing = vec![DiscoveredModel {
+            id: "vision".into(),
+            listed: listed("Vision"),
+        }];
+
+        let changed = follow_listing(&state, "local", &queried, &listing)
+            .await
+            .unwrap();
+
+        assert!(!changed);
+        assert!(
+            state.active_config().models.entries["local:vision"]
+                .listed
+                .is_empty()
+        );
+        assert!(listing_changes(&state).await.is_empty());
     }
 
     fn listed(name: &str) -> ListedCapabilities {

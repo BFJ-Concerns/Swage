@@ -798,13 +798,7 @@ pub async fn discover_models(
             .providers
             .entries
             .get(&provider_id)
-            .is_some_and(|saved| {
-                saved.protocol == draft.protocol
-                    && saved.base_url == draft.base_url
-                    && saved.adapter == draft.adapter
-                    && saved.api_key_secret_ref == draft.api_key_secret_ref
-                    && saved.api_key_env == draft.api_key_env
-            })
+            .is_some_and(|saved| same_endpoint(saved, draft))
     };
     let (provider, draft_api_key) = match draft_provider {
         Some(provider) => {
@@ -830,7 +824,7 @@ pub async fn discover_models(
 
     let mut models = list_models(state, &provider_id, &provider, draft_api_key).await?;
     if follows_listing && listing_refresh::reads_a_listing(&provider.protocol) {
-        listing_refresh::follow_listing(state, &provider_id, &models).await?;
+        listing_refresh::follow_listing(state, &provider_id, &provider, &models).await?;
     }
 
     if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
@@ -849,6 +843,19 @@ pub async fn discover_models(
         provider_id,
         models,
     })
+}
+
+/// Whether two provider entries reach the same listing: the same protocol,
+/// address, adapter and credential.
+pub(crate) fn same_endpoint(
+    a: &swage_config::ProviderEndpointConfig,
+    b: &swage_config::ProviderEndpointConfig,
+) -> bool {
+    a.protocol == b.protocol
+        && a.base_url == b.base_url
+        && a.adapter == b.adapter
+        && a.api_key_secret_ref == b.api_key_secret_ref
+        && a.api_key_env == b.api_key_env
 }
 
 /// Every model `provider`'s listing names, with what it declares of each,
