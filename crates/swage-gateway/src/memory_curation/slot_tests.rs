@@ -4,14 +4,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use swage_core::{CompletionRequest, FinishReason, Role, StreamChunk};
 use swage_protocol::client::turn_graph::{
     HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnSlot,
 };
 use swage_provider::LlmProvider;
 use swage_storage::SqliteStorage;
-use swage_storage::store::{AuditStore, Storage, TopicStore};
+use swage_storage::store::{
+    AuditStore, MessageStore, SessionStore, Storage, TopicStore, TurnStore,
+};
 
 use super::*;
 use crate::test_support::CapturingMultiRoundProvider;
@@ -471,4 +473,185 @@ async fn a_turn_that_would_call_back_into_its_plugin_is_refused_and_the_built_in
         pass.served
     );
     assert_eq!(pass.entries_written[0].to_string(), "general/profile");
+}
+
+type Switch = Arc<Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>>;
+
+/// A capturing provider that, at its first round, runs `switch` before it
+/// answers: what the person does while a pass is at the model.
+struct SwitchingAtFirstRound {
+    inner: CapturingMultiRoundProvider,
+    switch: Switch,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for SwitchingAtFirstRound {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+
+    fn provider_request_snapshot(&self, request: &CompletionRequest, stream: bool) -> Value {
+        self.inner.provider_request_snapshot(request, stream)
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        self.inner.complete(request).await
+    }
+
+    async fn complete_with_tools(
+        &self,
+        request: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        self.inner.complete_with_tools(request).await
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        use futures::StreamExt;
+        let chunks = self.inner.stream(request);
+        match self.switch.lock().unwrap().take() {
+            Some(switch) => Box::pin(
+                futures::stream::once(switch)
+                    .filter_map(|()| std::future::ready(None))
+                    .chain(chunks),
+            ),
+            None => chunks,
+        }
+    }
+}
+
+fn reply_rounds(count: usize) -> Vec<Vec<StreamChunk>> {
+    (0..count)
+        .map(|_| {
+            vec![
+                StreamChunk::Delta {
+                    content: "Nothing new.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ]
+        })
+        .collect()
+}
+
+/// Switching the curator off while one thread's pass is at the model — its
+/// plugin for the install or for the conversation's topic, or the Settings
+/// switch — lets that pass finish and begins none on the conversation's
+/// later threads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_curator_plugin_switched_off_during_a_pass_begins_no_pass_on_a_later_branch() {
+    for how in ["install", "topic", "settings"] {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let (inner, captured) = CapturingMultiRoundProvider::new(reply_rounds(3));
+        let switch: Switch = Arc::new(Mutex::new(None));
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(SwitchingAtFirstRound {
+                inner,
+                switch: Arc::clone(&switch),
+            }) as Arc<dyn LlmProvider>,
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(MemoryReadTool) as Arc<dyn crate::tool::Tool>,
+                Arc::new(MemoryWriteTool) as Arc<dyn crate::tool::Tool>,
+            ]),
+            None,
+            root.path().to_path_buf(),
+        );
+        install_shipped(&state, root.path()).await;
+        let attended =
+            super::tests::attended_conversation(&storage, &[(Role::User, "I live in York.")]).await;
+        let first_line = resolve_thread_for_session(storage.as_ref(), attended.id, None)
+            .await
+            .unwrap();
+        let said = storage
+            .list_messages_by_thread(first_line.id)
+            .await
+            .unwrap();
+        let branch = ThreadStore::create_branch(storage.as_ref(), first_line.id, said[0].id, false)
+            .await
+            .unwrap();
+        storage
+            .append_message(swage_storage::model::AppendMessage {
+                client_id: None,
+                thread_id: branch.child_thread_id,
+                turn_id: None,
+                role: Role::User,
+                origin: MessageOrigin::User,
+                delivered: false,
+                content: "My cat is called Tom.".into(),
+                attachments: Vec::new(),
+                agent_id: "gateway".into(),
+            })
+            .await
+            .unwrap();
+        let switching = state.clone();
+        let topic = attended.topic_id;
+        *switch.lock().unwrap() = Some(Box::pin(async move {
+            let plugins = &switching.plugins;
+            match how {
+                "install" => plugins.set_enablement("memory-curator", None, false, None),
+                "topic" => plugins.set_enablement("memory-curator", Some(topic), false, None),
+                _ => {
+                    let mut config = switching.active_config();
+                    config.runtime.memory.curator = false;
+                    *switching.runtime_config.write().unwrap() = config;
+                    return;
+                }
+            }
+            .await
+            .unwrap();
+        }));
+
+        let attended = storage.get_session(attended.id).await.unwrap().unwrap();
+        let passes = curate_attended_session(&state, &attended).await.unwrap();
+
+        assert_eq!(passes.len(), 1, "switched off by {how}");
+        assert_eq!(passes[0].served.served, "plugin memory-curator");
+        assert_eq!(
+            captured.lock().unwrap().len(),
+            1,
+            "no pass on the branch reached the model, switched off by {how}"
+        );
+    }
+}
+
+/// A pass admitted before the curator's plugin was switched off does not
+/// run on the built-in in its place: it fails, its turn settled, and
+/// nothing reaches the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_whose_curator_plugin_was_switched_off_after_admission_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(reply_rounds(1), root.path()).await;
+    install_shipped(&state, root.path()).await;
+    let topic = storage.general_scope().await.unwrap();
+    let curator_session_id = create_curator_session(&state, topic.id, None)
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_enablement("memory-curator", Some(topic.id), false, None)
+        .await
+        .unwrap();
+
+    let failed = run_curator_turn(&state, curator_session_id, "Read this.".into())
+        .await
+        .expect_err("the pass does not run");
+
+    assert!(failed.to_string().contains("switched off"), "{failed}");
+    assert!(captured.lock().unwrap().is_empty());
+    let thread = resolve_thread_for_session(storage.as_ref(), curator_session_id, None)
+        .await
+        .unwrap();
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].state, swage_storage::model::TurnState::Failed);
 }

@@ -153,7 +153,9 @@ is no direct page-editing interface — every change runs through the curator.
 runs no pass over a quiet conversation; an instruction given in the Memory
 tab still runs, because the operator asked for it. Switching off the plugin
 that fills the curator slot (shipped as `memory-curator`), for the install
-or a topic, stops both there. Beside the switch,
+or a topic, stops both there. Either switch takes effect between passes: a
+pass already running finishes, and none after it begins, on a later branch
+of the same conversation included. Beside the switch,
 **Memory curation** sets how many minutes a conversation must be quiet
 before a pass.
 

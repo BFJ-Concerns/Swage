@@ -68,10 +68,16 @@ pub fn curator_switched_off_in(state: &AppState, topic_id: Uuid) -> Option<Strin
     let StepFiller::Plugin { name } = graph.graph.filler_for(TurnSlot::Curator) else {
         return None;
     };
+    curator_plugin_switched_off(state, &name, topic_id)
+}
+
+/// Why `plugin`, filling the curator slot, does not curate in `topic_id`:
+/// the person has switched it off there.
+fn curator_plugin_switched_off(state: &AppState, plugin: &str, topic_id: Uuid) -> Option<String> {
     state
         .plugins
-        .switched_off_for(&name, Some(topic_id))
-        .then(|| format!("the memory curator's plugin '{name}' is switched off here"))
+        .switched_off_for(plugin, Some(topic_id))
+        .then(|| format!("the memory curator's plugin '{plugin}' is switched off here"))
 }
 
 /// Session metadata: for each thread of an attended conversation — its
@@ -458,7 +464,23 @@ async fn run_curator_turn(
             return Err(error);
         }
     };
-    let (body, mut served) = curator_body(state, &config, curator_session_id, turn_id).await;
+    // The curator's plugin can be switched off after the pass was admitted;
+    // the built-in does not run in its place then either.
+    let (body, mut served) = match curator_body(state, &config, curator_session_id, turn_id).await {
+        Ok(body) => body,
+        Err(reason) => {
+            let error = GatewayError::ValidationError(reason);
+            crate::turn::turn_release::settle_failed_turn(
+                state,
+                curator_session_id,
+                turn_id,
+                &error,
+                None,
+            )
+            .await;
+            return Err(error);
+        }
+    };
     let turn = Arc::new(CuratorPassTurn {
         state: state.clone(),
         session_id: curator_session_id,
@@ -575,7 +597,7 @@ async fn curator_body(
     config: &swage_config::ResolvedConfig,
     curator_session_id: Uuid,
     turn_id: Uuid,
-) -> (Option<PluginSlot>, CuratorServing) {
+) -> Result<(Option<PluginSlot>, CuratorServing), String> {
     use swage_protocol::client::turn_graph::{StepFiller, TurnSlot};
     let graph = state.turn_graph.active();
     let filler = graph.graph.filler_for(TurnSlot::Curator);
@@ -585,19 +607,22 @@ async fn curator_body(
         fallback: None,
     };
     let StepFiller::Plugin { name } = &filler else {
-        return (None, served);
+        return Ok((None, served));
     };
     let topic_id = match state.storage.get_session(curator_session_id).await {
         Ok(Some(session)) => session.topic_id,
         Ok(None) => {
             served.fallback = Some("the curator session is gone".into());
-            return (None, served);
+            return Ok((None, served));
         }
         Err(error) => {
             served.fallback = Some(format!("the curator session could not be read: {error}"));
-            return (None, served);
+            return Ok((None, served));
         }
     };
+    if let Some(reason) = curator_plugin_switched_off(state, name, topic_id) {
+        return Err(reason);
+    }
     let draw = crate::plugin::slot::slot_variant(
         state,
         &config.experimentation,
@@ -624,14 +649,14 @@ async fn curator_body(
             });
             served.served = format!("plugin {}", slot.plugin);
             served.fallback = draw.refusal;
-            (Some(slot), served)
+            Ok((Some(slot), served))
         }
         Err(reason) => {
             served.fallback = Some(match draw.refusal {
                 Some(earlier) => format!("{earlier}; {reason}"),
                 None => reason,
             });
-            (None, served)
+            Ok((None, served))
         }
     }
 }
@@ -963,7 +988,7 @@ async fn record_pass(
 /// branch is read from where it parted, since what it holds before that is
 /// a copy of what its parent said, read on the parent. A pass that fails
 /// leaves its thread's stretch, and every thread after it, unread for the
-/// next sweep.
+/// next sweep, as does switching the curator off between passes.
 pub async fn curate_attended_session(
     state: &AppState,
     attended: &Session,
@@ -979,6 +1004,15 @@ pub async fn curate_attended_session(
     );
     let mut passes = Vec::new();
     for (thread_id, parted_at) in threads {
+        // The curator can be switched off while one thread's pass runs: no
+        // pass on a later thread begins.
+        if !curator_runs_unasked(state) {
+            break;
+        }
+        if let Some(reason) = curator_switched_off_in(state, attended.topic_id) {
+            tracing::info!(session = %attended.id, %reason, "no further memory curation pass");
+            break;
+        }
         if let Some(pass) = curate_thread(state, &mut attended, thread_id, parted_at).await? {
             passes.push(pass);
         }
