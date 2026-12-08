@@ -261,6 +261,35 @@ describe("SettingsPage", () => {
     expect(sent.providers.remote).toBeUndefined();
   });
 
+  it("takes up a generation preset a model saved elsewhere uses, and sends it back with the next save", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(configuredProvider());
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { get settingsRevision() { return revisionValue.current; } },
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Homelab proxy"));
+    const live = configuredProvider();
+    live.generation_presets.careful = { max_tokens: null, temperature: 0.2 };
+    live.models["proxy:MixedCase-Model"].generation_preset = "careful";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+
+    vi.useFakeTimers();
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
+      input.value = "added-model";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => buttonNamed("+Add model").click());
+    await vi.advanceTimersByTimeAsync(700);
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0]![0];
+    expect(sent.generation_presets.careful).toBeDefined();
+    expect(sent.models["proxy:MixedCase-Model"].generation_preset).toBe("careful");
+    expect(sent.model_baseline?.generation_presets.careful).toBeDefined();
+  });
+
   it("saves a cleared approval timeout as no timer", async () => {
     const settings = configuredProvider();
     settings.hitl = { timeout: 1, timeout_policy: "reject" };

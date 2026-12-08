@@ -3819,13 +3819,19 @@
       },
       "ModelCatalogueBaseline": {
         "additionalProperties": false,
-        "description": "Providers, models and defaults the Settings page read before editing.",
+        "description": "Providers, models, generation presets and defaults the Settings page\nread before editing.",
         "properties": {
           "default_model": {
             "type": "string"
           },
           "default_provider": {
             "type": "string"
+          },
+          "generation_presets": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/GenerationPresetConfig"
+            },
+            "type": "object"
           },
           "models": {
             "additionalProperties": {
@@ -3844,7 +3850,8 @@
           "default_provider",
           "providers",
           "default_model",
-          "models"
+          "models",
+          "generation_presets"
         ],
         "type": "object"
       },

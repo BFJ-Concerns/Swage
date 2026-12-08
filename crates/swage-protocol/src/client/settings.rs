@@ -528,7 +528,8 @@ pub struct SettingsResponse {
     pub can_restart: bool,
 }
 
-/// Providers, models and defaults the Settings page read before editing.
+/// Providers, models, generation presets and defaults the Settings page
+/// read before editing.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCatalogueBaseline {
@@ -536,6 +537,7 @@ pub struct ModelCatalogueBaseline {
     pub providers: HashMap<String, SaveProviderSettings>,
     pub default_model: String,
     pub models: HashMap<String, ModelSettings>,
+    pub generation_presets: HashMap<String, GenerationPresetConfig>,
 }
 
 /// A general settings save. The sandbox and approval requirements are saved

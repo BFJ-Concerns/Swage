@@ -454,6 +454,12 @@ pub async fn save_settings(
                     request.models,
                     &document.models,
                 )?;
+                request.generation_presets = apply_catalogue_edits(
+                    "Generation preset",
+                    baseline.generation_presets,
+                    request.generation_presets,
+                    &document.generation_presets,
+                )?;
                 if let Some(model) = request.models.get(&request.default_model) {
                     request.default_provider.clone_from(&model.provider_id);
                 }
@@ -1971,6 +1977,7 @@ mod tests {
             providers: stale.providers.clone(),
             default_model: stale.default_model.clone(),
             models: stale.models.clone(),
+            generation_presets: stale.generation_presets.clone(),
         });
         stale.providers.get_mut("local").unwrap().display_name = Some("Local gateway".into());
 
@@ -1987,6 +1994,55 @@ mod tests {
         assert_eq!(saved.default_model, "kept");
         assert_eq!(saved.models["kept"].provider_id, "remote");
         assert!(saved.providers.contains_key("remote"));
+        assert_eq!(
+            saved.providers["local"].display_name.as_deref(),
+            Some("Local gateway")
+        );
+    }
+
+    /// A page that has not seen a model bound to a new generation preset
+    /// elsewhere saves its own edit, and the model keeps its preset.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_keeps_a_generation_preset_added_elsewhere() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let initial = save_settings(&state, succession_settings_request(None))
+            .await
+            .unwrap();
+
+        let mut stale = saved_document(&initial);
+        stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            default_provider: stale.default_provider.clone(),
+            providers: stale.providers.clone(),
+            default_model: stale.default_model.clone(),
+            models: stale.models.clone(),
+            generation_presets: stale.generation_presets.clone(),
+        });
+        stale.providers.get_mut("local").unwrap().display_name = Some("Local gateway".into());
+
+        let mut elsewhere = saved_document(&initial);
+        elsewhere.generation_presets.insert(
+            "careful".into(),
+            serde_json::from_value(json!({"max_tokens": null, "temperature": 0.2})).unwrap(),
+        );
+        elsewhere.models.get_mut("kept").unwrap().generation_preset = Some("careful".into());
+        save_settings(&state, elsewhere).await.unwrap();
+
+        let saved = save_settings(&state, stale).await.unwrap();
+        assert_eq!(
+            saved.models["kept"].generation_preset.as_deref(),
+            Some("careful")
+        );
+        assert!(saved.generation_presets.contains_key("careful"));
         assert_eq!(
             saved.providers["local"].display_name.as_deref(),
             Some("Local gateway")
@@ -2018,6 +2074,7 @@ mod tests {
             providers: removal.providers.clone(),
             default_model: removal.default_model.clone(),
             models: removal.models.clone(),
+            generation_presets: removal.generation_presets.clone(),
         });
         removal.default_provider.clear();
         removal.providers.clear();
