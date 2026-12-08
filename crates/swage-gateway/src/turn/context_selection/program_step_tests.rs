@@ -1202,9 +1202,24 @@ async fn a_step_before_the_model_call_edits_what_each_round_sends() {
     for listed in &audit.events {
         let stored = steps.iter().find(|stored| stored.id == listed.id).unwrap();
         assert_eq!(listed.metadata, stored.metadata);
-        for key in ["input", "result"] {
-            assert!(listed.metadata[key].to_string().contains(&image));
-        }
+        // The step was handed the image on the user's message and returned
+        // those messages unchanged, with the reminder after them.
+        let given = listed.metadata["input"]["messages"].as_array().unwrap();
+        let returned = listed.metadata["result"]["messages"].as_array().unwrap();
+        let carrying: Vec<_> = given
+            .iter()
+            .map(ToString::to_string)
+            .filter(|message| message.contains(&image))
+            .collect();
+        assert_eq!(carrying.len(), 1, "{given:?}");
+        assert!(carrying[0].contains("Hello"), "{given:?}");
+        assert_eq!(returned.len(), given.len() + 1);
+        assert_eq!(&returned[..given.len()], &given[..]);
+        assert!(
+            returned[given.len()]
+                .to_string()
+                .contains("keep to the brief")
+        );
     }
     // The record keeps the messages each visit was given: the first
     // before any reminder, the second with the tool result in it.

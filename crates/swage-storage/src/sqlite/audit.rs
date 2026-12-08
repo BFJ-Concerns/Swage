@@ -211,9 +211,11 @@ mod tests {
 
         let storage = SqliteStorage::in_memory().unwrap();
         let year = Utc::now().format("%Y").to_string();
-        storage
-            .registered_secret_values()
-            .replace(vec![year.clone(), "completed".into()]);
+        storage.registered_secret_values().replace(vec![
+            year.clone(),
+            "completed".into(),
+            "turn".into(),
+        ]);
 
         let created = storage
             .create_audit_event(NewAuditEvent {
@@ -228,6 +230,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(created.entity_kind, "turn");
         assert_eq!(created.event_kind, "step_completed");
         assert_eq!(created.summary, "[REDACTED_SECRET] in [REDACTED_SECRET]");
         assert_eq!(created.metadata["outcome"], "[REDACTED_SECRET]");
