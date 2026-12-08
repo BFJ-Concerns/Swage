@@ -528,10 +528,12 @@ pub struct SettingsResponse {
     pub can_restart: bool,
 }
 
-/// Model catalogue the Settings page read before making its edits.
+/// Providers, models and defaults the Settings page read before editing.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCatalogueBaseline {
+    pub default_provider: String,
+    pub providers: HashMap<String, SaveProviderSettings>,
     pub default_model: String,
     pub models: HashMap<String, ModelSettings>,
 }

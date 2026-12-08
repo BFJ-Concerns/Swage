@@ -249,11 +249,7 @@
     return models;
   }
 
-  // The request a save sends: the fields a save takes, read from the working
-  // copy, with each refused field as it was last saved.
-  function saveRequest(current: SettingsResponse, last: SettingsResponse): SettingsPayload {
-    const refused = fieldRefusals(current, last);
-    const presets = presetsForSave(current, last);
+  function providersForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["providers"] {
     const providers: SettingsPayload["providers"] = {};
     for (const [id, provider] of Object.entries(current.providers)) {
       providers[id] = {
@@ -270,9 +266,16 @@
         plaintext_credentials: provider.plaintext_credentials,
       };
     }
+    return providers;
+  }
+
+  // Refused fields are sent as they stood at the last save.
+  function saveRequest(current: SettingsResponse, last: SettingsResponse): SettingsPayload {
+    const refused = fieldRefusals(current, last);
+    const presets = presetsForSave(current, last);
     return JSON.parse(JSON.stringify({
       default_provider: current.default_provider,
-      providers,
+      providers: providersForSave(current, last),
       default_model: current.default_model,
       models: modelsForSave(current, last, presets),
       generation_presets: presets,
@@ -288,34 +291,46 @@
     }
     const replacement = Object.keys(settings.models).sort()[0] ?? "";
     settings.default_model = replacement;
-    settings.default_provider = replacement ? settings.models[replacement].provider_id : "";
+    if (replacement) {
+      settings.default_provider = settings.models[replacement].provider_id;
+    } else if (!settings.providers[settings.default_provider]) {
+      settings.default_provider = "";
+    }
   }
 
   type ModelCatalogue = Pick<SettingsResponse, "models" | "default_model" | "default_provider">;
 
   function adoptCatalogue(draft: ModelCatalogue, baseline: ModelCatalogue, live: ModelCatalogue): void {
-    const models = { ...live.models };
-    for (const id of Object.keys(baseline.models)) {
-      if (!(id in draft.models)) delete models[id];
-    }
-    for (const [id, edited] of Object.entries(draft.models)) {
-      const original = baseline.models[id];
-      if (!original) {
-        models[id] = edited;
-        continue;
-      }
-      const fields = Object.entries(edited).filter(([key, value]) =>
-        JSON.stringify(value) !== JSON.stringify(original[key as keyof typeof original]));
-      const removed = Object.keys(original).filter(key => !(key in edited));
-      if (fields.length === 0 && removed.length === 0) continue;
-      models[id] = { ...(models[id] ?? original), ...Object.fromEntries(fields) };
-      for (const key of removed) Reflect.deleteProperty(models[id], key);
-    }
-    if (draft.default_model === baseline.default_model) {
+    draft.models = adoptRows(draft.models, baseline.models, live.models);
+    if (draft.default_model === baseline.default_model && draft.default_provider === baseline.default_provider) {
       draft.default_model = live.default_model;
       draft.default_provider = live.default_provider;
     }
-    draft.models = models;
+  }
+
+  function adoptRows<Row extends object>(
+    draft: Record<string, Row>,
+    baseline: Record<string, Row>,
+    live: Record<string, Row>,
+  ): Record<string, Row> {
+    const rows = { ...live };
+    for (const id of Object.keys(baseline)) {
+      if (!(id in draft)) delete rows[id];
+    }
+    for (const [id, edited] of Object.entries(draft)) {
+      const original = baseline[id];
+      if (!original) {
+        rows[id] = edited;
+        continue;
+      }
+      const fields = Object.entries(edited).filter(([key, value]) =>
+        JSON.stringify(value) !== JSON.stringify(original[key as keyof Row]));
+      const removed = Object.keys(original).filter(key => !(key in edited));
+      if (fields.length === 0 && removed.length === 0) continue;
+      rows[id] = { ...(rows[id] ?? original), ...Object.fromEntries(fields) };
+      for (const key of removed) Reflect.deleteProperty(rows[id], key);
+    }
+    return rows;
   }
 
   let readSettingsRevision = 0;
@@ -327,17 +342,20 @@
     void fetchSettings().then(live => {
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       adoptCatalogue(settings, baseline, live);
-      saved = { ...baseline, models: live.models, model_effort_levels: live.model_effort_levels, default_model: live.default_model, default_provider: live.default_provider };
+      settings.providers = adoptRows(settings.providers, baseline.providers, live.providers);
+      saved = { ...baseline, providers: live.providers, models: live.models, model_effort_levels: live.model_effort_levels, default_model: live.default_model, default_provider: live.default_provider };
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
+      previous.providers = providersForSave(live, live);
       savedRequest = JSON.stringify(previous);
-    }).catch(err => console.error("Failed to refresh model settings:", err));
+    }).catch(err => console.error("Failed to refresh provider and model settings:", err));
   });
 
   async function persist(): Promise<boolean> {
     if (!settings || !saved || isPersisting) return false;
     normaliseDefaultModel();
     const request = saveRequest(settings, saved);
+    const sentProviders = $state.snapshot(settings.providers);
     const sentDraft = JSON.stringify(request);
     const archiveDelay = request.sessions?.archive_after_days;
     const archiveDelayChanged = archiveDelay !== saved.sessions.archive_after_days;
@@ -350,26 +368,20 @@
       const answer = await saveSettings({
         ...request,
         model_baseline: {
+          default_provider: saved.default_provider,
+          providers: providersForSave(saved, saved),
           default_model: saved.default_model,
           models: JSON.parse(JSON.stringify(saved.models)),
         },
       });
-      // A pasted key is stored now: the field returns to naming the stored
-      // credential, unless another key was typed while it was saving.
       const stored: SettingsPayload = structuredClone(request);
-      for (const [id, sent] of Object.entries(stored.providers)) {
-        const provider = settings.providers[id];
-        const answered = answer.providers[id];
-        if (!provider || !answered) continue;
-        if (sent.api_key && provider.api_key === sent.api_key) provider.api_key = "";
-        if (provider.api_key_secret_ref === sent.api_key_secret_ref) {
-          provider.api_key_secret_ref = answered.api_key_secret_ref;
-          provider.has_credential = answered.has_credential;
+      for (const [id, sent] of Object.entries(request.providers)) {
+        if (sent.api_key?.trim() && answer.providers[id]) {
+          providerCredentialRevisions[id] = (providerCredentialRevisions[id] ?? 0) + 1;
         }
-        if (sent.api_key?.trim()) providerCredentialRevisions[id] = (providerCredentialRevisions[id] ?? 0) + 1;
-        if (sent.api_key) sent.api_key = "";
-        sent.api_key_secret_ref = answered.api_key_secret_ref;
       }
+      settings.providers = adoptRows(settings.providers, sentProviders, answer.providers);
+      stored.providers = providersForSave(answer, answer);
       adoptCatalogue(settings, request, answer);
       adoptCatalogue(stored, request, answer);
       settings.restart_required = answer.restart_required;

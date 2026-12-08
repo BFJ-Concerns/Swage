@@ -34,7 +34,7 @@ export function watchSessionList(
   }
 
   channel.onSignal((event) => {
-    if (event.type === "session_updated" || event.type === "lagged") scheduleRefresh();
+    if (event.type === "session_updated" || event.type === "settings_changed" || event.type === "lagged") scheduleRefresh();
   });
   channel.onReconnect(scheduleRefresh);
   document.addEventListener("visibilitychange", scheduleRefresh);
