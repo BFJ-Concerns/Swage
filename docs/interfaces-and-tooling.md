@@ -1479,7 +1479,9 @@ After a successful read, the invocation can still read other declared
 secrets and log messages. A tool-call hook that reads a secret leaves the
 original call in place if it attempts a rewrite. A provider reply that
 reads a secret can return text and reasoning. A tool call in that reply
-fails the translation.
+fails the translation. A reply control that reads a secret can return its
+message but cannot ask for a fresh reply: the control fails, and no reply
+starts.
 
 #### Model provider adapters
 
