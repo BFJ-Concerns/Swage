@@ -23,6 +23,7 @@ use super::budget::validate_budget;
 use super::engine_supervision::launch_existing_run;
 use super::internal;
 use super::resolution::{InlineWorkflowIdentity, resolve_workflow_by_id};
+use crate::turn_graph::steps::StepFailure;
 
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
@@ -90,7 +91,8 @@ impl SessionRunBounds {
 /// `args` and wait for its result: a turn-graph step filled by a workflow. The run is
 /// an ordinary run — recorded, budgeted, inspectable — whose return value
 /// is the step's output; a run that does not complete within `wait`, or
-/// ends any other way, is the step's failure. A run for a session holds no
+/// ends any other way, is the step's failure, told in the script's own words
+/// where the script threw. A run for a session holds no
 /// more authority than a run that session dispatched, and a step abandoned
 /// before its run ends — the turn stopped — cancels the run. A run for a
 /// session runs in that session's topic. A run serving the step `graph_step`
@@ -104,23 +106,29 @@ pub(crate) async fn run_saved_workflow_for_slot(
     catalogue_topic_id: Option<Uuid>,
     inherited_model: Option<String>,
     graph_step: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<Value, StepFailure> {
+    let host = |error: String| StepFailure::host(error);
     let general = state
         .topic_store
         .general_scope()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| host(error.to_string()))?;
     let script = state
         .storage
         .list_workflow_scripts(general.id)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| host(error.to_string()))?
         .into_iter()
         .find(|script| script.name == name)
-        .ok_or_else(|| format!("no saved workflow named '{name}' in the general scope"))?;
+        .ok_or_else(|| {
+            host(format!(
+                "no saved workflow named '{name}' in the general scope"
+            ))
+        })?;
     let workflow = resolve_workflow_by_id(&state, script.id, None)
-        .await?
-        .ok_or_else(|| format!("workflow '{name}' could not be resolved"))?;
+        .await
+        .map_err(host)?
+        .ok_or_else(|| host(format!("workflow '{name}' could not be resolved")))?;
     // A run for a session runs in that session's topic, so its workers and
     // the bounds they inherit resolve against the same topic-specific
     // definitions that govern the serving turn.
@@ -130,8 +138,8 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 .storage
                 .get_session(id)
                 .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("calling session {id} no longer exists"))?,
+                .map_err(|error| host(error.to_string()))?
+                .ok_or_else(|| host(format!("calling session {id} no longer exists")))?,
         ),
         None => None,
     };
@@ -142,7 +150,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     let (topic_id, bounds) = match session {
         Some(session) => (
             session.topic_id,
-            SessionRunBounds::of(&state, &session).await?,
+            SessionRunBounds::of(&state, &session).await.map_err(host)?,
         ),
         None => (workflow.topic_id, SessionRunBounds::default()),
     };
@@ -171,7 +179,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
         }),
     )
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| host(error.to_string()))?;
     // Until the run ends, the step owns it: a step that stops waiting —
     // timed out, or its turn stopped — cancels it, so it neither holds a run
     // slot nor delivers to no one later.
@@ -186,8 +194,8 @@ pub(crate) async fn run_saved_workflow_for_slot(
             .storage
             .get_workflow_run(run.id)
             .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("run {} vanished", run.id))?;
+            .map_err(|error| host(error.to_string()))?
+            .ok_or_else(|| host(format!("run {} vanished", run.id)))?;
         match record.state.as_str() {
             "running" | "parked" => {}
             "completed" => {
@@ -196,18 +204,24 @@ pub(crate) async fn run_saved_workflow_for_slot(
             }
             other => {
                 owned.run_id = None;
-                return Err(format!(
-                    "workflow '{name}' ended {other}: {}",
-                    record.error_message.unwrap_or_default()
-                ));
+                let error = record.error_message.unwrap_or_default();
+                let recorded = format!("workflow '{name}' ended {other}: {error}");
+                // A script that threw said why, in its own words; any other
+                // ending is the run's, not the step's.
+                return Err(
+                    match swage_workflow::WorkflowEngineError::thrown_by_script(&error) {
+                        Some(thrown) if other == "failed" => StepFailure::told(recorded, thrown),
+                        _ => StepFailure::host(recorded),
+                    },
+                );
             }
         }
         if started.elapsed() >= wait {
-            return Err(format!(
+            return Err(host(format!(
                 "workflow '{name}' did not complete within {}s; the run {} is cancelled",
                 wait.as_secs(),
                 run.id
-            ));
+            )));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }

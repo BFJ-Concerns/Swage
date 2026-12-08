@@ -465,15 +465,17 @@ impl PluginSlot {
     /// under, so it reads a secret its serving revision is granted and is
     /// refused one it is not, each delivery recorded as a body's is. The
     /// answer says whether the step read a secret, which decides whether it
-    /// may still choose a tool call.
+    /// may still choose a tool call. What the plugin's script threw is the
+    /// step's own word on why it failed.
     pub(crate) async fn transform(
         &self,
         function: &str,
         input: &Value,
-    ) -> Result<StepReturn, String> {
+    ) -> Result<StepReturn, crate::turn_graph::steps::StepFailure> {
+        use crate::turn_graph::steps::StepFailure;
         let host = self
             .invocation_host("slot", function)
-            .map_err(|error| format!("{}: {error}", self.plugin))?;
+            .map_err(|error| StepFailure::host(format!("{}: {error}", self.plugin)))?;
         let read_secret = Arc::new(AtomicBool::new(false));
         let host = Arc::new(SecretReadWatch {
             inner: host,
@@ -485,7 +487,16 @@ impl PluginSlot {
             .await
             .map_err(|error| {
                 self.note_failure(function, &error);
-                format!("{}: {error}", self.plugin)
+                let recorded = format!("{}: {error}", self.plugin);
+                match error {
+                    // What the script threw is its message's first line;
+                    // the stack beneath it stays in the record.
+                    swage_plugin::PluginError::Script(thrown) => {
+                        let message = thrown.lines().next().unwrap_or_default().to_owned();
+                        StepFailure::told(recorded, message)
+                    }
+                    _ => StepFailure::host(recorded),
+                }
             })?;
         Ok(StepReturn {
             value,

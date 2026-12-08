@@ -236,7 +236,7 @@ async fn run_summary_workflow(
         None,
     ))
     .await
-    .map_err(SuccessionError::Summariser)
+    .map_err(|failure| SuccessionError::Summariser(failure.to_string()))
 }
 
 fn summary_text(value: serde_json::Value) -> Result<String, SuccessionError> {

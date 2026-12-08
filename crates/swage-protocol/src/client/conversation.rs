@@ -108,10 +108,15 @@ impl ToolExecution {
 /// the call's tool or arguments and the replacement passed every gate. The
 /// field is absent where the call was handed over as raised, where nothing
 /// was handed over, and where the call was refused after it was handed over
-/// (a location it then asked for was refused, so it ran nothing);
-/// [`ToolExecution`] says which, and how far the work got. The arguments are the ones the gates checked, before any secret
-/// they refer to is resolved, and a carrier masks them as it masks the
-/// raised call's arguments; nothing bounds the size of either.
+/// (a location it then asked for was refused or left unanswered, so it ran
+/// nothing). Read beside the call's [`ToolExecution`], the record tells
+/// apart a replacement that ran (its stage started, finished or unknown),
+/// one handed over and stopped before its execution began (stage
+/// `not_started`, the field still present), and a call that ran nothing
+/// because it was refused (outcome `refused`, the field absent). The
+/// arguments are the ones the gates checked, before any secret they refer
+/// to is resolved, and a carrier masks them as it masks the raised call's
+/// arguments; nothing bounds the size of either.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct ToolInvocation {
     pub tool: String,
