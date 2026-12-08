@@ -410,16 +410,19 @@ fn fmt_check() -> Result<()> {
 }
 
 fn check() -> Result<()> {
-    setup()?;
     run_command(
         "Checking Rust workspace",
         command("cargo", ["check", "--workspace", "--all-targets"]),
     )?;
+    check_frontend_types()
+}
+
+fn check_frontend_types() -> Result<()> {
+    setup()?;
     run_command(
         "Checking frontend types",
         npm_command(FRONTEND_DIR, ["run", "check"]),
-    )?;
-    Ok(())
+    )
 }
 
 fn clippy() -> Result<()> {
@@ -441,11 +444,15 @@ fn clippy() -> Result<()> {
 
 /// The fast, pre-test gate. Keep every static check here so builders have one
 /// command that catches branch drift before the full verification gate.
+///
+/// Clippy over every target is the gate's Rust type check: it compiles all
+/// that `cargo check --workspace --all-targets` would and reports the same
+/// errors, so the gate does not compile the workspace a second time for it.
 fn check_gate() -> Result<()> {
     check_tracked_local_state()?;
     check_tracker_tags()?;
     fmt_check()?;
-    check()?;
+    check_frontend_types()?;
     check_frontend_design_tokens()?;
     check_shipped_workflows_parse()?;
     clippy()
@@ -1648,7 +1655,7 @@ mod tests {
             "check_tracked_local_state" => "Tracked-local-state check",
             "check_tracker_tags" => "Tracker-tag check",
             "fmt_check" => "Format check",
-            "check" => "Type check",
+            "check_frontend_types" => "Frontend type check",
             "check_frontend_design_tokens" => "Frontend design-token check",
             "check_shipped_workflows_parse" => "Shipped-workflow parse check",
             "clippy" => "Clippy",
