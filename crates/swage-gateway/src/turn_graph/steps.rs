@@ -282,14 +282,13 @@ impl StepRunner {
                     Some(&call.step.id),
                 ));
                 // Stopping the turn drops the wait, which cancels the run.
-                let ran = match &self.serving.stop {
+                match &self.serving.stop {
                     Some(stop) => tokio::select! {
                         result = run => result,
-                        () = stop.cancelled() => Err("the turn was stopped".into()),
+                        () = stop.cancelled() => Err(StepFailure::host("the turn was stopped")),
                     },
                     None => run.await,
-                };
-                ran.map_err(StepFailure::host)
+                }
             }
             StepFiller::Builtin => {
                 Err(StepFailure::host("the kernel has no added step of its own"))
