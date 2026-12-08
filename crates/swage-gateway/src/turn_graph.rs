@@ -578,13 +578,17 @@ impl TurnGraphService {
 /// What the kernel's point for `slot` runs besides its own implementation:
 /// the context-program point composes through a plugin's isolate on the
 /// turn's thread; the succession point takes a plugin or a saved workflow;
-/// the other points take no filler yet, and a declaration naming one for
-/// them is refused rather than recorded as serving.
+/// the curation pass takes a plugin; the other points take no filler yet,
+/// and a declaration naming one for them is refused rather than recorded as
+/// serving.
 fn takes(slot: TurnSlot, filler: &StepFiller) -> bool {
     matches!(
         (slot, filler),
         (_, StepFiller::Builtin)
-            | (TurnSlot::ContextProgram, StepFiller::Plugin { .. })
+            | (
+                TurnSlot::ContextProgram | TurnSlot::Curator,
+                StepFiller::Plugin { .. }
+            )
             | (
                 TurnSlot::Succession,
                 StepFiller::Plugin { .. } | StepFiller::Workflow { .. }
@@ -611,11 +615,9 @@ fn removable(slot: TurnSlot) -> bool {
 
 fn takes_description(slot: TurnSlot) -> &'static str {
     match slot {
-        TurnSlot::ContextProgram => "the kernel's own or a plugin",
+        TurnSlot::ContextProgram | TurnSlot::Curator => "the kernel's own or a plugin",
         TurnSlot::Succession => "the kernel's own, a plugin or a saved workflow",
-        TurnSlot::ModelCall | TurnSlot::ToolDispatch | TurnSlot::Curator | TurnSlot::Judge => {
-            "the kernel's own only"
-        }
+        TurnSlot::ModelCall | TurnSlot::ToolDispatch | TurnSlot::Judge => "the kernel's own only",
     }
 }
 
@@ -1203,7 +1205,7 @@ mod tests {
                 .failure
                 .as_deref()
                 .unwrap()
-                .contains("slot 'curator' takes the kernel's own only"),
+                .contains("slot 'curator' takes the kernel's own or a plugin"),
             "{refused:?}"
         );
         let mut composed = TurnGraph::shipped();
