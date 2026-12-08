@@ -21,9 +21,10 @@ pub(crate) async fn save_inline_result_images(result: &mut Value, ctx: &dyn Tool
         let path =
             tool_output_artifact_path(ctx, &format!("image-{}.{}", image.index, image.extension));
         // A write that fails, or is dropped with the turn while under way,
-        // removes its file. An image already saved stays in the call's tool
-        // output whether or not the result naming it is then recorded, and
-        // a gateway killed mid-write leaves its partial file.
+        // tries to remove its file, logging a removal that fails. An image
+        // already saved stays in the call's tool output whether or not the
+        // result naming it is then recorded, and a gateway killed mid-write
+        // leaves its partial file.
         let saved = async {
             let (mut file, pending) =
                 create_pending_tool_output_artifact(ctx, &path.absolute).await?;

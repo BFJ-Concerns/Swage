@@ -1419,9 +1419,10 @@ call's working directory, tool output or granted paths reach — a location
 approved for a call during the turn, or remembered for the session, among
 them — and never in
 a private place — the gateway's data root or the operator's stores of keys
-and credentials — unless a grant names that place itself. The file is
-opened without following a symbolic link anywhere on its path. Once the call
-returns, each entry names the absolute path its image is read from, with its
+and credentials — unless a grant names that place itself. A symbolic link
+in the location that reaches the file, or above it, is followed; below that
+location, the file is opened without following one, and a path that goes up
+with `..` is refused. Once the call returns, each entry names the absolute path its image is read from, with its
 `media_type`, and its `width` and `height` where the file's header gives
 them; an entry whose image cannot be taken says why under `not_attached`,
 and the call still stands.
