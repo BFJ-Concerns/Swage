@@ -468,6 +468,32 @@ row as **Earlier reasoning**.
 - A Settings save or a `model_provider` `update` applies from each
   session's next turn; a hand edit of `config.toml` needs a restart.
 
+### Supplied reasoning
+
+Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
+(`swage-protocol/src/client/settings.rs`), resolved by
+`ModelEndpointConfig::accepts_supplied_reasoning` and
+`::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
+`ModelAnswer { answer, why }`: the model's own value, else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`.
+
+| Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
+|---|---|---|---|
+| `openai` | true | `reasoning_content` on the assistant message, unless the message's own reasoning is sent | true |
+| `anthropic` | false | unsigned `{"type":"thinking","thinking"}` block after any sent-back thinking | false |
+| `openai-responses` | false | `{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text"}]}` item before the message | true |
+| `google` | false | `{"text","thought":true}` part opening the content | true |
+| `openrouter` | false | as `openai` | true |
+| `codex`, `plugin` | false | plugin adapter: the field stays on the handed message only when accepted | true |
+
+- `ProviderConfig::with_supplied_reasoning` (set in `startup.rs` provider
+  construction) carries the resolved answer; `with_accepted_reasoning`
+  strips `ProviderMessage.supplied_reasoning` before each adapter builds
+  its body, so the request snapshot the inspector shows matches what was
+  sent.
+- `ResolvedConfig::session_model()` gives the `SessionModel` that
+  `swage.model()` answers.
+
 ## Provider credentials
 
 A provider entry in `config.toml` has two credential fields
@@ -1274,7 +1300,16 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     returns in the shape given or as `{role, content}` text, never a tool
     result as text. At least one message is required, and every tool round
     must be whole. Later rounds build on the returned messages; the stored
-    record is unchanged. It runs every round, after the `context_program`
+    record is unchanged. An assistant message may carry
+    `supplied_reasoning` (`ProviderMessage` field, or on `{role, content}`
+    text); `swage_core::step_message` refuses it on another role or beside
+    non-empty `reasoning`, and treats blank as none. Where the turn's model
+    does not accept supplied reasoning, `record_unaccepted_reasoning`
+    (`turn_graph/model_call.rs`) writes a `supplied_reasoning_left_out`
+    audit event (`turn_id`, `round`, `model`, `messages` positions, `why`)
+    and the adapter omits it; the messages keep it. A returned request is
+    read message by message (`accept_request_value`), so a refusal names
+    its position. It runs every round, after the `context_program`
     after steps. On Codex it runs once per turn, over the context the thread
     is handed. A failed or refused step leaves the messages unchanged.
   - `model_call`, after: receives each round's `ModelReply`
@@ -1603,6 +1638,17 @@ whose grant is absent is not defined:
 
 Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
 when the plugin has the `tools` grant.
+
+`swage.model()` needs no grant: `PluginHost::model` answers a
+`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
+in a slot, step or hook serving a turn (`ServingTurn::session_model`) and in
+a reply control (the conversation's `ResolvedConfig::session_model()`);
+other hosts refuse with `HostCapabilityError`. `TextRole` (`system`, `user`,
+`assistant`) types the text form of `StepMessage` and
+`swage.complete` messages; `plugin-isolate.json` carries `StepMessage`,
+`SessionModel`, `ContextProgramInput` and `ContextProgramOutput`, whose
+`rendered_messages` and `messages` are typed as `StepMessage` and read one
+at a time through `swage_core::step_message_value`.
 
 Always present: `swage.log(message)` and the registration functions. Every
 declared item needs its handler, or loading fails naming it:

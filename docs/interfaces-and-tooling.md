@@ -465,6 +465,43 @@ that model; after hand-editing `config.toml`, restart the gateway. An agent
 granted `model_provider` can also read and change it (see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
+### Reasoning a plugin supplies
+
+A plugin's step before the model call can give an assistant message
+reasoning it wrote, or that another model call produced (see
+[The turn graph](#the-turn-graph)). Two answers about each model decide
+what such a plugin can do, and a plugin reads both with `swage.model()`:
+
+- **Accepts supplied reasoning**: whether the model takes reasoning it did
+  not produce. Where it does, each adapter sends the reasoning in its
+  provider's own form; where it does not, the reasoning is left out and the
+  turn's record says why.
+- **Drops earlier reasoning**: whether the provider drops reasoning from
+  replies before the latest message the person sent, so that a plugin that
+  wants the model to keep seeing it supplies it again.
+
+| Protocol | Accepts supplied reasoning | Sent as | Drops earlier reasoning |
+|---|---|---|---|
+| `openai` | Yes | `reasoning_content` on the assistant message | Yes |
+| `anthropic` | No | A `thinking` block with no signature | No |
+| `openai-responses` | No | A `reasoning` item with a `reasoning_text` part | Yes |
+| `google` | No | A part marked `thought` | Yes |
+| `openrouter` | No | `reasoning_content` on the assistant message | Yes |
+| `codex`, `plugin` | No | Not sent; a plugin adapter is handed it only where the model accepts it | Yes |
+
+These are defaults for the protocol. A model whose endpoint behaves
+otherwise, such as an Anthropic-compatible server that takes unsigned
+thinking, sets either answer in `config.toml`:
+
+```toml
+[models.entries.local.capabilities]
+accepts_supplied_reasoning = true
+drops_earlier_reasoning = false
+```
+
+Restart the gateway after hand-editing `config.toml`. Settings keeps both
+values when it saves a model.
+
 ## Provider credentials
 
 A provider entry has two credential fields, checked in order:
@@ -1770,7 +1807,20 @@ workflow:
   them, so an edit made on one round stays made on the next, which also
   carries that round's reply and tool results. The model, its limits and
   the tools offered stay the turn's, and the stored calls, results and
-  reply are unchanged. A before step runs on every round, the first
+  reply are unchanged. An assistant message, in either shape, may carry
+  `supplied_reasoning`: text the model is sent as the reasoning that led to
+  that message, in its provider's own form, where the model accepts
+  supplied reasoning (see
+  [Reasoning a plugin supplies](#reasoning-a-plugin-supplies)). A step
+  learns whether it does, and why, from `swage.model()`. Where the model
+  does not, the round leaves the reasoning out, and a
+  `supplied_reasoning_left_out` audit event names the turn, round, model,
+  the messages that carried it and why. The message keeps it, so the next
+  round's step receives what it returned. Supplied reasoning on a message
+  that is not the assistant's, or beside the model's own `reasoning` on the
+  same message, is refused: clear `reasoning` to supply it in its place.
+  The inspector's provider request shows the reasoning as it was sent.
+  A before step runs on every round, the first
   included, after the steps after `context_program`. On the Codex runtime
   it runs once a turn, over the context the thread is handed, because
   Codex makes its own rounds inside the thread. A before step that fails,
@@ -1817,6 +1867,13 @@ identify the captured graph revision, turn, site, step, implementation,
 outcome, the input the step received and its result for every site.
 Ordinary and delegated turns use these steps; succession steps run only
 when the turn's history is eligible.
+
+Any plugin, without a grant, reads the model the conversation is served by
+with `swage.model()`, in a slot body, a step, a hook or a reply control: `{ model,
+accepts_supplied_reasoning, drops_earlier_reasoning }`, the model by its
+catalogue name and each answer as `{ answer, why }`, `why` a sentence the
+plugin may show a person. Elsewhere, such as in a tool, it is refused with
+`HostCapabilityError`.
 
 A plugin filling a slot runs in its isolate with the `model` grant's
 `swage.complete({ messages, model?, max_tokens?, temperature? })` answered
