@@ -47,7 +47,12 @@ pub(crate) async fn for_turn(
             RECORD,
             &error,
         )
-        .await?;
+        .await
+        .map_err(|gap_error| {
+            GatewayError::RuntimeError(format!(
+                "conversation position record lost ({error}) and the loss could not be recorded: {gap_error}"
+            ))
+        })?;
     }
     Ok(Some(position))
 }
@@ -56,7 +61,9 @@ pub(crate) async fn for_turn(
 mod tests {
     use std::sync::Arc;
 
-    use swage_storage::store::{AuditStore, SessionStore, ThreadStore};
+    use swage_core::Role;
+    use swage_storage::store::{AuditStore, MessageStore, SessionStore, ThreadStore};
+    use swage_storage::{MessageOrigin, NewMessage};
 
     use super::*;
     use crate::test_support::{MockStorage, make_state_with_storage};
@@ -105,13 +112,26 @@ mod tests {
         let storage = Arc::new(MockStorage::new());
         let (session, thread_id) = session_on_thread(&storage).await;
         let turn_id = Uuid::new_v4();
+        storage
+            .create_message(NewMessage {
+                thread_id,
+                attachments: Vec::new(),
+                turn_id: Some(Uuid::new_v4()),
+                role: Role::Assistant,
+                origin: MessageOrigin::Assistant,
+                delivered: false,
+                content: "An earlier reply.".to_owned(),
+                position: 0,
+                agent_id: session.agent_id.clone(),
+            })
+            .await
+            .unwrap();
         storage.fail_audit_writes_of("conversation_position_recorded");
-        assert!(
-            for_turn(storage.as_ref(), &session, thread_id, turn_id)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        let served = for_turn(storage.as_ref(), &session, thread_id, turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(served.prior_assistant_replies, 1);
         let gaps = events_of(&storage, "turn_record_degraded").await;
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].entity_id, turn_id.to_string());
@@ -124,10 +144,13 @@ mod tests {
         let (mut session, thread_id) = session_on_thread(&storage).await;
         let turn_id = Uuid::new_v4();
         storage.fail_audit_writes();
+        let error = for_turn(storage.as_ref(), &session, thread_id, turn_id)
+            .await
+            .unwrap_err();
         assert!(
-            for_turn(storage.as_ref(), &session, thread_id, turn_id)
-                .await
-                .is_err()
+            error
+                .to_string()
+                .contains("conversation position record lost")
         );
 
         session.origin = SessionOrigin::MemoryCuration {
