@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 use super::DiscoveredModel;
 use crate::error::ApiError;
+use swage_protocol::client::settings::ListedCapabilities;
 
 #[derive(Deserialize)]
 struct Page {
@@ -62,8 +63,10 @@ pub(super) async fn discover_models(
         let page: Page = response.json().await.map_err(discovery_error)?;
         models.extend(page.data.into_iter().map(|model| DiscoveredModel {
             id: model.id,
-            name: model.display_name,
-            context_window: None,
+            listed: ListedCapabilities {
+                name: Some(model.display_name),
+                ..ListedCapabilities::default()
+            },
         }));
         if !page.has_more {
             return Ok(models);

@@ -690,6 +690,19 @@
           "type": "object"
         },
         {
+          "description": "Reasoning switched on, for a model whose control is only a switch:\nit reasons at its own depth, since it takes no level.",
+          "properties": {
+            "kind": {
+              "const": "enabled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "No control sent: the model declares none.",
           "properties": {
             "kind": {
@@ -703,6 +716,35 @@
           "type": "object"
         }
       ]
+    },
+    "EffortParameters": {
+      "additionalProperties": false,
+      "description": "Where a request puts a model's effort: the field its level goes in and\nthe field that switches its reasoning on or off. A model that names\nneither takes its level in its adapter's own field (`reasoning_effort`\non Chat Completions) and is switched off through that field's `none`.",
+      "properties": {
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field the level's name is sent in; absent, the adapter's own."
+        },
+        "switch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
+        }
+      },
+      "type": "object"
     },
     "ElementReport": {
       "properties": {
@@ -911,8 +953,28 @@
           "type": "string"
         },
         {
+          "const": "listing",
+          "description": "What the provider's model listing declares for the model.",
+          "type": "string"
+        },
+        {
           "const": "adapter",
           "description": "The provider adapter's account of the model's documented limit.",
+          "type": "string"
+        }
+      ]
+    },
+    "ParameterPlacement": {
+      "description": "Where a request field sits.",
+      "oneOf": [
+        {
+          "const": "body",
+          "description": "At the top level of the request body.",
+          "type": "string"
+        },
+        {
+          "const": "chat_template_kwargs",
+          "description": "Inside the body's `chat_template_kwargs` object, which a server\nrunning an open model's chat template passes to the template.",
           "type": "string"
         }
       ]
@@ -1594,6 +1656,23 @@
       },
       "type": "object"
     },
+    "RequestParameter": {
+      "additionalProperties": false,
+      "description": "One field of a request body, named by its key and where it sits.",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "placement": {
+          "$ref": "#/$defs/ParameterPlacement"
+        }
+      },
+      "required": [
+        "key",
+        "placement"
+      ],
+      "type": "object"
+    },
     "RequireApprovalEntry": {
       "anyOf": [
         {
@@ -1658,6 +1737,17 @@
             "string",
             "null"
           ]
+        },
+        "parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The fields the control was put in, where the model names its own;\nabsent, the adapter's own field carried it."
         },
         "requested": {
           "$ref": "#/$defs/Effort",

@@ -1247,7 +1247,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut selection = match fixed_selection {
             Some(selection) => selection,
             None => {
-                let model = target_resolved.models.default_model().cloned();
+                let model = target_resolved
+                    .models
+                    .default_model()
+                    .cloned()
+                    .map(Box::new);
                 DelegatedSelection {
                     model_key: target_resolved.models.default.clone(),
                     model_id: if target_resolved.default_model_id().is_empty() {
@@ -1271,7 +1275,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             target_resolved
                 .models
                 .entries
-                .insert(selection.model_key.clone(), model.clone());
+                .insert(selection.model_key.clone(), model.as_ref().clone());
             if let Some(id) = &model.generation_preset {
                 target_resolved.generation.presets.remove(id);
                 if let Some(preset) = &selection.preset {

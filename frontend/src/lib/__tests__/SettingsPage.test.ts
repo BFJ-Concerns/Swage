@@ -29,6 +29,8 @@ const protocolDefaults = {
   drops_earlier_reasoning: { answer: true, grounds: "the protocol's grounds for earlier reasoning" },
   carries_images: true,
   reads_images: { answer: true, grounds: "the protocol's grounds for images" },
+  supports_tools: { answer: true, grounds: "the protocol's grounds for tools" },
+  carries_effort_parameters: true,
 };
 
 vi.mock("../api/settings", () => ({
@@ -39,6 +41,8 @@ vi.mock("../api/settings", () => ({
     drops_earlier_reasoning: { answer: request.protocol !== "anthropic", grounds: "the protocol's grounds for earlier reasoning" },
     carries_images: request.protocol !== "plugin" && request.protocol !== "codex",
     reads_images: { answer: request.protocol !== "plugin" && request.protocol !== "codex", grounds: "the protocol's grounds for images" },
+    supports_tools: { answer: true, grounds: "the protocol's grounds for tools" },
+    carries_effort_parameters: request.protocol === "openai" || request.protocol === "openrouter",
   })),
   fetchInstallSecuritySettings: vi.fn(),
   saveInstallSecuritySettings: vi.fn(),
@@ -190,7 +194,7 @@ describe("SettingsPage", () => {
     }));
     vi.mocked(settingsApi.discoverModels).mockResolvedValue({
       provider_id: "openai",
-      models: [{ id: "gpt-4.1-mini", name: "gpt-4.1-mini", context_window: null }],
+      models: [{ id: "gpt-4.1-mini", name: "gpt-4.1-mini" }],
     });
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([]);
     vi.mocked(skillsApi.listSkills).mockResolvedValue([]);
@@ -458,6 +462,47 @@ describe("SettingsPage", () => {
     expect(sent.capabilities).toMatchObject({ accepts_supplied_reasoning: true, drops_earlier_reasoning: false });
   });
 
+  it("names what the provider's listing declares as a row's inherited answer, and lets the row override it", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].listed = { name: "Mixed Case", context_window: 65536, supports_tools: false, reads_images: true };
+    settings.models["proxy:MixedCase-Model"].missing_from_listing = true;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const tools = document.querySelector<HTMLSelectElement>('select[aria-label="Takes tools for proxy:MixedCase-Model"]')!;
+    await vi.waitFor(() => expect(tools.options[0].textContent).toBe("From listing (No tools)"));
+    const reads = document.querySelector<HTMLSelectElement>('select[aria-label="Reads images for proxy:MixedCase-Model"]')!;
+    expect(reads.options[0].textContent).toBe("From listing (Reads images)");
+    expect(document.body.textContent).toContain("65,536 ctx (listed)");
+    expect(document.body.textContent).toContain("Not in the provider's listing");
+
+    choose(tools, "true");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities).toMatchObject({ supports_tools: true });
+    expect(sent.listed).toMatchObject({ supports_tools: false });
+  });
+
+  it("adds a discovered model with what its listing declares and no settings of its own", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    vi.mocked(settingsApi.discoverModels).mockResolvedValue({
+      provider_id: "proxy",
+      models: [{ id: "listed-model", name: "Listed Model", context_window: 32768, supports_tools: false }],
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const add = await vi.waitFor(() => {
+      const button = document.querySelector<HTMLButtonElement>('button[title="Add Listed Model"]');
+      expect(button).not.toBeNull();
+      return button!;
+    });
+    add.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:listed-model"];
+    expect(sent.context_window).toBeNull();
+    expect(sent.listed).toEqual({ name: "Listed Model", context_window: 32768, supports_tools: false });
+  });
+
   it("shows whether a model reads images and saves a text-only answer or a return to the protocol default", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
@@ -656,8 +701,8 @@ describe("SettingsPage", () => {
     settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     vi.mocked(settingsApi.discoverModels)
-      .mockResolvedValueOnce({ provider_id: "proxy", models: [{ id: "catalogue-model", name: "catalogue-model", context_window: null }] })
-      .mockResolvedValue({ provider_id: "proxy", models: [{ id: "ledger-model", name: "ledger-model", context_window: null }] });
+      .mockResolvedValueOnce({ provider_id: "proxy", models: [{ id: "catalogue-model", name: "catalogue-model" }] })
+      .mockResolvedValue({ provider_id: "proxy", models: [{ id: "ledger-model", name: "ledger-model" }] });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     const offered = () => Array.from(document.querySelectorAll("button")).map((button) => button.title).filter((title) => title.startsWith("Add "));
@@ -714,7 +759,7 @@ describe("SettingsPage", () => {
     expect(document.querySelector('button[title="Add gpt-4.1-mini"]')).not.toBeNull();
 
     vi.mocked(settingsApi.discoverModels).mockResolvedValue({
-      provider_id: "proxy", models: [{ id: "rotated", name: "Rotated", context_window: null }],
+      provider_id: "proxy", models: [{ id: "rotated", name: "Rotated" }],
     });
     type(document.querySelector<HTMLInputElement>('input[type="password"]')!, "replacement");
     await flushUi();

@@ -288,13 +288,17 @@
     if (!offeredModels.some((offered) => offered.id === model.id)) return;
     const id = `${selectedProvider}:${model.id}`;
     if (settings.models[id]) return; // Already added — chip shows ADDED.
+    // What the listing declares rides on the row as its listing values; the
+    // row's own settings start empty, so each value follows the listing.
+    const { id: modelId, ...listed } = model;
     settings.models[id] = {
       provider_id: selectedProvider,
-      model_id: model.id,
+      model_id: modelId,
       aliases: [],
-      context_window: model.context_window,
+      context_window: null,
       generation_preset: null,
       default_effort: undefined,
+      listed,
     };
     settings.default_model ||= id;
     settings.default_provider ||= selectedProvider;

@@ -793,22 +793,45 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
+        if let Some(parameters) = model.capabilities.effort_parameters.as_ref() {
+            let refusal = match (protocol, parameters.validate()) {
+                (_, Err(message)) => Some(format!(
+                    "model '{model_id}' names effort request fields that cannot be honoured: {message}"
+                )),
+                (Some(protocol), Ok(())) if !protocol.carries_effort_parameters() => Some(format!(
+                    "model '{model_id}' names the request fields its effort goes in, but only a Chat Completions provider (openai or openrouter) puts effort in fields a model names; remove the setting"
+                )),
+                _ => None,
+            };
+            if let Some(message) = refusal {
+                problems.push(make_problem(
+                    file_path,
+                    Some(format!(
+                        "models.entries.{model_id}.capabilities.effort_parameters"
+                    )),
+                    ConfigProblemKind::SemanticError { message },
+                ));
+            }
+        }
         if let (Some(protocol), Some(effort)) = (protocol, model.capabilities.effort.as_ref())
-            && !protocol.carries_effort(effort)
+            && !protocol.carries_effort(effort, model.effort_parameters(protocol).as_ref())
         {
             problems.push(make_problem(
                 file_path,
                 Some(format!("models.entries.{model_id}.capabilities.effort")),
                 ConfigProblemKind::SemanticError {
                     message: format!(
-                        "model '{model_id}' declares an effort control its provider's requests cannot carry; declare named levels for an Anthropic or OpenAI provider, a thinking budget for a Google one, or leave it unset"
+                        "model '{model_id}' declares an effort control its provider's requests cannot carry; declare named levels for an Anthropic or OpenAI provider, a thinking budget for a Google one, a switch only with the request field that switches it, or leave it unset"
                     ),
                 },
             ));
         }
+        // A listing that says the model takes no effort is a fact about the
+        // model, not a contradiction in what the owner wrote: a default
+        // effort over it resolves to none, as the turn's record says.
         if let (Some(protocol), Some(level)) = (protocol, model.default_effort)
-            && protocol.served_effort_capability(&model.model_id, model.capabilities.effort.clone())
-                == swage_core::EffortCapability::None
+            && model.listed.effort.is_none()
+            && model.served_effort(protocol) == swage_core::EffortCapability::None
         {
             problems.push(make_problem(
                 file_path,
@@ -2615,6 +2638,8 @@ message_ttl_secs = 86400
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
                     reads_images: None,
+                    effort_parameters: None,
+                    supports_tools: None,
                 },
                 ..Default::default()
             },
@@ -2689,6 +2714,86 @@ message_ttl_secs = 86400
         assert!(problems_for_model_on(crate::Protocol::Plugin, reads(false)).is_empty());
         assert!(problems_for_model_on(crate::Protocol::OpenAi, reads(true)).is_empty());
         assert!(problems_for_model_on(crate::Protocol::OpenAi, reads(false)).is_empty());
+    }
+
+    #[test]
+    fn effort_request_fields_are_refused_where_unusable_or_beyond_chat_completions() {
+        use swage_protocol::client::settings::{
+            EffortCapability, EffortParameters, ParameterPlacement, RequestParameter,
+        };
+        let field = |key: &str, placement| RequestParameter {
+            key: key.into(),
+            placement,
+        };
+        let with = |level: Option<RequestParameter>, switch: Option<RequestParameter>| {
+            crate::ModelCapabilitiesConfig {
+                effort_parameters: Some(EffortParameters { level, switch }),
+                ..Default::default()
+            }
+        };
+        let in_template = || {
+            with(
+                Some(field(
+                    "reasoning_strength",
+                    ParameterPlacement::ChatTemplateKwargs,
+                )),
+                Some(field(
+                    "enable_thinking",
+                    ParameterPlacement::ChatTemplateKwargs,
+                )),
+            )
+        };
+        assert!(problems_for_model_on(crate::Protocol::OpenAi, in_template()).is_empty());
+        assert!(problems_for_model_on(crate::Protocol::OpenRouter, in_template()).is_empty());
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::Anthropic, in_template()),
+            ["models.entries.m.capabilities.effort_parameters"]
+        );
+        assert_eq!(
+            problems_for_model_on(
+                crate::Protocol::OpenAi,
+                with(Some(field("messages", ParameterPlacement::Body)), None)
+            ),
+            ["models.entries.m.capabilities.effort_parameters"]
+        );
+        assert_eq!(
+            problems_for_model_on(
+                crate::Protocol::OpenAi,
+                with(
+                    Some(field(" ", ParameterPlacement::ChatTemplateKwargs)),
+                    None
+                )
+            ),
+            ["models.entries.m.capabilities.effort_parameters"]
+        );
+
+        // A switch-only control needs the field that switches it.
+        let switch = |parameters: Option<EffortParameters>| crate::ModelCapabilitiesConfig {
+            effort: Some(EffortCapability::Switch),
+            effort_parameters: parameters,
+            ..Default::default()
+        };
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::OpenAi, switch(None)),
+            ["models.entries.m.capabilities.effort"]
+        );
+        assert!(
+            problems_for_model_on(
+                crate::Protocol::OpenAi,
+                switch(Some(EffortParameters {
+                    level: None,
+                    switch: Some(field(
+                        "enable_thinking",
+                        ParameterPlacement::ChatTemplateKwargs
+                    )),
+                }))
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::Google, switch(None)),
+            ["models.entries.m.capabilities.effort"]
+        );
     }
 
     #[test]

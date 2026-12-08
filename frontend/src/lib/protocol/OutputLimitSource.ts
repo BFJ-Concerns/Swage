@@ -3,4 +3,4 @@
 /**
  * Where a resolved output limit came from.
  */
-export type OutputLimitSource = "caller" | "catalogue" | "adapter";
+export type OutputLimitSource = "caller" | "catalogue" | "listing" | "adapter";

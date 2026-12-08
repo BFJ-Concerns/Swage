@@ -1002,6 +1002,8 @@ mod tests {
             generation_preset: None,
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
+            listed: Default::default(),
+            missing_from_listing: false,
         };
 
         // Safety: unsafe needed in edition 2024 for env mutation; only in tests.
@@ -1034,6 +1036,8 @@ mod tests {
             generation_preset: None,
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
+            listed: Default::default(),
+            missing_from_listing: false,
         };
 
         // Safety: unsafe needed in edition 2024 for env mutation; only in tests.

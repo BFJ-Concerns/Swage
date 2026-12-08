@@ -34,7 +34,13 @@
   // its own effort levels and earlier-reasoning control before any save.
   const capabilityRequest = $derived(JSON.stringify({
     protocol: provider.protocol,
-    models: Object.fromEntries(models.map(([key, model]) => [key, { model_id: model.model_id, effort: model.capabilities?.effort ?? null }])),
+    models: Object.fromEntries(models.map(([key, model]) => [key, {
+      model_id: model.model_id,
+      effort: model.capabilities?.effort ?? null,
+      effort_parameters: model.capabilities?.effort_parameters ?? null,
+      listed_effort: model.listed?.effort ?? null,
+      listed_effort_parameters: model.listed?.effort_parameters ?? null,
+    }])),
   } satisfies ProviderCapabilitiesRequest));
   let capabilities = $state<{ request: string; answer: ProviderCapabilitiesResponse } | null>(null);
   let capabilityAsk = 0;
@@ -151,7 +157,7 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p role="status">Model discovery resumes after the provider changes are saved.</p>{/if}
-      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortLevels={effortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
+      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortLevels={effortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
     </div>
   {/if}
 </section>

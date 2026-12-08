@@ -53,6 +53,12 @@ impl<'a> ConfigChangeCaller<'a> {
         session_id: None,
     };
 
+    /// The gateway following a provider's model listing.
+    pub const MODEL_LISTING: Self = Self {
+        source: "model_listing",
+        session_id: None,
+    };
+
     /// Use the dispatched tool's name and the session from its execution context.
     pub fn from_tool(name: &'a str, context: &dyn ToolContext) -> Result<Self, ToolError> {
         let session_id = context.session_id().parse().map_err(|_| {

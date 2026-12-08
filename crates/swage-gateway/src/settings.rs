@@ -14,11 +14,14 @@ use crate::secret::{
 use crate::state::AppState;
 
 mod anthropic_discovery;
+pub(crate) mod listing_refresh;
+mod model_listing;
 
 pub use swage_protocol::client::settings::{
-    DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProtocolDefault,
-    ProviderCapabilitiesRequest, ProviderCapabilitiesResponse, ProviderSettings,
-    RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
+    DiscoveredModel, ListedCapabilities, ModelCapabilitiesConfig, ModelDiscoveryResponse,
+    ModelSettings, ProtocolDefault, ProviderCapabilitiesRequest, ProviderCapabilitiesResponse,
+    ProviderSettings, RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest,
+    SettingsResponse,
 };
 
 fn try_wire_from_config<W: DeserializeOwned, C: Serialize>(value: C) -> Result<W, ApiError> {
@@ -107,21 +110,8 @@ fn settings_from_config(
         .models
         .entries
         .iter()
-        .map(|(id, model)| -> Result<_, ApiError> {
-            Ok((
-                id.clone(),
-                ModelSettings {
-                    provider_id: model.provider_id.clone(),
-                    model_id: model.model_id.clone(),
-                    aliases: model.aliases.clone(),
-                    context_window: model.context_window,
-                    generation_preset: model.generation_preset.clone(),
-                    default_effort: model.default_effort,
-                    capabilities: model.capabilities.clone(),
-                },
-            ))
-        })
-        .collect::<Result<_, _>>()?;
+        .map(|(id, model)| (id.clone(), ModelSettings::from(model.clone())))
+        .collect();
 
     let model_effort_levels = config
         .models
@@ -612,23 +602,10 @@ pub async fn change_settings(
         );
     }
 
-    let models = requested_models
+    let models: HashMap<_, swage_config::ModelEndpointConfig> = requested_models
         .iter()
-        .map(|(id, model)| -> Result<_, ApiError> {
-            Ok((
-                id.clone(),
-                swage_config::ModelEndpointConfig {
-                    provider_id: model.provider_id.clone(),
-                    model_id: model.model_id.clone(),
-                    aliases: model.aliases.clone(),
-                    context_window: model.context_window,
-                    generation_preset: model.generation_preset.clone(),
-                    default_effort: model.default_effort,
-                    capabilities: model.capabilities.clone(),
-                },
-            ))
-        })
-        .collect::<Result<_, _>>()?;
+        .map(|(id, model)| (id.clone(), model.clone().into()))
+        .collect();
 
     let path = global_config_path(&state.config_root);
     let mut partial = read_partial_config(&path).await?;
@@ -700,21 +677,8 @@ pub async fn change_settings(
     runtime_config.models.default = default_model;
     runtime_config.models.entries = requested_models
         .into_iter()
-        .map(|(id, model)| -> Result<_, ApiError> {
-            Ok((
-                id,
-                swage_config::ModelEndpointConfig {
-                    provider_id: model.provider_id,
-                    model_id: model.model_id,
-                    aliases: model.aliases,
-                    context_window: model.context_window,
-                    generation_preset: model.generation_preset,
-                    default_effort: model.default_effort,
-                    capabilities: model.capabilities,
-                },
-            ))
-        })
-        .collect::<Result<_, _>>()?;
+        .map(|(id, model)| (id, model.into()))
+        .collect();
     runtime_config.generation.presets = generation_presets;
     runtime.apply(&mut runtime_config.runtime);
 
@@ -815,6 +779,13 @@ pub async fn change_settings(
     Ok(response)
 }
 
+/// The models a provider's listing names, with what it declares of each,
+/// filtered to those whose id or name holds `query`.
+///
+/// Where the provider asked is the saved one — no draft, or a draft naming
+/// the saved endpoint and credential — its listing is also followed: each
+/// catalogue row on the provider takes what the listing now declares
+/// (`listing_refresh`). A draft for another endpoint changes nothing.
 pub async fn discover_models(
     state: &AppState,
     provider_id: String,
@@ -822,6 +793,19 @@ pub async fn discover_models(
     draft_provider: Option<SaveProviderSettings>,
 ) -> Result<ModelDiscoveryResponse, ApiError> {
     let config = state.active_config();
+    let names_saved_endpoint = |draft: &swage_config::ProviderEndpointConfig| {
+        config
+            .providers
+            .entries
+            .get(&provider_id)
+            .is_some_and(|saved| {
+                saved.protocol == draft.protocol
+                    && saved.base_url == draft.base_url
+                    && saved.adapter == draft.adapter
+                    && saved.api_key_secret_ref == draft.api_key_secret_ref
+                    && saved.api_key_env == draft.api_key_env
+            })
+    };
     let (provider, draft_api_key) = match draft_provider {
         Some(provider) => {
             let key = provider
@@ -842,8 +826,44 @@ pub async fn discover_models(
             None,
         ),
     };
+    let follows_listing = draft_api_key.is_none() && names_saved_endpoint(&provider);
 
-    let mut models = match provider.protocol {
+    let mut models = list_models(state, &provider_id, &provider, draft_api_key).await?;
+    if follows_listing && listing_refresh::reads_a_listing(&provider.protocol) {
+        listing_refresh::follow_listing(state, &provider_id, &models).await?;
+    }
+
+    if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
+        let needle = query.to_lowercase();
+        models.retain(|model| {
+            model.id.to_lowercase().contains(&needle)
+                || model
+                    .listed
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.to_lowercase().contains(&needle))
+        });
+    }
+
+    Ok(ModelDiscoveryResponse {
+        provider_id,
+        models,
+    })
+}
+
+/// Every model `provider`'s listing names, with what it declares of each,
+/// read with `draft_api_key` where one was pasted and the stored
+/// credential otherwise. A Google provider lists the catalogue's own rows.
+pub(crate) async fn list_models(
+    state: &AppState,
+    provider_id: &str,
+    provider: &swage_config::ProviderEndpointConfig,
+    draft_api_key: Option<String>,
+) -> Result<Vec<DiscoveredModel>, ApiError> {
+    let config = state.active_config();
+    let provider_id = provider_id.to_owned();
+    let provider = provider.clone();
+    let models = match provider.protocol {
         swage_config::Protocol::OpenAi
         | swage_config::Protocol::OpenAiResponses
         | swage_config::Protocol::OpenRouter => {
@@ -926,41 +946,31 @@ pub async fn discover_models(
                 .flatten()
                 .filter_map(|model| {
                     let id = model.get("id")?.as_str()?.to_string();
-                    let name = model
-                        .get("displayName")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(&id)
-                        .to_string();
-                    let context_window = model
-                        .get("contextWindow")
-                        .and_then(serde_json::Value::as_u64)
-                        .and_then(|value| u32::try_from(value).ok());
                     Some(DiscoveredModel {
                         id,
-                        name,
-                        context_window,
+                        listed: ListedCapabilities {
+                            name: model
+                                .get("displayName")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                            context_window: model
+                                .get("contextWindow")
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|value| u32::try_from(value).ok()),
+                            ..ListedCapabilities::default()
+                        },
                     })
                 })
                 .collect()
         }
     };
-
-    if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
-        let needle = query.to_lowercase();
-        models.retain(|model| {
-            model.id.to_lowercase().contains(&needle) || model.name.to_lowercase().contains(&needle)
-        });
-    }
-
-    Ok(ModelDiscoveryResponse {
-        provider_id,
-        models,
-    })
+    Ok(models)
 }
 
 /// What a turn on a provider of `request.protocol` does with each model
-/// row: the effort levels it is served at as asked, and whether its earlier
-/// reasoning can be sent back. The Settings page asks this of rows it has
+/// row: the effort levels it is served at as asked (from the row's own
+/// effort control, else its listing's), whether its earlier reasoning can
+/// be sent back, and the protocol's defaults for what neither says. The Settings page asks this of rows it has
 /// not saved yet, and reads the same answers a turn does.
 pub fn describe_provider_capabilities(
     request: ProviderCapabilitiesRequest,
@@ -970,9 +980,22 @@ pub fn describe_provider_capabilities(
         .models
         .into_iter()
         .map(|(key, model)| {
-            let levels = protocol
-                .served_effort_capability(&model.model_id, model.effort)
-                .levels_served_as_asked();
+            let levels = swage_config::ModelEndpointConfig {
+                model_id: model.model_id,
+                capabilities: ModelCapabilitiesConfig {
+                    effort: model.effort,
+                    effort_parameters: model.effort_parameters,
+                    ..ModelCapabilitiesConfig::default()
+                },
+                listed: ListedCapabilities {
+                    effort: model.listed_effort,
+                    effort_parameters: model.listed_effort_parameters,
+                    ..ListedCapabilities::default()
+                },
+                ..swage_config::ModelEndpointConfig::default()
+            }
+            .served_effort(&protocol)
+            .levels_served_as_asked();
             (key, levels)
         })
         .collect();
@@ -987,6 +1010,8 @@ pub fn describe_provider_capabilities(
         drops_earlier_reasoning: protocol_default(protocol.drops_earlier_reasoning()),
         carries_images: protocol.carries_images(),
         reads_images: protocol_default(protocol.reads_images()),
+        supports_tools: protocol_default(protocol.supports_tools()),
+        carries_effort_parameters: protocol.carries_effort_parameters(),
     })
 }
 
@@ -1324,18 +1349,17 @@ fn configured_models(
         .filter(|model| model.provider_id == provider_id)
         .map(|model| DiscoveredModel {
             id: model.model_id.clone(),
-            name: model.model_id.clone(),
-            context_window: model.context_window,
+            listed: ListedCapabilities {
+                context_window: model.context_window,
+                ..ListedCapabilities::default()
+            },
         })
         .collect();
     // Several catalogue entries can point to the same upstream model.
     // Keep one result, preferring the smallest configured context window.
+    let window = |model: &DiscoveredModel| model.listed.context_window;
     models.sort_unstable_by(|a, b| {
-        (&a.id, a.context_window.is_none(), a.context_window).cmp(&(
-            &b.id,
-            b.context_window.is_none(),
-            b.context_window,
-        ))
+        (&a.id, window(a).is_none(), window(a)).cmp(&(&b.id, window(b).is_none(), window(b)))
     });
     models.dedup_by(|a, b| a.id == b.id);
     models
@@ -1370,7 +1394,9 @@ async fn discover_openai_compatible_models(
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
     let endpoint = endpoint_origin(&url);
-    let mut request = reqwest::Client::new().get(url);
+    let mut request = reqwest::Client::new()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(30));
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
@@ -1392,7 +1418,7 @@ async fn discover_openai_compatible_models(
             error.without_url()
         ))
     })?;
-    parse_openai_compatible_models(&body)
+    Ok(model_listing::read_listing(&body))
 }
 
 /// The model listing for `provider`, at the address its turns' requests
@@ -1414,34 +1440,6 @@ pub(super) fn listing_url(
 /// a key some providers take in the path or query stays out of the message.
 pub(super) fn endpoint_origin(url: &reqwest::Url) -> String {
     url.origin().ascii_serialization()
-}
-
-fn parse_openai_compatible_models(
-    body: &serde_json::Value,
-) -> Result<Vec<DiscoveredModel>, ApiError> {
-    let models = body
-        .get("data")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let id = item.get("id")?.as_str()?.to_string();
-            Some(DiscoveredModel {
-                name: item
-                    .get("name")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or(&id)
-                    .to_string(),
-                id,
-                context_window: item
-                    .get("context_length")
-                    .or_else(|| item.get("context_window"))
-                    .and_then(|value| value.as_u64())
-                    .and_then(|value| u32::try_from(value).ok()),
-            })
-        })
-        .collect();
-    Ok(models)
 }
 
 #[cfg(test)]
@@ -1519,6 +1517,9 @@ mod tests {
         let row = |model_id: &str, effort: Option<EffortCapability>| ModelCapabilitiesDraft {
             model_id: model_id.into(),
             effort,
+            effort_parameters: None,
+            listed_effort: None,
+            listed_effort_parameters: None,
         };
         let budget = EffortCapability::Budget {
             min_tokens: 128,
@@ -1593,6 +1594,34 @@ mod tests {
             plugin.reads_images.grounds,
             swage_config::Protocol::Plugin.reads_images().1
         );
+        assert!(chat.supports_tools.answer);
+        assert!(chat.carries_effort_parameters && !anthropic.carries_effort_parameters);
+
+        // A row's listed effort control is served where the row declares
+        // none: a switch, over Chat Completions, with the field it goes in.
+        let switch_field = swage_protocol::client::settings::EffortParameters {
+            level: None,
+            switch: Some(swage_protocol::client::settings::RequestParameter {
+                key: "enable_thinking".into(),
+                placement: swage_protocol::client::settings::ParameterPlacement::ChatTemplateKwargs,
+            }),
+        };
+        let listed = ModelCapabilitiesDraft {
+            listed_effort: Some(EffortCapability::Switch),
+            listed_effort_parameters: Some(switch_field),
+            ..row("local", None)
+        };
+        let served = |protocol| {
+            describe_provider_capabilities(ProviderCapabilitiesRequest {
+                protocol,
+                models: [("listed".to_string(), listed.clone())].into(),
+            })
+            .unwrap()
+            .effort_levels["listed"]
+                .clone()
+        };
+        assert_eq!(served(ProviderProtocol::OpenAi), Effort::ALL.to_vec());
+        assert!(served(ProviderProtocol::OpenAiResponses).is_empty());
     }
 
     #[tokio::test]
@@ -1644,8 +1673,8 @@ mod tests {
                 .unwrap();
             assert_eq!(all.models.len(), 2);
             assert_eq!(all.models[0].id, format!("{id}-upstream-fast"));
-            assert_eq!(all.models[0].name, all.models[0].id);
-            assert_eq!(all.models[0].context_window, Some(4096));
+            assert_eq!(all.models[0].listed.name, None);
+            assert_eq!(all.models[0].listed.context_window, Some(4096));
             assert_eq!(all.models[1].id, format!("{id}-upstream-slow"));
 
             let filtered = discover_models(&state, id.into(), Some("SLOW".into()), None)
@@ -1716,8 +1745,11 @@ mod tests {
             .unwrap();
         assert_eq!(response.models.len(), 1);
         assert_eq!(response.models[0].id, "second");
-        assert_eq!(response.models[0].name, "Second Claude");
-        assert_eq!(response.models[0].context_window, None);
+        assert_eq!(
+            response.models[0].listed.name.as_deref(),
+            Some("Second Claude")
+        );
+        assert_eq!(response.models[0].listed.context_window, None);
         server.abort();
     }
 
@@ -1768,8 +1800,11 @@ mod tests {
             .unwrap();
         assert_eq!(response.models.len(), 1);
         assert_eq!(response.models[0].id, "live-model");
-        assert_eq!(response.models[0].name, "Live Model");
-        assert_eq!(response.models[0].context_window, Some(8192));
+        assert_eq!(
+            response.models[0].listed.name.as_deref(),
+            Some("Live Model")
+        );
+        assert_eq!(response.models[0].listed.context_window, Some(8192));
         server.abort();
     }
 
@@ -3193,25 +3228,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_openai_compatible_models_reads_openai_shape() {
-        let models = parse_openai_compatible_models(&json!({
-            "data": [
-                { "id": "llama-3.2", "context_length": 8192 },
-                { "id": "tiny", "name": "Tiny Test", "context_window": 1024 }
-            ]
-        }))
-        .expect("models should parse");
-
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "llama-3.2");
-        assert_eq!(models[0].name, "llama-3.2");
-        assert_eq!(models[0].context_window, Some(8192));
-        assert_eq!(models[1].id, "tiny");
-        assert_eq!(models[1].name, "Tiny Test");
-        assert_eq!(models[1].context_window, Some(1024));
-    }
-
-    #[test]
     fn settings_response_from_saved_config_echoes_secret_refs_without_raw_keys() {
         let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::for_test(
@@ -3349,7 +3365,11 @@ mod tests {
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
                     reads_images: None,
+                    effort_parameters: None,
+                    supports_tools: None,
                 },
+                listed: Default::default(),
+                missing_from_listing: false,
             },
         );
         let state = AppState::new_with_config_root(
@@ -3404,7 +3424,11 @@ mod tests {
                         accepts_supplied_reasoning: None,
                         drops_earlier_reasoning: None,
                         reads_images: None,
+                        effort_parameters: None,
+                        supports_tools: None,
                     },
+                    listed: Default::default(),
+                    missing_from_listing: false,
                 },
             )]
             .into_iter()
@@ -3657,6 +3681,8 @@ mod tests {
                     generation_preset: None,
                     default_effort: None,
                     capabilities: Default::default(),
+                    listed: Default::default(),
+                    missing_from_listing: false,
                 },
             )]
             .into_iter()
@@ -4052,6 +4078,8 @@ mod tests {
                     default_effort: None,
                     capabilities:
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
+                    listed: Default::default(),
+                    missing_from_listing: false,
                 },
             )]
             .into_iter()
@@ -4211,6 +4239,8 @@ mod tests {
                     default_effort: None,
                     capabilities:
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
+                    listed: Default::default(),
+                    missing_from_listing: false,
                 },
             )]
             .into_iter()
@@ -4343,7 +4373,11 @@ mod tests {
                 accepts_supplied_reasoning: None,
                 drops_earlier_reasoning: None,
                 reads_images: None,
+                effort_parameters: None,
+                supports_tools: None,
             },
+            listed: Default::default(),
+            missing_from_listing: false,
         };
         let empty = swage_protocol::client::settings::GenerationPresetConfig {
             max_tokens: None,

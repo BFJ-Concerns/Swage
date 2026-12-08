@@ -295,7 +295,8 @@ impl ConversationService {
             let config = config?;
             let selected_model_id = selected_model_id.unwrap_or(&config.models.default);
             crate::turn::resolve_model_catalogue_entry(&config.models, selected_model_id)
-                .and_then(|(_, model)| model.default_effort)
+                .and_then(|(_, model)| model.default_effort_in_force())
+                .map(|default| default.value)
         })
     }
 

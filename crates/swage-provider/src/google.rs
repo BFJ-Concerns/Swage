@@ -180,7 +180,9 @@ fn google_thinking_config(control: EffortControl) -> Option<GeminiThinkingConfig
             thinking_budget: tokens,
         }),
         EffortControl::Disabled => Some(GeminiThinkingConfig { thinking_budget: 0 }),
-        EffortControl::Level { .. } | EffortControl::Omitted => None,
+        // A switch-only control is never served to this adapter
+        // (`Protocol::carries_effort`).
+        EffortControl::Level { .. } | EffortControl::Enabled | EffortControl::Omitted => None,
     }
 }
 

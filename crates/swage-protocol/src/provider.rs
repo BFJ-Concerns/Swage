@@ -71,6 +71,9 @@ pub enum EffortControl {
     Budget { tokens: u32 },
     /// Reasoning switched off through the model's own disable.
     Disabled,
+    /// Reasoning switched on, for a model whose control is only a switch:
+    /// it reasons at its own depth, since it takes no level.
+    Enabled,
     /// No control sent: the model declares none.
     Omitted,
 }
@@ -90,6 +93,12 @@ pub struct ResolvedEffort {
     pub clamped_to: Option<Effort>,
     /// A one-line account of any substitution, for the record.
     pub note: Option<String>,
+    /// The fields the control was put in, where the model names its own;
+    /// absent, the adapter's own field carried it.
+    // Boxed: seldom set, and this record rides inside every turn's futures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub parameters: Option<Box<crate::client::settings::EffortParameters>>,
 }
 
 /// Where a resolved output limit came from.
@@ -100,6 +109,8 @@ pub enum OutputLimitSource {
     Caller,
     /// The catalogue entry's `capabilities.output_limit`.
     Catalogue,
+    /// What the provider's model listing declares for the model.
+    Listing,
     /// The provider adapter's account of the model's documented limit.
     Adapter,
 }

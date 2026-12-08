@@ -346,7 +346,8 @@ material-attachment classification (`attachment.rs`), not image admission.
 (`models.<id>.capabilities.reads_images`), resolved by
 `ModelEndpointConfig::reads_images(protocol)` (`swage-config/src/model.rs`)
 to a `ModelAnswer` like the supplied-reasoning answers: the model's own
-value, else `Protocol::reads_images` (true where `carries_images`). The
+value, else its listing's (`listed.reads_images`), else
+`Protocol::reads_images` (true where `carries_images`). The
 protocol is the ceiling: over a protocol that cannot carry images
 (`codex`, `plugin`) the answer is false whatever is set, and
 `validation.rs` refuses `reads_images = true` there. Consumers:
@@ -357,7 +358,7 @@ protocol is the ceiling: over a protocol that cannot carry images
   Settings model row shows a **Reads images** choice only where the
   protocol carries images.
 - `model_provider` — `list`/`update` report `reads_images` and
-  `reads_images_source`; `update` sets or clears it (action
+  `reads_images_source` (`model`, `listing`, `protocol_default`); `update` sets or clears it (action
   `set_model_reads_images`) and refuses `true` for a provider that cannot
   carry images.
 - `ProviderConfig::reads_images` (`with_images_read`, set from
@@ -366,6 +367,58 @@ protocol is the ceiling: over a protocol that cannot carry images
   reads none is sent text even when the turn's model reads images.
 - `turn_recent_result_images` (`turn/configuration.rs`) — zero for a model
   that reads none (see *Images in tool results*).
+
+### Model listing capabilities
+
+`ListedCapabilities` (`swage-protocol/src/client/settings.rs`) is what a
+provider's model listing declares about one model: `name`,
+`context_window`, `output_limit`, `reads_images`, `supports_tools`,
+`effort` (`EffortCapability`), `default_effort`, `effort_parameters`
+(`EffortParameters`) and `reasoning_replay`, each optional.
+`DiscoveredModel` is `{ id, ..ListedCapabilities }` (flattened), the shape
+Settings discovery and a plugin adapter's `models()` both return.
+
+- Readers: `settings/model_listing.rs`. `READERS` maps one OpenAI-shaped
+  listing entry to `ListedCapabilities` per format — llama-swap's
+  `meta.llamaswap`, OpenRouter's `architecture`/`top_provider`/
+  `supported_parameters`/`reasoning`, then plain `name` and
+  `context_length`/`context_window`/`max_model_len`; earlier readers win
+  (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
+  what cannot be honoured. A new format is a new entry in `READERS`.
+- Storage: `ModelEndpointConfig.listed` and `.missing_from_listing`
+  (`models.<id>.listed`, in `config.toml`), mirrored on `ModelSettings`.
+  `ModelSettings` ↔ `ModelEndpointConfig` convert with `From`.
+- Precedence: `ModelEndpointConfig` resolves each value as own setting →
+  `listed` → protocol default and reports the source (`Sourced<T>`,
+  `CapabilitySource` `model`/`listing`/`protocol_default`; `ModelAnswer`
+  carries `source`): `context_window_in_force`, `output_limit_in_force`,
+  `default_effort_in_force`, `declared_effort`, `effort_parameters`,
+  `served_effort`, `reasoning_replay_in_force` (listing before the drawn
+  session variant), `reads_images`, `supports_tools`. Validation checks
+  only owner-written contradictions: the `default_effort` check skips a
+  model whose listing declares its effort.
+- Refresh: `settings/listing_refresh.rs`. `follow_listing` rewrites `listed`
+  and `missing_from_listing` of a provider's rows through
+  `change_settings` (`ConfigChangeCaller::MODEL_LISTING`, action
+  `follow_model_listing`, `SettingsEntity::ModelProvider`), and writes
+  nothing when they already match. Triggers: `discover_models` for a saved
+  endpoint (no draft, or a draft naming the saved endpoint and credential),
+  and `spawn_periodic_refresh` (at start, then hourly, every non-Codex,
+  non-Google provider with a row; started in `startup.rs`, aborted at
+  shutdown). A failed read logs and changes nothing.
+- Tools: `supports_tools` false → `runtime_launch::tools_offered` swaps the
+  turn's dispatcher for an empty one and records `tools_withheld` (the
+  `ModelAnswer`) in the provider-visible snapshot.
+- Effort fields: `EffortParameters { level, switch }` of
+  `RequestParameter { key, placement: body | chat_template_kwargs }`, carried
+  by `Protocol::carries_effort_parameters` (`openai`, `openrouter`).
+  `EffortCapability::Switch` resolves to `EffortControl::Disabled` for `off`
+  and `EffortControl::Enabled` otherwise; `carries_effort` admits it only
+  with a switch field. `runtime_launch::resolve_turn_effort` puts the
+  fields on `ResolvedEffort.parameters` for a control that sends something;
+  `openai.rs` `chat_effort_fields` writes them (default level field
+  `reasoning_effort`; `off` without a switch field is level `none`).
+- Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
 
 ### Storage
 
@@ -499,7 +552,7 @@ reasoning** on rows for providers that support replay.
 - A Settings save or a `model_provider` `update` applies from each
   session's next turn; a hand edit of `config.toml` needs a restart.
 - `model_provider` gives a model on a `codex` or `plugin` provider as `off`
-  from `provider_default` and refuses a `reasoning_replay` argument for it,
+  from `protocol_default` and refuses a `reasoning_replay` argument for it,
   `null` included; on the other protocols `null` clears the model's own
   value (see
   [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
@@ -510,8 +563,9 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 (`swage-protocol/src/client/settings.rs`), resolved by
 `ModelEndpointConfig::accepts_supplied_reasoning` and
 `::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
-`ModelAnswer { answer, why }`: the model's own value, else
-`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`.
+`ModelAnswer { answer, why, source }`: the model's own value, else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`. A
+model listing declares neither.
 
 | Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
 |---|---|---|---|
@@ -1815,7 +1869,8 @@ answer, and passes it to `reply`; model discovery GETs
 (`plugin::provider::discover_models`). Shapes: the `plugin-provider` schema
 (`swage_protocol::plugin::provider`: `ProviderInput`, `ProviderReply`,
 `ProviderOutput` `text`/`reasoning`/`tool_call`); `models` returns
-`DiscoveredModel` (`id`, `name`, `context_window`). Example:
+`DiscoveredModel` (`id` with a flattened `ListedCapabilities`), held to
+`ListedCapabilities::validated` as a listing Swage reads itself is. Example:
 `crates/swage-plugin/examples/catalogue-provider/`.
 
 `PluginEndpointTranslator` resolves the adapter at every round, for the

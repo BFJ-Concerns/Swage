@@ -11,7 +11,8 @@ use swage_core::{
 pub struct DelegatedSelection {
     pub model_key: String,
     pub model_id: String,
-    pub model: Option<ModelEndpointConfig>,
+    // Boxed: a whole model entry, carried by every session record.
+    pub model: Option<Box<ModelEndpointConfig>>,
     pub preset: Option<GenerationPresetConfig>,
     pub effort: Option<ResolvedEffort>,
     pub prompt: Option<VariantDecision>,

@@ -456,6 +456,13 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         )
     };
 
+    // Each provider's model listing is followed in the background; a
+    // listing read in flight at shutdown is abandoned, not awaited.
+    let model_listing_handle = crate::settings::listing_refresh::spawn_periodic_refresh(
+        state.clone(),
+        background_shutdown.clone(),
+    );
+
     // Step 10: Bind the TCP listener.
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -532,6 +539,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         }
     }
 
+    model_listing_handle.abort();
     if let Err(error) = plugin_idle_handle.await {
         warn!(%error, "background plugin idle loop did not shut down cleanly");
     }
@@ -2491,6 +2499,8 @@ mod tests {
             generation_preset: None,
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
+            listed: Default::default(),
+            missing_from_listing: false,
         }
     }
 
@@ -3743,6 +3753,8 @@ mod tests {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: swage_config::ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
             },
         );
 
@@ -3818,6 +3830,8 @@ mod tests {
             generation_preset: None,
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
+            listed: Default::default(),
+            missing_from_listing: false,
         };
 
         let config = resolve_provider_config(&provider, &model, &secret_manager)

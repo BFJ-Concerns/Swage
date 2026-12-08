@@ -485,6 +485,8 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
             });
         model.model_id = model_id;
     }
@@ -794,6 +796,8 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
                     },
                 )])),
                 ..Default::default()
@@ -826,6 +830,8 @@ mod tests {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
             },
         )]);
 
@@ -863,6 +869,8 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
                     },
                 )])),
             }),
@@ -881,6 +889,8 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
                     },
                 )])),
                 ..Default::default()
@@ -910,6 +920,8 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
                     },
                 )])),
             }),
@@ -927,6 +939,8 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
                     },
                 )])),
                 ..Default::default()

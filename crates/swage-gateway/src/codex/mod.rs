@@ -165,7 +165,12 @@ pub struct CodexTurnRequest {
 fn codex_effort(control: EffortControl) -> Option<String> {
     match control {
         EffortControl::Level { level } => Some(level.as_str().to_string()),
-        EffortControl::Disabled | EffortControl::Budget { .. } | EffortControl::Omitted => None,
+        // A switch-only control is never served to Codex
+        // (`Protocol::carries_effort`).
+        EffortControl::Disabled
+        | EffortControl::Enabled
+        | EffortControl::Budget { .. }
+        | EffortControl::Omitted => None,
     }
 }
 
@@ -1679,6 +1684,7 @@ mod tests {
                 control,
                 clamped_to: None,
                 note: None,
+                parameters: None,
             };
             let (result, _, _, events) = run_scripted_turn_with_effort(
                 scenario,

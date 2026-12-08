@@ -481,7 +481,13 @@ async fn settings_list_the_models_the_plugin_reads_from_the_endpoint() {
     let models: Vec<_> = listed
         .models
         .iter()
-        .map(|model| (model.id.as_str(), model.name.as_str(), model.context_window))
+        .map(|model| {
+            (
+                model.id.as_str(),
+                model.listed.name.as_deref().unwrap_or_default(),
+                model.listed.context_window,
+            )
+        })
         .collect();
     assert_eq!(
         models,
@@ -1154,12 +1160,6 @@ deny = ["variant_hidden"]
             .unwrap();
     }
 
-    let discovered =
-        crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None)
-            .await
-            .unwrap();
-    assert_eq!(discovered.models[0].name, "first");
-
     let state_ref = &state;
     let run = |session| async move {
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -1327,6 +1327,16 @@ deny = ["variant_hidden"]
                 && event.metadata["reason"] == "disabled"
                 && event.metadata["variant"] == "catalogue-provider")
     );
+
+    // Discovery reads the listing through the adapter the endpoint names
+    // outside any topic. It runs last: following the listing saves settings,
+    // which rebuilds the tool set from configuration and so drops the
+    // fixture's echo tool.
+    let discovered =
+        crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None)
+            .await
+            .unwrap();
+    assert_eq!(discovered.models[0].listed.name.as_deref(), Some("first"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -221,14 +221,21 @@ pub struct SessionModel {
     /// image: an image attachment is refused at intake, and a tool result's
     /// images reach it only as the text naming where each is saved.
     pub reads_images: ModelAnswer,
+    /// Whether the model takes tools. One that takes none is offered no
+    /// tools, and its turns run without them.
+    pub supports_tools: ModelAnswer,
 }
 
-/// One answer about a model, with why it is so.
+/// One answer about a model, with where it comes from and why it is so.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ModelAnswer {
     pub answer: bool,
+    /// The model's own settings, its provider's model listing, or the
+    /// default for its provider's protocol.
+    pub source: crate::client::settings::CapabilitySource,
     /// Why, in a sentence a plugin may show a person: the model's own
-    /// setting, or what the default for its provider's protocol rests on.
+    /// setting, the provider's listing, or what the default for its
+    /// provider's protocol rests on.
     pub why: String,
 }
 
