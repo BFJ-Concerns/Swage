@@ -1206,12 +1206,8 @@ fn runtime_serves_selected_route(
             Some(
                 model.provider_id == selected.provider_id
                     && same_connection(runtime_endpoint, selected_endpoint)
-                    && EntryServing::of(&key, model, &runtime_endpoint.protocol)
-                        == EntryServing::of(
-                            &config.models.default,
-                            selected,
-                            &selected_endpoint.protocol,
-                        ),
+                    && EntryServing::of(&key, model, runtime_endpoint)
+                        == EntryServing::of(&config.models.default, selected, selected_endpoint),
             )
         })
         .unwrap_or(false)
@@ -1227,21 +1223,23 @@ struct EntryServing {
     /// names the entry, so the record of reasoning left out names the
     /// entry the request was made under.
     refused_reasoning: Option<crate::completion_record::RefusedReasoning>,
+    short_replies: bool,
 }
 
 impl EntryServing {
     fn of(
         key: &str,
         model: &swage_config::ModelEndpointConfig,
-        protocol: &swage_config::Protocol,
+        provider: &swage_config::ProviderEndpointConfig,
     ) -> Self {
-        let accepts = model.accepts_supplied_reasoning(protocol);
+        let accepts = model.accepts_supplied_reasoning(&provider.protocol);
         Self {
             reasoning_replay: model.capabilities.reasoning_replay,
+            short_replies: model.asks_for_short_replies(provider).answer,
             refused_reasoning: (!accepts.answer).then(|| {
                 crate::completion_record::RefusedReasoning {
                     model: key.to_owned(),
-                    why: accepts.why,
+                    why: accepts.why(),
                 }
             }),
         }
@@ -1392,7 +1390,7 @@ async fn create_provider_with_retry(
                 )
             }
         };
-        let serving = EntryServing::of(&model_id, model_endpoint, &provider_endpoint.protocol);
+        let serving = EntryServing::of(&model_id, model_endpoint, provider_endpoint);
         providers.push((
             match crate::provider_credential_exposure::judge(
                 storage.as_ref(),
@@ -1407,7 +1405,8 @@ async fn create_provider_with_retry(
                     provider_config
                         .with_provider_id(&model_endpoint.provider_id)
                         .with_reasoning_replay(serving.reasoning_replay)
-                        .with_supplied_reasoning(serving.refused_reasoning.is_none()),
+                        .with_supplied_reasoning(serving.refused_reasoning.is_none())
+                        .with_short_replies(serving.short_replies),
                     plugin_host,
                     config,
                 ),

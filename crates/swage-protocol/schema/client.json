@@ -3815,6 +3815,13 @@
             }
           ],
           "description": "Whether the model's earlier reasoning is sent back to it, and how far;\nabsent, the provider's default applies (see [`ReasoningReplay`])."
+        },
+        "short_replies": {
+          "description": "Whether requests ask the model for short replies, in the form its\nprovider's API takes that preference (OpenAI's low verbosity);\nabsent, what is known of the model on its provider's endpoint\napplies.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"

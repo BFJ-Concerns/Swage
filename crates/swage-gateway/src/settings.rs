@@ -3338,6 +3338,7 @@ mod tests {
                     output_limit: None,
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
+                    short_replies: None,
                 },
             },
         );
@@ -3392,6 +3393,7 @@ mod tests {
                         output_limit: None,
                         accepts_supplied_reasoning: None,
                         drops_earlier_reasoning: None,
+                        short_replies: None,
                     },
                 },
             )]
@@ -4330,6 +4332,7 @@ mod tests {
                 output_limit: None,
                 accepts_supplied_reasoning: None,
                 drops_earlier_reasoning: None,
+                short_replies: None,
             },
         };
         let empty = swage_protocol::client::settings::GenerationPresetConfig {

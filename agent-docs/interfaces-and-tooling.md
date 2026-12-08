@@ -479,8 +479,11 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 (`swage-protocol/src/client/settings.rs`), resolved by
 `ModelEndpointConfig::accepts_supplied_reasoning` and
 `::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
-`ModelAnswer { answer, why }`: the model's own value, else
-`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`.
+`SettledAnswer { answer, source }` (`source`: `Model` or `Default`; `why()`
+words it, and it converts to the `ModelAnswer { answer, why }` that
+`swage.model()` gives): the model's own value, else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`. The
+`model_provider` tool reads its `_source` fields from the same resolution.
 
 | Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
 |---|---|---|---|
@@ -513,6 +516,19 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
   `model_call` step, a `context_program` step or body.
 - `ResolvedConfig::session_model()` gives the `SessionModel` that
   `swage.model()` answers.
+
+### Short replies
+
+`ModelCapabilitiesConfig::short_replies` (`Option<bool>`) says whether
+requests ask the model for short replies, resolved by
+`ModelEndpointConfig::asks_for_short_replies(&ProviderEndpointConfig)` to a
+`SettledAnswer`: the model's own value, else true only for an
+`openai-responses` provider whose `request_base_url()` host is
+`api.openai.com` and a model id `gpt-<n>…` with `n` ≥ 5 and no `-chat`
+part. `ProviderConfig::with_short_replies` (set in `startup.rs` from
+`EntryServing`) carries it, and the Responses adapter sends
+`text: {"verbosity": "low"}` where it is true; no other adapter sends a
+reply-length preference.
 
 ## Provider credentials
 
