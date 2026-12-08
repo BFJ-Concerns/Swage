@@ -1668,10 +1668,15 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   `data: None`), attached by `ChatMessage::with_result_images`.
 - History rebuild (`turn/history.rs`, `record_result_images`) recovers the
   same entries from each stored record's result, and `with_image_paths`
-  names on a line before the replay any path its stored preview cut off.
+  names on a line before the replay any path its stored preview cut off
+  (`names_path`: a whole path, not the start of a longer one). A result
+  replayed as `REDACTED_SECRET` carries no images, and an image whose path
+  now holds a registered secret is left out.
 - In the main agent loop only (not turn-graph tool steps or plugin slot
   calls), `Agent::carry_recent_result_images` runs on the assembled context
-  before the compaction threshold check, and in `consume_provider_stream`
+  before the compaction threshold check (where `AgentConfig.reads_images` is
+  false — `turn_reads_images`, the routed model answering no — the context
+  is measured as `ChatMessage::without_images` instead), and in `consume_provider_stream`
   on the messages each request sends, after the before-model steps. It
   calls `swage_core::carry_recent_result_images`, which loads the newest
   `AgentConfig.recent_result_images` images (`ImageReach::load`: re-resolved

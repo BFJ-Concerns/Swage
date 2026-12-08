@@ -107,6 +107,11 @@ pub struct AgentConfig {
     /// where each is saved. Zero for a model that reads no images.
     #[serde(default = "authored_recent_result_images")]
     pub recent_result_images: u32,
+    /// Whether the turn's model reads images. A model that reads none is
+    /// sent each image as a note that one was attached, and the turn's
+    /// context is measured that way too.
+    #[serde(default = "images_read_by_default")]
+    pub reads_images: bool,
     /// Places a tool's result images are read from only through a root at
     /// or beneath them, never through a broader workspace or grant that
     /// contains them: the gateway's data root and the operator's stores of
@@ -125,6 +130,10 @@ const fn approval_prompts_enabled_by_default() -> bool {
 
 const fn reasoning_replayed_on_every_request() -> ReasoningReplay {
     ReasoningReplay::EveryRequest
+}
+
+const fn images_read_by_default() -> bool {
+    true
 }
 
 const fn authored_recent_result_images() -> u32 {
@@ -169,6 +178,7 @@ impl AgentConfig {
             closing_account_request: default_closing_account_request(),
             delivered_material_frame: swage_core::DeliveredMaterialFrame::authored(),
             recent_result_images: authored_recent_result_images(),
+            reads_images: images_read_by_default(),
         }
     }
 

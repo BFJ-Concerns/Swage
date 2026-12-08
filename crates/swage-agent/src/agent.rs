@@ -1914,8 +1914,16 @@ impl Agent {
         );
 
         // The images the first request will carry are loaded before the
-        // context is measured, so their size counts towards its budget.
-        self.carry_recent_result_images(&mut request.assembled_context);
+        // context is measured, so their size counts towards its budget; a
+        // model that reads none is measured with the notes it is sent.
+        if self.config.reads_images {
+            self.carry_recent_result_images(&mut request.assembled_context);
+        } else {
+            request.assembled_context = std::mem::take(&mut request.assembled_context)
+                .into_iter()
+                .map(ChatMessage::without_images)
+                .collect();
+        }
         let threshold_evaluation = crate::compaction::exceeds_threshold_with_model(
             &request.assembled_context,
             &self.config.compaction_threshold,

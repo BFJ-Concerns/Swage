@@ -1060,6 +1060,7 @@ async fn coordinate_turn(
     }
     agent_config.recent_result_images =
         configuration::turn_recent_result_images(&config, drawn_recent_result_images);
+    agent_config.reads_images = configuration::turn_reads_images(&config);
     agent_config.delivered_material_frame = delivered_material_frame.clone();
     agent_config.tool_output_directory = Some(output_directory);
     if !task_defines_output_retries && let Some(max_retries) = max_output_retries_override {

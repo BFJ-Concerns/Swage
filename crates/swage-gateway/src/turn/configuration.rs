@@ -191,6 +191,7 @@ pub(crate) fn build_agent_config_with_workspace(
         agent_config = agent_config.with_output_schema(schema, config.output.max_retries);
     }
     agent_config.recent_result_images = turn_recent_result_images(config, None);
+    agent_config.reads_images = turn_reads_images(config);
     if let Some(model) = config.models.default_model() {
         agent_config.reasoning_replay = turn_reasoning_replay(config, model, None);
         if let Some(preset_id) = model.generation_preset.as_deref()
@@ -237,6 +238,15 @@ fn reads_images(config: &swage_config::ResolvedConfig) -> bool {
     config
         .session_model()
         .is_some_and(|model| model.reads_images.answer)
+}
+
+/// Whether a turn `config` runs sends its model images: false only where
+/// the routed model answers that it reads none. With no routed model the
+/// adapter alone decides what it sends.
+pub(crate) fn turn_reads_images(config: &swage_config::ResolvedConfig) -> bool {
+    config
+        .session_model()
+        .is_none_or(|model| model.reads_images.answer)
 }
 
 /// How many of the most recent tool-result images a turn `config` runs
