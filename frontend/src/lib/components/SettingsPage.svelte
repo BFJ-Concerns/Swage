@@ -344,7 +344,15 @@
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       adoptCatalogue(settings, baseline, live);
       settings.providers = adoptRows(settings.providers, baseline.providers, live.providers);
-      saved = { ...baseline, providers: live.providers, models: live.models, model_effort_levels: live.model_effort_levels, generation_presets: live.generation_presets, default_model: live.default_model, default_provider: live.default_provider };
+      saved = {
+        ...baseline,
+        providers: live.providers,
+        models: live.models,
+        model_effort_levels: live.model_effort_levels,
+        generation_presets: live.generation_presets,
+        default_model: live.default_model,
+        default_provider: live.default_provider,
+      };
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
       previous.providers = providersForSave(live, live);

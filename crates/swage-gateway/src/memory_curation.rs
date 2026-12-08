@@ -565,7 +565,7 @@ impl CuratorSteps {
                     Ok(input.brief)
                 })
                 .await
-                .map_err(GatewayError::ValidationError)?;
+                .map_err(|failure| GatewayError::ValidationError(failure.to_string()))?;
         }
         Ok(brief)
     }

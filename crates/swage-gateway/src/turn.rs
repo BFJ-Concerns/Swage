@@ -249,13 +249,6 @@ pub(super) async fn process_turn_with_composition_and_focus(
     result
 }
 
-/// The turn itself, from admission to settlement. `prepared_turn_id` is
-/// filled in once the turn's record exists, and `held` once the turn holds
-/// its session (from the start for a caller's own turn), so the caller can
-/// settle and hand on a turn that fails after that point. A turn that ends
-/// on its own publishes its ending, clears `prepared_turn_id` and takes
-/// `held` to hand its session on.
-#[allow(clippy::too_many_arguments)]
 /// The graph revision a turn serves under: the active one, less the step a
 /// workflow worker's run serves when the turn is that worker's.
 async fn served_graph(
@@ -277,6 +270,13 @@ async fn served_graph(
     })
 }
 
+/// The turn itself, from admission to settlement. `prepared_turn_slot` is
+/// filled in once the turn's record exists, and `held` once the turn holds
+/// its session (from the start for a caller's own turn), so the caller can
+/// settle and hand on a turn that fails after that point. A turn that ends
+/// on its own publishes its ending, clears `prepared_turn_slot` and takes
+/// `held` to hand its session on.
+#[allow(clippy::too_many_arguments)]
 async fn coordinate_turn(
     state: &AppState,
     session_id: Uuid,
