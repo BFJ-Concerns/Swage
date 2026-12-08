@@ -470,7 +470,12 @@ mod tests {
 
         WorkflowSaveTool
             .execute(
-                json!({"action": "save", "name": "keeper", "source": "return 1;"}),
+                json!({
+                    "action": "save",
+                    "name": "keeper",
+                    "description": "A workflow to keep",
+                    "source": "return 1;"
+                }),
                 &context,
             )
             .await
@@ -504,13 +509,14 @@ mod tests {
             storage.list_workflow_scripts(topic_id).await.unwrap().len(),
             1
         );
+        let updated_script = storage
+            .get_workflow_script(script.id)
+            .await
+            .unwrap()
+            .expect("updated workflow");
+        assert_eq!(updated_script.description, "A workflow to keep");
         assert!(
-            !storage
-                .get_workflow_script(script.id)
-                .await
-                .unwrap()
-                .expect("updated workflow")
-                .captured_sources_grant,
+            !updated_script.captured_sources_grant,
             "conversation authorship must clear the privileged store read"
         );
 
@@ -526,6 +532,60 @@ mod tests {
                 if message.contains("keeps no workflow")),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copying_a_workflow_requires_changing_or_removing_its_header_name() {
+        let (state, storage) = state();
+        let (topic_id, session_id) = saving_session(&state, &storage).await;
+        let (context, _ws) = host_context(&state, &storage, session_id);
+        let tool = WorkflowSaveTool;
+
+        tool.execute(
+            json!({
+                "action": "save",
+                "name": "original",
+                "description": "Original description",
+                "source": r#"export const meta = {name: "original"}; return 1;"#
+            }),
+            &context,
+        )
+        .await
+        .expect("save the original");
+        let originals = storage.list_workflow_scripts(topic_id).await.unwrap();
+        assert_eq!(originals[0].description, "Original description");
+
+        let resaved = tool
+            .execute(
+                json!({
+                    "action": "save",
+                    "name": "copy",
+                    "source": r#"export const meta = {name: "original"}; return 2;"#
+                }),
+                &context,
+            )
+            .await
+            .expect("save under the header name");
+        assert_eq!(resaved["name"], "original");
+        assert_eq!(resaved["version"], 2);
+        assert_eq!(resaved["created"], false);
+        let scripts = storage.list_workflow_scripts(topic_id).await.unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert!(
+            scripts[0].description.is_empty(),
+            "save with no description"
+        );
+
+        let copied = tool
+            .execute(
+                json!({"action": "save", "name": "copy", "source": "return 2;"}),
+                &context,
+            )
+            .await
+            .expect("save a copy without a header name");
+        assert_eq!(copied["name"], "copy");
+        assert_eq!(copied["version"], 1);
+        assert_eq!(copied["created"], true);
     }
 
     #[tokio::test(flavor = "multi_thread")]
