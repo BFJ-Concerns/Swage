@@ -16,25 +16,27 @@ const shipped: TurnGraph = {
   branches: [],
 };
 
+const serving: TurnGraph = {
+  steps: [
+    shipped.steps[0],
+    { id: "prepare_notes", slot: "succession", position: "before", filler: { kind: "plugin", name: "notes" } },
+    { id: "succession", slot: "succession", filler: { kind: "plugin", name: "summariser" } },
+    { id: "finish_notes", slot: "succession", position: "after", filler: { kind: "workflow", name: "finish-notes" } },
+  ],
+  hooks: [
+    { point: "tool_call", plugin: "guard", mode: "veto" },
+    { point: "message_inbound", function: "normalise", plugin: "basic-normaliser", mode: "rewrite" },
+  ],
+  branches: [{ id: "trial", from: "succession", steps: [{ id: "trial-succession", slot: "succession", filler: { kind: "builtin" } }] }],
+};
+
 const response: TurnGraphResponse = {
   active: 1,
   revisions: [
     { revision: 0, graph: shipped, activation: "superseded", failure: null, created_at: "2026-10-16T20:00:00Z" },
     {
       revision: 1,
-      graph: {
-        steps: [
-          shipped.steps[0],
-          { id: "prepare_notes", slot: "succession", position: "before", filler: { kind: "plugin", name: "notes" } },
-          { id: "succession", slot: "succession", filler: { kind: "plugin", name: "summariser" } },
-          { id: "finish_notes", slot: "succession", position: "after", filler: { kind: "workflow", name: "finish-notes" } },
-        ],
-        hooks: [
-          { point: "tool_call", plugin: "guard", mode: "veto" },
-          { point: "message_inbound", function: "normalise", plugin: "basic-normaliser", mode: "rewrite" },
-        ],
-        branches: [{ id: "trial", from: "succession", steps: [{ id: "trial-succession", slot: "succession", filler: { kind: "builtin" } }] }],
-      },
+      graph: serving,
       activation: "active",
       failure: null,
       created_at: "2026-10-16T20:01:00Z",
@@ -61,7 +63,19 @@ const response: TurnGraphResponse = {
       since: "2026-10-16T20:03:00Z",
     },
   ],
-  composed: shipped,
+  composed: {
+    ...serving,
+    steps: [
+      ...serving.steps,
+      {
+        id: "guard_calls",
+        slot: "tool_dispatch",
+        position: "before",
+        filler: { kind: "plugin", name: "call-guard" },
+        placed_by: { plugin: "call-guard", revision: 3 },
+      },
+    ],
+  },
 };
 
 function jsonResponse(body: unknown): Response {
@@ -119,6 +133,8 @@ describe("TurnGraphPanel", () => {
     expect(detail.textContent).toContain("prepare_notes — before succession: plugin notes");
     expect(detail.textContent).toContain("succession: plugin summariser");
     expect(detail.textContent).toContain("finish_notes — after succession: workflow finish-notes");
+    // The serving revision shows the graph a turn runs, placements and all.
+    expect(detail.textContent).toContain("guard_calls — before tool_dispatch: plugin call-guard · placed by plugin call-guard");
     expect(detail.textContent).toContain("guard at tool_call — veto");
     expect(detail.textContent).toContain("normalise (default basic-normaliser) at message_inbound — rewrite");
     expect(detail.textContent).toContain("a shadow, recorded and never served");

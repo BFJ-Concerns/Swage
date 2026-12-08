@@ -71,6 +71,21 @@
     plugins = index === -1 ? [...plugins, updated] : plugins.map((plugin, i) => (i === index ? updated : plugin));
   }
 
+  /**
+   * Re-read every plugin after a change that can alter the turn's
+   * composition: one plugin's install or enablement can place or refuse
+   * another's steps. `updated` is the gateway's answer for the changed
+   * plugin and stands over the list read after it.
+   */
+  async function reload(updated?: PluginSummary) {
+    try {
+      plugins = await listPlugins();
+    } catch {
+      // The change's own answer still shows; the rest refresh on reopening.
+    }
+    if (updated) replace(updated);
+  }
+
   async function install() {
     const path = sourcePath.trim();
     if (!path || installing || changing) return;
@@ -78,11 +93,13 @@
     error = null;
     try {
       const installed = await installPlugin(path, installEnablement());
-      replace(installed);
+      await reload(installed);
       selectedName = installed.name;
       sourcePath = "";
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Failed to install the plugin.";
+      // A refused enablement can follow an install that stands.
+      await reload();
     } finally {
       installing = false;
     }
@@ -97,7 +114,7 @@
     changing = plugin.name;
     error = null;
     try {
-      replace(await setPluginEnablement(plugin.name, scope, enabled));
+      await reload(await setPluginEnablement(plugin.name, scope, enabled));
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Failed to change the plugin's enablement.";
       input.checked = !enabled;
@@ -145,10 +162,12 @@
   }
 
   /** What became of a declared placement against the turn graph that serves. */
-  function placementOutcome(placement: PluginPlacement): string {
+  function placementOutcome(plugin: PluginSummary, placement: PluginPlacement): string {
     switch (placement.outcome?.status) {
       case undefined:
-        return "Inactive: the plugin is enabled nowhere";
+        return plugin.service.state === "failed"
+          ? "Inactive: the plugin does not load"
+          : "Inactive: the plugin is enabled nowhere";
       case "placed":
         return "Placed";
       case "taken_by_revision":
@@ -211,7 +230,7 @@
       <span class="key">Enable it for</span>
       <select bind:value={enableIn}>
         <option value="install">The whole install</option>
-        {#if topicId}<option value="topic">This topic only</option>{/if}
+        {#if topicId}<option value="topic">This topic</option>{/if}
         <option value="unchanged">Leave enablement as it is</option>
       </select>
     </label>
@@ -339,7 +358,7 @@
                     {#each selected.placements as placement, index (index)}
                       <li>
                         <code>{placementLabel(placement)}</code>
-                        <span class="meta" class:warn={placement.outcome?.status === "refused"}>{placementOutcome(placement)}</span>
+                        <span class="meta" class:warn={placement.outcome?.status === "refused"}>{placementOutcome(selected, placement)}</span>
                       </li>
                     {/each}
                   </ul>

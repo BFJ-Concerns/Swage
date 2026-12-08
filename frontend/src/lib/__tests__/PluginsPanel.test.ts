@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import PluginsPanel from "../components/PluginsPanel.svelte";
+import type { GraphPlacement } from "../protocol/GraphPlacement";
 import type { PluginSummary } from "../protocol/PluginSummary";
 
 type MountedComponent = ReturnType<typeof mount>;
@@ -306,6 +307,48 @@ describe("PluginsPanel", () => {
     const idleButton = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("idle"))!;
     flushSync(() => idleButton.click());
     expect(document.querySelector('[aria-label="idle details"]')?.textContent).toContain("Inactive: the plugin is enabled nowhere");
+  });
+
+  it("says a placement is inactive because its plugin does not load", async () => {
+    const broken = plugin("broken", {
+      enabled_for_install: true,
+      service: { state: "failed", reason: "the script threw" },
+      placements: [{ placement: { kind: "step", id: "broken_step", slot: "context_program", position: "before" }, outcome: null }],
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [broken] }));
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="broken details"]')).not.toBeNull());
+    expect(document.querySelector('[aria-label="Placements in the turn"]')?.textContent).toContain("Inactive: the plugin does not load");
+  });
+
+  it("shows another plugin's placement change after an enablement alters the turn", async () => {
+    const step: GraphPlacement = { kind: "step", id: "greeting", slot: "context_program", position: "after" };
+    const holder = (status: "placed" | "refused") =>
+      plugin("holder", {
+        enabled_for_install: true,
+        placements: [{ placement: step, outcome: status === "placed" ? { status } : { status, reason: "the step clashes" } }],
+      });
+    const rival = plugin("rival", { placements: [{ placement: step, outcome: null }] });
+    const enabledRival = plugin("rival", { enabled_for_install: true, placements: [{ placement: step, outcome: { status: "placed" } }] });
+    let enabled = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) === "/api/plugins/rival/enablement" && init?.method === "PUT") {
+        enabled = true;
+        return jsonResponse(enabledRival);
+      }
+      return jsonResponse({ plugins: enabled ? [holder("refused"), enabledRival] : [holder("placed"), rival] });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="holder details"]')).not.toBeNull());
+    const select = (name: string) =>
+      flushSync(() => Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes(name))!.click());
+
+    select("rival");
+    document.querySelector<HTMLInputElement>('[aria-label="rival details"] input[type="checkbox"]')!.click();
+    await vi.waitFor(() => expect(enabled).toBe(true));
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')?.textContent).toContain("Placed"));
+    select("holder");
+    expect(document.querySelector('[aria-label="holder details"]')?.textContent).toContain("Refused: the step clashes");
   });
 
   it("edits a declared settings section and saves it whole against the revision shown", async () => {

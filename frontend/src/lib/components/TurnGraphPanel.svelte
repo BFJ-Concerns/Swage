@@ -10,12 +10,14 @@
   import type { DeclaredPlacement } from "../protocol/DeclaredPlacement";
   import type { HookAttachment } from "../protocol/HookAttachment";
   import type { StepFiller } from "../protocol/StepFiller";
+  import type { TurnGraph } from "../protocol/TurnGraph";
   import type { TurnGraphDiff } from "../protocol/TurnGraphDiff";
   import type { TurnGraphRevision } from "../protocol/TurnGraphRevision";
 
   let active = $state<number | null>(null);
   let revisions = $state<TurnGraphRevision[]>([]);
   let placements = $state<DeclaredPlacement[]>([]);
+  let composed = $state<TurnGraph | null>(null);
   let selected = $state<number | null>(null);
   let diffs = $state<Record<number, TurnGraphDiff>>({});
   let loading = $state(false);
@@ -24,6 +26,10 @@
   let loadGeneration = 0;
 
   const selectedRevision = $derived(revisions.find((revision) => revision.revision === selected) ?? null);
+  // The serving revision runs with the plugins' placements composed in.
+  const selectedGraph = $derived(
+    selectedRevision && selectedRevision.revision === active && composed ? composed : selectedRevision?.graph ?? null,
+  );
 
   async function load() {
     const generation = ++loadGeneration;
@@ -35,6 +41,7 @@
       active = response.active;
       revisions = response.revisions;
       placements = response.placements;
+      composed = response.composed;
       if (selected === null || !revisions.some((revision) => revision.revision === selected)) {
         selected = response.active;
       }
@@ -143,7 +150,7 @@
       {#if placements.length === 0}
         <p class="description">No installed plugin places a step or hook of its own.</p>
       {:else}
-        <p class="description">Each serves beside revision {active}, in a turn wherever its plugin is enabled.</p>
+        <p class="description">A placed one serves beside revision {active}, in a turn wherever its plugin is enabled; each other says why it does not.</p>
         <ul class="plain">
           {#each placements as placement, index (index)}
             <li>
@@ -196,8 +203,8 @@
               <dt>Steps</dt>
               <dd>
                 <ol class="plain">
-                  {#each selectedRevision.graph.steps as step, index (index)}
-                    <li><code>{step.id}</code> — {step.position && step.position !== "body" ? `${step.position} ` : ""}{step.slot}: {fillerLabel(step.filler)}</li>
+                  {#each selectedGraph?.steps ?? [] as step, index (index)}
+                    <li><code>{step.id}</code> — {step.position && step.position !== "body" ? `${step.position} ` : ""}{step.slot}: {fillerLabel(step.filler)}{step.placed_by ? ` · placed by plugin ${step.placed_by.plugin}` : ""}</li>
                   {/each}
                 </ol>
               </dd>
@@ -205,12 +212,12 @@
             <div>
               <dt>Hooks</dt>
               <dd>
-                {#if (selectedRevision.graph.hooks ?? []).length === 0}
+                {#if (selectedGraph?.hooks ?? []).length === 0}
                   None
                 {:else}
                   <ul class="plain">
-                    {#each selectedRevision.graph.hooks ?? [] as hook, index (index)}
-                      <li><code>{hookLabel(hook)}</code> at {hook.point} — {hook.mode}</li>
+                    {#each selectedGraph?.hooks ?? [] as hook, index (index)}
+                      <li><code>{hookLabel(hook)}</code> at {hook.point} — {hook.mode}{hook.placed_by ? ` · placed by plugin ${hook.placed_by.plugin}` : ""}</li>
                     {/each}
                   </ul>
                 {/if}
