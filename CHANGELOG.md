@@ -34,6 +34,8 @@ All notable changes to Swage are documented in this file.
   person's approval even inside the sandbox, since the plugin's code runs
   outside it, and the question shows what the plugin would bring in: how it
   runs, its grants, tools, hooks, placements and the secrets it asks for.
+  The tool installs only from a place the session may already read, so the
+  question can always show the package.
   Any tool can now put such a note beneath its approval question
   (`Tool::approval_note`).
 - Plugins can choose a model by catalogue key or unique alias in

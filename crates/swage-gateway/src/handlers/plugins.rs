@@ -39,10 +39,15 @@ pub async fn install_plugin(
     State(state): State<AppState>,
     Json(request): Json<InstallPluginRequest>,
 ) -> Result<Json<PluginSummary>, ApiError> {
-    installation::install(&state, &request.source_path, request.enable, None)
-        .await
-        .map(Json)
-        .map_err(plugin_service_error)
+    installation::install(
+        &state,
+        std::path::Path::new(request.source_path.trim()),
+        request.enable,
+        None,
+    )
+    .await
+    .map(Json)
+    .map_err(plugin_service_error)
 }
 
 /// `PUT /api/plugins/{name}/enablement` — enable or disable a plugin for the

@@ -264,10 +264,73 @@ async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
     );
 }
 
-/// A package outside the places the session may read is asked about as a
-/// place before the tool reads or installs anything from it.
+/// Preparing a question reads the installed set without composing the
+/// turn graph, so asking records nothing, even while the composition is
+/// stale; reading the list through the installation service composes it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_package_outside_the_session_s_places_is_asked_about_first() {
+async fn preparing_a_question_records_no_placement_change() {
+    let fixture = fixture().await;
+    let source = fixture.package();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let base = fixture.context(fixture.in_topic);
+    let ctx = GatewayToolContext::new(&base, tx, fixture.storage.clone())
+        .with_app_state(Some(fixture.state.clone()));
+    // Installed and enabled behind the installation service, so the
+    // composition the turn graph holds is stale.
+    let installed = fixture
+        .state
+        .plugins
+        .install(&source, &[], None)
+        .await
+        .unwrap();
+    fixture
+        .state
+        .plugins
+        .set_enablement(&installed.name, None, true, None)
+        .await
+        .unwrap();
+    let placement_events = || async {
+        fixture
+            .storage
+            .list_audit_events_filtered(swage_storage::model::AuditEventFilter {
+                entity_kind: Some("turn_graph".to_owned()),
+                event_kind: Some(crate::turn_graph::placement::PLACEMENTS_CHANGED.to_owned()),
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .len()
+    };
+    let before = placement_events().await;
+
+    let dispatcher = fixture.reviewed();
+    for call in [
+        json!({"action": "install", "source_path": source.display().to_string()}),
+        json!({"action": "enable", "plugin": "greeter", "scope": "install"}),
+        json!({"action": "disable", "plugin": "greeter", "scope": "install"}),
+    ] {
+        dispatcher.approval_prompt(NAME, None, &call, &ctx).await;
+    }
+    assert_eq!(placement_events().await, before, "asking records nothing");
+
+    crate::plugin::installation::list(&fixture.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        placement_events().await,
+        before + 1,
+        "the list composes the stale graph and records the change"
+    );
+}
+
+/// A package outside the places the session may read is refused before
+/// anything is read or installed, and the refusal tells the agent to open
+/// the place with a read first, so the install's own question can show the
+/// package. A blank path names no package: it is refused rather than taken
+/// as the working directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_outside_the_session_s_places_is_refused_until_the_place_is_opened() {
     let fixture = fixture().await;
     let source = fixture.package();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -285,17 +348,31 @@ async fn a_package_outside_the_session_s_places_is_asked_about_first() {
         .approval_prompt(NAME, None, &install, &ctx)
         .await;
     assert!(
-        prompt.contains("outside the places this session may read")
-            && !prompt.contains("greeter 1.0.0"),
+        prompt.contains("the install will be refused") && !prompt.contains("greeter 1.0.0"),
         "{prompt}"
     );
     let refused = fixture
         .reviewed()
         .dispatch_approved(NAME, install, &ctx, "gateway")
         .await;
+    let refusal = refused
+        .expect_err("an unopened place is refused")
+        .to_string();
+    assert!(refusal.contains("file_list"), "{refusal}");
+
+    let blank = fixture
+        .reviewed()
+        .dispatch_approved(
+            NAME,
+            json!({"action": "install", "source_path": "   "}),
+            &ctx,
+            "gateway",
+        )
+        .await;
+    let refusal = blank.expect_err("a blank path is refused").to_string();
     assert!(
-        matches!(refused, Err(ToolError::RequiresLocationApproval { .. })),
-        "{refused:?}"
+        refusal.contains("must name the package directory"),
+        "{refusal}"
     );
     assert!(
         fixture

@@ -27,7 +27,7 @@ pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceE
     Ok(response)
 }
 
-/// Install the package at `source_path` on this host as a new revision of
+/// Install the package at `source` on this host as a new revision of
 /// its plugin, then enable it as `enable` says. `session_id` names the
 /// session the change is recorded against; none for the settings surface.
 ///
@@ -36,11 +36,10 @@ pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceE
 /// says so.
 pub async fn install(
     state: &AppState,
-    source_path: &str,
+    source: &Path,
     enable: PluginInstallEnablement,
     session_id: Option<Uuid>,
 ) -> Result<PluginSummary, PluginServiceError> {
-    let source = Path::new(source_path.trim());
     if source.as_os_str().is_empty() {
         return Err(PluginServiceError::Refused(
             "source_path must name the package directory".to_owned(),

@@ -4,11 +4,15 @@
 //!
 //! A conversational front on `crate::plugin::installation`, the service the
 //! settings surface installs and enables through: the same checks, the same
-//! audit records, attributed to the calling session. Every change is an
-//! action (`CallEffect::Act`), so it meets the session's call review, and
-//! the question the person is asked carries what the call would install or
-//! switch on — the package, its grants, its tools and hooks, and where it
-//! attaches in the turn (`Tool::approval_note`).
+//! audit records, attributed to the calling session. Installing or enabling
+//! admits code that runs outside the sandbox (`CallEffect::Admit`), so a
+//! session that reviews calls asks about it even in a sandboxed turn;
+//! disabling is an ordinary action (`CallEffect::Act`). The question the
+//! person is asked carries what the call would install or switch on — the
+//! package, its grants, its tools and hooks, and where it attaches in the
+//! turn (`Tool::approval_note`). An install reads its package only from a
+//! place the session may already read, so the question can always show the
+//! package before anything is installed.
 
 mod definition;
 #[cfg(test)]
@@ -19,7 +23,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::plugin::{PluginInstallEnablement, PluginServiceState, PluginSummary};
-use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::turn_graph::GraphPlacement;
 use swage_tool::{
     context::ToolContext, normalisation::without_ignored_arguments, session_policy::CallEffect,
@@ -28,7 +31,7 @@ use uuid::Uuid;
 
 use crate::plugin::{PluginServiceError, installation};
 use crate::state::AppState;
-use crate::tool::workspace::{location_approval_error, resolve_context_path};
+use crate::tool::workspace::resolve_context_path;
 
 pub struct PluginPackageTool;
 
@@ -117,8 +120,8 @@ impl super::Tool for PluginPackageTool {
                 Some(match readable_source(context, &source_path) {
                     Ok(source) => install_note(state, &source, &target).await,
                     Err(_) => format!(
-                        "The package at {} is outside the places this session may read; \
-                         the session asks about that place before anything is read.",
+                        "The package at {} is not in a place this session may read; \
+                         the install will be refused.",
                         source_path.trim()
                     ),
                 })
@@ -149,14 +152,9 @@ impl super::Tool for PluginPackageTool {
             Request::Install { source_path, scope } => {
                 let source = readable_source(context, &source_path)?;
                 let target = resolve(state, context, scope, true).await?;
-                let summary = installation::install(
-                    state,
-                    &source.display().to_string(),
-                    target.clone(),
-                    session_id,
-                )
-                .await
-                .map_err(service_error)?;
+                let summary = installation::install(state, &source, target.clone(), session_id)
+                    .await
+                    .map_err(service_error)?;
                 let changed = match target {
                     PluginInstallEnablement::Unchanged => format!(
                         "Installed plugin {} revision {}; its enablement is unchanged.",
@@ -354,17 +352,31 @@ async fn scope_line(state: &AppState, target: &PluginInstallEnablement) -> Strin
     }
 }
 
-/// The package directory `source_path` names, where the session may read
-/// it; otherwise the error that asks the person about that place, as for
-/// any other read.
+/// The package directory `source_path` names, where the session may already
+/// read it. A place outside those is refused rather than asked about here:
+/// a place granted after the install's question would let the install read
+/// a package the question could not show, so the caller opens the place
+/// first with a read of its own, and the install's question then shows the
+/// package.
 fn readable_source(
     context: &dyn ToolContext,
     source_path: &str,
 ) -> Result<std::path::PathBuf, ToolError> {
     let requested = source_path.trim();
+    if requested.is_empty() {
+        return Err(invalid(
+            "source_path must name the package directory.".into(),
+        ));
+    }
     resolve_context_path(context, requested)
         .map(|resolved| resolved.path)
-        .map_err(|_| location_approval_error(NAME, context, requested, LocationAccess::Read, true))
+        .map_err(|error| {
+            invalid(format!(
+                "{error}. install reads a package only from a place this conversation may \
+                 already read: list the package directory with file_list first, which asks \
+                 the person about that place, then install."
+            ))
+        })
 }
 
 /// What installing the package at `path` would bring in, read from the
