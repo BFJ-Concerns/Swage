@@ -573,12 +573,14 @@ impl ToolDispatcher {
         validate_tool_schema(tool_name, &schema, &params)?;
         tool.validate_call(&params)?;
 
-        // The call has passed every gate. Its context hears what is being
-        // handed to execution before any of it runs, so a call cancelled or
-        // failed mid-flight still has the invocation on its record. These
-        // are the arguments the gates checked: a strategy resolves secrets
-        // in its own copy.
-        ctx.admitted_to_execution(tool_name, &params);
+        // The call has passed every gate. Its admission is handed what goes
+        // to execution before any of it runs, and writes it onto the call's
+        // record, so a call cancelled or failed mid-flight still has the
+        // invocation on its record whoever made it. These are the arguments
+        // the gates checked: a strategy resolves secrets in its own copy.
+        if let Some(admission) = ctx.call_admission() {
+            admission.hand_over(tool_name, &params).await;
+        }
 
         // Step 5: Execute with wall-clock timing.
         // If an execution strategy is set, delegate to it; otherwise call the
@@ -1569,8 +1571,8 @@ mod tests {
     }
 
     impl ToolContext for RaisedCallContext {
-        fn admitted_to_execution(&self, tool: &str, arguments: &Value) {
-            self.admission.admit(tool, arguments);
+        fn call_admission(&self) -> Option<&crate::admission::Admission> {
+            Some(&self.admission)
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self

@@ -62,14 +62,6 @@ pub(crate) enum ToolInvocation {
     ReplyAction(Arc<ReplyAction>),
 }
 
-/// A call's record and the call as raised under it.
-#[derive(Debug, Clone)]
-pub(crate) struct RaisedCall {
-    pub id: uuid::Uuid,
-    pub tool: String,
-    pub arguments: serde_json::Value,
-}
-
 #[derive(Clone)]
 pub struct GatewayToolContext {
     questions: Option<Arc<dyn swage_tool::question::AskQuestion>>,
@@ -103,11 +95,6 @@ pub struct GatewayToolContext {
     /// A context built around another call's context starts without one,
     /// so a wrapper never reports for the call it wraps.
     call_admission: Option<swage_tool::admission::Admission>,
-    /// The record of the call this context serves, as raised, where the
-    /// call settles its own record: what the call is handed to execution
-    /// as is written onto it at the handover ([`Self::record_handover`]).
-    /// Not carried into a context built around this one.
-    call_record: Option<RaisedCall>,
     /// Whether this context serves a call a host-side tool makes on the
     /// session's behalf. Such a call's native file changes are checked
     /// against the gateway's attachments where it executes, on the call as
@@ -140,7 +127,6 @@ impl GatewayToolContext {
             process_placement: None,
             plugin_completion_config: None,
             call_admission: None,
-            call_record: None,
             on_session_behalf: false,
         }
     }
@@ -159,35 +145,6 @@ impl GatewayToolContext {
     ) -> Self {
         self.call_admission = Some(admission);
         self
-    }
-
-    /// Write what this context's call is handed to execution as onto
-    /// `record`, the call's own record as raised.
-    pub(crate) fn with_call_record(mut self, record: RaisedCall) -> Self {
-        self.call_record = Some(record);
-        self
-    }
-
-    /// Write onto the call's record what the dispatcher handed to execution
-    /// in place of the call raised, so a settlement that never hears from
-    /// the call — its turn stopped while it ran — still says what it ran as.
-    /// A call handed over as raised has nothing to write.
-    pub(crate) async fn record_handover(&self) {
-        let (Some(admission), Some(raised)) = (&self.call_admission, &self.call_record) else {
-            return;
-        };
-        let Some(admitted) = admission.admitted().filter(|admitted| {
-            admitted.tool != raised.tool || admitted.arguments != raised.arguments
-        }) else {
-            return;
-        };
-        if let Err(error) = self
-            .storage
-            .record_tool_call_handover(raised.id, Some(admitted))
-            .await
-        {
-            tracing::warn!(%error, record_id = %raised.id, "could not record what a call was handed over as");
-        }
     }
 
     /// Decide this call's reach under the turn's call policy.
@@ -332,10 +289,8 @@ impl ToolContext for GatewayToolContext {
         self.base.turn_id()
     }
 
-    fn admitted_to_execution(&self, tool: &str, arguments: &serde_json::Value) {
-        if let Some(admission) = &self.call_admission {
-            admission.admit(tool, arguments);
-        }
+    fn call_admission(&self) -> Option<&swage_tool::admission::Admission> {
+        self.call_admission.as_ref()
     }
 }
 
@@ -547,13 +502,6 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             &mut gateway_ctx.base.allowed_paths,
         )
         .await;
-
-        // The call has passed every gate and is handed to execution here: a
-        // caller that settles its own record has the handover written onto
-        // it before any work starts.
-        if let Some(caller) = ctx.as_any().downcast_ref::<GatewayToolContext>() {
-            caller.record_handover().await;
-        }
 
         if let Some(device) = self
             .device
