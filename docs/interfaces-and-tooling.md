@@ -1875,11 +1875,12 @@ Ordinary and delegated turns use these steps; succession steps run only
 when the turn's history is eligible.
 
 Any plugin, without a grant, reads the model the conversation is served by
-with `swage.model()`, in a slot body, a step, a hook or a reply control: `{ model,
+with `swage.model()`, in a slot body (the context program's included), a
+step, a hook, a reply control or a tool: `{ model,
 accepts_supplied_reasoning, drops_earlier_reasoning }`, the model by its
 catalogue name and each answer as `{ answer, why }`, `why` a sentence the
-plugin may show a person. Elsewhere, such as in a tool, it is refused with
-`HostCapabilityError`.
+plugin may show a person. A provider adapter serves no one conversation,
+so there it is refused with `HostCapabilityError`.
 
 A plugin filling a slot runs in its isolate with the `model` grant's
 `swage.complete({ messages, model?, max_tokens?, temperature? })` answered

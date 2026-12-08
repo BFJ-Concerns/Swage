@@ -1648,9 +1648,14 @@ when the plugin has the `tools` grant.
 
 `swage.model()` needs no grant: `PluginHost::model` answers a
 `SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
-in a slot, step or hook serving a turn (`ServingTurn::session_model`) and in
-a reply control (the conversation's `ResolvedConfig::session_model()`);
-other hosts refuse with `HostCapabilityError`. `TextRole` (`system`, `user`,
+in a slot, step or hook serving a turn (`ServingTurn::session_model`),
+including a context-program body (`CompositionHost` forwards to its slot
+host), and in a reply control or plugin tool (the conversation's
+`ResolvedConfig::session_model()`; a tool called with no conversation
+config refuses with `HostUnavailableError`). Every wrapping host forwards
+`model` to the host it wraps; the trait's default refuses, so a wrapper
+that omits it silently drops the call. Provider-adapter hosts
+(`SecretOnlyHost`) refuse with `HostCapabilityError`. `TextRole` (`system`, `user`,
 `assistant`) types the text form of `StepMessage` and
 `swage.complete` messages; `plugin-isolate.json` carries `StepMessage`,
 `SessionModel`, `ContextProgramInput` and `ContextProgramOutput`, whose
