@@ -270,13 +270,7 @@ async fn answering_either_concurrent_hold_advances_the_workflow() {
         .await;
         wait_for_run_state(&storage, started.id, "parked").await;
 
-        let holds = loop {
-            let holds = api.detail(started.id).await.holds;
-            if holds.len() == 2 {
-                break holds;
-            }
-            tokio::task::yield_now().await;
-        };
+        let holds = api.wait_for_holds(started.id, 2).await;
         let second = &holds[1];
 
         Box::pin(answer_run_hold(
@@ -368,13 +362,7 @@ async fn answering_the_first_concurrent_hold_advances_the_workflow() {
         .await;
         wait_for_run_state(&storage, started.id, "parked").await;
 
-        let holds = loop {
-            let holds = api.detail(started.id).await.holds;
-            if holds.len() == 2 {
-                break holds;
-            }
-            tokio::task::yield_now().await;
-        };
+        let holds = api.wait_for_holds(started.id, 2).await;
         let first = &holds[0];
         assert!(
             matches!(holds[1].state, WorkflowRunHoldState::Open),

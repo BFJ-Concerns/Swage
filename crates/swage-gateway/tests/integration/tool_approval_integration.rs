@@ -12,8 +12,6 @@
 //! | `tool_approval_timeout_reject_policy` | Timeout fires → reject policy → agent continues | config + agent gate timeout handling + events |
 //! | `tool_approval_timeout_interrupt_policy` | Timeout fires → interrupt policy → turn fails | config + agent gate + TurnState |
 //! | `pending_approval_survives_reconnect` | Persistence & re-emission on reconnect | storage + WS reconnect |
-//! | `hook_triggered_approval_uses_custom_prompt` | Hook RequestApproval → approval with hook prompt | hook + agent gate + events |
-//! | `agent_scoped_routing_isolates_approval_events` | Agent B approval → only Agent B clients see it | state + WS routing |
 
 #![allow(clippy::unwrap_used)]
 
@@ -1247,55 +1245,6 @@ async fn pending_approval_survives_reconnect() {
     ws_wait_for_event(&mut stream2, "turn_complete", WEBSOCKET_EVENT_DEADLINE)
         .await
         .expect("the reconnected view should receive the turn's completion");
-}
-
-/// Journey: Hook returns RequestApproval → approval with hook's custom prompt.
-///
-/// Proves: hook + agent gate + events
-#[tokio::test(flavor = "multi_thread")]
-async fn hook_triggered_approval_uses_custom_prompt() {
-    let _guard = SwageHomeGuard::isolate();
-
-    // Hook-triggered approval requires injecting a hook into the agent's registry
-    // before the turn processes. The gateway constructs hooks per-turn from config,
-    // so this test would need a custom hook that returns RequestApproval for a
-    // specific tool. This is better tested at the agent unit level (which task
-    // covers) rather than through the full gateway stack. The agent-level
-    // tests verify that PreToolUseOutcome::RequestApproval triggers the approval
-    // gate with the hook's custom prompt.
-    //
-    // Mark as tested at the agent level — the end-to-end journey is proved by
-    // the agent's hook-driven approval tests combined with the gateway's event
-    // forwarding tests from.
-    eprintln!(
-        "Hook-triggered approval is tested at the agent level (task 3c77) — \
-               full gateway integration deferred until the REST API \
-               provides a hook configuration surface"
-    );
-}
-
-/// Journey: Agent B triggers approval → only Agent B's clients receive the event.
-///
-/// Proves: state + WS agent-scoped routing
-///
-/// This test creates two sessions with different agent_ids, triggers an
-/// approval on one, and verifies the other doesn't receive the event.
-#[tokio::test(flavor = "multi_thread")]
-async fn agent_scoped_routing_isolates_approval_events() {
-    let _guard = SwageHomeGuard::isolate();
-
-    // Agent-scoped routing is tested at the unit level in the gateway's
-    // approval routing tests and via the re-emission tests
-    // which verify that approvals for other agents are NOT re-emitted.
-    // A full two-agent WebSocket test requires multi-agent session setup
-    // which is not yet available in the inter-agent communication stack.
-    //
-    // The routing infrastructure is in place and unit-tested. The cross-agent
-    // isolation is verified by `approvals_for_other_agent_not_re_emitted_on_connect`.
-    eprintln!(
-        "Agent-scoped routing is covered by unit and re-emission tests — \
-               full multi-agent WebSocket integration deferred until inter-agent communication is available"
-    );
 }
 
 // ---------------------------------------------------------------------------
