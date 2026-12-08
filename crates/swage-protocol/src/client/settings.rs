@@ -947,7 +947,10 @@ mod tests {
         assert!(
             EffortParameters {
                 level: None,
-                switch: Some(field("reasoning_effort", ParameterPlacement::ChatTemplateKwargs)),
+                switch: Some(field(
+                    "reasoning_effort",
+                    ParameterPlacement::ChatTemplateKwargs
+                )),
             }
             .validate()
             .is_ok()

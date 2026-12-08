@@ -353,8 +353,7 @@ mod tests {
         assert_eq!(changes[0].entity_id, "local");
         assert_eq!(changes[0].metadata["action"], "follow_model_listing");
         // The record holds the provider's models before and after.
-        let mentions_listing =
-            |state: &Value| state.to_string().contains("65536");
+        let mentions_listing = |state: &Value| state.to_string().contains("65536");
         assert!(!mentions_listing(&changes[0].metadata["prior_state"]));
         assert!(mentions_listing(&changes[0].metadata["new_state"]));
 
