@@ -326,7 +326,18 @@ impl ServingAdapter {
             .await;
         }
         tracing::warn!(plugin = %self.owner, %error, step, "provider adapter failed");
-        ProviderError::ProviderAnomaly(format!("The adapter '{}' could not {step}", self.label))
+        // A result of the wrong shape is the author's to mend, so what was
+        // wrong with it goes where the failure is shown, not to the log alone.
+        match error {
+            PluginError::UnreadableResult(detail) => ProviderError::ProviderAnomaly(format!(
+                "The adapter '{}' could not {step}: {detail}",
+                self.label
+            )),
+            _ => ProviderError::ProviderAnomaly(format!(
+                "The adapter '{}' could not {step}",
+                self.label
+            )),
+        }
     }
 }
 

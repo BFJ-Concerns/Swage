@@ -112,6 +112,10 @@ pub enum PluginError {
     Script(String),
     #[error("the plugin engine failed: {0}")]
     Engine(String),
+    /// The handler returned a value that is not the shape its call takes:
+    /// what was wrong with it, for the plugin's author.
+    #[error("{0}")]
+    UnreadableResult(String),
     /// The caller stopped before the isolate took the invocation.
     #[error("the plugin invocation stopped before its handler ran")]
     CancelledBeforeStart,
@@ -448,8 +452,11 @@ impl PluginRuntime {
         ready.map_err(|_| PluginError::Stopped)?;
         handoff.send(request).map_err(|_| PluginError::Stopped)?;
         let result = response.await.map_err(|_| PluginError::Stopped)??;
-        serde_json::from_str(&result)
-            .map_err(|error| PluginError::Engine(format!("invalid result from '{name}': {error}")))
+        serde_json::from_str(&result).map_err(|error| {
+            PluginError::UnreadableResult(format!(
+                "the result of '{name}' is not the shape it returns: {error}"
+            ))
+        })
     }
 }
 

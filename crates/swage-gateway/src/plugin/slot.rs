@@ -781,28 +781,111 @@ impl PluginSlot {
                 return HookAction::Continue;
             }
         };
-        match answer.get("action").and_then(Value::as_str) {
-            Some("rewrite") if matches!(mode, HookMode::Rewrite | HookMode::Veto) => answer
-                .get("event")
-                .cloned()
-                .map(HookAction::Rewrite)
-                .unwrap_or_else(|| {
-                    tracing::warn!(plugin = %self.plugin, point, "plugin hook rewrote without an event; the event continues");
-                    HookAction::Continue
-                }),
-            Some("veto") if matches!(mode, HookMode::Veto) => HookAction::Veto(
-                answer
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("vetoed")
-                    .to_owned(),
-            ),
-            Some("continue") | None => HookAction::Continue,
-            Some(other) => {
-                tracing::warn!(plugin = %self.plugin, point, action = other, "plugin hook's action is beyond its mode; the event continues");
+        match read_hook_answer(point, mode, &answer) {
+            Ok(action) => action,
+            Err(problem) => {
+                self.record_unused_answer(point, &problem).await;
                 HookAction::Continue
             }
         }
+    }
+
+    /// Tell the plugin's author, in the audit trail, that its hook's answer
+    /// at `point` was not used and why; the event goes on as it was.
+    async fn record_unused_answer(&self, point: &str, problem: &str) {
+        tracing::warn!(plugin = %self.plugin, point, problem, "plugin hook's answer was not used; the event continues");
+        let SlotHostSource::Gateway { state, .. } = &self.host else {
+            return;
+        };
+        if let Err(error) = state
+            .storage
+            .create_audit_event(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: self.context.session_id.parse().ok(),
+                entity_kind: "plugin".to_owned(),
+                entity_id: self.plugin.clone(),
+                event_kind: "plugin_hook_answer_unused".to_owned(),
+                summary: format!(
+                    "Plugin {}'s {point} hook answered in a shape the gateway cannot use, so the event went on as it was: {problem}",
+                    self.plugin
+                ),
+                metadata: json!({
+                    "point": point,
+                    "location": self.hook_label(point),
+                    "revision": self.revision,
+                    "problem": problem,
+                }),
+            })
+            .await
+        {
+            tracing::warn!(plugin = %self.plugin, %error, "an unused hook answer could not be recorded");
+        }
+    }
+}
+
+/// A hook's answer at `point`, read against the attachment's `mode`, or
+/// what is wrong with it for the plugin's author. No answer, or one without
+/// an `action`, continues.
+fn read_hook_answer(point: &str, mode: HookMode, answer: &Value) -> Result<HookAction, String> {
+    let action = match answer {
+        Value::Null => return Ok(HookAction::Continue),
+        Value::Object(fields) => match fields.get("action") {
+            None | Some(Value::Null) => return Ok(HookAction::Continue),
+            Some(Value::String(action)) => action.as_str(),
+            Some(other) => return Err(format!("`action` is {other}, not a string")),
+        },
+        other => {
+            return Err(format!(
+                "the answer is {other}, where an object with an `action` is expected"
+            ));
+        }
+    };
+    let allowed = match action {
+        "continue" => return Ok(HookAction::Continue),
+        "rewrite" => matches!(mode, HookMode::Rewrite | HookMode::Veto),
+        "veto" => mode == HookMode::Veto,
+        other => {
+            return Err(format!(
+                "`action` is \"{other}\", where \"continue\", \"rewrite\" or \"veto\" is expected"
+            ));
+        }
+    };
+    if !allowed {
+        return Err(format!(
+            "`action` is \"{action}\", which a hook attached in {} mode may not do",
+            serde_json::to_value(mode)
+                .expect("mode")
+                .as_str()
+                .unwrap_or_default()
+        ));
+    }
+    if action == "veto" {
+        return Ok(HookAction::Veto(
+            answer
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("vetoed")
+                .to_owned(),
+        ));
+    }
+    let Some(event) = answer.get("event") else {
+        return Err("a rewrite has no `event`".into());
+    };
+    let shape = match point {
+        "tool_call" => match (event.get("name"), event.get("arguments")) {
+            (Some(Value::String(_)), Some(Value::Object(_))) => None,
+            (Some(Value::String(_)), _) => {
+                Some("the rewritten event's `arguments` is not an object")
+            }
+            _ => Some("the rewritten event has no `name` string"),
+        },
+        "message_inbound" => (!event.get("content").is_some_and(Value::is_string))
+            .then_some("the rewritten event has no `content` string"),
+        _ => None,
+    };
+    match shape {
+        Some(problem) => Err(problem.to_owned()),
+        None => Ok(HookAction::Rewrite(event.clone())),
     }
 }
 
@@ -881,11 +964,9 @@ impl ToolCallHook for PluginCallHook {
                 HookAction::Continue => {}
                 HookAction::Rewrite(rewritten) => {
                     let event = event.restore(rewritten);
-                    let to_name = event
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| name.clone(), str::to_owned);
-                    let to_arguments = event.get("arguments").cloned().unwrap_or(json!({}));
+                    // The answer was read with both fields present.
+                    let to_name = event["name"].as_str().unwrap_or_default().to_owned();
+                    let to_arguments = event["arguments"].clone();
                     if let Some(record) = &self.recorder {
                         record(RewrittenCall {
                             call_id: ctx.call_id().map(str::to_owned),
@@ -2329,14 +2410,22 @@ mod tests {
             .await
             .expect_err("vetoed");
         let refused = refused.to_string();
-        assert!(!refused.contains(secret), "the hook saw the secret: {refused}");
+        assert!(
+            !refused.contains(secret),
+            "the hook saw the secret: {refused}"
+        );
         assert!(
             refused.contains(swage_core::secret_masking::REDACTED_SECRET),
             "{refused}"
         );
 
         let ran = dispatcher
-            .dispatch("probe_mark", json!({ "key": secret, "n": 1 }), &ctx, "agent-a")
+            .dispatch(
+                "probe_mark",
+                json!({ "key": secret, "n": 1 }),
+                &ctx,
+                "agent-a",
+            )
             .await
             .expect("the rewrite runs");
         assert_eq!(

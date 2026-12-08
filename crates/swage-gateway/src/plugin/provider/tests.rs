@@ -1240,3 +1240,41 @@ deny = ["variant_hidden"]
                 && event.metadata["variant"] == "catalogue-provider")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_of_the_wrong_shape_fails_the_round_naming_what_was_wrong() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_fixed_endpoint(
+        Arc::clone(&seen),
+        axum::http::StatusCode::OK,
+        json!({ "pieces": [{ "type": "words", "value": "hello" }], "ending": "complete" }),
+    )
+    .await;
+    let misnamed = SCRIPT.replace(
+        r#"return { kind: "text", content: piece.value };"#,
+        r#"return { kind: "text", text: piece.value };"#,
+    );
+    assert_ne!(misnamed, SCRIPT, "the fixture's text item is renamed");
+    let (state, _, _) = gateway_with_package(&base_url, MANIFEST, &misnamed).await;
+
+    let error = state
+        .active_provider()
+        .complete(swage_core::CompletionRequest {
+            messages: vec![swage_core::ChatMessage::new(swage_core::Role::User, "hi")],
+            model: None,
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: Vec::new(),
+        })
+        .await
+        .expect_err("a text item without its content cannot be read");
+    let error = error.to_string();
+    assert!(error.contains("could not read the reply"), "{error}");
+    assert!(
+        error.contains("missing field `content`"),
+        "the failure names what the reply lacked: {error}"
+    );
+}

@@ -1491,7 +1491,14 @@ request, reply })`:
 |---|---|---|
 | `models` | The listing route's JSON document | The models Settings offers: each an `id`, a `name` and optionally a `context_window` |
 | `request` | The round's request: `model`, `messages`, `tool_definitions`, `max_tokens`, `temperature`, `stop_sequences`, `effort`, `metadata` | The body to post to the completion route |
-| `reply` | The endpoint's JSON answer | `output` (ordered `text`, `reasoning` and `tool_call` items), `finish_reason`, optionally `provider_stop_reason` and `usage` |
+| `reply` | The endpoint's JSON answer | `output`, `finish_reason`, optionally `provider_stop_reason` and `usage` |
+
+`output` is the reply's content in order, each item one of
+`{ kind: "text", content }`, `{ kind: "reasoning", content, details }`
+(`details` optional) and `{ kind: "tool_call", call_id, name, arguments }`.
+A reply the gateway cannot read in this shape fails the round, and the
+failure shown in the conversation says what was wrong with it, such as
+``missing field `content` ``.
 
 The exact shapes are the `plugin-provider` schema under
 `crates/swage-protocol/schema/`; `crates/swage-plugin/examples/catalogue-provider/`
@@ -1685,6 +1692,17 @@ Omitting `curator` stops every curation pass nobody asked for, as switching
 the curator off in Settings does. A sweep already under way finishes the
 pass it is running and starts no other. An instruction from the Memory tab
 still runs.
+
+A hook's handler receives the event and answers with what to do:
+`{ action: "continue" }` (or nothing), `{ action: "veto", reason }`, or
+`{ action: "rewrite", event }`, where `event` has the shape the handler
+received. At `message_inbound` that is `{ content }`, the message's text; at
+`tool_call` it is `{ name, arguments }`, the call with every registered
+secret value masked, and each part of a rewritten event left as it was
+handed over goes on to the tool as the model wrote it. An answer of another
+shape, or an action beyond the attachment's mode, is not used: the event
+goes on as it was, and a `plugin_hook_answer_unused` audit event names the
+plugin, the point and what was wrong.
 
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its
