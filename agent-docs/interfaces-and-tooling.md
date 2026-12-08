@@ -95,8 +95,9 @@ same view.
 
 `memory.curator` (Settings → Automation → Memory curator) switches the
 curator off: off, it runs no idle pass, and an instruction from the Memory
-tab still runs. `memory.curator_idle_minutes` sets the quiet time before an
-idle pass.
+tab still runs. The curator slot's named plugin switched off for a scope
+stops both there (`curator_switched_off_in`); the built-in does not stand
+in. `memory.curator_idle_minutes` sets the quiet time before an idle pass.
 
 Three API routes support this:
 
@@ -1299,8 +1300,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     `{session_id, turn_id, reply, tool_calls[{name, arguments, succeeded}]}`.
     The answer's session, turn and pages must match the turn's record. A
     second call, or a turn whose path runs a hook or step of the same
-    plugin, is refused. A plugin that is not serving or ends before the
-    turn starts gives way to the built-in; after the turn starts, its
+    plugin, is refused. A plugin switched off where the pass runs stops the pass
+    (above). One on but not serving, or ending before the turn starts,
+    gives way to the built-in; after the turn starts, its
     failure fails the pass. `memory_curated` records `curator`
     `{filler, served, fallback}`.
 

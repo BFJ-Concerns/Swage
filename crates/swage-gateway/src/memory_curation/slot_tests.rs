@@ -200,6 +200,76 @@ async fn the_shipped_curator_runs_the_pass_under_the_definitions_instructions() 
     );
 }
 
+/// Switching the curator's plugin off, for the install or for one topic,
+/// stops every pass there, asked or unasked: the built-in curator does not
+/// run in its place. Switched back on, the conversation is curated.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_curator_plugin_switched_off_runs_no_pass_where_it_is_off() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(write_then_reply("Noted."), root.path()).await;
+    install_shipped(&state, root.path()).await;
+    let attended = super::tests::attended_conversation(
+        &storage,
+        &[(Role::User, "I prefer British spelling.")],
+    )
+    .await;
+    let later = Utc::now() + Duration::minutes(11);
+
+    for topic in [None, Some(attended.topic_id)] {
+        state
+            .plugins
+            .set_enablement("memory-curator", None, topic.is_some(), None)
+            .await
+            .unwrap();
+        if let Some(topic) = topic {
+            state
+                .plugins
+                .set_enablement("memory-curator", Some(topic), false, None)
+                .await
+                .unwrap();
+        }
+        assert!(
+            sessions_due_for_curation(&state, later)
+                .await
+                .unwrap()
+                .is_empty(),
+            "switched off for {topic:?}, no conversation there is due"
+        );
+        assert_eq!(curate_sessions(&state, vec![attended.clone()]).await, 0);
+        let refused = apply_instruction(&state, attended.topic_id, "Note my spelling.")
+            .await
+            .expect_err("an instruction is refused where the curator's plugin is off");
+        assert!(refused.to_string().contains("switched off"), "{refused}");
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "no curator turn reached the model"
+        );
+    }
+
+    state
+        .plugins
+        .set_enablement("memory-curator", Some(attended.topic_id), true, None)
+        .await
+        .unwrap();
+    let due = sessions_due_for_curation(&state, later).await.unwrap();
+    assert_eq!(
+        due.iter().map(|session| session.id).collect::<Vec<_>>(),
+        vec![attended.id]
+    );
+    assert_eq!(curate_sessions(&state, due).await, 1);
+    let curated = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "memory_curated")
+        .expect("the pass is recorded");
+    assert_eq!(
+        curated.metadata["curator"]["served"],
+        "plugin memory-curator"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_curator_naming_its_own_instructions_runs_under_them_and_draws_no_prompt() {
     let root = tempfile::tempdir().unwrap();

@@ -151,7 +151,9 @@ is no direct page-editing interface — every change runs through the curator.
 
 **Settings → Automation → Memory curator** switches the curator off. Off, it
 runs no pass over a quiet conversation; an instruction given in the Memory
-tab still runs, because the operator asked for it. Beside the switch,
+tab still runs, because the operator asked for it. Switching off the plugin
+that fills the curator slot (shipped as `memory-curator`), for the install
+or a topic, stops both there. Beside the switch,
 **Memory curation** sets how many minutes a conversation must be quiet
 before a pass.
 
@@ -1838,9 +1840,11 @@ answer's session, turn and pages must match the host's record of the turn,
 or the pass fails. A pass is one turn: a second `swage.runTurn` in the same
 invocation is refused, and so is a turn that would call back into the
 plugin asking for it — one whose path runs a hook or step of the same
-plugin, since an isolate serves one call at a time. A plugin that is not
-serving, or that ends without running the turn, gives way to the built-in
-curator, which runs the turn over the brief itself; once the turn has
+plugin, since an isolate serves one call at a time. Where you have switched the named curator
+plugin off, the curator runs no pass there: no conversation is curated
+and an instruction from the Memory tab is refused. A plugin that is on
+but not serving, or that ends without running the turn, gives way to the
+built-in curator, which runs the turn over the brief itself; once the turn has
 started, a plugin that then fails fails the pass, and nothing runs the
 turn again. Each `memory_curated` audit event records under `curator`
 the revision's filler, what served (`builtin` or `plugin <name>`), and why

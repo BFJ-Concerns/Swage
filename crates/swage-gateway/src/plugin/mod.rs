@@ -1057,6 +1057,15 @@ impl PluginService {
         ))
     }
 
+    /// Whether `plugin` is installed and switched off for a session in
+    /// `topic_id` (none: the general scope). A plugin that is on but not
+    /// serving is not switched off.
+    pub fn switched_off_for(&self, plugin: &str, topic_id: Option<Uuid>) -> bool {
+        self.read()
+            .get(plugin)
+            .is_some_and(|installed| !installed.enabled_for(topic_id))
+    }
+
     /// Whether `tool_name` is provided by an installed plugin.
     pub fn provides_tool(&self, tool_name: &str) -> bool {
         self.read().values().any(|plugin| {

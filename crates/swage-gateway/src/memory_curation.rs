@@ -44,7 +44,8 @@ pub const CURATION_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// Whether the curator runs passes nobody asked for: the operator has not
 /// switched it off in Settings, and the serving turn graph still carries its
 /// step. Either one stops every idle pass; an instruction the operator gives
-/// is asked for, and runs regardless.
+/// is asked for, and runs regardless. Where the curator's plugin is switched
+/// off ([`curator_switched_off_in`]), neither runs in that scope.
 pub fn curator_runs_unasked(state: &AppState) -> bool {
     state.active_config().runtime.memory.curator
         && state
@@ -53,6 +54,24 @@ pub fn curator_runs_unasked(state: &AppState) -> bool {
             .graph
             .live_step(swage_protocol::client::turn_graph::TurnSlot::Curator)
             .is_some()
+}
+
+/// Why the curator does not run in `topic_id`, when it does not: the
+/// serving turn graph names a plugin to fill the curator slot, and the
+/// person has switched that plugin off there. Enablement is their one
+/// switch for a plugin, so the built-in curator does not run in its place,
+/// asked or unasked. A plugin that is on and fails to serve still gives way
+/// to the built-in, which says why in the pass's record.
+pub fn curator_switched_off_in(state: &AppState, topic_id: Uuid) -> Option<String> {
+    use swage_protocol::client::turn_graph::{StepFiller, TurnSlot};
+    let graph = state.turn_graph.active();
+    let StepFiller::Plugin { name } = graph.graph.filler_for(TurnSlot::Curator) else {
+        return None;
+    };
+    state
+        .plugins
+        .switched_off_for(&name, Some(topic_id))
+        .then(|| format!("the memory curator's plugin '{name}' is switched off here"))
 }
 
 /// Session metadata: for each thread of an attended conversation — its
@@ -204,6 +223,7 @@ pub async fn sessions_due_for_curation(
                 && activity.session.agent_id != MEMORY_CURATOR_AGENT_ID
                 && !executing.contains(&activity.session.id)
                 && activity.last_activity <= quiet_since
+                && curator_switched_off_in(state, activity.session.topic_id).is_none()
         })
         .map(|activity| activity.session)
         .collect())
@@ -1059,6 +1079,9 @@ pub async fn apply_instruction(
             "an instruction to the curator must say something".into(),
         ));
     }
+    if let Some(reason) = curator_switched_off_in(state, topic_id) {
+        return Err(GatewayError::ValidationError(reason));
+    }
     let curator_session_id = create_curator_session(state, topic_id, None).await?;
     let pass = run_curator_turn(state, curator_session_id, instruction_brief(instruction)).await?;
     record_pass(state, None, &pass, CurationTrigger::Instruction, None).await?;
@@ -1092,15 +1115,20 @@ pub async fn curate_due_sessions(
     Ok(curate_sessions(state, due).await)
 }
 
-/// Pass over `due` in turn. The curator can be switched off or removed from
-/// the graph while a sweep runs, so each pass asks again before it starts:
-/// the pass already running finishes, and none after it begins.
+/// Pass over `due` in turn. The curator can be switched off, in Settings or
+/// by its plugin's enablement, or removed from the graph while a sweep runs,
+/// so each pass asks again before it starts: the pass already running
+/// finishes, and none after it begins where the curator is off.
 async fn curate_sessions(state: &AppState, due: Vec<Session>) -> usize {
     let mut passes = 0;
     for session in due {
         if !curator_runs_unasked(state) {
             tracing::info!("memory curator switched off; the sweep stops");
             break;
+        }
+        if let Some(reason) = curator_switched_off_in(state, session.topic_id) {
+            tracing::info!(session = %session.id, %reason, "no memory curation pass");
+            continue;
         }
         match curate_attended_session(state, &session).await {
             Ok(done) => {
@@ -1184,7 +1212,10 @@ mod tests {
         (state, storage)
     }
 
-    async fn attended_conversation(storage: &SqliteStorage, said: &[(Role, &str)]) -> Session {
+    pub(super) async fn attended_conversation(
+        storage: &SqliteStorage,
+        said: &[(Role, &str)],
+    ) -> Session {
         let topic = storage.general_scope().await.expect("general scope");
         let session = storage
             .create_session(NewSession {
