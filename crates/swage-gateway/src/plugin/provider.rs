@@ -47,7 +47,10 @@ tokio::task_local! {
 /// Run `completion` as one `plugin` asked for from inside an invocation.
 /// Its invocations run one at a time, so its own adapter could not serve
 /// the completion until that invocation ended: the adapter refuses it
-/// instead of waiting for ever.
+/// instead of waiting for ever. A turn a plugin waits on is marked through
+/// [`PluginInvocations::awaiting_turn`] instead, since its rounds run on
+/// tasks of their own; they carry the turn's attribution, and the adapter
+/// refuses them the same way.
 pub(crate) async fn completion_for_plugin<F: std::future::Future>(
     plugin: &str,
     completion: F,
@@ -166,9 +169,13 @@ impl AdapterRef {
             })
             .ok_or_else(unavailable)?;
 
-        if WAITING_PLUGIN
-            .try_with(|waiting| *waiting == binding.owner)
-            .unwrap_or(false)
+        let awaited_turn = attribution
+            .and_then(|scope| scope.turn_id)
+            .is_some_and(|turn_id| invocations.turn_awaited_by(turn_id, &binding.owner));
+        if awaited_turn
+            || WAITING_PLUGIN
+                .try_with(|waiting| *waiting == binding.owner)
+                .unwrap_or(false)
         {
             return Err(ProviderError::InvalidConfig {
                 message: format!(

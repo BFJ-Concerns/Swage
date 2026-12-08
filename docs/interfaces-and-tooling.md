@@ -1840,7 +1840,9 @@ answer's session, turn and pages must match the host's record of the turn,
 or the pass fails. A pass is one turn: a second `swage.runTurn` in the same
 invocation is refused, and so is a turn that would call back into the
 plugin asking for it — one whose path runs a hook or step of the same
-plugin, since an isolate serves one call at a time. Where you have switched the named curator
+plugin, since an isolate serves one call at a time. For the same reason
+the plugin's own provider adapter refuses the turn's model calls, so the
+turn fails rather than waits. Where you have switched the named curator
 plugin off, the curator runs no pass there: no conversation is curated
 and an instruction from the Memory tab is refused. A plugin that is on
 but not serving, or that ends without running the turn, gives way to the

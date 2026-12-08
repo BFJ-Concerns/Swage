@@ -1300,7 +1300,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     `{session_id, turn_id, reply, tool_calls[{name, arguments, succeeded}]}`.
     The answer's session, turn and pages must match the turn's record. A
     second call, or a turn whose path runs a hook or step of the same
-    plugin, is refused. A plugin switched off where the pass runs stops the pass
+    plugin, is refused; the turn is marked awaited by the plugin
+    (`PluginInvocations::awaiting_turn`), so its own adapter refuses the
+    turn's rounds. A plugin switched off where the pass runs stops the pass
     (above). One on but not serving, or ending before the turn starts,
     gives way to the built-in; after the turn starts, its
     failure fails the pass. `memory_curated` records `curator`

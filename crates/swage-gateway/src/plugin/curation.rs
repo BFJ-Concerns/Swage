@@ -132,7 +132,10 @@ impl PluginSlot {
 /// Why a turn `plugin` asks for would call back into it, when it would: an
 /// isolate serves one call at a time, so a hook or step of the same plugin
 /// on the turn's path would wait on the handler waiting for the turn. The
-/// curator slot itself is the caller, so it is not counted.
+/// curator slot itself is the caller, so it is not counted. A provider
+/// adapter is drawn round by round, so it is not counted here: the turn is
+/// marked as one the plugin awaits, and its own adapter refuses the turn's
+/// rounds.
 pub(crate) fn turn_would_reenter(state: &AppState, plugin: &str, topic_id: Uuid) -> Option<String> {
     let graph = state.turn_graph.active();
     let candidate = |named: &str, location: Option<String>| {

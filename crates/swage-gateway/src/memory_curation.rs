@@ -731,14 +731,19 @@ impl crate::plugin::curation::PassTurn for CuratorPassTurn {
             name: "TurnError".into(),
             message: error.to_string(),
         };
-        let reply = self
-            .run_pass(
-                request.message,
-                request.instructions,
-                self.plugin.as_deref(),
-            )
-            .await
-            .map_err(failure)?;
+        let pass = self.run_pass(
+            request.message,
+            request.instructions,
+            self.plugin.as_deref(),
+        );
+        // The plugin's invocation waits on this turn, so a round its own
+        // provider adapter would serve is refused rather than queued behind it.
+        let _awaited = self.plugin.as_deref().map(|plugin| {
+            self.state
+                .plugin_invocations
+                .awaiting_turn(plugin, self.turn_id)
+        });
+        let reply = pass.await.map_err(failure)?;
         let tool_calls = self
             .state
             .storage
