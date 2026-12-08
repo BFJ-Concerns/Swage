@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getConversation } from "../api/conversations";
   import { getMemoryPage, instructCurator, listMemoryPages } from "../api/memory";
   import type { MemoryInstructionResponse } from "../protocol/MemoryInstructionResponse";
   import type { MemoryPageResponse } from "../protocol/MemoryPageResponse";
@@ -151,22 +152,49 @@
     }
   }
 
-  function memoryBodyParts(body: string): { text: string; href?: string }[] {
-    const parts: { text: string; href?: string }[] = [];
+  type Source = { conversationId: string; position: number };
+  type BodyPart = { text: string; source?: Source };
+
+  function memoryBodyParts(body: string): BodyPart[] {
+    const parts: BodyPart[] = [];
     const source = /\(conversation ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}), message (0|[1-9][0-9]{0,9})\)/gi;
     let offset = 0;
     for (const match of body.matchAll(source)) {
       const position = Number(match[2]);
       if (position > 2_147_483_647) continue;
       parts.push({ text: body.slice(offset, match.index) }, {
-        text: match[0],
-        href: `${conversationPath(match[1]!.toLowerCase())}#${messageAnchor(position)}`,
+        text: "Open source conversation",
+        source: { conversationId: match[1]!.toLowerCase(), position },
       });
       offset = match.index + match[0].length;
     }
     parts.push({ text: body.slice(offset) });
     return parts;
   }
+
+  const bodyParts = $derived(memoryBodyParts(opened?.page.body ?? ""));
+  let sourceLabels = $state<Record<string, Record<number, string>>>({});
+
+  $effect(() => {
+    const conversationIds = new Set(bodyParts.flatMap(part => part.source ? [part.source.conversationId] : []));
+    sourceLabels = {};
+    let current = true;
+    for (const id of conversationIds) {
+      void getConversation(id).then(conversation => {
+        if (!current) return;
+        sourceLabels[id] = Object.fromEntries(conversation.messages.flatMap(message => {
+          const words = message.content.trim().split(/\s+/u);
+          if (!words[0]) return [];
+          const opening = Array.from(words.slice(0, 10).join(" "));
+          const suffix = words.length > 10 || opening.length > 72 ? "…" : "";
+          return [[message.position, opening.slice(0, 72).join("") + suffix]];
+        }));
+      }).catch(() => {
+        // A deleted or unavailable source still has its recorded address.
+      });
+    }
+    return () => { current = false; };
+  });
 
   const empty = $derived(groups.every((group) => group.pages.length === 0 && !group.error));
 </script>
@@ -212,7 +240,7 @@
           <code>{opened.page.reference}</code>
           {#if opened.page.summary}<p class="summary">{opened.page.summary}</p>{/if}
         </header>
-        <pre>{#each memoryBodyParts(opened.page.body) as part}{#if part.href}<a href={part.href}>{part.text}</a>{:else}{part.text}{/if}{/each}</pre>
+        <pre>{#each bodyParts as part}{#if part.source}<a href={`${conversationPath(part.source.conversationId)}#${messageAnchor(part.source.position)}`}>{sourceLabels[part.source.conversationId]?.[part.source.position] ?? part.text}</a>{:else}{part.text}{/if}{/each}</pre>
       </article>
     {/if}
 

@@ -26,6 +26,7 @@ function gateway(options: {
   topic: Array<{ reference: string; summary: string | null }>;
   secondTopic?: Array<{ reference: string; summary: string | null }>;
   bodies: Record<string, string>;
+  sources?: Record<string, Array<{ position: number; content: string }>>;
   instruct?: (body: unknown) => Response | Promise<Response>;
 }) {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -45,6 +46,10 @@ function gateway(options: {
       return body === undefined
         ? json({ error: "not found" }, 404)
         : json({ reference, summary: null, body });
+    }
+    if (url.pathname.startsWith("/api/conversations/")) {
+      const messages = options.sources?.[url.pathname.split("/").at(-1)!];
+      return messages ? json({ messages }) : json({ error: "not found" }, 404);
     }
     if (url.pathname === "/api/memory/instructions" && init?.method === "POST") {
       return options.instruct?.(JSON.parse(String(init.body))) ?? json({ error: "unexpected" }, 500);
@@ -88,18 +93,21 @@ describe("MemoryPanel", () => {
     const text = `<b>Fact</b> ${citation}
 (settings instruction, 2026-12-07)
 (conversation invalid, message 0)`;
-    gateway({
+    const requests = gateway({
       general: [{ reference: "general/profile", summary: null }],
       topic: [],
       bodies: { "general:general/profile": text },
+      sources: { "594632a2-1afb-4e1f-a7ab-5d7975ea1677": [{ position: 12, content: "I label beds north to south." }] },
     });
     component = mount(MemoryPanel, {
       target: document.body, props: { topics, page: { scope: "general", reference: "general/profile" } },
     });
-    await vi.waitFor(() => expect(document.querySelector("pre")?.textContent).toBe(text));
+    await vi.waitFor(() => expect(document.querySelector("pre")?.textContent)
+      .toBe(text.replace(citation, "I label beds north to south.")));
+    expect(requests.mock.calls.filter(([url]) => String(url).includes("/api/conversations/"))).toHaveLength(1);
     const links = document.querySelectorAll("pre a");
     expect(links).toHaveLength(1);
-    expect(links[0]?.textContent).toBe(citation);
+    expect(links[0]?.textContent).toBe("I label beds north to south.");
     expect(links[0]?.getAttribute("href")).toBe("/conversations/594632a2-1afb-4e1f-a7ab-5d7975ea1677#message-12");
   });
 
