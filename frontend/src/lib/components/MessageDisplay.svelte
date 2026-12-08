@@ -215,7 +215,7 @@
     const element = scrollEl;
     const view = `${store?.activeConversation?.id ?? ""}/${store?.activeThreadId ?? ""}`;
     const lastInput = messages.findLast(isPersonsMessage)?.client_id;
-    const lastQueuedInput = queued.at(-1)?.client_id;
+    const lastQueuedInput = waiting.at(-1)?.client_id ?? queued.at(-1)?.client_id;
     const opened = view !== previousView;
     const sent = (lastInput && lastInput !== previousInput) ||
       (lastQueuedInput && lastQueuedInput !== previousQueuedInput);
@@ -278,6 +278,9 @@
   const stream = $derived(
     streamingStore?.streamFor?.(store?.activeConversation?.id ?? null),
   );
+  const waiting = $derived((stream?.waitingSends ?? []).filter(
+    (send) => send.thread_id === (store?.activeThreadId ?? null),
+  ));
   const streamInView = $derived(
     (stream?.threadId ?? store?.activeConversation?.root_thread_id ?? null) ===
       (threadInView ?? null),
@@ -756,6 +759,16 @@
         <div class="message-content user-content queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
       </div>
     {/each}
+    <!-- Sent while the turn runs, not yet held or run by the gateway. -->
+    {#each waiting as send (send.client_id)}
+      <div class="message queued user" aria-label="Waiting message">
+        <span class="role-label user-label">You · {send.unconfirmed ? "not confirmed" : "waiting"}</span>
+        <div class="message-content user-content queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+        {#if send.unconfirmed}
+          <p class="waiting-note" role="status">{send.unconfirmed}</p>
+        {/if}
+      </div>
+    {/each}
 
     <!-- ---- Live streaming content: grows as tokens arrive ---- -->
     {#if isGenerating || streamedContent}
@@ -1020,6 +1033,12 @@
   .message.queued .queued-content {
     opacity: 0.7;
     border-style: dashed;
+  }
+
+  .waiting-note {
+    margin: 4px 0 0;
+    font-size: var(--font-meta);
+    color: var(--ink-soft);
   }
 
   /* ---- Message content ---------------------------------------------------- */

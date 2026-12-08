@@ -1911,3 +1911,93 @@ describe("approval card", () => {
     expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("still-waiting");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Messages sent while a turn runs
+// ---------------------------------------------------------------------------
+
+describe("a message sent while a turn runs", () => {
+  function runningTurn() {
+    const conversation = createMockConversationStore();
+    const conversationStore = {
+      ...conversation,
+      activeConversation: { ...conversation.activeConversation, id: "conv-1" },
+      appendQueuedMessage: vi.fn(),
+    };
+    const connection = createMockConnectionStore();
+    const store = createStreamingStore({ conversationStore, connectionStore: connection });
+    store.startTurn("First request");
+    const first = connection.sendMessage.mock.lastCall![5];
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first }, "conv-1");
+    store.startTurn("Follow-up");
+    const clientId = connection.sendMessage.mock.lastCall![5]!;
+    return { store, conversation, conversationStore, connection, clientId };
+  }
+
+  it("waits in view until the gateway announces it queued", () => {
+    const { store, conversation, conversationStore, clientId } = runningTurn();
+    expect(store.streamFor("conv-1").waitingSends).toEqual([
+      expect.objectContaining({ client_id: clientId, content: "Follow-up", thread_id: null }),
+    ]);
+    expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
+    expect(conversation.getMessages().map((message) => message.content)).toEqual(["First request"]);
+
+    const queued = {
+      id: "queued-1", client_id: clientId, thread_id: "root-1", origin: "user" as const,
+      content: "Follow-up", queued_at: "2026-12-08T00:00:00Z",
+    };
+    store.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued }, "conv-1");
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+    expect(conversationStore.appendQueuedMessage).toHaveBeenCalledWith(queued, "conv-1");
+  });
+
+  it("becomes the request of the turn it starts", () => {
+    const { store, conversation, clientId } = runningTurn();
+    store.handleServerEvent({ type: "turn_complete", turn_id: "turn-1" }, "conv-1");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-2", thread_id: "root-1", client_id: clientId }, "conv-1");
+    store.handleServerEvent({ type: "token", content: "Answer" }, "conv-1");
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+    expect(conversation.appendOptimisticUserMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ client_id: clientId, content: "Follow-up", thread_id: "root-1" }), "conv-1",
+    );
+    expect(store.streamFor("conv-1").isStreaming).toBe(true);
+    expect(store.streamFor("conv-1").streamedContent).toBe("Answer");
+  });
+
+  it("is marked unconfirmed when it could not be delivered, and the turn keeps running", () => {
+    const { store } = runningTurn();
+    store.handleServerEvent({ type: "token", content: "Partial" }, "conv-1");
+    const message = "Not connected to the conversation — the message was not sent.";
+    store.handleServerEvent({ type: "error", code: "not_connected", message }, "conv-1");
+    const stream = store.streamFor("conv-1");
+    expect(stream.waitingSends).toEqual([expect.objectContaining({ content: "Follow-up", unconfirmed: message })]);
+    expect(stream.isStreaming).toBe(true);
+    expect(stream.streamedContent).toBe("Partial");
+  });
+
+  it("settles against the gateway's record after reconnecting", () => {
+    const { store, clientId } = runningTurn();
+    const idle: MessageView[] = [{
+      role: "assistant", content: "Done", timestamp: "2026-12-08T00:00:00Z", turn_state: "completed", turn_id: "turn-1",
+    }];
+    const running: MessageView[] = [{ ...idle[0], turn_state: "processing" }];
+
+    store.reconcileWaitingSends("conv-1", "branch-1", idle, [], true);
+    expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
+    store.reconcileWaitingSends("conv-1", null, running, [], true);
+    expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
+    store.reconcileWaitingSends("conv-1", null, idle, [], false);
+    expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
+
+    store.reconcileWaitingSends("conv-1", null, idle, [], true);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([expect.objectContaining({
+      content: "Follow-up", unconfirmed: "The gateway has no record of this message after reconnecting.",
+    })]);
+
+    store.reconcileWaitingSends("conv-1", null, [...idle, {
+      id: "request-2", client_id: clientId, role: "user", content: "Follow-up",
+      timestamp: "2026-12-08T00:00:01Z", turn_state: "completed", turn_id: "turn-2",
+    }], [], true);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+  });
+});

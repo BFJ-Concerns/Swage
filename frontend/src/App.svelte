@@ -92,6 +92,10 @@
       reportFailure: true,
     });
     if (!record || !isCurrent()) return;
+    streamingStore.reconcileWaitingSends(
+      conversationId, conversationStore.branchIdFor(conversationId, recovery.threadId),
+      record.messages, record.queued, recovery.reportMissingRequest,
+    );
     if (ending) {
       recoveringTurns.delete(conversationId);
     } else {
@@ -147,7 +151,15 @@
       const selectedThread = conversationStore.activeThreadId ?? null;
       if (conversationStore.activeConversation?.id === conversationId &&
           (!recovery || conversationStore.branchIdFor(conversationId, recovery.threadId) !== selectedThread)) {
-        void conversationStore.refreshConversationRecord(conversationId, selectedThread, { reportFailure: true });
+        void conversationStore.refreshConversationRecord(conversationId, selectedThread, { reportFailure: true })
+          .then((record) => {
+            // A frame flushed on reconnect may still be on its way: report none missing then.
+            if (record) {
+              streamingStore.reconcileWaitingSends(
+                conversationId, selectedThread, record.messages, record.queued, !sentPendingMessages,
+              );
+            }
+          });
       }
     },
   });

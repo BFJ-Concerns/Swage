@@ -368,6 +368,42 @@ describe("ambient channel control path", () => {
     },
   );
 
+  it("shows a message sent while a turn runs until the gateway accounts for it", async () => {
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    setStatus("connected");
+    await sendDraft();
+    const first = wsClient.send.mock.lastCall![0].client_id;
+    receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first });
+    receive({ type: "token", content: "Working on it." });
+    await tick();
+
+    const draft = document.querySelector<HTMLTextAreaElement>("textarea")!;
+    flushSync(() => {
+      draft.value = "A follow-up";
+      draft.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await tick();
+    const followUp = wsClient.send.mock.lastCall![0];
+    expect(followUp).toMatchObject({ type: "send_message", content: "A follow-up" });
+    const waiting = () => document.querySelector('[aria-label="Waiting message"]');
+    expect(waiting()?.textContent).toContain("A follow-up");
+    expect(waiting()?.textContent).toContain("waiting");
+
+    receive({
+      type: "message_queued", session_id: "conv-1",
+      queued: {
+        id: "queued-1", client_id: followUp.client_id, thread_id: "root-1", origin: "user",
+        content: "A follow-up", queued_at: "2026-12-08T00:00:00Z",
+      },
+    });
+    await tick();
+    expect(waiting()).toBeNull();
+    expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain("A follow-up");
+  });
+
   it("shows a branch's reply once when returning after its ending was missed off-screen", async () => {
     const session = { ...detail("conv-1"), root_thread_id: "root-1" };
     const getDetail = vi.mocked(getConversation);

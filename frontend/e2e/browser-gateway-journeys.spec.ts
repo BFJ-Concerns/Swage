@@ -892,6 +892,38 @@ test("restores an unrecorded message and lets the person retry after reconnect",
   await expect.poll(async () => (await providerRequests()).filter((request) => request.prompt === prompt)).toHaveLength(1);
 });
 
+test("keeps a follow-up the gateway never received in view as not confirmed", async ({ page }) => {
+  const followUp = `a follow-up that never arrives ${randomUUID()}`;
+  let firstSocket: WebSocketRoute | undefined;
+  const reconnect = await holdReconnect(page, (socket, gateway) => {
+    firstSocket = socket;
+    // The follow-up's frame is lost on the way to the gateway.
+    socket.onMessage((message) => {
+      const frame = JSON.parse(String(message));
+      if (frame.type !== "send_message" || frame.content !== followUp) gateway.send(message);
+    });
+  });
+  await send(page, "hold for the batch");
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  const composer = page.getByRole("textbox", { name: "Message" });
+  await composer.fill(followUp);
+  await composer.press("Enter");
+
+  const waiting = page.getByLabel("Waiting message");
+  await expect(waiting).toContainText(followUp);
+  await expect(waiting).toContainText("waiting");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(waiting).toContainText(followUp);
+
+  await firstSocket!.close({ code: 4000 });
+  await reconnect();
+  await expect(waiting).toContainText("not confirmed");
+  await expect(waiting).toContainText(followUp);
+  await expect(waiting).toContainText("The gateway has no record of this message after reconnecting.");
+  const detail = await (await page.request.get(`/api${new URL(page.url()).pathname}`)).json();
+  expect(detail.messages.map((message: { content: string }) => message.content)).not.toContain(followUp);
+});
+
 test("stops generating when reconnect recovers an output-limited reply", async ({ page }) => {
   const reconnect = await holdReconnect(page, (socket, gateway) => {
     gateway.onMessage((message) => {

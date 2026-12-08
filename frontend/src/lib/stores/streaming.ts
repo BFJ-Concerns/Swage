@@ -42,6 +42,19 @@ function isTurnQuestion(question: PendingApproval): boolean {
   return question.turn_id !== null;
 }
 
+/** A message sent while a turn runs, kept in view until the gateway says it
+ *  holds it for the next turn or runs it. */
+export interface WaitingSend {
+  readonly client_id: string;
+  readonly content: string;
+  readonly attachments?: MessageAttachment[];
+  /** The thread it was sent on; null is the root thread. */
+  readonly thread_id: string | null;
+  readonly timestamp: string;
+  /** Why the page cannot tell that the gateway received it, once it cannot. */
+  readonly unconfirmed?: string;
+}
+
 export interface ProviderRetryState {
   turn_id: string;
   attempt: number;
@@ -70,6 +83,8 @@ export interface ConversationStreamState {
   /** Whether the running turn itself waits on a question. A reply action's
    *  question waits beside the turn and does not hold it. */
   readonly turnAwaitingAnswer: boolean;
+  /** Messages sent while a turn ran that the gateway has not yet accounted for. */
+  readonly waitingSends: readonly WaitingSend[];
 }
 
 export interface StreamingStore {
@@ -126,6 +141,19 @@ export interface StreamingStore {
    * refused or could not be reached. The turn's ending arrives on its stream.
    */
   cancelTurn(): Promise<void>;
+  /**
+   * Settle the messages sent on a thread while a turn ran against the
+   * gateway's record of it: those it recorded or holds stop waiting, and
+   * with `reportMissing`, those it lacks once no turn runs are marked
+   * unconfirmed. `threadId` is null for the root thread.
+   */
+  reconcileWaitingSends?(
+    conversationId: string,
+    threadId: string | null,
+    messages: MessageView[],
+    queued: ConversationDetail["queued"],
+    reportMissing: boolean,
+  ): void;
 }
 
 const UNCONFIRMED_SEND = "The gateway has no record of this message after reconnecting.";
@@ -232,6 +260,7 @@ export function createStreamingStore(
   streamFor(conversationId: string | null): ConversationStreamState;
   recordedTurnEnding(conversationId: string): (messages: MessageView[], turnId?: string) => boolean;
   handleServerEvent(event: ServerEvent, conversationId?: string, recovering?: boolean): void;
+  reconcileWaitingSends: NonNullable<StreamingStore["reconcileWaitingSends"]>;
 } {
   interface InternalStreamState {
     isStreamingStore: Writable<boolean>;
@@ -245,6 +274,8 @@ export function createStreamingStore(
     /** Every question waiting in the conversation, oldest first: a turn's,
      *  and any number of reply actions' running beside it. */
     pendingApprovalsStore: Writable<PendingApproval[]>;
+    waitingSendsStore: Writable<WaitingSend[]>;
+    waitingSendsState: { current: WaitingSend[] };
     isStreamingState: { current: boolean };
     streamedContentState: { current: string };
     turnErrorState: { current: { code: string; message: string } | null };
@@ -279,6 +310,7 @@ export function createStreamingStore(
     providerRetry: null,
     pendingApproval: null,
     turnAwaitingAnswer: false,
+    waitingSends: [],
   };
 
   function createStreamState(): InternalStreamState {
@@ -292,6 +324,7 @@ export function createStreamingStore(
     const activeToolCallsStore = writable<ToolCallView[]>([]);
     const providerRetryStore = writable<ProviderRetryState | null>(null);
     const pendingApprovalsStore = writable<PendingApproval[]>([]);
+    const waitingSendsStore = writable<WaitingSend[]>([]);
     return {
       isStreamingStore,
       stopRequestedStore,
@@ -302,6 +335,8 @@ export function createStreamingStore(
       activeToolCallsStore,
       providerRetryStore,
       pendingApprovalsStore,
+      waitingSendsStore,
+      waitingSendsState: fromStore(waitingSendsStore),
       isStreamingState: fromStore(isStreamingStore),
       streamedContentState: fromStore(streamedContentStore),
       turnErrorState: fromStore(turnErrorStore),
@@ -364,7 +399,22 @@ export function createStreamingStore(
       get providerRetry() { return stream.providerRetryState.current; },
       get pendingApproval() { return stream.pendingApprovalState.current; },
       get turnAwaitingAnswer() { return stream.turnAwaitingAnswerState.current; },
+      get waitingSends() { return stream.waitingSendsState.current; },
     };
+  }
+
+  /** The gateway accounted for a waiting send: it no longer waits here. */
+  function takeWaitingSend(stream: InternalStreamState, clientId: string | null | undefined): WaitingSend | undefined {
+    if (!clientId) return;
+    const taken = get(stream.waitingSendsStore).find((send) => send.client_id === clientId);
+    if (taken) stream.waitingSendsStore.update((waiting) => waiting.filter((send) => send !== taken));
+    return taken;
+  }
+
+  /** Mark every waiting send as one the gateway may not have received. */
+  function leaveUnconfirmed(stream: InternalStreamState, reason: string): void {
+    stream.waitingSendsStore.update((waiting) => waiting.map((send) =>
+      send.unconfirmed ? send : { ...send, unconfirmed: reason }));
   }
 
   function setStreamActive(conversationId: string | null, stream: InternalStreamState, active: boolean): void {
@@ -644,6 +694,14 @@ export function createStreamingStore(
         case "error":
         case "shutdown": {
           if (event.type === "shutdown" && !get(stream.isStreamingStore)) break;
+          if (event.type === "error" && event.code === "not_connected" &&
+              get(stream.waitingSendsStore).some((send) => !send.unconfirmed)) {
+            // The frame that could not be delivered is a message sent while
+            // the turn runs; the turn itself carries on at the gateway.
+            leaveUnconfirmed(stream, event.message);
+            stream.turnErrorStore.set({ code: event.code, message: event.message });
+            break;
+          }
           if (
             event.type === "error" &&
             (event.code === "request_failed" ||
@@ -813,6 +871,7 @@ export function createStreamingStore(
         case "message_queued":
           // The message found a turn running and waits for the next one; the
           // gateway holds it, every open view shows it as queued.
+          takeWaitingSend(stream, event.queued.client_id);
           options?.conversationStore?.appendQueuedMessage?.(event.queued, event.session_id);
           if (event.queued.client_id && stream.pendingRequest?.message.client_id === event.queued.client_id) {
             stream.pendingRequest.queued = true;
@@ -829,6 +888,7 @@ export function createStreamingStore(
           break;
 
         case "queued_message_sent":
+          takeWaitingSend(stream, event.message.client_id);
           options?.conversationStore?.appendRecordedMessage?.(event.message, event.session_id, event.queued_id);
           break;
 
@@ -837,6 +897,7 @@ export function createStreamingStore(
           break;
 
         case "request_recorded":
+          takeWaitingSend(stream, event.message.client_id);
           if (event.message.client_id && stream.pendingRequest?.message.client_id === event.message.client_id) {
             stream.runningTurnId = event.message.turn_id ?? stream.runningTurnId;
           }
@@ -855,6 +916,25 @@ export function createStreamingStore(
             break;
           }
           if (stream.recoveredTurnId === event.turn_id) break;
+          {
+            // A message sent while the previous turn ran started this one:
+            // it shows as the request, as a message sent to an idle session does.
+            const started = takeWaitingSend(stream, event.client_id);
+            if (started) {
+              const message = {
+                ...(started.attachments?.length ? { attachments: started.attachments } : {}),
+                client_id: started.client_id,
+                content: started.content,
+                timestamp: started.timestamp,
+                thread_id: event.thread_id,
+              };
+              stream.pendingRequest = { message };
+              stream.threadId = started.thread_id;
+              stream.turnErrorStore.set(null);
+              stream.activeTurnGeneration += 1;
+              options?.conversationStore?.appendOptimisticUserMessage(message, ownerId);
+            }
+          }
           if (stream.pendingRequest && stream.pendingRequest.message.client_id !== event.client_id) break;
           stream.recoveredTurnId = undefined;
           if (stream.runningTurnId !== event.turn_id) {
@@ -960,6 +1040,20 @@ export function createStreamingStore(
       }
     },
 
+    reconcileWaitingSends(conversationId, threadId, messages, queued, reportMissing): void {
+      const stream = streams.get(conversationId);
+      if (!stream) return;
+      const recorded = new Set([...messages, ...(queued ?? [])].flatMap((row) => row.client_id ? [row.client_id] : []));
+      // A send the record lacks while a turn still runs may yet be queued or
+      // run; one the record lacks once nothing runs, the gateway never took.
+      const unconfirmed = reportMissing && !runningStates.has(messages.at(-1)?.turn_state ?? "");
+      stream.waitingSendsStore.update((waiting) => waiting.flatMap((send) => {
+        if (send.thread_id !== threadId) return [send];
+        if (recorded.has(send.client_id)) return [];
+        return [unconfirmed && !send.unconfirmed ? { ...send, unconfirmed: UNCONFIRMED_SEND } : send];
+      }));
+    },
+
     ensureConversation: async () => currentConversationId(),
 
     startTurn(
@@ -974,10 +1068,18 @@ export function createStreamingStore(
       const clientId = randomUuid();
       if (stream.isStreamingState.current || hasProcessingRequest(conversationId)) {
         // A turn is running: the message is sent and the gateway holds it
-        // for the next turn, announcing it as queued. The live stream and
-        // the message list are left as they are.
+        // for the next turn, announcing it as queued. Until it does, or runs
+        // it, the message waits in view; the live stream and the message
+        // list are left as they are.
         const threadId = options?.conversationStore?.activeThreadId ?? null;
         if (conversationId) {
+          stream.waitingSendsStore.update((waiting) => [...waiting, {
+            client_id: clientId,
+            content,
+            ...(attachments?.length ? { attachments } : {}),
+            thread_id: threadId,
+            timestamp: new Date().toISOString(),
+          }]);
           options?.connectionStore?.sendMessage(conversationId, content, selectedModelId, attachments, threadId, clientId);
         }
         return;
@@ -1101,6 +1203,7 @@ export function withConversationAutoCreate(
         providerRetry: base.providerRetry,
         pendingApproval: base.pendingApproval,
         turnAwaitingAnswer: base.turnAwaitingAnswer,
+        waitingSends: [],
       };
       if (!isCreatingState.current || conversationId !== null) return stream;
       return { ...stream, isStreaming: true };
@@ -1135,6 +1238,8 @@ export function withConversationAutoCreate(
     reconcileAfterReconnect: (turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest) =>
       base.reconcileAfterReconnect(turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest),
     cancelTurn: () => base.cancelTurn(),
+    reconcileWaitingSends: (conversationId, threadId, messages, queued, reportMissing) =>
+      base.reconcileWaitingSends?.(conversationId, threadId, messages, queued, reportMissing),
 
     startTurn(
       content: string,
