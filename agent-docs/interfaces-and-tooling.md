@@ -1766,12 +1766,18 @@ on the retained prefix. `priorCompactedTurns` counts the distinct earlier
 turns represented in that history whose context snapshots record removal
 of history messages. The storage transaction that writes the snapshot
 keeps the compaction fact with its turn. Branch creation carries it with
-the retained turn record. Edits, retries and `fresh_reply` count from the
-new branch's prefix. A reply control reads the prefix before its target
-reply's turn, or before the reply for a row with no turn.
+every retained turn record, whether or not the turn's reply survives the
+cut. Edits, Ask again and `fresh_reply` count from the new branch's prefix.
+Retry on a failed turn resends on the same thread, so the failed turn's
+stored partial reply counts. A reply control reads the prefix before its
+target reply's turn, or before the reply for a row with no turn, and the
+plugin tools it calls see the same position.
 
 The trail records the served counts in `conversation_position_recorded`
-for turns and `plugin_reply_control_started` for reply controls.
+for turns and `plugin_reply_control_started` for reply controls. The turn
+event is a reconstructive record: if it cannot be written, the turn
+records a `turn_record_degraded` gap naming `conversation_position` and
+goes on serving the position.
 
 ### Reply controls and plugin settings
 
