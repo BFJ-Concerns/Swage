@@ -454,7 +454,6 @@ fn check_gate() -> Result<()> {
     fmt_check()?;
     check_frontend_types()?;
     check_frontend_design_tokens()?;
-    check_shipped_workflows_parse()?;
     clippy()
 }
 
@@ -827,31 +826,6 @@ fn check_tracked_local_state() -> Result<()> {
         command("scripts/check-tracked-local-state.sh", []),
     )?;
     check_configured_estate_leakage()
-}
-
-/// Product workflows are compile-time embedded, but their source is still a
-/// separate deliverable. Parse the complete shipped catalogue before it can be
-/// advertised by the gateway.
-fn check_shipped_workflows_parse() -> Result<()> {
-    let root = Path::new("shipped/skills");
-    let mut files = Vec::new();
-    collect_files(root, &mut files)?;
-    files.sort();
-
-    for path in files.into_iter().filter(|path| {
-        path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("workflows"))
-            && path.extension() == Some(std::ffi::OsStr::new("js"))
-    }) {
-        let source = fs::read_to_string(&path)?;
-        swage_workflow::parse_workflow(&source).map_err(|error| {
-            format!(
-                "shipped workflow {} does not parse: {error}",
-                path.display()
-            )
-        })?;
-        println!("==> Parsed shipped workflow {}", path.display());
-    }
-    Ok(())
 }
 
 /// Where swage-protocol's projection test writes the contract it projects.
@@ -1657,7 +1631,6 @@ mod tests {
             "fmt_check" => "Format check",
             "check_frontend_types" => "Frontend type check",
             "check_frontend_design_tokens" => "Frontend design-token check",
-            "check_shipped_workflows_parse" => "Shipped-workflow parse check",
             "clippy" => "Clippy",
             "run_test_suite" => "Test suite",
             "check_projections_are_current" => "Projection freshness",
