@@ -1986,7 +1986,9 @@ pub(crate) async fn record_sandbox_setup_failure(
 /// `tool_call`, in the revision's order, each handed the call with
 /// registered secrets masked and each rewrite or refusal recorded to the
 /// audit trail under `session_id`, and the captured revision's steps around tool
-/// dispatch, bound to `turn` when the turn is known.
+/// dispatch, bound to `turn` when the turn is known. A call they leave on a
+/// tool other than the one the model chose (`choices`, as the turn's steps
+/// after the model call left it) goes on with registered secrets masked.
 pub(crate) fn call_hook_for(
     state: &AppState,
     hooks: Vec<(
@@ -1996,6 +1998,7 @@ pub(crate) fn call_hook_for(
     session_id: Option<Uuid>,
     graph: &Arc<crate::turn_graph::ActiveGraph>,
     turn: Option<&crate::turn_graph::steps::StepTurn<'_>>,
+    choices: &crate::turn_graph::model_call::ModelChoices,
 ) -> Option<Arc<dyn swage_tool::dispatch::ToolCallHook>> {
     let hooks = (!hooks.is_empty()).then(|| {
         Arc::new(crate::plugin::slot::PluginCallHook::new(
@@ -2007,7 +2010,7 @@ pub(crate) fn call_hook_for(
             state.storage.registered_secret_values(),
         )) as Arc<dyn swage_tool::dispatch::ToolCallHook>
     });
-    match turn {
+    let inner = match turn {
         Some(turn) => crate::turn_graph::tool_dispatch::ToolDispatchSite::for_turn(
             hooks,
             Arc::clone(graph),
@@ -2018,7 +2021,14 @@ pub(crate) fn call_hook_for(
             ),
         ),
         None => hooks,
-    }
+    }?;
+    Some(Arc::new(
+        crate::turn_graph::tool_dispatch::ModelChoiceGuard::new(
+            inner,
+            choices.clone(),
+            state.storage.registered_secret_values(),
+        ),
+    ))
 }
 
 /// The tools the model will be offered on this turn, by name, read before
@@ -2145,12 +2155,15 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
             }
             _ => None,
         };
+        // No step after a model call precedes an unattended dispatch here,
+        // so the tool each call raises is the model's own.
         let call_hook = call_hook_for(
             state,
             hooks.attached,
             session_id,
             &graph,
             step_turn.as_ref(),
+            &crate::turn_graph::model_call::ModelChoices::default(),
         );
         GatewayDispatcherRequest {
             call_hook,

@@ -2029,7 +2029,9 @@ names another tool sends the call with every registered secret value
 masked, whether the hook kept it or wrote it, so no secret reaches a tool
 the model did not send it to. The same holds for a step before
 `tool_dispatch` that changes the call's tool, and for a call a step after
-`model_call` moves to another tool or adds. A
+`model_call` moves to another tool or adds. However many hooks and steps
+a call passes through, the tool it ends on is measured against the one
+the model named, not the one the hook or step before it named. A
 call a hook refuses is recorded as `tool_call_refused` under the hook's
 plugin, with the call's id, where the hook is attached and its reason; the
 model is told the reason alone. The same hook

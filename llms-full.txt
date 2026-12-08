@@ -2801,7 +2801,11 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   or written (`StepSecrets::restore_calls`, which every added step's
   return also passes through: a `tool_dispatch` before step's call, and a
   `model_call` after step's `tool_calls` not matching a given call by
-  `call_id` and `name`). Through
+  `call_id` and `name`). Chains are held to the model's own choice:
+  `ModelCallSite::after` masks every call its steps left off the model's
+  tool and notes it in the turn's `ModelChoices`, and `call_hook_for`
+  wraps the hooks and dispatch steps in `ModelChoiceGuard`, which masks a
+  call that ends on another tool than `ModelChoices::chosen` gives. Through
   `audit_call_hook_recorder`, a rewrite is `tool_call_rewritten` (`call_id`,
   `from` and `to`, each `{name, arguments}` masked) and a veto is
   `tool_call_refused` (`call_id`, `location`, `name`, `reason`), both under

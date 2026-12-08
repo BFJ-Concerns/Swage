@@ -321,6 +321,9 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             hooks.attached
         };
         let start_hooks = account(hooks_at(HookPoint::TurnStart).await);
+        // What the steps after the child's model calls change of the calls,
+        // read where the calls are dispatched.
+        let model_choices = crate::turn_graph::model_call::ModelChoices::default();
         let dispatcher = match &self.delegated_tools {
             Some(tools) => {
                 let hooks = account(hooks_at(HookPoint::ToolCall).await);
@@ -339,6 +342,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                         provider: &provider,
                         stop: Some(cancel_token),
                     }),
+                    &model_choices,
                 );
                 Some(
                     tools
@@ -551,6 +555,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 provider: &provider,
                 stop: Some(cancel_token),
             },
+            &model_choices,
         );
         let session_id = session.id;
         Ok(DelegatedAssembly {

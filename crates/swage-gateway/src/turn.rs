@@ -654,6 +654,9 @@ async fn coordinate_turn(
     let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
     let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
+    // What the steps after the turn's model calls change of the calls, read
+    // where the calls are dispatched.
+    let model_choices = crate::turn_graph::model_call::ModelChoices::default();
     let call_hook = dispatcher::call_hook_for(
         state,
         call_hooks,
@@ -669,6 +672,7 @@ async fn coordinate_turn(
             provider: &hook_provider,
             stop: Some(&cancel_token),
         }),
+        &model_choices,
     );
 
     // Step 6: Canonicalise inbound content before persisting any thread message.
@@ -1307,6 +1311,7 @@ async fn coordinate_turn(
             provider: &hook_provider,
             stop: Some(&cancel_token),
         },
+        &model_choices,
     );
     let agent_handle = launch_turn_runtime(
         state,
