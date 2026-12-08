@@ -491,6 +491,15 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
   strips `ProviderMessage.supplied_reasoning` before each adapter builds
   its body, so the request snapshot the inspector shows matches what was
   sent.
+- `RecordingProvider` (`completion_record.rs`), which wraps each model's
+  adapter beneath retry and failover, is given the catalogue name and `why`
+  of a model that refuses supplied reasoning
+  (`refusing_supplied_reasoning`, set in `startup.rs`). Every request to it
+  whose messages carry `supplied_reasoning` writes a
+  `supplied_reasoning_left_out` event (entity: the `completion` event's id;
+  metadata `turn_id`, `completion_id`, `model`, `messages` positions,
+  `why`) beside that completion, whichever site supplied it: a
+  `model_call` step, a `context_program` step or body.
 - `ResolvedConfig::session_model()` gives the `SessionModel` that
   `swage.model()` answers.
 
@@ -1303,11 +1312,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     record is unchanged. An assistant message may carry
     `supplied_reasoning` (`ProviderMessage` field, or on `{role, content}`
     text); `swage_core::step_message` refuses it on another role or beside
-    non-empty `reasoning`, and treats blank as none. Where the turn's model
-    does not accept supplied reasoning, `record_unaccepted_reasoning`
-    (`turn_graph/model_call.rs`) writes a `supplied_reasoning_left_out`
-    audit event (`turn_id`, `round`, `model`, `messages` positions, `why`)
-    and the adapter omits it; the messages keep it. A returned request is
+    non-empty `reasoning`, and treats blank as none. Where the model does
+    not accept it the adapter omits it and the messages keep it; see
+    [Supplied reasoning](#supplied-reasoning) for the record. A returned request is
     read message by message (`accept_request_value`), so a refusal names
     its position. It runs every round, after the `context_program`
     after steps. On Codex it runs once per turn, over the context the thread

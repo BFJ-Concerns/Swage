@@ -476,6 +476,14 @@ what such a plugin can do, and a plugin reads both with `swage.model()`:
   not produce. Where it does, each adapter sends the reasoning in its
   provider's own form; where it does not, the reasoning is left out and the
   turn's record says why.
+
+  Reasoning can be supplied wherever a plugin returns messages: a step
+  around the model call, a step before or after the context program, or a
+  plugin filling the context program itself. Whichever put it there, a
+  request to a model that does not take it leaves a
+  `supplied_reasoning_left_out` audit event beside the request's
+  `completion` event, naming the turn, the completion, the model that served
+  the request, the positions of the messages that carried it and why.
 - **Drops earlier reasoning**: whether the provider drops reasoning from
   replies before the latest message the person sent, so that a plugin that
   wants the model to keep seeing it supplies it again.
@@ -1813,10 +1821,8 @@ workflow:
   supplied reasoning (see
   [Reasoning a plugin supplies](#reasoning-a-plugin-supplies)). A step
   learns whether it does, and why, from `swage.model()`. Where the model
-  does not, the round leaves the reasoning out, and a
-  `supplied_reasoning_left_out` audit event names the turn, round, model,
-  the messages that carried it and why. The message keeps it, so the next
-  round's step receives what it returned. Supplied reasoning on a message
+  does not, the round leaves the reasoning out. The message keeps it, so
+  the next round's step receives what it returned. Supplied reasoning on a message
   that is not the assistant's, or beside the model's own `reasoning` on the
   same message, is refused: clear `reasoning` to supply it in its place.
   The inspector's provider request shows the reasoning as it was sent.
