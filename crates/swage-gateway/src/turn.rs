@@ -1175,11 +1175,36 @@ async fn coordinate_turn(
             failures: step_failures.as_ref(),
         },
     );
+    // A failure the reply depends on ends the turn before its runtime
+    // starts; the hooks at `turn_end` still see the state it settled in.
     let finish_dependency_failure = |reason: String| {
         let events = &ws_tx;
+        let turn_end_hooks = &turn_end_hooks;
         async move {
-            turn_release::end_on_required_step(state, session_id, prepared_turn_id, &reason, events)
-                .await
+            turn_release::end_on_required_step(
+                state,
+                session_id,
+                prepared_turn_id,
+                &reason,
+                events,
+            )
+            .await?;
+            let final_state = state
+                .storage
+                .get_turn(prepared_turn_id)
+                .await?
+                .map_or(TurnState::Failed, |turn| turn.state);
+            Box::pin(crate::plugin::slot::observe(
+                turn_end_hooks,
+                "turn_end",
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "turnId": prepared_turn_id,
+                    "state": final_state,
+                }),
+            ))
+            .await;
+            Ok(())
         }
     };
     let output = match context_program.assemble(&elements).await {

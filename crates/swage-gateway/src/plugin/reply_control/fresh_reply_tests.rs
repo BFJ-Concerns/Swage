@@ -5,7 +5,8 @@
 use serde_json::json;
 use swage_protocol::client::plugin::InvokeReplyControlRequest;
 use swage_protocol::client::turn_graph::{
-    RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, StepPosition, TurnGraph,
+    TurnSlot, TurnStep,
 };
 use swage_storage::fixtures::new_session;
 use swage_storage::model::NewThread;
@@ -133,10 +134,12 @@ async fn conversation_with_failing_step(
     write_package(
         root.path(),
         "redo",
-        "[[provides.reply_controls]]\nname = \"redo\"\nlabel = \"Redo\"\ntext_label = \"How\"\n\
+        "variant_of = [\"hooks.turn_end.end\"]\n\
+         [[provides.reply_controls]]\nname = \"redo\"\nlabel = \"Redo\"\ntext_label = \"How\"\n\
          [[provides.reply_controls]]\nname = \"note\"\nlabel = \"Note\"\n\
          [[provides.slots]]\nname = \"redo_tell\"\n\
-         [[provides.slots]]\nname = \"fail_preparation\"\n",
+         [[provides.slots]]\nname = \"fail_preparation\"\n\
+         [[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n",
         &format!(
             r#"swage.provide.replyControl("redo", ({{ text }}) => ({{
                 message: "Asking again.",
@@ -147,6 +150,7 @@ async fn conversation_with_failing_step(
             }}));
             swage.provide.slot("{FAILING_STEP}", () => {{ throw new Error("{FAILURE}"); }});
             swage.provide.replyControl("note", () => ({{ message: "Noted." }}));
+            swage.provide.hook("turn_end", () => ({{ action: "continue" }}));
             {}"#,
             tell_step("redo_tell")
         ),
@@ -212,6 +216,12 @@ async fn conversation_with_failing_step(
             },
         );
     }
+    graph.hooks = vec![HookAttachment {
+        function: Some("end".into()),
+        point: HookPoint::TurnEnd,
+        plugin: "redo".into(),
+        mode: HookMode::Observe,
+    }];
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
     assert_eq!(
         revision.activation,
@@ -615,6 +625,32 @@ async fn step_failure_stops_at_context_and_model_boundaries() {
         .unwrap();
         assert_eq!(detail.messages.len(), 1);
         assert_eq!(detail.messages[0].failure_message.as_deref(), Some(FAILURE));
+
+        // The hooks at `turn_end` run after the turn is published as ended.
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let admitted = conversation
+                    .storage
+                    .list_audit_events()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .any(|event| {
+                        event.entity_id == "hooks.turn_end.end"
+                            && event.event_kind == "plugin_hook_admitted"
+                            && event.metadata["turn_id"] == json!(turn.id)
+                    });
+                if admitted {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "the turn_end hook sees the {slot:?} {position:?} stop"
+        );
 
         let visits = step_visits(&conversation, turn.id).await;
         assert_eq!(visits.len(), 1);
