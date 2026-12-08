@@ -67,6 +67,7 @@ pub(crate) async fn post_external_run_event(
     run_id: Uuid,
     request: PostWorkflowRunEventRequest,
     source: RunEventSource,
+    topic_scope: Option<Uuid>,
 ) -> Result<PostWorkflowRunEventResponse, ApiError> {
     let kind = normalise_run_event_kind(&request.kind).map_err(ApiError::validation)?;
     let run = state
@@ -74,6 +75,7 @@ pub(crate) async fn post_external_run_event(
         .get_workflow_run(run_id)
         .await
         .map_err(internal)?
+        .filter(|run| topic_scope.is_none_or(|topic_id| run.topic_id == topic_id))
         .ok_or_else(|| ApiError::not_found("workflow run", run_id))?;
     if matches!(run.state.as_str(), "completed" | "failed" | "cancelled") {
         return Err(ApiError::conflict(format!(
@@ -138,6 +140,7 @@ pub async fn post_operator_run_event(
                 session_id: None,
                 turn_id: None,
             },
+            None,
         )
         .await?,
     ))

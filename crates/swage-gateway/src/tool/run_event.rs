@@ -6,6 +6,7 @@ use swage_core::ToolError;
 use swage_protocol::client::workflow::PostWorkflowRunEventRequest;
 use swage_tool::context::ToolContext;
 
+use crate::error::ApiError;
 use crate::tool::Tool;
 use crate::workflow::{RunEventSource, post_external_run_event};
 
@@ -18,6 +19,13 @@ const TOOL: &str = "run_event_post";
 
 fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::InvalidParameters {
+        name: TOOL.into(),
+        message: message.into(),
+    }
+}
+
+fn execution_failed(message: impl Into<String>) -> ToolError {
+    ToolError::ExecutionFailed {
         name: TOOL.into(),
         message: message.into(),
     }
@@ -75,10 +83,15 @@ impl Tool for RunEventPostTool {
             TOOL,
             "this tool runs only inside a gateway host turn",
         )?;
-        let session_id =
-            Uuid::parse_str(ctx.session_id()).map_err(|_| ToolError::ExecutionFailed {
-                name: TOOL.into(),
-                message: "the calling session id is invalid".into(),
+        let session_id = Uuid::parse_str(ctx.session_id())
+            .map_err(|_| execution_failed("the calling session id is invalid"))?;
+        let session = gateway
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|error| execution_failed(error.to_string()))?
+            .ok_or_else(|| {
+                execution_failed(ApiError::not_found("session", session_id).message())
             })?;
         let response = post_external_run_event(
             gateway,
@@ -90,16 +103,11 @@ impl Tool for RunEventPostTool {
                 session_id: Some(session_id),
                 turn_id: ctx.turn_id(),
             },
+            Some(session.topic_id),
         )
         .await
-        .map_err(|error| ToolError::ExecutionFailed {
-            name: TOOL.into(),
-            message: error.message().to_owned(),
-        })?;
-        serde_json::to_value(response).map_err(|error| ToolError::ExecutionFailed {
-            name: TOOL.into(),
-            message: error.to_string(),
-        })
+        .map_err(|error| execution_failed(error.message()))?;
+        serde_json::to_value(response).map_err(|error| execution_failed(error.to_string()))
     }
 }
 
@@ -107,7 +115,9 @@ impl Tool for RunEventPostTool {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use swage_storage::{NewWorkflowRun, SqliteStorage, Storage, TopicStore, WorkflowStore};
+    use swage_storage::{
+        NewTopic, NewWorkflowRun, SessionStore, SqliteStorage, Storage, TopicStore, WorkflowStore,
+    };
 
     #[tokio::test(flavor = "multi_thread")]
     async fn tool_derives_agent_attribution_from_its_context() {
@@ -128,7 +138,11 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        let session_id = Uuid::new_v4();
+        let session_id = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
         let turn_id = Uuid::new_v4();
         let mut base =
             swage_tool::context::MockToolContext::new("trusted-agent", session_id.to_string());
@@ -150,6 +164,37 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let other_topic = storage
+            .create(NewTopic {
+                name: "Other topic".into(),
+                slug: "other-topic".parse().unwrap(),
+            })
+            .await
+            .unwrap();
+        let other_run = storage
+            .create_workflow_run(swage_storage::fixtures::new_workflow_run(other_topic.id))
+            .await
+            .unwrap();
+        let error = RunEventPostTool
+            .execute(
+                json!({"action": "post", "run_id": other_run.id, "kind": "agent.review", "payload": {}}),
+                &context,
+            )
+            .await
+            .expect_err("another topic's run is out of scope");
+        assert_eq!(
+            error.to_string(),
+            execution_failed(ApiError::not_found("workflow run", other_run.id).message())
+                .to_string()
+        );
+        assert!(
+            storage
+                .list_workflow_run_events(other_run.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         let events = storage.list_workflow_run_events(run.id).await.unwrap();
         assert_eq!(events[0].source_surface, "agent");
