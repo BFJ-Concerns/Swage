@@ -156,6 +156,53 @@ pub struct SiteHold {
     authorities: Arc<SiteAuthorities>,
     session_id: String,
     asker: tokio::sync::mpsc::UnboundedSender<SiteRequest>,
+    /// The hosts decided before a `fresh` hold, under the same call policy,
+    /// that it decides again.
+    set_aside: HashSet<String>,
+    /// A set-aside host kept decided because the page shows it.
+    kept: Option<String>,
+}
+
+impl SiteHold {
+    /// Keep `host` decided while this hold runs, where it was decided before
+    /// the hold set it aside: a navigation refused or given up leaves the
+    /// page on that host, which is still allowed the site it was opened on.
+    fn keep(&mut self, host: &str) {
+        if !self.set_aside.contains(host) {
+            return;
+        }
+        if let Some(SiteAuthority::Decided { hosts, asker, .. }) = self
+            .authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.session_id)
+            && asker
+                .as_ref()
+                .is_some_and(|current| current.same_channel(&self.asker))
+        {
+            hosts.insert(host.to_string());
+            self.kept = Some(host.to_string());
+        }
+    }
+
+    /// The page has left the kept host for `landed`: decide the kept host
+    /// again, as the fresh hold would have, unless the page landed on it.
+    fn left_kept(&mut self, landed: Option<&str>) {
+        let Some(kept) = self.kept.take() else {
+            return;
+        };
+        if landed == Some(kept.as_str()) {
+            return;
+        }
+        if let Some(SiteAuthority::Decided { hosts, .. }) = self
+            .authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.session_id)
+        {
+            hosts.remove(&kept);
+        }
+    }
 }
 
 impl Drop for SiteHold {
@@ -174,13 +221,25 @@ impl Drop for SiteHold {
     }
 }
 
-/// A page's held navigations: the first refused since the page was last
-/// observed, how many are waiting on a decision, and how many have been let
-/// go on after one.
+/// A page's held navigations: those refused and not yet told, how many are
+/// waiting on a decision, and how many have been let go on after one.
 #[derive(Debug, Default)]
 struct SiteGate {
     configured: Vec<String>,
-    stopped: Option<StoppedNavigation>,
+    /// Refused navigations not yet told, each with the call it belongs to.
+    /// A call's own refusal fails it; any other is told as a note with the
+    /// next thing the browser returns.
+    stopped: Vec<StoppedNavigation>,
+    /// How many calls have acted on the page, numbering each.
+    calls: u64,
+    /// The navigation or action running on the page, whose document
+    /// requests are its own.
+    running: Option<u64>,
+    /// A `browser_navigate` ended before its navigation did, as when the
+    /// turn that ran it was stopped or ran out of time: the browser library
+    /// still waits on that navigation and holds the page's next one behind
+    /// it until the next call releases it.
+    unfinished_navigation: bool,
     /// While an action runs, child-frame document requests meet the same
     /// site checks as top-level ones, so a form posting into a frame cannot
     /// reach a site the session has not allowed.
@@ -193,11 +252,38 @@ struct SiteGate {
     refused: Arc<tokio::sync::Notify>,
 }
 
+impl SiteGate {
+    fn has_refusal(&self, call: u64) -> bool {
+        self.stopped
+            .iter()
+            .any(|stopped| stopped.call == Some(call))
+    }
+
+    /// The first refusal belonging to `call`, and every other one not yet
+    /// told; `None` where the call has none, leaving the others for its
+    /// observation.
+    fn take_refusal(
+        &mut self,
+        call: Option<u64>,
+    ) -> Option<(StoppedNavigation, Vec<StoppedNavigation>)> {
+        let call = call?;
+        let first = self
+            .stopped
+            .iter()
+            .position(|stopped| stopped.call == Some(call))?;
+        let own = self.stopped.remove(first);
+        self.stopped.retain(|stopped| stopped.call != Some(call));
+        Some((own, std::mem::take(&mut self.stopped)))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StoppedNavigation {
     url: String,
     host: String,
     refusal: SiteRefusal,
+    /// The call running when the page asked for it; `None` where none was.
+    call: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -212,34 +298,83 @@ enum SiteRefusal {
 }
 
 impl StoppedNavigation {
-    fn into_error(self, tool: &str) -> ToolError {
+    /// The call's own refusal, after the notes of any earlier ones.
+    fn into_error(self, tool: &str, earlier: Vec<StoppedNavigation>) -> ToolError {
+        let notes: String = earlier.into_iter().map(StoppedNavigation::note).collect();
         ToolError::ExecutionFailed {
             name: tool.to_string(),
-            message: match self.refusal {
-                SiteRefusal::Rejected(reason) => {
-                    format!("{reason}; the page stayed where it was")
-                }
-                SiteRefusal::Cancelled => format!("the navigation to {} was cancelled", self.host),
-                SiteRefusal::Unanswered => format!(
-                    "nobody answered whether the browser may open {}, so the page stayed where it was",
-                    self.host
-                ),
-                SiteRefusal::NoDecision => format!(
-                    "the page tried to go on to {}, which this session has not allowed, and stayed where it was",
-                    self.host
-                ),
-            },
+            message: notes
+                + &match self.refusal {
+                    SiteRefusal::Rejected(reason) => {
+                        format!("{reason}; the page stayed where it was")
+                    }
+                    SiteRefusal::Cancelled => {
+                        format!("the navigation to {} was cancelled", self.host)
+                    }
+                    SiteRefusal::Unanswered => format!(
+                        "nobody answered whether the browser may open {}, so the page stayed where it was",
+                        self.host
+                    ),
+                    SiteRefusal::NoDecision => format!(
+                        "the page tried to go on to {}, which this session has not allowed, and stayed where it was",
+                        self.host
+                    ),
+                },
+        }
+    }
+
+    /// How a refusal no call was failed with is told beside what the
+    /// browser returns next.
+    fn note(self) -> String {
+        match self.refusal {
+            SiteRefusal::Rejected(reason) => format!(
+                "The page tried to go on to {} and stayed here: {reason}\n\n",
+                self.host
+            ),
+            SiteRefusal::Cancelled => {
+                format!("The navigation to {} was cancelled.\n\n", self.host)
+            }
+            SiteRefusal::Unanswered => format!(
+                "The page tried to go on to {}, nobody answered whether it might, and it stayed here; open {} with browser_navigate to ask again.\n\n",
+                self.host, self.url
+            ),
+            SiteRefusal::NoDecision => format!(
+                "The page tried to go on to {} after the last action had finished, and stayed here; open {} with browser_navigate to ask.\n\n",
+                self.host, self.url
+            ),
         }
     }
 }
 
-/// Keeps child-frame document requests under the site checks until the
-/// action finishes or is cancelled.
-struct ActingOnPage(Arc<std::sync::Mutex<SiteGate>>);
+/// A navigation or an action running on the page, numbered so that the
+/// requests it starts, and their refusals, are told as its own. An action
+/// also keeps child-frame document requests under the site checks. Ends
+/// when the call finishes or is cancelled.
+struct CallOnPage {
+    gate: Arc<std::sync::Mutex<SiteGate>>,
+    call: u64,
+}
 
-impl Drop for ActingOnPage {
+impl CallOnPage {
+    fn begin(gate: &Arc<std::sync::Mutex<SiteGate>>, acting: bool) -> Self {
+        let mut locked = gate.lock().unwrap_or_else(|e| e.into_inner());
+        locked.calls += 1;
+        locked.running = Some(locked.calls);
+        locked.acting = acting;
+        Self {
+            gate: Arc::clone(gate),
+            call: locked.calls,
+        }
+    }
+}
+
+impl Drop for CallOnPage {
     fn drop(&mut self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).acting = false;
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.running == Some(self.call) {
+            gate.running = None;
+            gate.acting = false;
+        }
     }
 }
 
@@ -444,13 +579,19 @@ impl BrowserHost {
         policy: TurnCallPolicy,
     ) -> SiteHold {
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
-        let hosts = match authorities.remove(session_id) {
+        let (hosts, set_aside) = match authorities.remove(session_id) {
             Some(SiteAuthority::Decided {
                 hosts,
                 policy: decided_under,
                 ..
-            }) if !fresh && decided_under == policy => hosts,
-            _ => HashSet::new(),
+            }) if decided_under == policy => {
+                if fresh {
+                    (HashSet::new(), hosts)
+                } else {
+                    (hosts, HashSet::new())
+                }
+            }
+            _ => (HashSet::new(), HashSet::new()),
         };
         authorities.insert(
             session_id.to_string(),
@@ -465,6 +606,8 @@ impl BrowserHost {
             authorities: Arc::clone(&self.sites),
             session_id: session_id.to_string(),
             asker,
+            set_aside,
+            kept: None,
         }
     }
 
@@ -550,6 +693,7 @@ impl BrowserTurn {
         reservation
             .run(self.page_idle, async |slot| match slot.as_mut() {
                 Some(page) => {
+                    page.release_unfinished_navigation().await;
                     self.refresh_site_settings(page);
                     let _hold = self.install_site_decisions(sites);
                     let url = current_url(&page.page).await?;
@@ -560,14 +704,13 @@ impl BrowserTurn {
                     };
                     if let Some(stopped) = hop.decide(&url).await {
                         page.refs.clear();
-                        return Err(stopped.into_error(tool));
+                        let earlier = std::mem::take(
+                            &mut page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped,
+                        );
+                        return Err(stopped.into_error(tool, earlier));
                     }
-                    let _acting = matches!(kind, BrowserActionKind::Action).then(|| {
-                        let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-                        gate.stopped = None;
-                        gate.acting = true;
-                        ActingOnPage(Arc::clone(&page.sites))
-                    });
+                    let _call = matches!(kind, BrowserActionKind::Action)
+                        .then(|| CallOnPage::begin(&page.sites, true));
                     action(page).await.map(Some)
                 }
                 None => Ok(None),
@@ -605,22 +748,27 @@ impl BrowserTurn {
                         PageSession::open(&process, &self.session_id, &self.host.sites).await?,
                     ),
                 };
+                page.release_unfinished_navigation().await;
                 self.refresh_site_settings(page);
-                let _hold = self.install_site_decisions(sites);
+                let host_before = current_url(&page.page)
+                    .await
+                    .ok()
+                    .as_deref()
+                    .and_then(host_of);
+                let mut hold = self.install_site_decisions(sites);
+                if let (Some(hold), Some(host)) = (hold.as_mut(), host_before.as_deref()) {
+                    hold.keep(host);
+                }
                 let previous_loader = page
                     .page
                     .execute(GetFrameTreeParams::default())
                     .await
                     .ok()
                     .map(|tree| tree.result.frame_tree.frame.loader_id);
-                let refused =
-                    Arc::clone(&page.sites.lock().unwrap_or_else(|e| e.into_inner()).refused);
-                let refusal = refused.notified();
-                tokio::pin!(refusal);
+                let call = CallOnPage::begin(&page.sites, false);
                 let released = {
                     let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-                    refusal.as_mut().enable();
-                    gate.stopped = None;
+                    gate.unfinished_navigation = true;
                     gate.released
                 };
                 // A refused hop fails as aborted, which keeps the page's
@@ -628,15 +776,19 @@ impl BrowserTurn {
                 // finish on, so the refusal, taken below, ends the wait.
                 let went = tokio::select! {
                     went = page.page.goto(NavigateParams::new(parsed.as_str())) => went.map(drop),
-                    () = &mut refusal => {
+                    () = refused_during(&page.sites, call.call) => {
                         page.release_abandoned_navigation().await;
                         Ok(())
                     }
                 };
+                page.sites
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unfinished_navigation = false;
                 page.settle().await;
                 let approved = {
                     let gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-                    gate.stopped.is_none() && gate.released > released
+                    !gate.has_refusal(call.call) && gate.released > released
                 };
                 // A navigation held on a person's answer can outlast
                 // Chromium's own deadline. Once approved it goes on, and the
@@ -645,22 +797,26 @@ impl BrowserTurn {
                     && approved
                     && match &previous_loader {
                         Some(previous_loader) => {
-                            page.wait_for_approved_document(previous_loader).await
+                            page.wait_for_approved_document(previous_loader, call.call)
+                                .await
                         }
                         None => false,
                     };
-                let stopped = page
+                let refused = page
                     .sites
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .stopped
-                    .take();
-                if let Some(stopped) = stopped {
+                    .take_refusal(Some(call.call));
+                if let Some((stopped, earlier)) = refused {
                     page.refs.clear();
-                    return Err(stopped.into_error("browser_navigate"));
+                    return Err(stopped.into_error("browser_navigate", earlier));
                 }
                 if !recovered {
                     went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
+                }
+                if let Some(hold) = hold.as_mut() {
+                    let landed = current_url(&page.page).await.ok();
+                    hold.left_kept(landed.as_deref().and_then(host_of).as_deref());
                 }
                 page.refs.clear();
                 page.masked_backend_nodes.clear();
@@ -1090,15 +1246,14 @@ impl BrowserTurn {
         page: &mut PageSession,
         tool: &str,
     ) -> Result<BrowserObservation, ToolError> {
-        let stopped = page
-            .sites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stopped
-            .take();
-        if let Some(stopped) = stopped {
+        let refused = {
+            let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+            let running = gate.running;
+            gate.take_refusal(running)
+        };
+        if let Some((stopped, earlier)) = refused {
             page.refs.clear();
-            return Err(stopped.into_error(tool));
+            return Err(stopped.into_error(tool, earlier));
         }
         self.observe_locked(page, BrowserActionKind::Action).await
     }
@@ -1109,38 +1264,19 @@ impl BrowserTurn {
         kind: BrowserActionKind,
     ) -> Result<BrowserObservation, ToolError> {
         page.snapshot_seq += 1;
-        let held_back = page
-            .sites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stopped
-            .take()
-            .map(|stopped| match stopped.refusal {
-                SiteRefusal::Rejected(reason) => {
-                    format!(
-                        "The page tried to go on to {} and stayed here: {reason}\n\n",
-                        stopped.host
-                    )
-                }
-                SiteRefusal::Cancelled => {
-                    format!("The navigation to {} was cancelled.\n\n", stopped.host)
-                }
-                SiteRefusal::Unanswered => format!(
-                    "The page tried to go on to {}, nobody answered whether it might, and it stayed here; open {} with browser_navigate to ask again.\n\n",
-                    stopped.host, stopped.url
-                ),
-                SiteRefusal::NoDecision => format!(
-                    "The page tried to go on to {} after the last action had finished, and stayed here; open {} with browser_navigate to ask.\n\n",
-                    stopped.host, stopped.url
-                ),
-            });
+        let held_back: String =
+            std::mem::take(&mut page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped)
+                .into_iter()
+                .map(StoppedNavigation::note)
+                .collect();
         let observation = self.observe_page(page, kind).await?;
-        Ok(match held_back {
-            Some(note) if !observation.output.is_empty() => BrowserObservation {
-                output: note + &observation.output,
+        Ok(if held_back.is_empty() || observation.output.is_empty() {
+            observation
+        } else {
+            BrowserObservation {
+                output: held_back + &observation.output,
                 ..observation
-            },
-            _ => observation,
+            }
         })
     }
 
@@ -1306,10 +1442,13 @@ async fn watch_sites(
                 .as_ref()
                 .is_none_or(|frame| *frame == event.frame_id);
             let (page, hop) = (page.clone(), Arc::clone(&hop));
+            let (acting, call) = {
+                let gate = hop.gate.lock().unwrap_or_else(|e| e.into_inner());
+                (gate.acting, gate.running)
+            };
             // Each request is decided on its own, so one waiting on a person
             // holds back no other.
             tokio::spawn(async move {
-                let acting = hop.gate.lock().unwrap_or_else(|e| e.into_inner()).acting;
                 let stopped = if top_level || acting {
                     hop.decide(&event.request.url).await
                 } else {
@@ -1320,15 +1459,16 @@ async fn watch_sites(
                         .execute(ContinueRequestParams::new(event.request_id.clone()))
                         .await
                         .map(drop),
-                    Some(stopped) => {
+                    Some(mut stopped) => {
                         // Failed as aborted, the request leaves the page on
                         // the document it had, where a blocked one would
                         // put Chromium's error page in its place. The
                         // refusal is recorded, and a navigation waiting on
                         // it woken, before the browser hears of it.
                         {
+                            stopped.call = call;
                             let mut gate = hop.gate.lock().unwrap_or_else(|e| e.into_inner());
-                            gate.stopped.get_or_insert(stopped);
+                            gate.stopped.push(stopped);
                             gate.refused.notify_waiters();
                         }
                         page.execute(FailRequestParams::new(
@@ -1345,6 +1485,32 @@ async fn watch_sites(
             });
         }
     })))
+}
+
+/// Resolves once a request `call` started has been refused. A refusal that
+/// belongs to another call does not end the wait.
+async fn refused_during(gate: &Arc<std::sync::Mutex<SiteGate>>, call: u64) {
+    let refused = Arc::clone(&gate.lock().unwrap_or_else(|e| e.into_inner()).refused);
+    loop {
+        let refusal = refused.notified();
+        tokio::pin!(refusal);
+        refusal.as_mut().enable();
+        if gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_refusal(call)
+        {
+            return;
+        }
+        refusal.await;
+    }
+}
+
+fn host_of(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()?
+        .host_str()
+        .map(str::to_ascii_lowercase)
 }
 
 /// The policy for a page's document requests and its current document.
@@ -1387,6 +1553,7 @@ impl Hop {
                 url: url.to_string(),
                 host: host.clone(),
                 refusal,
+                call: None,
             })
         };
         let authority = match self
@@ -1497,6 +1664,7 @@ impl PageSession {
     async fn wait_for_approved_document(
         &self,
         previous_loader: &chromiumoxide::cdp::browser_protocol::network::LoaderId,
+        call: u64,
     ) -> bool {
         tokio::time::timeout(APPROVED_NAVIGATION_LOAD_TIMEOUT, async {
             loop {
@@ -1504,8 +1672,7 @@ impl PageSession {
                     .sites
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .stopped
-                    .is_some()
+                    .has_refusal(call)
                 {
                     return Ok::<_, CdpError>(false);
                 }
@@ -1535,6 +1702,21 @@ impl PageSession {
         })
         .await
         .is_ok_and(|result| result.unwrap_or(false))
+    }
+
+    /// Release a navigation an earlier `browser_navigate` gave up on, so this
+    /// call's own does not wait behind it.
+    async fn release_unfinished_navigation(&self) {
+        let unfinished = std::mem::take(
+            &mut self
+                .sites
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unfinished_navigation,
+        );
+        if unfinished {
+            self.release_abandoned_navigation().await;
+        }
     }
 
     /// End chromiumoxide's wait for a navigation that a refusal stopped.
@@ -2229,7 +2411,12 @@ pub(crate) mod tests {
         use swage_protocol::client::permission::PermissionPreset;
         use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 
-        use super::super::{BrowserConfig, BrowserHost, Hop, SiteGate, SiteRequest};
+        use std::time::Duration;
+
+        use super::super::{
+            BrowserConfig, BrowserHost, CallOnPage, Hop, SiteGate, SiteRefusal, SiteRequest,
+            StoppedNavigation, host_of, refused_during,
+        };
 
         /// A public address literal, so the address checks pass without a
         /// lookup.
@@ -2465,6 +2652,117 @@ pub(crate) mod tests {
                 idle.decide(PAGE).await.is_some(),
                 "with no call running, a forgotten site is refused"
             );
+        }
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_fresh_hold_keeps_the_site_its_page_shows_until_the_page_leaves() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            let unrestricted = policy(PermissionPreset::Unrestricted, TurnAttendance::Attended);
+            let shown = host_of(PAGE).unwrap();
+            let idle = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
+                session_id: "page".into(),
+                authorities: Arc::clone(&browser.sites),
+            };
+            assert_eq!(hop(&browser, "page", unrestricted, Ok(())).await, (true, 1));
+
+            let (asker, _requests) = tokio::sync::mpsc::unbounded_channel();
+            drop(browser.hold_sites("page", asker, true, unrestricted));
+            assert!(
+                idle.decide(PAGE).await.is_some(),
+                "a fresh hold decides every site again"
+            );
+
+            assert_eq!(hop(&browser, "page", unrestricted, Ok(())).await, (true, 1));
+            let (asker, _requests) = tokio::sync::mpsc::unbounded_channel();
+            let mut hold = browser.hold_sites("page", asker, true, unrestricted);
+            hold.keep(&shown);
+            drop(hold);
+            assert!(
+                idle.decide(PAGE).await.is_none(),
+                "a page kept after its navigation is still allowed its own site"
+            );
+
+            let (asker, _requests) = tokio::sync::mpsc::unbounded_channel();
+            let mut hold = browser.hold_sites("page", asker, true, unrestricted);
+            hold.keep(&shown);
+            hold.left_kept(Some("elsewhere.example"));
+            drop(hold);
+            assert!(
+                idle.decide(PAGE).await.is_some(),
+                "a page that left its site has it decided again"
+            );
+
+            let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Attended);
+            assert_eq!(hop(&browser, "page", unrestricted, Ok(())).await, (true, 1));
+            let (asker, _requests) = tokio::sync::mpsc::unbounded_channel();
+            let mut hold = browser.hold_sites("page", asker, true, workspace);
+            hold.keep(&shown);
+            drop(hold);
+            assert!(
+                idle.decide(PAGE).await.is_some(),
+                "a site decided under another policy is not kept"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_refusal_is_told_to_its_own_call_and_noted_to_any_other() {
+            let gate = Arc::new(std::sync::Mutex::new(SiteGate::default()));
+            let refused = |call| StoppedNavigation {
+                url: "http://elsewhere.example/".into(),
+                host: "elsewhere.example".into(),
+                refusal: SiteRefusal::Unanswered,
+                call,
+            };
+            let earlier = CallOnPage::begin(&gate, false);
+            let earlier_call = earlier.call;
+            drop(earlier);
+            let current = CallOnPage::begin(&gate, false);
+
+            let waiting = tokio::spawn({
+                let gate = Arc::clone(&gate);
+                let call = current.call;
+                async move { refused_during(&gate, call).await }
+            });
+            {
+                let mut locked = gate.lock().unwrap();
+                locked.stopped.push(refused(Some(earlier_call)));
+                locked.refused.notify_waiters();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !waiting.is_finished(),
+                "an earlier call's refusal does not end this call's wait"
+            );
+            {
+                let mut locked = gate.lock().unwrap();
+                locked.stopped.push(refused(Some(current.call)));
+                locked.refused.notify_waiters();
+            }
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .expect("the call's own refusal ends its wait")
+                .unwrap();
+
+            let (own, earlier) = gate
+                .lock()
+                .unwrap()
+                .take_refusal(Some(current.call))
+                .expect("the call's own refusal");
+            assert_eq!(own.call, Some(current.call));
+            assert_eq!(
+                earlier.len(),
+                1,
+                "the earlier refusal rides along as a note"
+            );
+            let error = own.into_error("browser_navigate", earlier).to_string();
+            assert!(
+                error.contains("The page tried to go on to elsewhere.example, nobody answered"),
+                "{error}"
+            );
+            assert!(gate.lock().unwrap().stopped.is_empty());
+            drop(current);
+            assert_eq!(gate.lock().unwrap().running, None);
         }
     }
 

@@ -404,15 +404,24 @@ plugin and nested Python dispatchers:
   aborted, so the page keeps the document it had loaded rather than
   Chromium's error page; a `browser_navigate` waiting on it is ended by the
   refusal (`SiteGate::refused`), and chromiumoxide's wait for that
-  navigation is released (`release_abandoned_navigation`). The person's
-  answer is awaited in a task of its own, so a site question whose timer
-  ends the turn still tells the page it went unanswered; a question
-  cancelled by stopping the turn reads as cancelled. Either is reported
-  with the browser's next observation. With no call running, an
-  undecided host is refused and reported with the next observation. A
+  navigation is released (`release_abandoned_navigation`). Each refusal
+  carries the call running when the page asked (`CallOnPage`): it fails
+  that call alone, and any other is told as a note with whatever the
+  browser returns next, an error included. The person's answer is awaited
+  in a task of its own, so a site question whose timer ends the turn still
+  tells the page it went unanswered; a question cancelled by stopping the
+  turn reads as cancelled. A `browser_navigate` that ends with its turn
+  leaves its navigation unfinished, and the page's next call releases it
+  first (`release_unfinished_navigation`), so it does not wait behind it.
+  With no call running, an undecided host is refused and reported with the
+  next observation. A
   decided host is kept for the page only while later calls run under the
-  same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset
-  switch forgets them (`forget_sites`), so a changed preset or attendance
+  same call policy (`hold_sites` compares `TurnCallPolicy`).
+  `browser_navigate` decides each site afresh, except the host the page
+  already shows, which stays decided while the page stays on it
+  (`SiteHold::keep`), so a page kept after a refused navigation is still
+  allowed its own site. A preset
+  switch forgets the decided hosts (`forget_sites`), so a changed preset or attendance
   decides each site again; configured hosts and remembered answers still
   open without asking. Each hop also meets the address checks. A remote device that runs the browser
   itself is not consulted.

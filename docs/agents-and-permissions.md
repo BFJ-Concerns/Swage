@@ -337,8 +337,9 @@ reviewed and confined.
   asks before the agent reaches a location outside its workspace or opens a
   site the browser has not been allowed, including one a page redirects
   to or a form submits to. The page's request proceeds once you allow it.
-  If you stop the turn while the question waits, the page stays on what it
-  had loaded.
+  If you stop the turn while the question waits, or the question runs out
+  of time, the page stays on what it had loaded, and the agent's next
+  browser step starts at once and is told what happened.
   Turning the sandbox off in Security changes only the sandbox: commands
   then run unconfined, and nothing more asks than with it on. A turn meant
   to run sandboxed that runs without it — the sandbox could not start —
