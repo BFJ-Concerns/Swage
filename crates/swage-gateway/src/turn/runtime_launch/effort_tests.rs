@@ -566,6 +566,18 @@ async fn a_turn_follows_what_the_models_listing_declares() {
     let withheld = &report["provider_visible"]["tools_withheld"];
     assert_eq!(withheld["answer"], false);
     assert_eq!(withheld["source"], "listing");
+    // The turn inspector's typed report carries the answer too.
+    let typed: swage_protocol::client::context::AssemblyReport =
+        serde_json::from_value(report.clone()).unwrap();
+    let typed = typed
+        .provider_visible
+        .and_then(|summary| summary.tools_withheld)
+        .expect("the typed report names the withheld tools");
+    assert!(!typed.answer);
+    assert_eq!(
+        typed.source,
+        swage_protocol::client::settings::CapabilitySource::Listing
+    );
 
     let (request, report) = run(swage_config::ModelCapabilitiesConfig {
         supports_tools: Some(true),

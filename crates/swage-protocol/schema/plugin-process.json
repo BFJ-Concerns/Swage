@@ -150,6 +150,26 @@
       ],
       "type": "object"
     },
+    "CapabilitySource": {
+      "description": "Where the value a model is served with comes from.",
+      "oneOf": [
+        {
+          "const": "model",
+          "description": "The model's own settings.",
+          "type": "string"
+        },
+        {
+          "const": "listing",
+          "description": "What the provider's model listing declares.",
+          "type": "string"
+        },
+        {
+          "const": "protocol_default",
+          "description": "The default for the provider's protocol, where neither says.",
+          "type": "string"
+        }
+      ]
+    },
     "CompactionRecord": {
       "properties": {
         "actual_strategy": {
@@ -865,6 +885,28 @@
           "type": "string"
         }
       ]
+    },
+    "ModelAnswer": {
+      "description": "One answer about a model, with where it comes from and why it is so.",
+      "properties": {
+        "answer": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/CapabilitySource",
+          "description": "The model's own settings, its provider's model listing, or the\ndefault for its provider's protocol."
+        },
+        "why": {
+          "description": "Why, in a sentence a plugin may show a person: the model's own\nsetting, the provider's listing, or what the default for its\nprovider's protocol rests on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer",
+        "source",
+        "why"
+      ],
+      "type": "object"
     },
     "NamedAssemblyReport": {
       "properties": {
@@ -1652,6 +1694,17 @@
             "$ref": "#/$defs/ProviderResponseCapture"
           },
           "type": "array"
+        },
+        "tools_withheld": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the turn's model takes no tools: that answer, where it comes\nfrom and why. The turn was offered no tools."
         }
       },
       "type": "object"

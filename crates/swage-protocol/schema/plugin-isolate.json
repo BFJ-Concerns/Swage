@@ -1750,6 +1750,17 @@
             "$ref": "#/$defs/ProviderResponseCapture"
           },
           "type": "array"
+        },
+        "tools_withheld": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the turn's model takes no tools: that answer, where it comes\nfrom and why. The turn was offered no tools."
         }
       },
       "type": "object"
