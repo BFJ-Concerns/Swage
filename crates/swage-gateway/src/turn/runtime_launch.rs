@@ -116,6 +116,18 @@ pub(crate) fn output_limit_for_model(
     )
 }
 
+/// Where the model a turn under `config` is served by takes no tools, the
+/// answer saying so and where it comes from; such a turn, delegated or not,
+/// is offered no tools, and its context names none.
+pub(crate) fn tools_withheld(
+    config: &swage_config::ResolvedConfig,
+) -> Option<swage_protocol::plugin::isolate::ModelAnswer> {
+    config
+        .session_model()
+        .map(|model| model.supports_tools)
+        .filter(|supports_tools| !supports_tools.answer)
+}
+
 /// The tools a turn offers its model: those the agent has, or none where
 /// the model takes no tools. A turn on such a model runs without them, and
 /// its snapshot records that they were withheld, and why.
@@ -124,12 +136,12 @@ fn tools_offered(
     dispatcher: ToolDispatcher,
     report_json: &mut serde_json::Value,
 ) -> ToolDispatcher {
-    match config.session_model() {
-        Some(model) if !model.supports_tools.answer => {
-            super::record_tools_withheld_snapshot(report_json, &model.supports_tools);
+    match tools_withheld(config) {
+        Some(supports_tools) => {
+            super::record_tools_withheld_snapshot(report_json, &supports_tools);
             ToolDispatcher::allow_all(Vec::new())
         }
-        _ => dispatcher,
+        None => dispatcher,
     }
 }
 

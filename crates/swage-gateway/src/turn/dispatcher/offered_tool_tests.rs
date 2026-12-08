@@ -69,6 +69,42 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
     );
 }
 
+/// A turn on a model that takes no tools is offered none, so the context
+/// it assembles names none either.
+#[tokio::test]
+async fn a_model_that_takes_no_tools_is_offered_none() {
+    use crate::tool::memory::MEMORY_READ_TOOL;
+    use crate::turn::dispatcher::turn_offered_tools;
+
+    let (state, _session_id, _captured) =
+        make_state_offering_memory_read(&["*"], &[], None, None).await;
+    let agent_config = swage_agent::AgentConfig::new("gateway");
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.allow = vec!["*".into()];
+    config.models.default = "local".into();
+    config.models.entries.insert(
+        "local".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "local".into(),
+            model_id: "local-model".into(),
+            listed: swage_config::ListedCapabilities {
+                supports_tools: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let config = crate::test_support::with_mock_provider_entries(config);
+    let no_answers = crate::question::SessionAnswers::default();
+    let dispatcher = state.active_tool_dispatcher();
+    let registry = dispatcher.registry().for_agent(&agent_config.agent_id);
+
+    let offered = turn_offered_tools(&state, &config, &agent_config, &registry, None, &no_answers);
+
+    assert!(!offered.is_offered(MEMORY_READ_TOOL));
+    assert!(offered.names.is_empty());
+}
+
 // -----------------------------------------------------------------------
 
 struct ContextCaptureTool {

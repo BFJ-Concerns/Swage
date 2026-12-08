@@ -357,6 +357,13 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             serde_json::json!({ "sessionId": session.id, "turnId": turn_id }),
         )
         .await;
+        // A child on a model that takes no tools is offered none, and its
+        // context names none.
+        let tools_withheld = super::runtime_launch::tools_withheld(&self.config);
+        let dispatcher = match tools_withheld {
+            Some(_) => Some(ToolDispatcher::allow_all(Vec::new())),
+            None => dispatcher,
+        };
         let offered_tools = dispatcher
             .as_ref()
             .map_or_else(|| self.offered_tools.clone(), ToolDispatcher::offered);
@@ -529,6 +536,9 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             tracing::warn!(%error, "failed to serialise delegated assembly report");
             serde_json::json!({ "error": "serialisation failed" })
         });
+        if let Some(supports_tools) = &tools_withheld {
+            super::record_tools_withheld_snapshot(&mut report, supports_tools);
+        }
         if let Some(selection) = &session.delegated_selection {
             report["selection"] = serde_json::to_value(selection)
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
