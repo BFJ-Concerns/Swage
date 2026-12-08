@@ -11,8 +11,8 @@
 //! person is asked carries what the call would install or switch on — the
 //! package, its grants, its tools and hooks, and where it attaches in the
 //! turn (`Tool::approval_note`). An install reads its package only from a
-//! place the session may already read, so the question can always show the
-//! package before anything is installed.
+//! place the session may already read, so the question shows the package
+//! the install would read, or says why the install will be refused.
 
 mod definition;
 #[cfg(test)]
@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::plugin::{PluginInstallEnablement, PluginServiceState, PluginSummary};
+use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::turn_graph::GraphPlacement;
 use swage_tool::{
     context::ToolContext, normalisation::without_ignored_arguments, session_policy::CallEffect,
@@ -31,7 +32,8 @@ use uuid::Uuid;
 
 use crate::plugin::{PluginServiceError, installation};
 use crate::state::AppState;
-use crate::tool::workspace::resolve_context_path;
+use crate::tool::workspace::{location_approval_error, resolve_context_path};
+use crate::tool_executor::GatewayToolContext;
 
 pub struct PluginPackageTool;
 
@@ -117,13 +119,9 @@ impl super::Tool for PluginPackageTool {
             Request::List => None,
             Request::Install { source_path, scope } => {
                 let target = resolve(state, context, scope, true).await.ok()?;
-                Some(match readable_source(context, &source_path) {
+                Some(match readable_source(context, &source_path).await {
                     Ok(source) => install_note(state, &source, &target).await,
-                    Err(_) => format!(
-                        "The package at {} is not in a place this session may read; \
-                         the install will be refused.",
-                        source_path.trim()
-                    ),
+                    Err(reason) => format!("The install will be refused: {reason}"),
                 })
             }
             Request::Enable { plugin, scope } => {
@@ -150,7 +148,9 @@ impl super::Tool for PluginPackageTool {
                 }))
             }
             Request::Install { source_path, scope } => {
-                let source = readable_source(context, &source_path)?;
+                let source = readable_source(context, &source_path)
+                    .await
+                    .map_err(invalid)?;
                 let target = resolve(state, context, scope, true).await?;
                 let summary = installation::install(state, &source, target.clone(), session_id)
                     .await
@@ -353,30 +353,69 @@ async fn scope_line(state: &AppState, target: &PluginInstallEnablement) -> Strin
 }
 
 /// The package directory `source_path` names, where the session may already
-/// read it. A place outside those is refused rather than asked about here:
-/// a place granted after the install's question would let the install read
-/// a package the question could not show, so the caller opens the place
-/// first with a read of its own, and the install's question then shows the
-/// package.
-fn readable_source(
+/// read it: in its own places, or in a place a remembered answer has allowed
+/// it to read. A place outside those is refused rather than asked about
+/// here: a place granted after the install's question would let the install
+/// read a package the question could not show, so the caller opens the
+/// place first with a read of its own, and the install's question then
+/// shows the package. The refusal names no more of the filesystem than the
+/// request did.
+async fn readable_source(
     context: &dyn ToolContext,
     source_path: &str,
-) -> Result<std::path::PathBuf, ToolError> {
+) -> Result<std::path::PathBuf, String> {
     let requested = source_path.trim();
     if requested.is_empty() {
-        return Err(invalid(
-            "source_path must name the package directory.".into(),
-        ));
+        return Err("source_path must name the package directory.".into());
     }
-    resolve_context_path(context, requested)
+    if let Ok(resolved) = resolve_context_path(context, requested) {
+        return Ok(resolved.path);
+    }
+    if let Some(path) = through_remembered_read(context, requested).await {
+        return Ok(path);
+    }
+    let reason = match resolve_context_path(context, ".") {
+        // The session's own places cannot be resolved: say which.
+        Err(error) => error,
+        Ok(_) => format!("{requested} is not in a place this conversation may already read"),
+    };
+    Err(format!(
+        "{reason}. install reads a package only from a place this conversation may \
+         already read: list the package directory with file_list first, which asks the \
+         person about that place, and install from it once they allow it for this \
+         conversation."
+    ))
+}
+
+/// `requested` reached through the root a remembered answer opens for
+/// reading: the root the turn's location gate would pass a read through
+/// without asking (`question::remembered_location_root`).
+async fn through_remembered_read(
+    context: &dyn ToolContext,
+    requested: &str,
+) -> Option<std::path::PathBuf> {
+    let gateway = context.as_any().downcast_ref::<GatewayToolContext>()?;
+    let state = gateway.app_state()?;
+    let session_id = context.session_id().parse::<Uuid>().ok()?;
+    let ToolError::RequiresLocationApproval {
+        path,
+        within_private,
+        ..
+    } = location_approval_error(NAME, context, requested, LocationAccess::Read, true)
+    else {
+        return None;
+    };
+    let root = crate::question::remembered_location_root(
+        state,
+        session_id,
+        std::path::Path::new(&path),
+        LocationAccess::Read,
+        within_private.as_deref().map(std::path::Path::new),
+    )
+    .await?;
+    resolve_context_path(&gateway.clone().with_allowed_path(root), requested)
+        .ok()
         .map(|resolved| resolved.path)
-        .map_err(|error| {
-            invalid(format!(
-                "{error}. install reads a package only from a place this conversation may \
-                 already read: list the package directory with file_list first, which asks \
-                 the person about that place, then install."
-            ))
-        })
 }
 
 /// What installing the package at `path` would bring in, read from the

@@ -53,7 +53,7 @@ pub(super) fn parameters() -> Value {
             "source_path": {
                 "type": "string",
                 "minLength": 1,
-                "description": "For install, the path on the gateway's host of the package directory: the directory holding the package's plugin.toml. It must be a place this conversation may already read; for one outside them, list the directory with file_list first, which asks the person about that place."
+                "description": "For install, the path on the gateway's host of the package directory: the directory holding the package's plugin.toml. It must be a place this conversation may already read; for one outside them, list the directory with file_list first, which asks the person about that place, and install from it once they allow it for this conversation."
             },
             "plugin": {
                 "type": "string",

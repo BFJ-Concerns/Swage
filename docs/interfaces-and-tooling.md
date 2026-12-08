@@ -1492,7 +1492,7 @@ when the person asks it to. It has four actions:
 | Action | Arguments | Does |
 |---|---|---|
 | `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
-| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, so the install's question can show the package |
+| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 
 `scope` is `topic`, `install`, or for `install` only `none`, which installs

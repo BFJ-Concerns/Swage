@@ -1701,8 +1701,12 @@ bring in code the turn's sandbox cannot confine, so a session that reviews
 calls holds them for approval even in a sandboxed turn. A disablement is
 `CallEffect::Act`, reviewed like any other change. Unattended turns and
 sessions that skip questions hold none of them. `source_path` resolves
-through `resolve_context_path`, so a place the session may not read raises
-`RequiresLocationApproval` before the note or the install reads it.
+through `resolve_context_path`, or through the root a remembered read answer
+opens (`question::remembered_location_root`); any other place is refused
+with `InvalidParameters`, naming no more of the filesystem than the request
+did, and the note says the install will be refused. The tool raises no
+`RequiresLocationApproval`: a place granted after the install's question
+would let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
 without composing the turn graph) and puts its name, version, profile,
 grants, tools, hooks, placements, secrets and target scope beneath an

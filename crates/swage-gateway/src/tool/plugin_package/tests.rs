@@ -10,8 +10,11 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::question::{
+    LocationAccess, QuestionSubject, RememberedAnswer, RememberedFor,
+};
 use swage_protocol::client::turn_graph::PlacementSource;
-use swage_storage::store::{AuditStore, SessionStore, Storage, TopicStore};
+use swage_storage::store::{ApprovalStore, AuditStore, SessionStore, Storage, TopicStore};
 use swage_storage::{NewTopic, SqliteStorage};
 use swage_tool::context::MockToolContext;
 use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
@@ -327,8 +330,10 @@ async fn preparing_a_question_records_no_placement_change() {
 /// A package outside the places the session may read is refused before
 /// anything is read or installed, and the refusal tells the agent to open
 /// the place with a read first, so the install's own question can show the
-/// package. A blank path names no package: it is refused rather than taken
-/// as the working directory.
+/// package. Once the person allows the conversation to read the place, the
+/// question shows the package and the install reads it from there. A blank
+/// path names no package: it is refused rather than taken as the working
+/// directory.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_package_outside_the_session_s_places_is_refused_until_the_place_is_opened() {
     let fixture = fixture().await;
@@ -348,12 +353,12 @@ async fn a_package_outside_the_session_s_places_is_refused_until_the_place_is_op
         .approval_prompt(NAME, None, &install, &ctx)
         .await;
     assert!(
-        prompt.contains("the install will be refused") && !prompt.contains("greeter 1.0.0"),
+        prompt.contains("The install will be refused") && !prompt.contains("greeter 1.0.0"),
         "{prompt}"
     );
     let refused = fixture
         .reviewed()
-        .dispatch_approved(NAME, install, &ctx, "gateway")
+        .dispatch_approved(NAME, install.clone(), &ctx, "gateway")
         .await;
     let refusal = refused
         .expect_err("an unopened place is refused")
@@ -374,6 +379,19 @@ async fn a_package_outside_the_session_s_places_is_refused_until_the_place_is_op
         refusal.contains("must name the package directory"),
         "{refusal}"
     );
+    let blank_prompt = fixture
+        .reviewed()
+        .approval_prompt(
+            NAME,
+            None,
+            &json!({"action": "install", "source_path": "   "}),
+            &ctx,
+        )
+        .await;
+    assert!(
+        blank_prompt.contains("must name the package directory"),
+        "{blank_prompt}"
+    );
     assert!(
         fixture
             .state
@@ -385,6 +403,36 @@ async fn a_package_outside_the_session_s_places_is_refused_until_the_place_is_op
             .is_empty(),
         "nothing is installed from a place the session was not given"
     );
+
+    // The person allows the conversation to read the place, as `file_list`
+    // asks them to.
+    fixture
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::Location {
+                    path: source.canonicalize().unwrap().display().to_string(),
+                    access: LocationAccess::Read,
+                },
+                remembered_for: RememberedFor::Session {
+                    session_id: fixture.in_topic,
+                },
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let prompt = fixture
+        .reviewed()
+        .approval_prompt(NAME, None, &install, &ctx)
+        .await;
+    assert!(prompt.contains("greeter 1.0.0"), "{prompt}");
+    let installed = fixture
+        .reviewed()
+        .dispatch_approved(NAME, install, &ctx, "gateway")
+        .await
+        .expect("the opened place is read");
+    assert_eq!(installed.result["plugin"]["name"], "greeter");
 }
 
 #[tokio::test(flavor = "multi_thread")]
