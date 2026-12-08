@@ -77,6 +77,61 @@ pub struct PluginCompletionReply {
     pub provider_stop_reason: Option<String>,
 }
 
+/// Request for one agent turn, made by a slot's handler with
+/// `swage.runTurn`.
+///
+/// The turn runs in the session the slot was invoked for, as that session's
+/// agent: the handler names no session, model or tool, and the turn holds
+/// exactly the tools the agent's definition grants. It is recorded as any
+/// turn of the session is, its tool calls checked under the session's grants
+/// and approvals.
+///
+/// An invocation runs one turn: a second request is refused. So is a turn
+/// that would call back into the plugin asking for it, such as one a hook of
+/// the same plugin is attached to, since an isolate serves one call at a
+/// time. A turn that has started is never run again: a handler that fails
+/// after its turn fails its step, and nothing reruns the turn in its place.
+/// A site with no session for a turn to run in refuses the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct PluginTurnRequest {
+    /// What the agent is sent: the turn's input, read as a message that
+    /// arrives in the session.
+    pub message: String,
+    /// The instructions the agent works under for this turn, in place of the
+    /// ones its definition holds. Omitted or null, the turn runs under the
+    /// definition's own, as the host selects and records them.
+    pub instructions: Option<String>,
+}
+
+/// One tool call an agent turn made, as the host recorded it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PluginTurnToolCall {
+    pub name: String,
+    /// The arguments as the agent gave them.
+    #[ts(type = "unknown")]
+    pub arguments: serde_json::Value,
+    /// Whether the tool ran and reported success. A call that was refused,
+    /// rejected or failed is listed with `false`.
+    pub succeeded: bool,
+}
+
+/// A reply to `swage.runTurn`: the turn as the host recorded it. The handler
+/// builds its slot's output from this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PluginTurnReply {
+    /// The session the turn ran in.
+    pub session_id: Uuid,
+    pub turn_id: Uuid,
+    /// The agent's closing reply.
+    pub reply: String,
+    /// Every tool call the turn made, in the order they were made.
+    pub tool_calls: Vec<PluginTurnToolCall>,
+}
+
 /// One message of a context a step hands on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
@@ -148,23 +203,33 @@ pub struct SuccessionSummary {
     pub summary: String,
 }
 
-/// The host composes the brief from an attended conversation or an operator
-/// instruction. The serving curator definition supplies its prompt and tools.
+/// What a curation pass starts from, handed to each step before the pass
+/// and to the slot's body. The host composes the brief from an attended
+/// conversation or an operator instruction.
+///
+/// The body runs the pass as one turn of the curator, which reads the brief
+/// as its message (`swage.runTurn`), and returns a [`CuratorOutput`]. The
+/// curator's definition supplies the turn's tools, and its instructions
+/// unless the body names its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct CuratorInput {
     pub brief: String,
 }
 
-/// The reply to a curation pass. After steps may edit the reply. The session,
-/// turn and ordered page references must match the host's record of the pass.
+/// A curation pass as it ended: what the slot's body returns, and what each
+/// step after the pass receives and returns. Only `reply` is the body's or a
+/// step's to write. The session, turn and ordered page references must match
+/// the host's record of the pass, so the body takes them from the turn it
+/// ran and a step returns them as given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct CuratorOutput {
     pub curator_session_id: Uuid,
     pub turn_id: Uuid,
     pub reply: String,
-    /// Successful memory_write references in call order.
+    /// The `reference` argument of each `memory_write` call of the pass's
+    /// turn that succeeded, in call order.
     pub entries_written: Vec<String>,
 }
 
@@ -180,6 +245,9 @@ pub struct PluginIsolateSurface {
     read_secret_reply: String,
     completion_request: PluginCompletionRequest,
     completion_reply: PluginCompletionReply,
+    /// Argument to swage.runTurn, under the `run_turn` grant.
+    turn_request: PluginTurnRequest,
+    turn_reply: PluginTurnReply,
     /// Passed to and returned by each step before the model call.
     model_call_input: ModelRequest,
     /// Passed to and returned by each step after the model call.

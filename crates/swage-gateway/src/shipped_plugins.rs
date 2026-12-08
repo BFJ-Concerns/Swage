@@ -40,6 +40,13 @@ pub(crate) const SHIPPED_PLUGINS: &[ShippedPlugin] = &[
             shipped_plugin_file!("context-program/plugin.js"),
         ],
     },
+    ShippedPlugin {
+        name: "memory-curator",
+        files: &[
+            shipped_plugin_file!("memory-curator/plugin.toml"),
+            shipped_plugin_file!("memory-curator/plugin.js"),
+        ],
+    },
 ];
 
 const PROJECTION_DIR: &str = "generated/shipped-plugins";
@@ -93,5 +100,103 @@ mod tests {
                 .expect("the projected package reads");
             assert_eq!(package.manifest.name, plugin.name);
         }
+    }
+
+    /// The shipped curator on the slot's contract: handed a
+    /// `CuratorInput`, it has the host run one turn over the brief, names no
+    /// instructions of its own, and answers with a `CuratorOutput` read off
+    /// that turn — the pages of the writes that succeeded, in call order.
+    #[tokio::test]
+    async fn the_shipped_curator_runs_one_turn_over_the_brief_and_answers_with_the_pass() {
+        use std::sync::{Arc, Mutex};
+
+        use serde_json::{Value, json};
+        use swage_plugin::{HostCallFailure, PluginHost, PluginManifest, PluginRuntime};
+        use swage_protocol::plugin::PluginCallContext;
+        use swage_protocol::plugin::isolate::{
+            CuratorInput, CuratorOutput, PluginTurnReply, PluginTurnRequest, PluginTurnToolCall,
+        };
+        use uuid::Uuid;
+
+        #[derive(Default)]
+        struct TurnHost(Mutex<Vec<PluginTurnRequest>>);
+
+        #[async_trait::async_trait]
+        impl PluginHost for TurnHost {
+            async fn call_tool(&self, name: &str, _: Value) -> Result<Value, HostCallFailure> {
+                unreachable!("the curator's filler calls no tool, and asked for '{name}'")
+            }
+
+            async fn run_turn(
+                &self,
+                request: PluginTurnRequest,
+            ) -> Result<PluginTurnReply, HostCallFailure> {
+                self.0.lock().unwrap().push(request);
+                let call = |name: &str, reference: &str, succeeded| PluginTurnToolCall {
+                    name: name.to_owned(),
+                    arguments: json!({ "reference": reference }),
+                    succeeded,
+                };
+                Ok(PluginTurnReply {
+                    session_id: Uuid::from_u128(1),
+                    turn_id: Uuid::from_u128(2),
+                    reply: "Recorded the operator's editor and their dog.".into(),
+                    tool_calls: vec![
+                        call("memory_read", "general/profile", true),
+                        call("memory_write", "general/profile", true),
+                        call("memory_write", "general/not a reference", false),
+                        call("memory_write", "general/pets", true),
+                    ],
+                })
+            }
+
+            fn log(&self, _: &str) {}
+        }
+
+        let manifest = PluginManifest::parse(include_str!(
+            "../../../shipped/plugins/memory-curator/plugin.toml"
+        ))
+        .unwrap();
+        let runtime = PluginRuntime::start(
+            manifest,
+            include_str!("../../../shipped/plugins/memory-curator/plugin.js").to_owned(),
+        )
+        .await
+        .expect("starts");
+        let host = Arc::new(TurnHost::default());
+        let input = CuratorInput {
+            brief: "## Conversation to curate".into(),
+        };
+        let output = runtime
+            .invoke_slot(
+                swage_protocol::client::turn_graph::TurnSlot::Curator.as_str(),
+                &serde_json::to_value(&input).unwrap(),
+                &PluginCallContext {
+                    session_id: Uuid::from_u128(1).to_string(),
+                    agent_id: crate::memory::MEMORY_CURATOR_AGENT_ID.into(),
+                    call_id: None,
+                    working_directory: "/".into(),
+                },
+                host.clone(),
+            )
+            .await
+            .expect("serves");
+
+        assert_eq!(
+            *host.0.lock().unwrap(),
+            vec![PluginTurnRequest {
+                message: input.brief,
+                instructions: None,
+            }]
+        );
+        assert_eq!(
+            serde_json::from_value::<CuratorOutput>(output).expect("a curator output"),
+            CuratorOutput {
+                curator_session_id: Uuid::from_u128(1),
+                turn_id: Uuid::from_u128(2),
+                reply: "Recorded the operator's editor and their dog.".into(),
+                entries_written: vec!["general/profile".into(), "general/pets".into()],
+            }
+        );
     }
 }
