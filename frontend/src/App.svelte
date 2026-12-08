@@ -218,15 +218,25 @@
       connectionStore.connectTo(id);
       if (!connectionStore.hasLocalStream(id)) return;
       const stream = streamingStore.streamFor(id);
-      // A terminal row for this turn retires its live output in the same
-      // update as the selected transcript, even if the socket missed the ending.
-      if (conversationStore.branchIdFor(id, stream.threadId) === null &&
-          streamingStore.recordedTurnEnding(id)(record.messages)) {
-        streamingStore.reconcileAfterReconnect(
-          stream.activeTurnGeneration, id, record.messages, record.queued, false,
-        );
+      const generation = stream.activeTurnGeneration;
+      // A terminal row for this turn retires its live output, even if the
+      // socket missed the ending: in the same update as the selected
+      // transcript when the turn ran there, else once its own thread is read.
+      const settleFrom = (messages: MessageView[], queued: ConversationDetail["queued"]) => {
+        if (!streamingStore.recordedTurnEnding(id)(messages)) return;
+        streamingStore.reconcileAfterReconnect(generation, id, messages, queued, false);
         recoveringTurn(id);
+      };
+      if (conversationStore.branchIdFor(id, stream.threadId) === null) {
+        settleFrom(record.messages, record.queued);
+        return;
       }
+      void conversationStore.refreshConversationRecord(id, stream.threadId, {
+        isCurrent: () => stream.activeTurnGeneration === generation,
+        reportFailure: true,
+      }).then((thread) => {
+        if (thread) settleFrom(thread.messages, thread.queued);
+      });
     });
     if (!isCurrent()) return;
     if (currentRoute.surfaceId) activeSurface = "surfaces";
