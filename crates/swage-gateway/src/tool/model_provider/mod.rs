@@ -25,7 +25,7 @@ use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::settings::{
     ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity, SettingsResponse,
-    change_settings, load_settings, provider_default_reasoning_replay, provider_overview,
+    change_settings, configured_provider_protocol, load_settings, provider_overview,
 };
 use crate::tool::Given;
 
@@ -83,17 +83,24 @@ impl ReasoningReplayInForce {
     /// A model whose provider is not configured is sent none, as a turn on
     /// it would be.
     fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
-        Ok(match model.capabilities.reasoning_replay {
+        let protocol = settings
+            .providers
+            .get(&model.provider_id)
+            .map(|provider| configured_provider_protocol(&provider.protocol))
+            .transpose()?;
+        let model_override = protocol
+            .as_ref()
+            .filter(|protocol| protocol.supports_reasoning_replay())
+            .and(model.capabilities.reasoning_replay);
+        Ok(match model_override {
             Some(reasoning_replay) => Self {
                 reasoning_replay,
                 reasoning_replay_source: ReasoningReplaySource::Model,
             },
             None => Self {
-                reasoning_replay: settings
-                    .providers
-                    .get(&model.provider_id)
-                    .map(provider_default_reasoning_replay)
-                    .transpose()?
+                reasoning_replay: protocol
+                    .as_ref()
+                    .map(swage_config::Protocol::default_reasoning_replay)
                     .unwrap_or(ReasoningReplay::Off),
                 reasoning_replay_source: ReasoningReplaySource::ProviderDefault,
             },
@@ -201,9 +208,16 @@ impl super::Tool for ModelProviderTool {
                     caller,
                     SettingsEntity::ModelProvider(&provider),
                     |document| {
-                        if !document.providers.contains_key(&provider) {
-                            return Err(ApiError::validation(format!(
+                        let endpoint = document.providers.get(&provider).ok_or_else(|| {
+                            ApiError::validation(format!(
                                 "no provider '{provider}'; list returns the configured provider ids"
+                            ))
+                        })?;
+                        if reasoning_replay != Given::Absent
+                            && !configured_provider_protocol(&endpoint.protocol)?.supports_reasoning_replay()
+                        {
+                            return Err(ApiError::validation(format!(
+                                "Provider '{provider}' does not support Earlier reasoning."
                             )));
                         }
                         let mut summary = Vec::new();
@@ -450,6 +464,65 @@ mod tests {
             model_change.metadata["prior_state"]["default_model"],
             "local:fast"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_reasoning_updates_are_refused_for_plugin_and_codex_providers() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        for protocol in [
+            swage_config::Protocol::Plugin,
+            swage_config::Protocol::Codex,
+        ] {
+            // Seed the serving configuration directly because the settings
+            // loader currently rejects enabling the built-in Codex runtime.
+            let mut config = state.active_config();
+            config.providers.entries.get_mut("local").unwrap().protocol = protocol;
+            config
+                .models
+                .entries
+                .get_mut("local:fast")
+                .unwrap()
+                .capabilities
+                .reasoning_replay = Some(ReasoningReplay::EveryRequest);
+            state.replace_runtime(
+                config,
+                state.active_provider(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+            );
+
+            for setting in [json!("tool_rounds"), Value::Null] {
+                let error = ModelProviderTool
+                    .execute(
+                        json!({
+                            "action": "update", "provider": "local", "model": "local:fast",
+                            "reasoning_replay": setting, "default_effort": "high"
+                        }),
+                        &context,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("does not support Earlier reasoning")
+                );
+            }
+            let model = &state.active_config().models.entries["local:fast"];
+            assert_eq!(
+                model.capabilities.reasoning_replay,
+                Some(ReasoningReplay::EveryRequest)
+            );
+            assert_eq!(model.default_effort, None);
+            let listing = ModelProviderTool
+                .execute(json!({"action": "list"}), &context)
+                .await
+                .unwrap();
+            assert_eq!(
+                listing["providers"]["local"]["models"]["local:fast"]["reasoning_replay"],
+                "off"
+            );
+        }
+        assert!(provider_changes(&state).await.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
