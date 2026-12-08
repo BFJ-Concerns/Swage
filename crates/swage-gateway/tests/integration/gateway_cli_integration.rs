@@ -342,6 +342,46 @@ fn isolated_cli(root: &std::path::Path) -> tokio::process::Command {
     command
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn detached_gateway_commands_work_without_a_certificate_store() {
+    let root = crate::support::scratch_tempdir();
+    let ca_dir = root.path().join("empty-ca");
+    std::fs::create_dir(&ca_dir).unwrap();
+    let command = |args: &[&str]| {
+        let mut cli = isolated_cli(root.path());
+        cli.arg("gateway")
+            .args(args)
+            .env("SSL_CERT_DIR", &ca_dir)
+            .env("SSL_CERT_FILE", ca_dir.join("no-certificates.pem"));
+        cli
+    };
+
+    let start = command(&["start", "--host", "127.0.0.1", "--port", "0"])
+        .output()
+        .await
+        .unwrap();
+    let status = command(&["status"]).output().await.unwrap();
+    let pair = command(&["pair"]).output().await.unwrap();
+    let stop = command(&["stop"]).output().await.unwrap();
+    if !stop.status.success() {
+        let _ = command(&["stop", "--force"]).output().await;
+    }
+
+    for (name, output) in [
+        ("start", start),
+        ("status", status),
+        ("pair", pair),
+        ("stop", stop),
+    ] {
+        assert!(
+            output.status.success(),
+            "{name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn lan_bound_gateway_stops_gracefully() {
