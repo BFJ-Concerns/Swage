@@ -2933,10 +2933,13 @@ independently of attached workspace write permission:
 a non-truncated stream is reported inline and the artefact file is removed.
 `browser_click`, `browser_select`, and `browser_scroll` write a post-action
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. Every later capture of the page hides the text of each
-field `browser_type` filled (`hide_typed_text`, `-webkit-text-security`
-set on it for the capture and restored after); where a filled field of the
-current document cannot be found and hidden, the capture is skipped. Every browser tool writes the full accessibility snapshot
+never captures. A registered secret `browser_type` entered (the executor
+reports the values it resolved, `GatewayToolContext::is_resolved_secret`)
+is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+capture is discarded when the browser's own DOM snapshot
+(`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
+in any string, before or after the capture; a snapshot that cannot be
+taken discards the capture too. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
 returned snapshot was elided or cut; otherwise the result is inline with no
 artefact. `url_fetch` keeps every successfully fetched body

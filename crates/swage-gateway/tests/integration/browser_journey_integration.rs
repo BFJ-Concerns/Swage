@@ -620,11 +620,13 @@ async fn a_navigation_given_up_with_its_turn_lets_the_next_start_at_once() {
     host.shutdown().await;
 }
 
-/// The text of a field `browser_type` filled never shows in a later
-/// screenshot of the page: two fields typed with different text of one
-/// length capture alike.
+/// No screenshot is written while a registered secret `browser_type`
+/// entered is anywhere in the page: on the form, on the form restored by
+/// going back to it, or on a page whose scripts undo any styling of the
+/// field. Plain typed text, and a page the secret has left, still capture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_screenshot_after_typing_hides_the_typed_text() {
+async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
+    const SECRET: &str = "REGISTERED-SECRET-123";
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
         return;
@@ -637,38 +639,48 @@ async fn a_screenshot_after_typing_hides_the_typed_text() {
         fixture.host(),
         BrowserScreenshotPolicy::default(),
     ));
-    let turn = host.turn("typed-screenshot");
-    let mut captures = Vec::new();
-    for text in ["AAAAAAAAAAAAAAAA", "zzzzzzzzzzzzzzzz"] {
-        let page = turn
-            .navigate(&fixture.url("/typed-field"))
-            .await
-            .expect("open the field");
-        let field = extract_ref_for_name(&page.output, "Account").expect("field ref");
-        let empty = turn
-            .screenshot_after_action("browser_click")
-            .await
-            .expect("capture")
-            .expect("a screenshot is written");
-        let (typed, _) = turn
-            .type_text(&field, text, true, false)
-            .await
-            .expect("type into the field");
-        let more = extract_ref_for_name(&typed.output, "More").expect("button ref");
-        turn.click(&more).await.expect("act on the page again");
+    let turn = host.turn("typed-secret");
+    let click = async |output: &str, name: &str| {
+        let target =
+            extract_ref_for_name(output, name).unwrap_or_else(|| panic!("no {name} in {output}"));
+        let (after, _) = turn.click(&target).await.expect("click");
         let shot = turn
             .screenshot_after_action("browser_click")
             .await
-            .expect("capture")
-            .expect("a screenshot is written");
-        assert!(empty != shot, "the filled field shows something");
-        captures.push(shot);
-    }
-    assert!(
-        captures[0] == captures[1],
-        "the typed text shows in the screenshot"
-    );
+            .expect("capture");
+        (after, shot)
+    };
 
+    for path in ["/typed-field", "/typed-area", "/guarded-field"] {
+        let page = turn
+            .navigate(&fixture.url(path))
+            .await
+            .expect("open the field");
+        let field = extract_ref_for_name(&page.output, "Account").expect("field ref");
+        let (typed, _) = turn
+            .type_text(&field, "plain words", true, false)
+            .await
+            .expect("type plain text");
+        let (typed, shot) = click(&typed.output, "More").await;
+        assert!(shot.is_some(), "{path}: plain typed text still captures");
+
+        let field = extract_ref_for_name(&typed.output, "Account").expect("field ref");
+        let (typed, _) = turn
+            .type_secret(&field, SECRET, true, false)
+            .await
+            .expect("type the secret");
+        let (on_form, shot) = click(&typed.output, "More").await;
+        assert!(
+            shot.is_none(),
+            "{path}: a capture showed the form holding the secret"
+        );
+
+        let (help, shot) = click(&on_form.output, "Help").await;
+        assert!(help.output.contains("Help page"), "{}", help.output);
+        assert!(shot.is_some(), "{path}: a page without the secret captures");
+        let (_, shot) = click(&help.output, "Back").await;
+        assert!(shot.is_none(), "{path}: a capture showed the restored form");
+    }
     host.shutdown().await;
 }
 
@@ -1715,7 +1727,8 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     let (tx1, rx1) = tokio::sync::mpsc::channel(8);
     let (tx2, rx2) = tokio::sync::mpsc::channel(8);
     let (tx3, rx3) = tokio::sync::mpsc::channel(8);
-    let provider = ChannelProvider::new("browser-channel-model", vec![rx1, rx2, rx3]);
+    let (tx4, rx4) = tokio::sync::mpsc::channel(8);
+    let provider = ChannelProvider::new("browser-channel-model", vec![rx1, rx2, rx3, rx4]);
     let (router, addr, browser_host) =
         start_browser_tool_server(temp.path(), provider, browser_config, Arc::clone(&storage))
             .await;
@@ -1790,17 +1803,37 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     .await;
     assert_no_secret("browser_type tool_end event", &type_end.to_string());
 
-    tx3.send(StreamChunk::Delta {
+    // The field still holds the secret, so the scroll writes no screenshot.
+    tx3.send(StreamChunk::ToolUse {
+        call_id: "browser-scroll-after-secret".into(),
+        name: "browser_scroll".into(),
+        arguments: json!({"direction": "down"}),
+    })
+    .await
+    .expect("send scroll chunk");
+    tx3.send(StreamChunk::Done {
+        finish_reason: None,
+    })
+    .await
+    .expect("finish scroll round");
+    drop(tx3);
+    let scroll_end = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "tool_end" && event["tool"] == "browser_scroll"
+    })
+    .await;
+    assert_eq!(scroll_end["status"], "success", "{scroll_end}");
+
+    tx4.send(StreamChunk::Delta {
         content: "Done".into(),
     })
     .await
     .expect("send final text");
-    tx3.send(StreamChunk::Done {
+    tx4.send(StreamChunk::Done {
         finish_reason: Some(FinishReason::Stop),
     })
     .await
     .expect("finish final round");
-    drop(tx3);
+    drop(tx4);
     let turn_complete = ws_recv_until(&mut ws_read, |event| event["type"] == "turn_complete").await;
     let turn_id = uuid::Uuid::parse_str(turn_complete["turn_id"].as_str().expect("turn id"))
         .expect("turn uuid");
@@ -1811,8 +1844,18 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         .expect("tool call rows");
     assert_eq!(
         calls.len(),
-        2,
-        "expected navigate and type calls: {calls:#?}"
+        3,
+        "expected navigate, type and scroll calls: {calls:#?}"
+    );
+    let scroll_call = calls
+        .iter()
+        .find(|call| call.tool == "browser_scroll")
+        .expect("browser_scroll call row");
+    let scroll_result = serde_json::from_str::<Value>(scroll_call.result.as_deref().unwrap())
+        .expect("scroll result JSON");
+    assert!(
+        scroll_result["screenshot"].is_null(),
+        "a screenshot was written while the page held the typed secret: {scroll_result}"
     );
     let type_call = calls
         .iter()
@@ -2394,6 +2437,9 @@ impl FixtureServer {
             .route("/prefilled-result", get(prefilled_result))
             .route("/long-login", get(long_login_page))
             .route("/typed-field", get(typed_field_page))
+            .route("/guarded-field", get(guarded_field_page))
+            .route("/typed-area", get(typed_area_page))
+            .route("/help", get(help_page))
             .route("/fallback-mask", get(fallback_mask_page))
             .route("/single-action", get(single_action_page))
             .route("/mutate", get(mutate_page))
@@ -2503,15 +2549,52 @@ async fn login_page() -> Html<&'static str> {
     )
 }
 
-// A visible text field with no caret drawn, so two captures differ only by
-// the text the field shows.
+// A visible text field, a link away and a button that does nothing.
 async fn typed_field_page() -> Html<&'static str> {
     Html(
         r#"<!doctype html>
         <title>Typed field</title>
-        <style>input { caret-color: transparent; font: 24px monospace; width: 30ch; }</style>
         <label>Account <input name="account"></label>
-        <button type="button">More</button>"#,
+        <button type="button">More</button>
+        <a href="/help">Help</a>"#,
+    )
+}
+
+// A text area in place of the field.
+async fn typed_area_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Typed area</title>
+        <label>Account <textarea name="account"></textarea></label>
+        <button type="button">More</button>
+        <a href="/help">Help</a>"#,
+    )
+}
+
+// The same field, under a script that strips any styling put on it.
+async fn guarded_field_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Guarded field</title>
+        <label>Account <input name="account"></label>
+        <button type="button">More</button>
+        <a href="/help">Help</a>
+        <script>
+            const field = document.querySelector('input');
+            new MutationObserver(() => {
+                if (field.getAttribute('style')) field.removeAttribute('style');
+            }).observe(field, { attributes: true, attributeFilter: ['style'] });
+        </script>"#,
+    )
+}
+
+// A page to leave a form for, with a way back to it.
+async fn help_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Help</title>
+        <p>Help page</p>
+        <button type="button" onclick="history.back()">Back</button>"#,
     )
 }
 

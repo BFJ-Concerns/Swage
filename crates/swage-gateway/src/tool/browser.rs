@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::browser::{
     BrowserActionAudit, BrowserActionKind, BrowserObservation, BrowserTurn, SiteDecisions,
+    TypedText,
 };
 use crate::tool::Tool;
 use crate::tool::workspace::{create_tool_output_artifact, tool_output_artifact_path};
@@ -427,11 +428,20 @@ impl Tool for BrowserTypeTool {
             .get("replace")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let typed = if ctx
+            .as_any()
+            .downcast_ref::<GatewayToolContext>()
+            .is_some_and(|gateway| gateway.is_resolved_secret(text))
+        {
+            TypedText::Secret(text)
+        } else {
+            TypedText::Plain(text)
+        };
         let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
         let (observation, audit) =
             with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
                 browser
-                    .type_text_with_sites(reference, text, replace, submit, sites)
+                    .type_text_with_sites(reference, typed, replace, submit, sites)
                     .await
             })
             .await?;

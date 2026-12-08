@@ -1291,10 +1291,10 @@ stream is reported whole beside a long one, and two long streams take half
 the limit each. Three browser action tools — `browser_click`,
 `browser_select`, and `browser_scroll` — write a post-action screenshot when
 the browser screenshot policy is not Off; `browser_type` never captures.
-A later screenshot of the page hides the text of every field
-`browser_type` filled, so a password or other secret typed into a field
-that shows its text stays out of it; where that text cannot be hidden, no
-screenshot is written.
+Once `browser_type` has entered a registered secret on a page, no
+screenshot of that page is written while the secret is anywhere in it — in
+a field, in its text, or on a form the page restores when you go back to
+it.
 Every browser tool writes the full
 accessibility snapshot as `snapshot.txt` only when the snapshot it returns
 was cut down; otherwise the result is inline with no artefact file. `url_fetch` keeps
