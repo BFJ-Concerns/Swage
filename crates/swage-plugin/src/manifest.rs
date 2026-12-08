@@ -841,6 +841,16 @@ mod tests {
         ))
         .expect_err("refused");
         assert!(twice.to_string().contains("declared twice"), "{twice}");
+        let hook_twice = PluginManifest::parse(&format!(
+            "{STEP_AND_HOOK}\n[[graph.hooks]]\npoint = \"tool_call\"\nmode = \"observe\"\n"
+        ))
+        .expect_err("refused");
+        assert!(
+            hook_twice
+                .to_string()
+                .contains("graph hook at 'tool_call' is declared twice"),
+            "{hook_twice}"
+        );
         let unknown = PluginManifest::parse(
             &STEP_AND_HOOK.replace(r#"slot = "tool_dispatch""#, r#"slot = "elsewhere""#),
         )

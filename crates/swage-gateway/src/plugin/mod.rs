@@ -750,6 +750,7 @@ impl PluginService {
                 "grants": manifest_json["grants"],
                 "secrets": manifest_json["secrets"],
                 "variant_of": manifest_json["variant_of"],
+                "graph": manifest_json["graph"],
             }),
         )
         .await?;

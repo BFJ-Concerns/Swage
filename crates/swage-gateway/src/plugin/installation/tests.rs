@@ -223,6 +223,75 @@ async fn an_install_that_leaves_enablement_unchanged_places_nothing() {
     assert!(fixture.serves_greeting(None).await);
 }
 
+/// A new revision installed with enablement unchanged serves wherever the
+/// plugin served before, and a topic's own opt-out still holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_that_leaves_enablement_unchanged_keeps_every_answer() {
+    let fixture = fixture().await;
+    let (status, first) = fixture.install(None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, opted_out) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/enablement",
+            json!({"topic_id": fixture.topic, "enabled": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{opted_out}");
+
+    let (status, upgraded) = fixture.install(Some(json!({"scope": "unchanged"}))).await;
+    assert_eq!(status, StatusCode::OK, "{upgraded}");
+    assert_eq!(upgraded["revision"], 2);
+    assert_eq!(upgraded["enabled_for_install"], true);
+    assert_eq!(upgraded["disabled_topics"], json!([fixture.topic]));
+    assert_eq!(upgraded["placements"], placed());
+    assert!(fixture.serves_greeting(None).await);
+    assert!(!fixture.serves_greeting(Some(fixture.topic)).await);
+}
+
+/// Each declaration answers with its own outcome, a refusal and its reason
+/// included, on install and in the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_declaration_answers_with_its_own_outcome() {
+    let fixture = fixture().await;
+    let dir = fixture.root.path().join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        MANIFEST.replace(
+            "position = \"after\"\n",
+            "position = \"after\"\n[[provides.slots]]\nname = \"early\"\n[[graph.steps]]\nid = \"early\"\nslot = \"judge\"\nposition = \"before\"\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("plugin.js"),
+        r#"swage.provide.slot("greeting", (value) => value); swage.provide.slot("early", (value) => value);"#,
+    )
+    .unwrap();
+    let (status, installed) = fixture
+        .request(
+            "POST",
+            "/api/plugins",
+            json!({ "source_path": dir.display().to_string() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    let (status, listed) = fixture.request("GET", "/api/plugins", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    for placements in [
+        &installed["placements"],
+        &listed["plugins"][0]["placements"],
+    ] {
+        assert_eq!(placements[0]["placement"]["id"], "greeting");
+        assert_eq!(placements[0]["outcome"], json!({"status": "placed"}));
+        assert_eq!(placements[1]["placement"]["id"], "early");
+        assert_eq!(placements[1]["outcome"]["status"], "refused");
+        let reason = placements[1]["outcome"]["reason"].as_str().unwrap();
+        assert!(reason.contains("judge"), "{reason}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_install_naming_an_unknown_topic_is_refused_before_installing() {
     let fixture = fixture().await;
