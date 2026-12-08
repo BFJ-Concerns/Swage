@@ -303,6 +303,10 @@ async fn audit_payloads_refuse_to_return_incomplete_metadata() {
         .create_audit_event(event("one", None, json!(payload)))
         .await
         .unwrap();
+    assert_eq!(
+        storage.list_audit_events().await.unwrap()[0].metadata,
+        json!(payload)
+    );
     storage
         .with_conn(|conn| {
             conn.execute_batch(
@@ -313,9 +317,11 @@ async fn audit_payloads_refuse_to_return_incomplete_metadata() {
         })
         .await
         .unwrap();
+    assert_eq!(counts(&storage).await, (0, 1));
+    // The reference's payload column reads as NULL where a body is required.
     let error = storage.list_audit_events().await.unwrap_err();
     assert!(
-        !error.to_string().contains("invalid audit payload position"),
+        error.to_string().contains("Invalid column type Null"),
         "{error}"
     );
 }
@@ -334,6 +340,185 @@ async fn audit_payloads_stay_inline_when_packing_would_expose_a_registered_value
     ));
     let created = storage
         .create_audit_event(event("joined", None, metadata.clone()))
+        .await
+        .unwrap();
+    assert_eq!(created.metadata, metadata);
+    assert_eq!(counts(&storage).await, (0, 0));
+}
+
+/// A tool call's settlement event is written by a schema trigger: its result
+/// stays inline whole, image included, and the column's masking still
+/// covers the values the trigger copies from the call's typed columns.
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_call_settlement_events_keep_their_result_inline_and_masked() {
+    use crate::{NewToolCall, NewTurn, ToolCallStore, TurnState, TurnStore};
+
+    let storage = SqliteStorage::in_memory().unwrap();
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread_id = Uuid::new_v4();
+    storage
+        .with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+                 VALUES (?1, ?2, 'test-agent', ?3, ?3)",
+                rusqlite::params![
+                    thread_id.to_string(),
+                    session.id.to_string(),
+                    Utc::now().to_rfc3339()
+                ],
+            )
+        })
+        .await
+        .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: "test-agent".into(),
+            state: TurnState::Pending,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let call = storage
+        .create_tool_call(NewToolCall {
+            execution: None,
+            turn_id: turn.id,
+            agent_id: "test-agent".into(),
+            call_id: "toolu_image".into(),
+            tool: "screenshot".into(),
+            arguments: "{}".into(),
+            result: None,
+            model_result: None,
+            status: None,
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round: 1,
+            position: 0,
+            parent_call_id: None,
+            display_summary: None,
+        })
+        .await
+        .unwrap();
+    // The call's status column keeps the value; the audit copy does not.
+    storage
+        .registered_secret_values()
+        .replace(vec!["success".into()]);
+    let image = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(vec![9; MIN_PAYLOAD_BYTES])
+    );
+    storage
+        .update_tool_call_result(
+            call.id, &image, &image, "success", 5, false, None, None, None,
+        )
+        .await
+        .unwrap();
+
+    let settled = storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.entity_kind == "tool_call")
+        .unwrap();
+    assert_eq!(settled.metadata["result"], image);
+    assert_eq!(settled.metadata["status"], "[REDACTED_SECRET]");
+    assert_eq!(counts(&storage).await, (0, 0));
+}
+
+/// Packing still happens while registered values are active, and the masking
+/// of metadata around a payload leaves its reference usable.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_payloads_pack_while_registered_values_are_masked_around_them() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    storage
+        .registered_secret_values()
+        .replace(vec!["hunter2".into()]);
+    let url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(vec![3; MIN_PAYLOAD_BYTES])
+    );
+    let created = storage
+        .create_audit_event(event(
+            "packed",
+            None,
+            json!({"note": "password hunter2", "image": format!("before {url} after hunter2")}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        created.metadata,
+        json!({
+            "note": "password [REDACTED_SECRET]",
+            "image": format!("before {url} after [REDACTED_SECRET]"),
+        })
+    );
+    assert_eq!(counts(&storage).await, (1, 1));
+}
+
+/// Scalar metadata is masked as the JSON value it is, so it stays readable.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_events_mask_scalar_metadata_as_values() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    storage
+        .registered_secret_values()
+        .replace(vec!["123456".into(), r#"{"token": "sample"}"#.into()]);
+    let number = storage
+        .create_audit_event(event("number", None, json!(123_456)))
+        .await
+        .unwrap();
+    assert_eq!(number.metadata, json!("[REDACTED_SECRET]"));
+    let document = storage
+        .create_audit_event(event("document", None, json!(r#"{"token":"sample"}"#)))
+        .await
+        .unwrap();
+    assert!(
+        !document.metadata.to_string().contains("sample"),
+        "{}",
+        document.metadata
+    );
+    assert_eq!(storage.list_audit_events().await.unwrap().len(), 2);
+}
+
+/// A media type is read from the event's text, so a registered value it
+/// spells once its escapes are read is masked there as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_payload_media_types_are_masked() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    storage
+        .registered_secret_values()
+        .replace(vec!["prefix/token".into()]);
+    let metadata = json!(format!(
+        "report: data:prefix\\/token;base64,{}",
+        STANDARD.encode(vec![4; MIN_PAYLOAD_BYTES])
+    ));
+    let created = storage
+        .create_audit_event(event("typed", None, metadata.clone()))
+        .await
+        .unwrap();
+    assert_eq!(created.metadata, metadata);
+    let media_type: String = storage
+        .with_conn(|conn| {
+            conn.query_row("SELECT media_type FROM audit_payload_refs", [], |row| {
+                row.get(0)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(media_type, "[REDACTED_SECRET]");
+}
+
+/// Text holding many `data:` prefixes and no payload is read in one pass and
+/// kept as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_payloads_keep_repeated_unfinished_prefixes_inline() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let metadata = json!("data:".repeat(100_000));
+    let created = storage
+        .create_audit_event(event("prefixes", None, metadata.clone()))
         .await
         .unwrap();
     assert_eq!(created.metadata, metadata);

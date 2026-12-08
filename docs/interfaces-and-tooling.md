@@ -170,13 +170,17 @@ ran in. An entry with returned content shows it under **What it returned**.
 The configuration, variant selection and assembly sections follow the audit
 record.
 
-The local audit store keeps a single copy of each base64 data URL payload
-of at least 4 KiB, measured before base64 encoding, across events and
-conversations. This covers the events Swage records as it works, such as
-each step of a turn. Events recorded when a turn, approval, scheduled run,
-tool call or delivery changes state keep their metadata whole. Swage masks
-registered secrets in the metadata before storing it and restores the URLs
-when it serves the audit record. Deleting a conversation removes its audit events and any payloads
+The local audit store can keep a single copy of each base64 data URL
+payload of at least 4 KiB, measured before base64 encoding, across events
+and conversations. It does this for the events Swage's own services
+record, such as each step of a turn. Events the database records itself
+when a record is written or changes state — a turn, approval, remembered
+answer, scheduled run, tool call, delivery or inbound channel message —
+keep their metadata whole, so an image in a tool result is stored there in
+full. An event is also kept whole when taking a payload out would leave its
+remaining text spelling a registered secret. Swage masks registered secrets
+in the metadata before storing it and restores the URLs when it serves the
+audit record. Deleting a conversation removes its audit events and any payloads
 those events held exclusively. Archived conversations retain their audit
 records.
 

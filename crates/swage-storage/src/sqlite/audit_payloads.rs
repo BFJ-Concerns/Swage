@@ -3,8 +3,8 @@
 //! The Rust audit writer masks an event's metadata, then moves each base64
 //! `data:` URL body of at least [`MIN_PAYLOAD_BYTES`] decoded into
 //! `audit_payloads`, keyed by the SHA-256 of its bytes, and records where it
-//! was in `audit_payload_refs`. Events the schema's triggers write carry
-//! small, structured metadata and stay inline.
+//! was in `audit_payload_refs`. Packing happens only in that writer: an
+//! event a schema trigger writes stays inline whatever its size.
 
 use std::{collections::BTreeMap, fmt::Write as _};
 
@@ -46,25 +46,19 @@ struct PayloadReference {
 /// and the trigger masks the stored text again; packing keeps that second
 /// pass a no-op, so it never moves a recorded offset.
 pub(super) fn pack(conn: &Connection, metadata: &Value) -> rusqlite::Result<PackedMetadata> {
-    let text = serde_json::to_string(metadata)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let masked = mask(conn, &text)?;
-    // Masking a scalar can leave text that no longer parses; it is kept as
-    // the column's own masking would keep it.
-    let Ok(mut value) = serde_json::from_str::<Value>(&masked) else {
-        return Ok(PackedMetadata {
-            metadata_json: masked,
-            ..PackedMetadata::default()
-        });
-    };
+    let mut value = mask_value(conn, metadata)?;
+    let masked = to_json(&value)?;
     let mut packed = PackedMetadata::default();
     collect(&mut value, &mut String::new(), &mut packed);
     if packed.references.is_empty() {
         packed.metadata_json = masked;
         return Ok(packed);
     }
-    let compact = serde_json::to_string(&value)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    // A media type is read from the event's text, so it is masked like it.
+    for reference in &mut packed.references {
+        reference.media_type = mask(conn, &reference.media_type)?;
+    }
+    let compact = to_json(&value)?;
     // Taking a body out can join the text around it into a registered value.
     // The trigger would mask that and shift the offsets after it, so such an
     // event is kept whole instead.
@@ -76,6 +70,28 @@ pub(super) fn pack(conn: &Connection, metadata: &Value) -> rusqlite::Result<Pack
     }
     packed.metadata_json = compact;
     Ok(packed)
+}
+
+/// Mask `metadata` as a JSON value, whatever its kind. Masking it as the one
+/// item of an array reads a scalar as a value too — a number becomes the
+/// marker string, and a string holding a document is masked as one — so the
+/// result always parses.
+fn mask_value(conn: &Connection, metadata: &Value) -> rusqlite::Result<Value> {
+    let masked = mask(conn, &to_json(&[metadata])?)?;
+    let masked = serde_json::from_str(&masked)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    Ok(match masked {
+        Value::Array(mut items) if items.len() == 1 => {
+            items.pop().expect("the array holds one item")
+        }
+        // A value held across the array's own syntax masks it whole.
+        whole => whole,
+    })
+}
+
+fn to_json(value: &impl serde::Serialize) -> rusqlite::Result<String> {
+    serde_json::to_string(value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
 fn mask(conn: &Connection, text: &str) -> rusqlite::Result<String> {
@@ -165,10 +181,17 @@ fn compact_string(text: &mut String, pointer: &str, packed: &mut PackedMetadata)
     let mut retained_from = 0;
     let mut search_from = 0;
     while let Some(start) = find_data_scheme(bytes, search_from) {
-        search_from = start + 5;
-        let Some(url) = DataUrl::parse(bytes, search_from) else {
-            continue;
+        // A `data:` that does not start a payload is skipped together with
+        // every later one inside its header, which would end where it does
+        // and fail the same way, so each byte is scanned once.
+        let url = match DataUrl::parse(bytes, start + 5) {
+            Ok(url) => url,
+            Err(resume) => {
+                search_from = resume;
+                continue;
+            }
         };
+        search_from = url.body_end;
         let encoded = &text[url.body_start..url.body_end];
         let body = encoded.trim_end_matches('=');
         let padding = encoded.len() - body.len();
@@ -203,7 +226,6 @@ fn compact_string(text: &mut String, pointer: &str, packed: &mut PackedMetadata)
             padding,
         });
         retained_from = url.body_end;
-        search_from = url.body_end;
     }
     if retained_from != 0 {
         compact.push_str(&text[retained_from..]);
@@ -221,22 +243,30 @@ struct DataUrl {
 
 impl DataUrl {
     /// Read the URL whose header starts at `header_start`, just after `data:`.
-    fn parse(text: &[u8], header_start: usize) -> Option<Self> {
-        let header_len = text[header_start..].iter().position(|byte| {
-            *byte == b','
-                || byte.is_ascii_whitespace()
-                || matches!(byte, b'"' | b'\'' | b'(' | b')' | b'<' | b'>')
-        })?;
-        let body_start = header_start + header_len;
-        if text[body_start] != b',' {
-            return None;
+    /// A header that does not end a base64 URL gives the position to search
+    /// on from: the end of that header.
+    fn parse(text: &[u8], header_start: usize) -> Result<Self, usize> {
+        let header_end = text[header_start..]
+            .iter()
+            .position(|byte| {
+                *byte == b','
+                    || byte.is_ascii_whitespace()
+                    || matches!(byte, b'"' | b'\'' | b'(' | b')' | b'<' | b'>')
+            })
+            .map_or(text.len(), |len| header_start + len);
+        if text.get(header_end) != Some(&b',') {
+            return Err(header_end);
         }
-        let header = std::str::from_utf8(&text[header_start..body_start]).ok()?;
-        let (media, encoding) = header.rsplit_once(';')?;
+        // `text` is a string and the header starts after ASCII, so it is UTF-8.
+        let header =
+            std::str::from_utf8(&text[header_start..header_end]).map_err(|_| header_end)?;
+        let Some((media, encoding)) = header.rsplit_once(';') else {
+            return Err(header_end);
+        };
         if !encoding.eq_ignore_ascii_case("base64") {
-            return None;
+            return Err(header_end);
         }
-        let body_start = body_start + 1;
+        let body_start = header_end + 1;
         let body_len = text[body_start..]
             .iter()
             .position(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')))
@@ -247,7 +277,8 @@ impl DataUrl {
             .take_while(|byte| **byte == b'=')
             .count();
         if body_len + padding < MIN_PAYLOAD_BYTES.div_ceil(3) * 4 - 2 {
-            return None;
+            // A base64 body holds no `:`, so no URL starts inside it.
+            return Err(body_start + body_len);
         }
         let media_type = media
             .split(';')
@@ -255,7 +286,7 @@ impl DataUrl {
             .filter(|value| !value.is_empty())
             .unwrap_or("text/plain")
             .replace("\\/", "/");
-        Some(Self {
+        Ok(Self {
             media_type,
             body_start,
             body_end: body_start + body_len + padding,

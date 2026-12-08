@@ -136,10 +136,12 @@ metadata, including inline data URLs. Every Rust audit writer goes through
 `insert_audit_event` (`crates/swage-storage/src/sqlite/audit.rs`), which
 masks registered secrets and then shares base64 data URL payloads of at
 least 4 KiB by SHA-256 digest (`audit_payloads`), recording each
-reference's position and media type (`audit_payload_refs`) in the same
-transaction. The schema's state-change triggers insert into
-`audit_events` directly and stay inline; the column's masking trigger
-covers them. Deleting a session removes its events, and the
+reference's position and masked media type (`audit_payload_refs`) in the
+same transaction. It keeps an event inline instead when taking a body out
+would leave text the column's masking trigger would change. The schema's
+triggers (tool-call settlement and delivery included) insert into
+`audit_events` directly and stay inline whatever their size; the column's
+masking trigger covers them. Deleting a session removes its events, and the
 store removes a payload when its last event reference is deleted.
 Archiving a session retains its events.
 

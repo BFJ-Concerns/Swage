@@ -7,7 +7,8 @@ All notable changes to Swage are documented in this file.
 ### Added
 
 - The local audit store keeps one copy of each large inline base64 payload
-  in the events Swage records as it works, such as each step of a turn,
+  in the events Swage's services record, such as each step of a turn (events
+  the database records on a state change keep theirs whole),
   returns the full metadata in the audit API, and removes a payload when its
   last event is deleted.
 
