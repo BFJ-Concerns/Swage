@@ -988,7 +988,7 @@ impl AnthropicProvider {
         headers
     }
 
-    fn make_http_client(&self, stream: bool) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> Result<HttpClient, ProviderError> {
         HttpClient::new(
             self.config.provider_id_or(ADAPTER),
             self.config.base_url.clone(),
@@ -1447,14 +1447,13 @@ impl AnthropicProvider {
         body: &MessagesRequest,
         report: &CallReport<'_>,
     ) -> Result<MessagesResponse, ProviderError> {
+        let client = self.make_http_client(false)?;
         report(CallObservation::RequestSent {
             model: body.model.clone(),
             request: Self::request_document(body, temperature, false),
         });
-        let result: Result<MessagesResponse, _> = self
-            .make_http_client(false)
-            .post_json(ANTHROPIC_MESSAGES_PATH, body)
-            .await;
+        let result: Result<MessagesResponse, _> =
+            client.post_json(ANTHROPIC_MESSAGES_PATH, body).await;
         match &result {
             Ok(response) => {
                 if let Some(model) = &response.model {
@@ -1561,7 +1560,7 @@ impl LlmProvider for AnthropicProvider {
         request: &CompletionRequest,
     ) -> Result<Option<u64>, ProviderError> {
         let body = self.build_count_request(request);
-        let client = self.make_http_client(false);
+        let client = self.make_http_client(false)?;
         let response: CountTokensResponse =
             client.post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body).await?;
         Ok(Some(response.input_tokens))
@@ -1667,6 +1666,13 @@ impl LlmProvider for AnthropicProvider {
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx.send(crate::http::client_build_failure(error));
+                    return;
+                }
+            };
             let (metadata, sse_stream) = match client
                 .post_stream(ANTHROPIC_MESSAGES_PATH, &body, HeaderMap::new())
                 .await

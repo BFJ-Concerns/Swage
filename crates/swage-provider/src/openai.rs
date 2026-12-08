@@ -446,14 +446,13 @@ impl OpenAiProvider {
         body: &ChatCompletionsRequest,
         report: &CallReport<'_>,
     ) -> Result<ChatCompletionsResponse, ProviderError> {
+        let client = self.make_http_client(false)?;
         report(CallObservation::RequestSent {
             model: body.model.clone(),
             request: Self::request_document(body, false),
         });
-        let response: ChatCompletionsResponse = self
-            .make_http_client(false)
-            .post_json(CHAT_COMPLETIONS_PATH, body)
-            .await?;
+        let response: ChatCompletionsResponse =
+            client.post_json(CHAT_COMPLETIONS_PATH, body).await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -487,7 +486,7 @@ impl OpenAiProvider {
     }
 
     /// Construct the `HttpClient` for this provider.
-    fn make_http_client(&self, stream: bool) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> Result<HttpClient, ProviderError> {
         HttpClient::new(
             self.config.provider_id_or("openai"),
             self.config.base_url.clone(),
@@ -1190,6 +1189,13 @@ impl LlmProvider for OpenAiProvider {
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx.send(crate::http::client_build_failure(error));
+                    return;
+                }
+            };
             let (_metadata, sse_stream) = match client
                 .post_stream(CHAT_COMPLETIONS_PATH, &body, HeaderMap::new())
                 .await

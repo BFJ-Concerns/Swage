@@ -40,15 +40,15 @@ pub trait ToolContext: Send + Sync {
         None
     }
 
-    /// The dispatcher's report that this context's call has passed every
-    /// gate and is being handed to execution as `tool` with `arguments` —
-    /// the call as raised, or the one a hook left in its place. A context
-    /// serving a raised call passes the report to that call's
-    /// [`Admission`](crate::admission::Admission), whose module says who
-    /// reads it and where it is recorded. A context that wraps another for a
-    /// nested call does not forward the report: the nested call is not the
-    /// call the wrapped context serves.
-    fn admitted_to_execution(&self, _tool: &str, _arguments: &serde_json::Value) {}
+    /// The [`Admission`](crate::admission::Admission) of the raised call
+    /// this context serves, which the dispatcher hands the call to when it
+    /// has passed every gate — as raised, or as a hook left it — and whose
+    /// module says who reads it and where it is recorded. A context that
+    /// wraps another for a nested call has none of the wrapped call's: the
+    /// nested call is not the call the wrapped context serves.
+    fn call_admission(&self) -> Option<&crate::admission::Admission> {
+        None
+    }
 
     /// The execution strategy's report that the admitted call's work is
     /// starting, from which a call cancelled mid-flight is settled as

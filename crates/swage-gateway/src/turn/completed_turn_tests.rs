@@ -362,3 +362,85 @@ async fn process_turn_creates_correlation_span() {
     assert!(turn.fields().field("turn_id").is_some());
     assert!(turn.fields().field("session_id").is_some());
 }
+
+/// A provider whose call cannot even be made, as one whose HTTP client could
+/// not be built once did: its stream panics before it yields anything.
+struct ProviderThatPanics;
+
+#[async_trait::async_trait]
+impl swage_provider::LlmProvider for ProviderThatPanics {
+    fn model_id(&self) -> &str {
+        "mock-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: swage_core::CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        panic!("no certificate store")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        panic!("no certificate store")
+    }
+
+    fn stream(
+        &self,
+        _request: swage_core::CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        panic!("no certificate store")
+    }
+}
+
+/// A turn whose provider call stops on a panic ends as failed, keeps the
+/// panic's words as its reason, and tells the person so — never an empty
+/// reply recorded as completed.
+#[tokio::test]
+async fn a_turn_whose_provider_call_panics_ends_as_failed_and_says_why() {
+    let _home = SwageHomeGuard::isolate();
+    let (state, session_id) = crate::test_support::make_state_with_provider_and_root(
+        Arc::new(ProviderThatPanics),
+        Arc::new(MockStorage::new()),
+        None,
+    )
+    .await;
+    let state = state.with_test_sandbox();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    let _ = Box::pin(process_turn(
+        &state,
+        session_id,
+        None,
+        "Hello",
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    ))
+    .await;
+
+    let thread = swage_storage::store::ThreadStore::list_by_session(&*state.storage, session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
+    assert!(
+        turn.failure_message
+            .as_deref()
+            .is_some_and(|reason| reason.contains("no certificate store")),
+        "the turn keeps the cause: {:?}",
+        turn.failure_message
+    );
+    let told = std::iter::from_fn(|| rx.try_recv().ok()).any(|event| {
+        matches!(event, ServerEvent::Error { message, .. } if message.contains("no certificate store"))
+    });
+    assert!(told, "the person is told why the turn failed");
+}

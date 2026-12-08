@@ -741,7 +741,7 @@ impl ServingProcess {
             id: id.clone(),
             tool: tool.to_owned(),
             params: params.clone(),
-            context: context.clone(),
+            context: context.into(),
         })
         .await?;
         let outcome = response

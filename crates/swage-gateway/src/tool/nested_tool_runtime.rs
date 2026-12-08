@@ -145,21 +145,20 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         let agent_id = ctx.agent_id().to_owned();
 
         // The nested call is raised under its own ID, so it has an admission
-        // of its own (`swage_tool::admission`), read when it is settled. Its
+        // of its own (`swage_tool::admission`), written onto its record at
+        // the handover and read when it is settled. Its
         // native file changes are checked against the gateway's attachments
         // once the dispatcher's hook has had the call: by the file tool
         // itself where it runs on the gateway, and by the gateway's
         // execution strategy before it runs anywhere else.
-        let admission = swage_tool::admission::Admission::default();
+        let admission = swage_agent::context::recorded_admission(
+            Arc::clone(&self.storage),
+            record.id,
+            tool_name,
+            &arguments,
+        );
         let dispatched = self
-            .dispatch_reviewed(
-                &ctx,
-                tool_name,
-                arguments.clone(),
-                &agent_id,
-                &admission,
-                record.id,
-            )
+            .dispatch_reviewed(&ctx, tool_name, arguments.clone(), &agent_id, &admission)
             .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let admitted_as = |execution: &swage_protocol::client::conversation::ToolExecution| {
@@ -365,7 +364,7 @@ impl NestedToolRuntime {
     /// it ran nothing, so it records no invocation handed over.
     ///
     /// What the call is handed to execution as is written onto its record
-    /// (`record_id`) at the handover, so a Stop that drops the call still
+    /// at the handover, by its admission, so a Stop that drops the call still
     /// leaves its record saying what it ran as; while the call waits on a
     /// location question, having done nothing, the record holds none.
     ///
@@ -381,13 +380,7 @@ impl NestedToolRuntime {
         arguments: Value,
         agent_id: &str,
         admission: &swage_tool::admission::Admission,
-        record_id: Uuid,
     ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
-        let raised = crate::tool_executor::RaisedCall {
-            id: record_id,
-            tool: tool_name.to_owned(),
-            arguments: arguments.clone(),
-        };
         let mut reached = ctx.clone();
         let mut opened: Vec<std::path::PathBuf> = Vec::new();
         let mut action = (tool_name.to_owned(), arguments);
@@ -395,8 +388,7 @@ impl NestedToolRuntime {
         loop {
             let gateway_ctx = self
                 .gateway_context(&reached)
-                .with_call_admission(admission.clone())
-                .with_call_record(raised.clone());
+                .with_call_admission(admission.clone());
             let (tool_name, arguments) = (action.0.as_str(), &action.1);
             let result = if reviewed {
                 self.dispatcher
@@ -476,13 +468,7 @@ impl NestedToolRuntime {
                     // waits on the location: a Stop now settles a call that
                     // did not run, so its record holds no handover until it
                     // is handed over again.
-                    if let Err(error) = self
-                        .storage
-                        .record_tool_call_handover(record_id, None)
-                        .await
-                    {
-                        tracing::warn!(%error, %record_id, "could not withdraw a waiting call's handover");
-                    }
+                    admission.withdraw().await;
                     let root = self
                         .reach_location(
                             ctx,

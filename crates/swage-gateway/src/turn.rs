@@ -1454,8 +1454,19 @@ async fn coordinate_turn(
         }
         Err(join_err) => {
             tracing::error!(error = %join_err, "agent task panicked");
-            let message = "agent task panicked".to_string();
+            let message = agent_task_failure_message(join_err);
             let failed_turn_id = turn_id.unwrap_or(prepared_turn_id);
+            // The agent never reached its own ending, so the turn is ended
+            // here; a turn the agent had already ended keeps that ending.
+            if let Err(error) = state
+                .storage
+                .update_turn_state(failed_turn_id, TurnState::Failed)
+                .await
+            {
+                tracing::error!(%error, turn_id = %failed_turn_id, "failed to mark a turn whose agent task panicked as failed");
+                record_integrity_lost
+                    .get_or_insert(format!("the turn's failure could not be recorded: {error}"));
+            }
             if let Some(reason) =
                 projection::record_failure_explanation(state, session_id, failed_turn_id, &message)
                     .await
@@ -1661,6 +1672,21 @@ async fn record_questions_stopped(state: &AppState, turn_id: Uuid) {
             tracing::warn!(%error, approval_id = %approval.id, "could not record a stopped question");
         }
     }
+}
+
+/// What a person is told, and the turn keeps, when the agent task running a
+/// turn stopped on a panic: that it did, and the panic's own words.
+fn agent_task_failure_message(error: tokio::task::JoinError) -> String {
+    if !error.is_panic() {
+        return format!("The turn stopped on an internal error: {error}");
+    }
+    let payload = error.into_panic();
+    let detail = payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_owned());
+    format!("The turn stopped on an internal error: {detail}")
 }
 
 #[cfg(test)]

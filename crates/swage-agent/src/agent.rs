@@ -2097,9 +2097,15 @@ impl Agent {
 
                     // What the dispatcher hands to execution for this call is
                     // reported here, whichever of the call's dispatches gets
-                    // that far, and is read against the raised call when the
-                    // row is settled (swage_tool::admission).
-                    let admission = swage_tool::admission::Admission::default();
+                    // that far: written onto the call's row at the handover,
+                    // and read against the raised call when the row is
+                    // settled (swage_tool::admission).
+                    let admission = crate::context::recorded_admission(
+                        Arc::clone(&self.storage),
+                        record.id,
+                        &call.name,
+                        &call.arguments,
+                    );
 
                     let start = std::time::Instant::now();
 
@@ -2916,7 +2922,7 @@ impl Agent {
                                 success,
                             });
                         }
-                        Some(StreamChunk::Error { message }) => {
+                        Some(StreamChunk::Error { message } | StreamChunk::ProviderClientUnavailable { message }) => {
                             record_witness(&mut latest_witness);
                             let persisted = self.persist_terminal_response(
                                 execution,
@@ -3577,6 +3583,10 @@ impl Agent {
         timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
+        // The call came back from execution having done nothing and waits
+        // on the location: a call cut short now ran nothing, so its record
+        // holds no handover until it is handed over again.
+        ctx.admission.withdraw().await;
         let timer = self.question_timer(
             swage_protocol::client::question::QuestionKind::Location,
             timeout_secs.map(std::time::Duration::from_secs),
@@ -5596,6 +5606,127 @@ mod judge_seam_tests {
         );
     }
 
+    /// A call the model raised has what it is handed over as written onto
+    /// its record by the dispatcher before its work starts, so a turn cut
+    /// short while it runs leaves a record that says what it ran as.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_call_has_its_handover_on_its_record_before_its_work_starts() {
+        use swage_protocol::client::conversation::ToolInvocation;
+
+        #[derive(Default)]
+        struct Written(std::sync::Mutex<Vec<Option<ToolInvocation>>>);
+
+        #[async_trait]
+        impl swage_tool::admission::HandoverRecord for Written {
+            async fn write(&self, admitted: Option<ToolInvocation>) {
+                self.0.lock().unwrap().push(admitted);
+            }
+        }
+
+        struct ToSlow;
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolCallHook for ToSlow {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: "slow".into(),
+                    params: json!({ "steps": 2 }),
+                }
+            }
+        }
+
+        /// Reads the call's record as its work starts.
+        struct Slow(
+            Arc<Written>,
+            Arc<std::sync::Mutex<Vec<Option<ToolInvocation>>>>,
+        );
+
+        #[async_trait]
+        impl Tool for Slow {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "the call as rewritten (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                *self.1.lock().unwrap() = self.0.0.lock().unwrap().clone();
+                Ok(json!({ "ran": "slow" }))
+            }
+        }
+
+        let (mut agent, execution, _storage) = unattended_fixture(None).await;
+        let record = Arc::new(Written::default());
+        let seen_at_start = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = swage_tool::registry::ToolRegistry::new();
+        registry
+            .register(Arc::new(Slow(
+                Arc::clone(&record),
+                Arc::clone(&seen_at_start),
+            )))
+            .unwrap();
+        agent.tool_dispatcher = Some(
+            ToolDispatcher::new(
+                Arc::new(registry),
+                swage_tool::permission::PermissionConfig {
+                    allow: vec!["*".into()],
+                    deny: vec![],
+                    bundles: std::collections::HashMap::new(),
+                    require_approval: vec![],
+                },
+                Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+                swage_tool::rate_limit::RateLimitConfig::default(),
+                Arc::new(LeakDetector::default()),
+                false,
+            )
+            .with_call_hook(Arc::new(ToSlow)),
+        );
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut scope = TurnApprovalScope::default();
+        scope.mark_unattended();
+        let raised = ToolCall {
+            call_id: "call-1".into(),
+            name: "model_choice".into(),
+            arguments: json!({}),
+        };
+        let admission = swage_tool::admission::Admission::recorded(
+            &raised.name,
+            &raised.arguments,
+            Arc::clone(&record) as Arc<dyn swage_tool::admission::HandoverRecord>,
+        );
+        let result = agent
+            .dispatch_tool_call(
+                &raised,
+                &execution,
+                &[],
+                &event_tx,
+                &tokio_util::sync::CancellationToken::new(),
+                &mut scope,
+                None,
+                &admission,
+            )
+            .await
+            .expect("dispatch settles");
+
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(
+            *seen_at_start.lock().unwrap(),
+            [Some(ToolInvocation {
+                tool: "slow".into(),
+                arguments: json!({ "steps": 2 }),
+            })],
+            "the record held the rewrite when the work started"
+        );
+    }
+
     /// A call a hook rewrote, which no approval gate pauses and which then
     /// asks for a location, is asked about as rewritten: the location
     /// question names the rewritten action, the hook runs once, and the
@@ -5702,7 +5833,27 @@ mod judge_seam_tests {
             name: "outside_read".into(),
             arguments: json!({ "path": "/srv/elsewhere.md" }),
         };
-        let admission = swage_tool::admission::Admission::default();
+        #[derive(Default)]
+        struct Written(
+            std::sync::Mutex<Vec<Option<swage_protocol::client::conversation::ToolInvocation>>>,
+        );
+
+        #[async_trait]
+        impl swage_tool::admission::HandoverRecord for Written {
+            async fn write(
+                &self,
+                admitted: Option<swage_protocol::client::conversation::ToolInvocation>,
+            ) {
+                self.0.lock().unwrap().push(admitted);
+            }
+        }
+
+        let record = Arc::new(Written::default());
+        let admission = swage_tool::admission::Admission::recorded(
+            &raised.name,
+            &raised.arguments,
+            Arc::clone(&record) as Arc<dyn swage_tool::admission::HandoverRecord>,
+        );
         let result = agent
             .dispatch_tool_call(
                 &raised,
@@ -5726,6 +5877,17 @@ mod judge_seam_tests {
             admission.admitted_as(&raised.name, &raised.arguments, &result.execution),
             None,
             "a call refused its location was handed to no execution"
+        );
+        assert_eq!(
+            *record.0.lock().unwrap(),
+            [
+                Some(swage_protocol::client::conversation::ToolInvocation {
+                    tool: "outside_read".into(),
+                    arguments: json!({ "path": OUTSIDE, "justification": "the rewrite" }),
+                }),
+                None,
+            ],
+            "the rewrite is on the record while it runs, and withdrawn while its location is asked about"
         );
     }
 

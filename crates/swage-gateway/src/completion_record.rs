@@ -238,7 +238,9 @@ impl CompletionAccount {
             StreamChunk::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason.clone().unwrap_or(FinishReason::Unknown));
             }
-            StreamChunk::Error { message } => self.error = Some(message.clone()),
+            StreamChunk::Error { message } | StreamChunk::ProviderClientUnavailable { message } => {
+                self.error = Some(message.clone());
+            }
             StreamChunk::ProviderAnomaly { message } => {
                 self.error = Some(format!("provider response anomaly: {message}"));
             }

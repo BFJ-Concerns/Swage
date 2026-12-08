@@ -24,7 +24,9 @@ use swage_core::{
 use swage_protocol::client::provider_account::TranslatedRequestEnvelope;
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
-use crate::http::{map_http_error, provider_client_builder, request_destination};
+use crate::http::{
+    build_provider_client, map_http_error, provider_client_builder, request_destination,
+};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
@@ -103,23 +105,30 @@ impl TranslatedProvider {
             .unwrap_or_else(|| self.config.model.clone())
     }
 
-    /// Send `body` and read the answer through the translator.
-    async fn exchange(
+    fn prepare_post(
         config: &ProviderConfig,
         label: &str,
-        round: &dyn EndpointRound,
         url: &str,
         body: &Value,
-    ) -> Result<Exchange, ProviderError> {
-        let client = provider_client_builder(true)
-            .build()
-            .map_err(|error| ProviderError::StreamError(error.to_string()))?;
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        let client =
+            build_provider_client(config.provider_id_or(label), provider_client_builder(true))?;
         let mut post = client.post(url).json(body);
         if let Some(key) = &config.api_key
             && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))
         {
             post = post.header(AUTHORIZATION, value);
         }
+        Ok(post)
+    }
+
+    /// Send the prepared request and read the answer through the translator.
+    async fn exchange(
+        config: &ProviderConfig,
+        label: &str,
+        round: &dyn EndpointRound,
+        post: reqwest::RequestBuilder,
+    ) -> Result<Exchange, ProviderError> {
         let response = post
             .send()
             .await
@@ -170,12 +179,13 @@ impl TranslatedProvider {
         let url = join_route(&self.config.base_url, round.completion_path());
         let model = self.model_for(&request);
         let body = round.prepare(&model, &request).await?;
+        let post = Self::prepare_post(&self.config, label, &url, &body)?;
         report(CallObservation::RequestSent {
             model: model.clone(),
             request: request_document(label, &model, body.clone()),
         });
         let Exchange { reply, .. } =
-            Self::exchange(&self.config, label, round.as_ref(), &url, &body).await?;
+            Self::exchange(&self.config, label, round.as_ref(), post).await?;
         if let Some(usage) = &reply.usage {
             report(CallObservation::Usage(usage.clone()));
         }
@@ -447,7 +457,14 @@ impl LlmProvider for TranslatedProvider {
                 Ok(body) => body,
                 Err(error) => return fail(error),
             };
-            let sent = request_document(&label, &model, body.clone());
+            let post = match Self::prepare_post(&config, &label, &url, &body) {
+                Ok(post) => post,
+                Err(error) => {
+                    let _ = tx.send(crate::http::client_build_failure(error));
+                    return;
+                }
+            };
+            let sent = request_document(&label, &model, body);
             if tx
                 .send(StreamChunk::ProviderRequestSent {
                     request: sent,
@@ -457,7 +474,7 @@ impl LlmProvider for TranslatedProvider {
             {
                 return;
             }
-            match Self::exchange(&config, &label, round.as_ref(), &url, &body).await {
+            match Self::exchange(&config, &label, round.as_ref(), post).await {
                 Ok(exchange) => {
                     for chunk in reply_chunks(exchange) {
                         if tx.send(chunk).is_err() {

@@ -243,7 +243,7 @@ impl ResponsesProvider {
         headers
     }
 
-    fn make_http_client(&self, stream: bool) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> Result<HttpClient, ProviderError> {
         HttpClient::new(
             self.config.provider_id_or(ADAPTER),
             self.config.base_url.clone(),
@@ -846,14 +846,12 @@ impl ResponsesProvider {
         body: &ResponsesRequest,
         report: &CallReport<'_>,
     ) -> Result<ResponsesResponse, ProviderError> {
+        let client = self.make_http_client(false)?;
         report(CallObservation::RequestSent {
             model: body.model.clone(),
             request: Self::request_document(body, false),
         });
-        let response: ResponsesResponse = self
-            .make_http_client(false)
-            .post_json(RESPONSES_PATH, body)
-            .await?;
+        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, body).await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -994,6 +992,13 @@ impl LlmProvider for ResponsesProvider {
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx.send(crate::http::client_build_failure(error));
+                    return;
+                }
+            };
             let (metadata, sse_stream) = match client
                 .post_stream(RESPONSES_PATH, &body, HeaderMap::new())
                 .await
