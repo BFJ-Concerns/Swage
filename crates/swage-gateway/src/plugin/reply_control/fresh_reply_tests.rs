@@ -567,8 +567,17 @@ async fn step_failure_reports_on_the_reply_and_preserves_the_fallback() {
     assert_eq!(silent["outcome"], "failed");
     assert_eq!(silent["reported"], false);
     assert_eq!(silent["stopped"], false);
+    let reply = conversation
+        .storage
+        .list_messages_by_thread(conversation.thread_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .rfind(|message| message.role == Role::Assistant)
+        .unwrap();
 
-    let started = prepare_failed_reply(&conversation, json!({ (FAILING_STEP): "report" }))
+    let policy = json!({ (FAILING_STEP): "report" });
+    let started = prepare_failed_reply(&conversation, policy.clone())
         .await
         .unwrap()
         .started_reply
@@ -580,11 +589,34 @@ async fn step_failure_reports_on_the_reply_and_preserves_the_fallback() {
     let requests = conversation.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
     // The failed step's fallback is the input it was handed, so the model
-    // sees what the earlier steps added, the same as without a policy.
-    assert_eq!(requests[1].messages.len(), requests[0].messages.len());
-    let (own, other) = told(&requests[1]);
-    assert_eq!(own["control"], "redo");
-    assert_eq!(other, Value::Null);
+    // sees the conversation and what the earlier steps added, the same as
+    // without a policy.
+    let texts = |request: &swage_core::CompletionRequest| {
+        request
+            .messages
+            .iter()
+            .map(|message| (message.role(), message.text_content()))
+            .collect::<Vec<_>>()
+    };
+    let (ordinary_sent, reply_sent) = (texts(&requests[0]), texts(&requests[1]));
+    assert_eq!(reply_sent.len(), ordinary_sent.len());
+    assert_eq!(
+        reply_sent[..reply_sent.len() - 2],
+        ordinary_sent[..ordinary_sent.len() - 2]
+    );
+    assert_eq!(
+        told(&requests[1]),
+        (
+            json!({
+                "plugin": "redo",
+                "control": "redo",
+                "reply": reply.id,
+                "text": policy.to_string(),
+                "data": { "tone": "brief" },
+            }),
+            Value::Null,
+        )
+    );
     let detail = crate::service::ConversationService::new(
         conversation.storage.clone(),
         conversation.storage.clone(),
