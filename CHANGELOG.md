@@ -217,6 +217,7 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- On a machine with no certificate store, `swage run` reaches a plain-HTTP gateway, and model discovery in Settings and a plugin provider's model listing reach a plain-HTTP address, as they do elsewhere; an HTTPS address fails with the cause in words where discovery used to panic and `swage run` said only "builder error". A turn to a plain-HTTP provider works on such a machine too.
 - Failed workflow workers count their reported tokens against the run's
   budget, including when worktree completion fails. Workers that fail
   before calling a provider leave the budget complete.

@@ -1368,7 +1368,11 @@ async fn discover_openai_compatible_models(
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
     let endpoint = endpoint_origin(&url);
-    let mut request = reqwest::Client::new().get(url);
+    let client = swage_provider::http::build_client_for(url.as_str(), reqwest::Client::builder)
+        .map_err(|reason| {
+            ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
+        })?;
+    let mut request = client.get(url);
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
