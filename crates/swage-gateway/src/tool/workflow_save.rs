@@ -89,7 +89,7 @@ impl Tool for WorkflowSaveTool {
                 "action": {
                     "type": "string",
                     "enum": ["save", "update"],
-                    "description": "`save` stores the whole script: it creates the workflow where the topic keeps none under the script's name, and otherwise adds a version to the one it keeps. `name` says which name that is when the script's `meta` header declares one. `update` changes the `source`, the `description` or both of the workflow the topic keeps under `name`: it leaves that workflow's name, and whatever the call does not give, as they are, and fails where the topic keeps no workflow of that name."
+                    "description": "`save` stores the whole script as a workflow in this topic. Where the script's `meta` header declares a `name`, that is the workflow's name, even when the call gives a different `name`; where the header declares none, the workflow takes the `name` given in the call. Under that name `save` creates the workflow where the topic keeps none, and otherwise adds a version to the one it keeps. `update` changes the `source`, the `description` or both of the workflow the topic keeps under `name`: it leaves that workflow's name, and whatever the call does not give, as they are, and fails where the topic keeps no workflow of that name."
                 },
                 "name": {
                     "type": "string",
