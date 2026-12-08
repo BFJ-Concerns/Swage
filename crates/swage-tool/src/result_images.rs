@@ -135,14 +135,16 @@ impl ImageReach {
             Err(_) if goes_up(root) => None,
             Err(_) => absolute_normal(root).map(|spelled| (spelled.clone(), spelled)),
         };
-        let tool_output = self.tool_output.as_deref().and_then(resolved).map(
-            |(spelled, canonical)| {
-                (
-                    spelled.join(crate::context::TOOL_OUTPUT_ROOT),
-                    canonical.join(crate::context::TOOL_OUTPUT_ROOT),
-                )
-            },
-        );
+        let tool_output =
+            self.tool_output
+                .as_deref()
+                .and_then(resolved)
+                .map(|(spelled, canonical)| {
+                    (
+                        spelled.join(crate::context::TOOL_OUTPUT_ROOT),
+                        canonical.join(crate::context::TOOL_OUTPUT_ROOT),
+                    )
+                });
         std::iter::once(&self.working_directory)
             .chain(&self.readable)
             .filter_map(|root| resolved(root))
@@ -726,7 +728,10 @@ mod tests {
 
         for reach in [empty, through_missing] {
             let mut result = json!({"images": [{"path": named}]});
-            assert!(take_result_images(&mut result, &reach).is_empty(), "{reach:?}");
+            assert!(
+                take_result_images(&mut result, &reach).is_empty(),
+                "{reach:?}"
+            );
             assert_eq!(
                 result["images"][0]["not_attached"],
                 "it lies outside the call's working directory, tool output and granted paths"
@@ -778,7 +783,10 @@ mod tests {
         let named = private.join("secret.png").to_string_lossy().into_owned();
         let mut result = json!({"images": [{"path": named}]});
 
-        assert!(take_result_images(&mut result, &reach).is_empty(), "{result}");
+        assert!(
+            take_result_images(&mut result, &reach).is_empty(),
+            "{result}"
+        );
         assert_eq!(
             result["images"][0]["not_attached"],
             "it lies in a private place the call was not granted"
