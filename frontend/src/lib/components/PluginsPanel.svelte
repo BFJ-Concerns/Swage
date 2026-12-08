@@ -24,6 +24,8 @@
   let selectedName = $state("");
   let loading = $state(false);
   let error = $state<string | null>(null);
+  /** Set while the list could not be re-read after a change, so other plugins' outcomes may be out of date. */
+  let refreshError = $state<string | null>(null);
   let sourcePath = $state("");
   /** Where the install enables the package: the whole install unless the person picks otherwise. */
   let enableIn = $state<"install" | "topic" | "unchanged">("install");
@@ -40,11 +42,7 @@
     error = null;
     void listPlugins()
       .then((loaded) => {
-        if (generation !== loadGeneration) return;
-        plugins = loaded;
-        if (!loaded.some((plugin) => plugin.name === selectedName)) {
-          selectedName = loaded[0]?.name ?? "";
-        }
+        if (generation === loadGeneration) show(loaded);
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;
@@ -66,6 +64,14 @@
     return { scope: "install" };
   }
 
+  /** Show a list read from the gateway, keeping the selection on a plugin it holds. */
+  function show(loaded: PluginSummary[]) {
+    plugins = loaded;
+    if (!loaded.some((plugin) => plugin.name === selectedName)) {
+      selectedName = loaded[0]?.name ?? "";
+    }
+  }
+
   function replace(updated: PluginSummary) {
     const index = plugins.findIndex((plugin) => plugin.name === updated.name);
     plugins = index === -1 ? [...plugins, updated] : plugins.map((plugin, i) => (i === index ? updated : plugin));
@@ -74,16 +80,23 @@
   /**
    * Re-read every plugin after a change that can alter the turn's
    * composition: one plugin's install or enablement can place or refuse
-   * another's steps. `updated` is the gateway's answer for the changed
-   * plugin and stands over the list read after it.
+   * another's steps. The list read after the change is the newest answer,
+   * so it replaces every earlier one, the first load included. Where it
+   * cannot be read, `updated` — the gateway's answer for the changed
+   * plugin — still shows, and the panel says the rest may be out of date.
    */
   async function reload(updated?: PluginSummary) {
+    const generation = ++loadGeneration;
+    loading = false;
+    refreshError = null;
     try {
-      plugins = await listPlugins();
+      const loaded = await listPlugins();
+      if (generation === loadGeneration) show(loaded);
     } catch {
-      // The change's own answer still shows; the rest refresh on reopening.
+      if (generation !== loadGeneration) return;
+      refreshError = "The plugin list could not be read again after the change, so other plugins may show out-of-date outcomes. Reopen Plugins to read it again.";
+      if (updated) replace(updated);
     }
-    if (updated) replace(updated);
   }
 
   async function install() {
@@ -241,6 +254,9 @@
 
   {#if error}
     <p class="error" role="alert">{error}</p>
+  {/if}
+  {#if refreshError}
+    <p class="error" role="alert">{refreshError}</p>
   {/if}
 
   {#if loading}

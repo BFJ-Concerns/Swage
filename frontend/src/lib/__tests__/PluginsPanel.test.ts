@@ -191,9 +191,13 @@ describe("PluginsPanel", () => {
   it("enables a plugin for the selected topic through the enablement route", async () => {
     const echo = plugin("echo");
     const enabled = plugin("echo", { enabled_topics: ["topic-1"] });
+    let current = echo;
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
-      if (init?.method === "PUT") return jsonResponse(enabled);
-      return jsonResponse({ plugins: Array.of(echo) });
+      if (init?.method === "PUT") {
+        current = enabled;
+        return jsonResponse(enabled);
+      }
+      return jsonResponse({ plugins: [current] });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: "topic-1" } });
     await vi.waitFor(() => expect(document.querySelector('[aria-label="echo details"]')).not.toBeNull());
@@ -232,9 +236,13 @@ describe("PluginsPanel", () => {
 
   it("installs a package from a path and selects the new plugin", async () => {
     const installed = plugin("fresh", { revision: 2 });
+    let listed: PluginSummary[] = [];
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
-      if (init?.method === "POST") return jsonResponse(installed);
-      return jsonResponse({ plugins: [] });
+      if (init?.method === "POST") {
+        listed = [installed];
+        return jsonResponse(installed);
+      }
+      return jsonResponse({ plugins: listed });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
@@ -349,6 +357,104 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')?.textContent).toContain("Placed"));
     select("holder");
     expect(document.querySelector('[aria-label="holder details"]')?.textContent).toContain("Refused: the step clashes");
+  });
+
+  it("shows another plugin's placement change after an install alters the turn", async () => {
+    const step: GraphPlacement = { kind: "step", id: "greeting", slot: "context_program", position: "after" };
+    const holder = (outcome: PluginSummary["placements"][number]["outcome"]) =>
+      plugin("holder", { enabled_for_install: true, placements: [{ placement: step, outcome }] });
+    const rival = plugin("rival", { enabled_for_install: true, placements: [{ placement: step, outcome: { status: "placed" } }] });
+    let listed = [holder({ status: "placed" })];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "POST") {
+        listed = [holder({ status: "refused", reason: "the step clashes" }), rival];
+        return jsonResponse(rival);
+      }
+      return jsonResponse({ plugins: listed });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="holder details"]')?.textContent).toContain("Placed"));
+
+    const input = document.querySelector<HTMLInputElement>('input[type="text"]')!;
+    input.value = "/plugins/rival";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')).not.toBeNull());
+    flushSync(() => Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("holder"))!.click());
+    expect(document.querySelector('[aria-label="holder details"]')?.textContent).toContain("Refused: the step clashes");
+  });
+
+  it("shows both the error and the installed revision when enabling a fresh install fails", async () => {
+    const installed = plugin("fresh", { revision: 2 });
+    let listed: PluginSummary[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "POST") {
+        listed = [installed];
+        return new Response(JSON.stringify({ error: "plugin 'fresh' revision 2 is installed, but enabling it failed" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return jsonResponse({ plugins: listed });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
+
+    const input = document.querySelector<HTMLInputElement>('input[type="text"]')!;
+    input.value = "/plugins/fresh";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2"));
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("enabling it failed");
+  });
+
+  it("says the list is out of date when it cannot be read again after a change", async () => {
+    const echo = plugin("echo");
+    const enabled = plugin("echo", { enabled_for_install: true });
+    let changed = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        changed = true;
+        return jsonResponse(enabled);
+      }
+      if (changed) throw new Error("gateway unavailable");
+      return jsonResponse({ plugins: [echo] });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="echo details"]')).not.toBeNull());
+
+    const toggle = document.querySelector<HTMLInputElement>('[aria-label="echo details"] input[type="checkbox"]')!;
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("out-of-date outcomes"));
+    expect(document.querySelector<HTMLInputElement>('[aria-label="echo details"] input[type="checkbox"]')?.checked).toBe(true);
+  });
+
+  it("keeps the list read after an install over a first load that answers late", async () => {
+    const installed = plugin("fresh");
+    let answerFirstLoad: ((response: Response) => void) | undefined;
+    let calls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      if (init?.method === "POST") return Promise.resolve(jsonResponse(installed));
+      calls += 1;
+      if (calls === 1) return new Promise((resolve) => { answerFirstLoad = resolve; });
+      return Promise.resolve(jsonResponse({ plugins: [installed] }));
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await tick();
+
+    const input = document.querySelector<HTMLInputElement>('input[type="text"]')!;
+    input.value = "/plugins/fresh";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull());
+    answerFirstLoad?.(jsonResponse({ plugins: [] }));
+    await tick();
+    await tick();
+    expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull();
   });
 
   it("edits a declared settings section and saves it whole against the revision shown", async () => {

@@ -75,6 +75,10 @@ const response: TurnGraphResponse = {
         placed_by: { plugin: "call-guard", revision: 3 },
       },
     ],
+    hooks: [
+      ...(serving.hooks ?? []),
+      { point: "turn_end", plugin: "turn-log", mode: "observe", placed_by: { plugin: "turn-log", revision: 2 } },
+    ],
   },
 };
 
@@ -137,6 +141,7 @@ describe("TurnGraphPanel", () => {
     expect(detail.textContent).toContain("guard_calls — before tool_dispatch: plugin call-guard · placed by plugin call-guard");
     expect(detail.textContent).toContain("guard at tool_call — veto");
     expect(detail.textContent).toContain("normalise (default basic-normaliser) at message_inbound — rewrite");
+    expect(detail.textContent).toContain("turn-log at turn_end — observe · placed by plugin turn-log");
     expect(detail.textContent).toContain("a shadow, recorded and never served");
     expect(detail.querySelector("button.btn")).toBeNull();
 
