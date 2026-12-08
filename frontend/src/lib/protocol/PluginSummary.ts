@@ -49,7 +49,7 @@ disabled_topics: Array<string>, service: PluginServiceState,
 /**
  * How the plugin runs: `isolate` (a script in a V8 isolate the kernel
  * builds) or `process` (a process the gateway brokers per session).
- * Absent when no revision is active.
+ * Null when no revision is active.
  */
 profile?: string | null,
 /**

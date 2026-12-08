@@ -4735,7 +4735,7 @@
           "type": "string"
         },
         "profile": {
-          "description": "How the plugin runs: `isolate` (a script in a V8 isolate the kernel\nbuilds) or `process` (a process the gateway brokers per session).\nAbsent when no revision is active.",
+          "description": "How the plugin runs: `isolate` (a script in a V8 isolate the kernel\nbuilds) or `process` (a process the gateway brokers per session).\nNull when no revision is active.",
           "type": [
             "string",
             "null"

@@ -300,7 +300,7 @@ pub struct PluginSummary {
     pub service: PluginServiceState,
     /// How the plugin runs: `isolate` (a script in a V8 isolate the kernel
     /// builds) or `process` (a process the gateway brokers per session).
-    /// Absent when no revision is active.
+    /// Null when no revision is active.
     pub profile: Option<String>,
     /// For a process plugin, the sessions with a process serving now.
     pub sessions: Vec<String>,

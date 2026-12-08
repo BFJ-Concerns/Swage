@@ -1653,8 +1653,9 @@ Installing (`POST /api/plugins`, Settings → Plugins) uses the next number
 after the highest saved revision for the package's name. The gateway copies
 the package to a fresh directory under `<data root>/plugins/<name>/` before
 recording the revision and registering its tools. If the copy, load or
-revision write fails, the gateway discards the attempted copy and preserves
-existing packages.
+revision write fails, the gateway tries to remove the attempted copy and never
+writes into an existing package. The `plugin_installed` audit event records
+both `installed_from` and the `install_dir` the revision runs from.
 
 `GET /api/plugins` includes plugins with only inactive revisions. For those
 plugins, `service.state` is `inactive`, the top-level revision metadata

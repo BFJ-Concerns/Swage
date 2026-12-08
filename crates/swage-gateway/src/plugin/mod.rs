@@ -319,7 +319,8 @@ impl InstalledPlugin {
     }
 }
 
-/// Remove a fresh copy on refusal or cancellation before its revision is recorded.
+/// Try to remove a fresh copy on refusal or cancellation before its revision
+/// is recorded; a removal that fails is logged and the copy stays.
 struct PendingPackage(Option<PathBuf>);
 
 impl Drop for PendingPackage {
@@ -780,6 +781,7 @@ impl PluginService {
                 "revision": next_revision,
                 "version": installed_package.manifest.version,
                 "installed_from": source.display().to_string(),
+                "install_dir": installed_package.root.display().to_string(),
                 "provenance": provenance,
                 "provides": manifest_json["provides"],
                 "grants": manifest_json["grants"],
@@ -1859,6 +1861,10 @@ mod tests {
         assert_eq!(events[0].event_kind, "plugin_installed");
         assert_eq!(events[0].entity_id, "echo");
         assert_eq!(events[0].metadata["revision"], 1);
+        assert_eq!(
+            events[0].metadata["install_dir"],
+            dir.path().join("plugins/echo/1").display().to_string()
+        );
         assert_eq!(events[0].metadata["grants"][0], "tools");
 
         let again = service

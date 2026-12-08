@@ -1378,8 +1378,9 @@ and hook handlers refuses `swage.callTool` even with the `tools` grant.
 Each install takes the next revision number after the highest saved revision
 for that plugin name. The gateway copies the package to a fresh directory
 under the data root's `plugins/` directory. If the copy, load or revision
-write fails, the gateway discards the attempted copy and preserves existing
-packages. Install and enablement events are in the audit trail.
+write fails, the gateway tries to remove the attempted copy and never writes
+into an existing package. Install and enablement events are in the audit
+trail, and an install event names the directory the revision runs from.
 
 **Settings → Plugins** and `GET /api/plugins` list each plugin's saved
 history. A plugin with no active revision is marked **No active revision**.
