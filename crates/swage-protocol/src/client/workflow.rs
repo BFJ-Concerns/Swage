@@ -574,20 +574,33 @@ pub enum WorkflowCallUsage {
         input_tokens: u64,
         output_tokens: u64,
     },
+    /// Recorded spend on a failed call, combining input and output tokens.
+    RecordedSpend {
+        tokens: u64,
+        /// Some usage is unknown, so the recorded spend is a lower bound.
+        incomplete: bool,
+    },
     Unavailable {
         reason: WorkflowUsageUnavailableReason,
     },
 }
 
 impl WorkflowCallUsage {
-    /// Counts when the provider reported them; `None` when it did not.
+    /// Total token count when known in full.
     pub fn known_total(&self) -> Option<u64> {
         match self {
             Self::Known {
                 input_tokens,
                 output_tokens,
             } => Some(input_tokens.saturating_add(*output_tokens)),
-            Self::Unavailable { .. } => None,
+            Self::RecordedSpend {
+                tokens,
+                incomplete: false,
+            } => Some(*tokens),
+            Self::RecordedSpend {
+                incomplete: true, ..
+            }
+            | Self::Unavailable { .. } => None,
         }
     }
 }
@@ -598,7 +611,7 @@ impl WorkflowCallUsage {
 pub enum WorkflowUsageUnavailableReason {
     /// The turn completed but the provider reported no token counts.
     ProviderReportedNoUsage,
-    /// The call never settled, so no usage was ever collected.
+    /// The call did not complete and has no recorded usage.
     CallDidNotSettle,
 }
 

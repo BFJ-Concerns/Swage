@@ -763,7 +763,7 @@ a worker that dies mid-run still leaves evidence of the call it was serving.
 | `requested_effort` | `Option<Effort>` | The effort the call named, before the turn resolved it. |
 | `placement` | `Option<WorkflowWorkerPlacementRecord>` | Where the worker runs (`path`, `can_write`), once provisioned. |
 | `grants` | `Option<Vec<String>>` | Requested tool names intersected with any inherited workflow tool list. `None` means neither supplied a list. Turn permission checks run separately. |
-| `attempts` | `Vec<WorkflowAgentCallResolution>` | Opened attempts, oldest first, with cause and opening time. The `model`, `effort`, `session_id`, `thread_id` and `turn_id` fields are optional and can be empty on an unresolved attempt. Re-dispatch after interruption opens another attempt. |
+| `attempts` | `Vec<WorkflowAgentCallResolution>` | Opened attempts, oldest first, with cause and opening time. The `model`, `effort`, `session_id`, `thread_id` and `turn_id` fields are optional and can be empty on an unresolved attempt. A resolved attempt has no `effort` when its turn omitted the control. Re-dispatch after interruption opens another attempt. |
 
 The dispatch record is written (`record_workflow_call_dispatch`) once the
 call has been resolved and admitted, before its worker starts. A call
@@ -803,13 +803,12 @@ never read as a call that made no provider request.
 | Variant | Fields | Meaning |
 |---|---|---|
 | `known` | `input_tokens`, `output_tokens` | The provider reported token counts. |
+| `recorded_spend` | `tokens`, `incomplete` | Combined tokens recorded for a failed call. When `incomplete` is true, the recorded count is a lower bound. |
 | `unavailable` | `reason` | Usage is not known. |
 
 `WorkflowUsageUnavailableReason` values: `provider_reported_no_usage` (the
-turn completed but the provider reported no counts), `call_did_not_settle`
-(the call never settled, so no usage was collected). A call whose provider
-reported no usage is not a call that spent nothing — the two are different
-facts and the record keeps them apart.
+turn completed without token counts from the provider) and
+`call_did_not_settle` (the call did not complete and has no recorded usage).
 
 ### Termination
 

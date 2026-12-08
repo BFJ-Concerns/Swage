@@ -48,6 +48,11 @@
     if (usage.availability === "known") {
       return `${usage.input_tokens} in / ${usage.output_tokens} out`;
     }
+    if (usage.availability === "recorded_spend") {
+      return usage.incomplete
+        ? `${usage.tokens} tokens recorded (total unknown)`
+        : `${usage.tokens} tokens`;
+    }
     if (usage.reason === "provider_reported_no_usage") {
       return "Not reported — the provider reported no usage";
     }
@@ -55,7 +60,7 @@
       case "outstanding":
         return "Not reported — the worker is still in progress";
       case "failed":
-        return "Not reported — the worker failed before usage was reported";
+        return "Usage unknown after the worker failed";
       case "cut_short":
         return "Not reported — the worker was cut short before usage was reported";
       case "settled":
@@ -121,7 +126,7 @@
 
   function resolvedLabel(attempt: WorkflowAgentCallResolution): string {
     if (attempt.turn_id == null) return "opened, not yet resolved by a turn";
-    return [attempt.model ?? "default model", attempt.effort ?? "default effort"].join(", ");
+    return [attempt.model ?? "default model", attempt.effort ?? "no effort sent"].join(", ");
   }
 
   function briefingPreview(prompt: string): string {
