@@ -20,6 +20,13 @@
 //! by the agent during execution (`swage_provider::attribution`). A call
 //! outside a session is recorded without a session. The record is reconstructive:
 //! a failed write is logged and never fails the completion.
+//!
+//! A request carrying reasoning a step supplied, sent to a model that does
+//! not accept supplied reasoning, also leaves a `supplied_reasoning_left_out`
+//! event beside its completion: whatever put the reasoning there — a step
+//! around the model call or the context program, or the program itself —
+//! the adapter left it out, and the event says which messages carried it
+//! and why the model serving the request does not take it.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -32,7 +39,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use swage_core::{
-    CompletionRequest, CompletionResponse, EffortCapability, FinishReason,
+    ChatMessage, CompletionRequest, CompletionResponse, EffortCapability, FinishReason,
     ProviderAttemptDestination, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
 };
@@ -47,6 +54,21 @@ use crate::secret::SecretManager;
 pub struct RecordingProvider {
     inner: Arc<dyn LlmProvider>,
     recorder: CompletionRecorder,
+    refused_reasoning: Option<RefusedReasoning>,
+}
+
+/// The model behind a provider that does not accept supplied reasoning, by
+/// its catalogue name, and why it does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedReasoning {
+    pub model: String,
+    pub why: String,
+}
+
+/// The messages of one request whose supplied reasoning was left out.
+struct LeftOutReasoning {
+    refused: RefusedReasoning,
+    messages: Vec<usize>,
 }
 
 impl RecordingProvider {
@@ -61,12 +83,38 @@ impl RecordingProvider {
                 storage,
                 secret_manager,
             },
+            refused_reasoning: None,
         }
+    }
+
+    /// Record, beside each completion, the reasoning steps supplied that
+    /// the wrapped model's adapter leaves out, where `refused` says the
+    /// model does not accept it.
+    #[must_use]
+    pub fn refusing_supplied_reasoning(mut self, refused: Option<RefusedReasoning>) -> Self {
+        self.refused_reasoning = refused;
+        self
     }
 }
 
 impl RecordingProvider {
-    fn pending(&self, account: CompletionAccount) -> PendingCompletion {
+    fn pending(
+        &self,
+        mut account: CompletionAccount,
+        messages: &[ChatMessage],
+    ) -> PendingCompletion {
+        account.left_out_reasoning = self.refused_reasoning.as_ref().and_then(|refused| {
+            let messages: Vec<usize> = messages
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| message.supplied_reasoning().is_some())
+                .map(|(position, _)| position)
+                .collect();
+            (!messages.is_empty()).then(|| LeftOutReasoning {
+                refused: refused.clone(),
+                messages,
+            })
+        });
         PendingCompletion {
             account: Some(account),
             recorder: self.recorder.clone(),
@@ -104,6 +152,8 @@ struct CompletionAccount {
     provider_witness: Option<swage_core::ProviderResponseWitness>,
     /// The body an adapter that prepares it as it sends stated it sent.
     sent_request: Option<Value>,
+    /// Supplied reasoning the request carried that the model does not take.
+    left_out_reasoning: Option<LeftOutReasoning>,
 }
 
 impl CompletionAccount {
@@ -131,7 +181,33 @@ impl CompletionAccount {
             interrupted: false,
             provider_witness: None,
             sent_request: None,
+            left_out_reasoning: None,
         }
+    }
+
+    /// The record of the supplied reasoning this request left out, beside
+    /// the completion recorded as `completion`.
+    fn left_out_event(&self, completion: Uuid) -> Option<NewAuditEvent> {
+        let left_out = self.left_out_reasoning.as_ref()?;
+        let turn_id = self.attribution.and_then(|attribution| attribution.turn_id);
+        Some(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: self.attribution.map(|attribution| attribution.session_id),
+            entity_kind: "completion".into(),
+            entity_id: completion.to_string(),
+            event_kind: "supplied_reasoning_left_out".into(),
+            summary: format!(
+                "Reasoning supplied for the model was left out: {} does not accept it",
+                left_out.refused.model
+            ),
+            metadata: json!({
+                "turn_id": turn_id,
+                "completion_id": completion,
+                "model": left_out.refused.model,
+                "messages": left_out.messages,
+                "why": left_out.refused.why,
+            }),
+        })
     }
 
     fn outcome(&self) -> &'static str {
@@ -237,9 +313,9 @@ impl CompletionAccount {
             .collect();
     }
 
-    fn event(self, secret_values: Option<&[String]>, duration_ms: u64) -> NewAuditEvent {
+    /// The completion's event, recorded as `id`.
+    fn event(self, id: Uuid, secret_values: Option<&[String]>, duration_ms: u64) -> NewAuditEvent {
         let outcome = self.outcome();
-        let id = Uuid::new_v4();
         let (mut input_tokens, mut output_tokens) = (self.input_tokens, self.output_tokens);
         // Provider totals can supplement partial usage chunks. Reconcile them
         // after streaming so the result is independent of chunk order.
@@ -314,9 +390,16 @@ impl CompletionRecorder {
                 tracing::warn!(%error, "completion recorded without its content: secret redaction unavailable");
             })
             .ok();
-        let event = account.event(secret_values.as_deref(), duration_ms);
+        let id = Uuid::new_v4();
+        let left_out = account.left_out_event(id);
+        let event = account.event(id, secret_values.as_deref(), duration_ms);
         if let Err(error) = self.storage.create_audit_event(event).await {
             tracing::warn!(%error, "failed to record a completion in the audit record");
+        }
+        if let Some(left_out) = left_out
+            && let Err(error) = self.storage.create_audit_event(left_out).await
+        {
+            tracing::warn!(%error, "failed to record supplied reasoning left out of a request");
         }
     }
 
@@ -449,12 +532,15 @@ impl LlmProvider for RecordingProvider {
     ) -> Result<CompletionResponse, ProviderError> {
         // What the call reports lands in the record as it arrives, so a
         // caller that stops waiting still leaves the record what was sent.
-        let pending = std::sync::Mutex::new(self.pending(CompletionAccount::new(
-            self.inner.as_ref(),
-            request.model.as_deref(),
-            request.max_tokens,
-            false,
-        )));
+        let pending = std::sync::Mutex::new(self.pending(
+            CompletionAccount::new(
+                self.inner.as_ref(),
+                request.model.as_deref(),
+                request.max_tokens,
+                false,
+            ),
+            &request.messages,
+        ));
         let report = |observation| {
             if let Some(account) = pending.lock().unwrap_or_else(|e| e.into_inner()).account() {
                 account.observe_call(&observation);
@@ -490,12 +576,15 @@ impl LlmProvider for RecordingProvider {
     ) -> Result<ToolCompletionResponse, ProviderError> {
         // What the call reports lands in the record as it arrives, so a
         // caller that stops waiting still leaves the record what was sent.
-        let pending = std::sync::Mutex::new(self.pending(CompletionAccount::new(
-            self.inner.as_ref(),
-            request.model.as_deref(),
-            request.max_tokens,
-            false,
-        )));
+        let pending = std::sync::Mutex::new(self.pending(
+            CompletionAccount::new(
+                self.inner.as_ref(),
+                request.model.as_deref(),
+                request.max_tokens,
+                false,
+            ),
+            &request.messages,
+        ));
         let report = |observation| {
             if let Some(account) = pending.lock().unwrap_or_else(|e| e.into_inner()).account() {
                 account.observe_call(&observation);
@@ -524,12 +613,15 @@ impl LlmProvider for RecordingProvider {
         &self,
         request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
-        let pending = self.pending(CompletionAccount::new(
-            self.inner.as_ref(),
-            request.model.as_deref(),
-            request.max_tokens,
-            true,
-        ));
+        let pending = self.pending(
+            CompletionAccount::new(
+                self.inner.as_ref(),
+                request.model.as_deref(),
+                request.max_tokens,
+                true,
+            ),
+            &request.messages,
+        );
         Box::pin(RecordingStream {
             inner: self.inner.stream(request),
             pending,
@@ -1107,7 +1199,7 @@ mod tests {
             for chunk in chunks {
                 account.take_chunk(chunk);
             }
-            let event = account.event(Some(&[]), 0);
+            let event = account.event(Uuid::new_v4(), Some(&[]), 0);
             assert_eq!(event.metadata["input_tokens"], 12);
             assert_eq!(event.metadata["output_tokens"], 4);
         }
@@ -1124,7 +1216,7 @@ mod tests {
                     ..Default::default()
                 },
             ));
-            let event = account.event(secrets, 0);
+            let event = account.event(Uuid::new_v4(), secrets, 0);
             assert!(!event.metadata.to_string().contains(&secret));
             if secrets.is_some() {
                 assert_eq!(
@@ -1153,7 +1245,7 @@ mod tests {
                 ..Default::default()
             },
         ));
-        let event = account.event(Some(&[]), 0);
+        let event = account.event(Uuid::new_v4(), Some(&[]), 0);
         assert_eq!(event.metadata["input_tokens"], 40);
         assert_eq!(event.metadata["output_tokens"], 5);
     }

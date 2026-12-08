@@ -117,7 +117,7 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use swage_core::{ChatMessage, incomplete_tool_round, step_message};
+use swage_core::{ChatMessage, incomplete_tool_round, step_message, step_message_value};
 pub use swage_protocol::plugin::isolate::{ModelReply, ModelRequest, StepMessage};
 
 /// Whether anything runs the calls a reply carries once its steps return.
@@ -179,17 +179,38 @@ pub fn model_request(messages: &[ChatMessage]) -> ModelRequest {
 /// provider requires. These are the rules the messages a step returns after
 /// context assembly follow.
 pub fn accept_request(returned: ModelRequest) -> Result<Vec<ChatMessage>, String> {
-    if returned.messages.is_empty() {
+    whole_request(returned.messages.into_iter().map(step_message))
+}
+
+/// [`accept_request`] for the request a step returned as JSON. Each message
+/// is read on its own, so that a refusal names the message it is about.
+pub fn accept_request_value(returned: serde_json::Value) -> Result<Vec<ChatMessage>, String> {
+    let serde_json::Value::Object(mut fields) = returned else {
+        return Err("the step returned something other than { messages }".into());
+    };
+    if let Some(field) = fields.keys().find(|field| *field != "messages") {
+        return Err(format!(
+            "the step returned '{field}', which a model request does not have"
+        ));
+    }
+    let Some(serde_json::Value::Array(messages)) = fields.remove("messages") else {
+        return Err("the step returned no list of messages".into());
+    };
+    whole_request(messages.iter().map(step_message_value))
+}
+
+/// The messages a step returned, each read or refused in turn, as a round
+/// a provider would take.
+fn whole_request(
+    messages: impl Iterator<Item = Result<ChatMessage, String>>,
+) -> Result<Vec<ChatMessage>, String> {
+    let messages = messages
+        .enumerate()
+        .map(|(position, message)| message.map_err(|reason| format!("message {position} {reason}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if messages.is_empty() {
         return Err("the step returned no messages".into());
     }
-    let messages = returned
-        .messages
-        .into_iter()
-        .enumerate()
-        .map(|(position, message)| {
-            step_message(message).map_err(|reason| format!("message {position} {reason}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     if let Some(incomplete) = incomplete_tool_round(&messages) {
         return Err(format!(
             "a provider would refuse the messages: {incomplete}"
@@ -236,6 +257,7 @@ mod tests {
     use serde_json::json;
     use swage_core::Role;
     use swage_core::{FinishReason, ToolCall};
+    use swage_protocol::plugin::isolate::TextRole;
 
     fn call(id: &str, name: &str) -> ToolCall {
         ToolCall {
@@ -271,10 +293,11 @@ mod tests {
         messages
     }
 
-    fn text(role: Role, content: &str) -> StepMessage {
+    fn text(role: TextRole, content: &str) -> StepMessage {
         StepMessage::Text {
             role,
             content: content.into(),
+            supplied_reasoning: None,
         }
     }
 
@@ -299,7 +322,7 @@ mod tests {
         }
         request
             .messages
-            .push(text(Role::User, "Answer from what you have read."));
+            .push(text(TextRole::User, "Answer from what you have read."));
         let sent = accept_request(request).expect("a shortened result and a written message");
         assert_eq!(sent.len(), 5);
         assert_eq!(sent[..3], given[..3]);
@@ -335,10 +358,17 @@ mod tests {
         result_without_call.messages.remove(2);
         assert!(accept_request(result_without_call).is_err());
 
-        let mut written_result = model_request(&given);
-        written_result.messages.push(text(Role::Tool, "a result"));
-        let refusal = accept_request(written_result).expect_err("a tool result written as text");
-        assert!(refusal.starts_with("message 4 "), "{refusal}");
+        let mut written_result = serde_json::to_value(model_request(&given)).expect("a request");
+        written_result["messages"]
+            .as_array_mut()
+            .expect("messages")
+            .push(json!({ "role": "tool", "content": "a result" }));
+        let refusal =
+            accept_request_value(written_result).expect_err("a tool result written as text");
+        assert!(
+            refusal.starts_with("message 4 is a tool result written as text"),
+            "{refusal}"
+        );
     }
 
     /// What a step returns arrives as JSON: a message in the conversation's
@@ -353,7 +383,7 @@ mod tests {
             .push(json!({ "role": "user", "content": "Go on." }));
         let returned: ModelRequest = serde_json::from_value(returned).expect("both shapes");
         assert!(matches!(returned.messages[3], StepMessage::Whole(_)));
-        assert_eq!(returned.messages[4], text(Role::User, "Go on."));
+        assert_eq!(returned.messages[4], text(TextRole::User, "Go on."));
 
         let neither = json!({ "messages": [{ "role": "user", "text": "Go on." }] });
         let refusal = serde_json::from_value::<ModelRequest>(neither)

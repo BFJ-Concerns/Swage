@@ -52,6 +52,12 @@ impl PluginHost for CompositionHost {
             .map_err(|_| refusal("the assembly invocation has ended"))?
     }
 
+    async fn model(
+        &self,
+    ) -> Result<swage_protocol::plugin::isolate::SessionModel, HostCallFailure> {
+        self.parent.model().await
+    }
+
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
         self.parent.read_secret(name).await
     }

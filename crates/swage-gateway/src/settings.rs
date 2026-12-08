@@ -3233,6 +3233,8 @@ mod tests {
                     reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
                     effort: None,
                     output_limit: None,
+                    accepts_supplied_reasoning: None,
+                    drops_earlier_reasoning: None,
                 },
             },
         );
@@ -3282,6 +3284,8 @@ mod tests {
                         reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
                         effort: None,
                         output_limit: None,
+                        accepts_supplied_reasoning: None,
+                        drops_earlier_reasoning: None,
                     },
                 },
             )]
@@ -4218,6 +4222,8 @@ mod tests {
                 reasoning_replay: None,
                 effort: None,
                 output_limit: None,
+                accepts_supplied_reasoning: None,
+                drops_earlier_reasoning: None,
             },
         };
         let empty = swage_protocol::client::settings::GenerationPresetConfig {

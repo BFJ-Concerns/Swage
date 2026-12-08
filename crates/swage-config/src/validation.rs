@@ -2584,6 +2584,8 @@ message_ttl_secs = 86400
                         can_disable: false,
                     }),
                     output_limit: None,
+                    accepts_supplied_reasoning: None,
+                    drops_earlier_reasoning: None,
                 },
                 ..Default::default()
             },

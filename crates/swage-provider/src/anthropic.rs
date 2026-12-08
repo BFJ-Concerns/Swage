@@ -1219,7 +1219,9 @@ impl AnthropicProvider {
 
     /// A message's content, opened by the thinking that led to it where
     /// `sends_back` accepts it: it goes back as the API returned it,
-    /// signature and all.
+    /// signature and all. Reasoning a step supplied goes as a thinking block
+    /// with no signature, which only an endpoint that accepts supplied
+    /// reasoning is sent.
     fn message_content_for_anthropic(
         message: &ChatMessage,
         sends_back: &dyn Fn(&NativeReasoning) -> bool,
@@ -1229,6 +1231,11 @@ impl AnthropicProvider {
             .iter()
             .filter(|kept| sends_back(kept))
             .map(|kept| kept.item.clone())
+            .chain(
+                message
+                    .supplied_reasoning()
+                    .map(|text| serde_json::json!({ "type": "thinking", "thinking": text })),
+            )
             .collect();
         let content = Self::message_body_for_anthropic(message);
         if blocks.is_empty() {
@@ -1342,13 +1349,15 @@ impl AnthropicProvider {
     /// when present.
     /// `messages` as the request to `model` sends them, carrying the thinking
     /// this provider's `model` produced, unless the model is set to have none
-    /// sent back.
+    /// sent back, and the reasoning a step supplied where the model accepts
+    /// it.
     fn wire_messages(
         &self,
         messages: &[ChatMessage],
         model: &str,
     ) -> (Option<String>, Vec<AnthropicMessage>) {
-        Self::to_anthropic_messages(messages, &|kept| {
+        let messages = self.config.with_accepted_reasoning(messages);
+        Self::to_anthropic_messages(&messages, &|kept| {
             self.config.sends_back(
                 kept,
                 NativeReasoningFormat::AnthropicMessages,
@@ -3200,6 +3209,26 @@ mod tests {
                 "signature": signature,
             }),
         }
+    }
+
+    /// Reasoning a step supplied opens its assistant message as a thinking
+    /// block without a signature where the model accepts supplied
+    /// reasoning, in the request the inspector shows; otherwise the message
+    /// goes as it would with none.
+    #[test]
+    fn supplied_reasoning_goes_as_an_unsigned_thinking_block_where_accepted() {
+        use crate::test_support::{SUPPLIED, supplied_reasoning_body};
+        let accepted = supplied_reasoning_body(AnthropicProvider::from_config, true);
+        assert_eq!(
+            accepted["messages"][1]["content"],
+            serde_json::json!([
+                { "type": "thinking", "thinking": SUPPLIED },
+                { "type": "text", "text": "Yes." },
+            ])
+        );
+        let refused = supplied_reasoning_body(AnthropicProvider::from_config, false);
+        assert_eq!(refused["messages"][1]["content"], "Yes.");
+        assert!(!refused.to_string().contains(SUPPLIED));
     }
 
     fn provider_for(provider: &str, replay: Option<ReasoningReplay>) -> AnthropicProvider {

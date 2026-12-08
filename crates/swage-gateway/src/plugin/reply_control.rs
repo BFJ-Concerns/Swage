@@ -736,6 +736,18 @@ impl PluginHost for ReplyControlHost {
         .await
     }
 
+    async fn model(
+        &self,
+    ) -> Result<swage_protocol::plugin::isolate::SessionModel, HostCallFailure> {
+        self.scope
+            .config
+            .session_model()
+            .ok_or_else(|| HostCallFailure {
+                name: "HostUnavailableError".into(),
+                message: "the conversation's model is not a configured catalogue model".into(),
+            })
+    }
+
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
         super::secrets::read_secret(&self.state.storage, &self.action.lifetime, name).await
     }
