@@ -2854,29 +2854,38 @@ mod tests {
                     (selected == "accepting").then_some("Greet briefly."),
                     "{case}: {sent}"
                 );
-                // The completion is recorded on a task of its own, and the
-                // record of reasoning left out right behind it.
-                let mut events = Vec::new();
-                for _ in 0..100 {
-                    events = storage.list_audit_events().await.unwrap();
-                    if events.iter().any(|event| event.event_kind == "completion") {
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        events = storage.list_audit_events().await.unwrap();
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                let left_out: Vec<_> = events
-                    .into_iter()
-                    .filter(|event| event.event_kind == "supplied_reasoning_left_out")
-                    .map(|event| event.metadata["model"].clone())
-                    .collect();
                 let expected: Vec<Value> = if selected == "refusing" {
                     vec![json!("refusing")]
                 } else {
                     vec![]
                 };
-                assert_eq!(left_out, expected, "{case}");
+                // The completion is recorded on a task of its own, and the
+                // record of reasoning left out right behind it on the same
+                // task: wait for the completion and for each record expected
+                // beside it, then give an unexpected one a moment to land.
+                let left_out = |events: &[swage_storage::AuditEvent]| {
+                    events
+                        .iter()
+                        .filter(|event| event.event_kind == "supplied_reasoning_left_out")
+                        .map(|event| event.metadata["model"].clone())
+                        .collect::<Vec<_>>()
+                };
+                let events = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        let events = storage.list_audit_events().await.unwrap();
+                        if events.iter().any(|event| event.event_kind == "completion")
+                            && left_out(&events).len() >= expected.len()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    storage.list_audit_events().await.unwrap()
+                })
+                .await
+                .expect(&case);
+                assert_eq!(left_out(&events), expected, "{case}");
             }
         }
     }
