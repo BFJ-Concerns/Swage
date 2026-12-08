@@ -410,7 +410,17 @@
       conversationStore.clearQueuedMessages(conversationId, queuedIds),
     refreshActiveConversation: (shouldInstall) =>
       conversationStore.refreshActiveConversation(shouldInstall),
-    selectThread: (threadId) => conversationStore.selectThread!(threadId),
+    async selectThread(threadId) {
+      const id = conversationStore.activeConversation?.id;
+      if (id && threadId === (conversationStore.activeThreadId ?? null)) {
+        const recovery = recoveringTurn(id);
+        if (recovery && conversationStore.branchIdFor(id, recovery.threadId) === threadId) {
+          await refreshRecoveringTurn(id, recovery);
+          return;
+        }
+      }
+      await conversationStore.selectThread!(threadId);
+    },
     branchFrom: (messageId, before, signal) => conversationStore.branchFrom!(messageId, before, signal),
     openBranch: (conversationId, branch) => conversationStore.openBranch!(conversationId, branch),
     abandonActiveBranch: () => conversationStore.abandonActiveBranch!(),

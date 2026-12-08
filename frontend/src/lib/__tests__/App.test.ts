@@ -373,6 +373,45 @@ describe("ambient channel control path", () => {
     },
   );
 
+  it("settles a finished turn when the person retries a failed reconnect read", async () => {
+    const session = { ...detail("conv-1"), root_thread_id: "root-1" };
+    const read = vi.mocked(getConversation);
+    read.mockResolvedValueOnce(session);
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    setStatus("connected");
+    await sendDraft();
+    const clientId = wsClient.send.mock.lastCall![0].client_id;
+    receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+    receive({ type: "token", content: "Partial reply" });
+
+    read.mockRejectedValueOnce(new Error("gateway unavailable"));
+    setStatus("reconnecting");
+    setStatus("connected");
+    const retry = () => Array.from(document.querySelectorAll("button"))
+      .find((button) => button.textContent?.trim() === "Retry reading thread");
+    await vi.waitFor(() => expect(retry()).toBeDefined());
+    expect(document.querySelector(".action.stop")).not.toBeNull();
+
+    const turn = { thread_id: "root-1", turn_id: "turn-1", turn_state: "completed" as const };
+    read.mockResolvedValueOnce({
+      ...session,
+      messages: [
+        { ...turn, id: "request-1", client_id: clientId, role: "user", content: "First message", timestamp: "2026-08-29T10:00:02Z" },
+        { ...turn, id: "reply-1", role: "assistant", content: "Complete reply", timestamp: "2026-08-29T10:00:03Z" },
+      ],
+    });
+    retry()!.click();
+
+    await vi.waitFor(() => expect(document.querySelector(".action.stop")).toBeNull());
+    expect(retry()).toBeUndefined();
+    const replies = document.querySelectorAll('[aria-label="Assistant message"]');
+    expect(replies).toHaveLength(1);
+    expect(replies[0].textContent).toContain("Complete reply");
+    expect(document.querySelector(".action.send")).not.toBeNull();
+  });
+
   it.each(["socket announcement", "queue read", "transcript read", "delivery failure"])(
     "updates a waiting message from a %s while a reply is live",
     async (source) => {
