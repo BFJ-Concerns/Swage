@@ -71,18 +71,52 @@ pub struct BrowserObservation {
 
 /// A top-level navigation held before its request is sent, while the
 /// running call decides its site. Answering lets that very request go on —
-/// a form's POST with its body included — or fails it.
+/// a form's POST with its body included — or fails it; a request dropped
+/// unanswered fails as cancelled.
 #[derive(Debug)]
 pub struct SiteRequest {
     pub url: String,
     pub host: String,
-    reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    reply: tokio::sync::oneshot::Sender<SiteAnswer>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum SiteAnswer {
+    Go,
+    Refused(String),
+    Unanswered,
 }
 
 impl SiteRequest {
     /// Let the held request go on (`Ok`), or fail it with the reason.
     pub fn answer(self, outcome: Result<(), String>) {
-        let _ = self.reply.send(outcome);
+        let _ = self.reply.send(match outcome {
+            Ok(()) => SiteAnswer::Go,
+            Err(reason) => SiteAnswer::Refused(reason),
+        });
+    }
+
+    /// Fail the held request because the question about its site ran out
+    /// of time with nobody answering it.
+    pub fn unanswered(self) {
+        let _ = self.reply.send(SiteAnswer::Unanswered);
+    }
+
+    /// A held request for `url`, and how it is answered.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        url: &str,
+        host: &str,
+    ) -> (Self, tokio::sync::oneshot::Receiver<SiteAnswer>) {
+        let (reply, answered) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                url: url.into(),
+                host: host.into(),
+                reply,
+            },
+            answered,
+        )
     }
 }
 
@@ -153,6 +187,10 @@ struct SiteGate {
     acting: bool,
     held: usize,
     released: u64,
+    /// Woken when a refusal is recorded in `stopped`. A request failed as
+    /// aborted keeps the page's document, so a navigation command waiting
+    /// for a new one would wait out its deadline; this ends the wait.
+    refused: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,8 +202,12 @@ struct StoppedNavigation {
 
 #[derive(Debug, Clone)]
 enum SiteRefusal {
+    /// No call was running to ask about the site.
     NoDecision,
+    /// The call asking about the site ended before it was answered.
     Cancelled,
+    /// The question about the site ran out of time unanswered.
+    Unanswered,
     Rejected(String),
 }
 
@@ -174,10 +216,16 @@ impl StoppedNavigation {
         ToolError::ExecutionFailed {
             name: tool.to_string(),
             message: match self.refusal {
-                SiteRefusal::Rejected(reason) => reason,
+                SiteRefusal::Rejected(reason) => {
+                    format!("{reason}; the page stayed where it was")
+                }
                 SiteRefusal::Cancelled => format!("the navigation to {} was cancelled", self.host),
+                SiteRefusal::Unanswered => format!(
+                    "nobody answered whether the browser may open {}, so the page stayed where it was",
+                    self.host
+                ),
                 SiteRefusal::NoDecision => format!(
-                    "the page went on to {}, which this session has not allowed",
+                    "the page tried to go on to {}, which this session has not allowed, and stayed where it was",
                     self.host
                 ),
             },
@@ -565,16 +613,26 @@ impl BrowserTurn {
                     .await
                     .ok()
                     .map(|tree| tree.result.frame_tree.frame.loader_id);
+                let refused =
+                    Arc::clone(&page.sites.lock().unwrap_or_else(|e| e.into_inner()).refused);
+                let refusal = refused.notified();
+                tokio::pin!(refusal);
                 let released = {
                     let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                    refusal.as_mut().enable();
                     gate.stopped = None;
                     gate.released
                 };
-                let went = page
-                    .page
-                    .goto(NavigateParams::new(parsed.as_str()))
-                    .await
-                    .map(drop);
+                // A refused hop fails as aborted, which keeps the page's
+                // document but brings no new one for the navigation to
+                // finish on, so the refusal, taken below, ends the wait.
+                let went = tokio::select! {
+                    went = page.page.goto(NavigateParams::new(parsed.as_str())) => went.map(drop),
+                    () = &mut refusal => {
+                        page.release_abandoned_navigation().await;
+                        Ok(())
+                    }
+                };
                 page.settle().await;
                 let approved = {
                     let gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
@@ -1059,11 +1117,18 @@ impl BrowserTurn {
             .take()
             .map(|stopped| match stopped.refusal {
                 SiteRefusal::Rejected(reason) => {
-                    format!("The page tried to go on to {}: {reason}\n\n", stopped.host)
+                    format!(
+                        "The page tried to go on to {} and stayed here: {reason}\n\n",
+                        stopped.host
+                    )
                 }
                 SiteRefusal::Cancelled => {
                     format!("The navigation to {} was cancelled.\n\n", stopped.host)
                 }
+                SiteRefusal::Unanswered => format!(
+                    "The page tried to go on to {}, nobody answered whether it might, and it stayed here; open {} with browser_navigate to ask again.\n\n",
+                    stopped.host, stopped.url
+                ),
                 SiteRefusal::NoDecision => format!(
                     "The page tried to go on to {} after the last action had finished, and stayed here; open {} with browser_navigate to ask.\n\n",
                     stopped.host, stopped.url
@@ -1256,22 +1321,22 @@ async fn watch_sites(
                         .await
                         .map(drop),
                     Some(stopped) => {
-                        // A cancellation keeps the loaded document. For a
-                        // refusal, Chromium commits an error document and
-                        // completes the browser command with the refusal.
-                        let reason = match stopped.refusal {
-                            SiteRefusal::Cancelled => ErrorReason::Aborted,
-                            _ => ErrorReason::BlockedByClient,
-                        };
-                        // Record the refusal before the browser reports it.
-                        hop.gate
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .stopped
-                            .get_or_insert(stopped);
-                        page.execute(FailRequestParams::new(event.request_id.clone(), reason))
-                            .await
-                            .map(drop)
+                        // Failed as aborted, the request leaves the page on
+                        // the document it had, where a blocked one would
+                        // put Chromium's error page in its place. The
+                        // refusal is recorded, and a navigation waiting on
+                        // it woken, before the browser hears of it.
+                        {
+                            let mut gate = hop.gate.lock().unwrap_or_else(|e| e.into_inner());
+                            gate.stopped.get_or_insert(stopped);
+                            gate.refused.notify_waiters();
+                        }
+                        page.execute(FailRequestParams::new(
+                            event.request_id.clone(),
+                            ErrorReason::Aborted,
+                        ))
+                        .await
+                        .map(drop)
                     }
                 };
                 if let Err(error) = answered {
@@ -1361,7 +1426,7 @@ impl Hop {
                 let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
                 gate.held -= 1;
                 match outcome {
-                    Some(Ok(())) => {
+                    Some(SiteAnswer::Go) => {
                         gate.released += 1;
                         drop(gate);
                         if let Some(SiteAuthority::Decided {
@@ -1378,7 +1443,10 @@ impl Hop {
                             hosts.insert(host.clone());
                         }
                     }
-                    Some(Err(reason)) => return stopped(SiteRefusal::Rejected(reason)),
+                    Some(SiteAnswer::Refused(reason)) => {
+                        return stopped(SiteRefusal::Rejected(reason));
+                    }
+                    Some(SiteAnswer::Unanswered) => return stopped(SiteRefusal::Unanswered),
                     None => return stopped(SiteRefusal::Cancelled),
                 }
             }
@@ -1467,6 +1535,55 @@ impl PageSession {
         })
         .await
         .is_ok_and(|result| result.unwrap_or(false))
+    }
+
+    /// End chromiumoxide's wait for a navigation that a refusal stopped.
+    /// It tracks a `Page.navigate` until the main frame has a `load`
+    /// lifecycle event and either a new document or a navigation within
+    /// the one it has, and holds every later navigation of the page behind
+    /// it until its deadline. An aborted navigation brings neither, and its
+    /// start cleared the frame's `load`. Replacing the current history entry
+    /// with itself is a navigation within the document that changes nothing
+    /// the page can see, run in a world of its own that the page's scripts
+    /// cannot reach; enabling lifecycle events again has Chromium report the
+    /// document's `load` once more.
+    async fn release_abandoned_navigation(&self) {
+        use chromiumoxide::cdp::browser_protocol::page::{
+            CreateIsolatedWorldParams, SetLifecycleEventsEnabledParams,
+        };
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+        let released = async {
+            let frame = self
+                .page
+                .execute(GetFrameTreeParams::default())
+                .await?
+                .result
+                .frame_tree
+                .frame
+                .id;
+            let world = self
+                .page
+                .execute(CreateIsolatedWorldParams::new(frame))
+                .await?
+                .result
+                .execution_context_id;
+            self.page
+                .execute(
+                    EvaluateParams::builder()
+                        .expression("history.replaceState(history.state, '')")
+                        .context_id(world)
+                        .build()
+                        .map_err(CdpError::msg)?,
+                )
+                .await?;
+            self.page
+                .execute(SetLifecycleEventsEnabledParams::new(true))
+                .await
+                .map(drop)
+        };
+        if let Err(error) = released.await {
+            debug!(%error, "a refused navigation could not be released");
+        }
     }
 
     /// Wait for the page after an action: the usual settle, and longer

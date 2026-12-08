@@ -88,7 +88,14 @@ impl Agent {
             ApprovalGateOutcome::Approved { scope } => Ok(scope),
             ApprovalGateOutcome::Rejected { .. } => Err(QuestionError::Rejected),
             ApprovalGateOutcome::Expired { .. } => Err(QuestionError::Expired),
-            ApprovalGateOutcome::TimedOut => return Err(AgentError::ToolQuestionTimedOut),
+            ApprovalGateOutcome::TimedOut => {
+                // The turn ends here, but the asker hears that nobody
+                // answered rather than finding its question gone: a waiter
+                // that outlives the call (the browser's held navigation)
+                // records the page's fate from it.
+                let _ = answer.send(Err(QuestionError::Expired));
+                return Err(AgentError::ToolQuestionTimedOut);
+            }
             ApprovalGateOutcome::Interrupted => return Err(AgentError::Cancelled),
         };
         let _ = answer.send(result);

@@ -280,6 +280,14 @@ impl CrossSiteFixture {
                 }),
             )
             .route(
+                "/later",
+                get(move || async move {
+                    Html(format!(
+                        r#"<title>Later</title><main><p>Moving on soon.</p></main><script>setTimeout(() => {{ location.href = "http://localhost:{port}/landing"; }}, 1500);</script>"#
+                    ))
+                }),
+            )
+            .route(
                 "/child-form",
                 get(move || async move {
                     Html(format!(
@@ -471,6 +479,85 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
         after.output
     );
     assert_eq!(fixture.landed(), 1);
+    host.shutdown().await;
+}
+
+/// A site refused, or left unanswered, leaves the page on the document it
+/// had: a navigation's redirect, a form's submission and a navigation the
+/// page starts by itself once no call is running all fail without
+/// Chromium's error page taking the document's place, and each says what
+/// happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_site_refused_or_unanswered_leaves_the_page_as_it_was() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let turn = host.turn("kept-page");
+    let form_url = fixture.url("/form");
+    turn.navigate(&form_url).await.expect("open the form");
+    let within = std::time::Duration::from_secs(10);
+
+    // A refused redirect ends the navigation promptly, on the form.
+    let (asker, _) = answer_sites(Err("refused here".into()));
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    let error = tokio::time::timeout(within, turn.navigate(&fixture.url("/away")))
+        .await
+        .expect("a refused redirect does not wait out Chromium's deadline")
+        .expect_err("the refused redirect fails the navigation");
+    assert!(error.to_string().contains("stayed where it was"), "{error}");
+    let page = turn.snapshot().await.expect("read the page");
+    assert_eq!(page.url, form_url, "the page is still the form");
+    drop(hold);
+
+    // A refused submission leaves the form in place.
+    let send = extract_ref_for_name(&page.output, "Send").expect("send button ref");
+    let (asker, _) = answer_sites(Err("refused here".into()));
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    tokio::time::timeout(within, turn.click(&send))
+        .await
+        .expect("a refused submission ends promptly")
+        .expect_err("the refused submission fails the click");
+    let page = turn.snapshot().await.expect("read the page");
+    assert_eq!(page.url, form_url);
+    assert!(extract_ref_for_name(&page.output, "Send").is_some());
+    drop(hold);
+
+    // A question that runs out of time is told as unanswered, and the page
+    // stays on the form.
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            swage_gateway::browser::SiteRequest::unanswered(request);
+        }
+    });
+    let error = tokio::time::timeout(within, turn.navigate(&fixture.url("/away")))
+        .await
+        .expect("an unanswered redirect ends promptly")
+        .expect_err("the unanswered redirect fails the navigation");
+    assert!(error.to_string().contains("nobody answered"), "{error}");
+    assert!(!error.to_string().contains("cancelled"), "{error}");
+    drop(hold);
+
+    // With no call running, the page's own navigation to an undecided site
+    // is refused, the page stays, and the next read says so.
+    let later_url = fixture.url("/later");
+    let (asker, _) = answer_sites(Err("not asked".into()));
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    turn.navigate(&later_url)
+        .await
+        .expect("open the page that moves on");
+    drop(hold);
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let page = turn.snapshot().await.expect("read the page");
+    assert_eq!(page.url, later_url);
+    assert!(page.output.contains("Moving on soon"), "{}", page.output);
+    assert!(page.output.contains("and stayed here"), "{}", page.output);
+    assert_eq!(fixture.landed(), 0, "nothing reached the refused site");
     host.shutdown().await;
 }
 
@@ -951,6 +1038,10 @@ async fn browser_survives_settings_save_and_grant_update() {
     .await
     .expect("the Site timer rejects the redirect without a reply");
     assert_eq!(status, "error", "{timed_out}");
+    assert!(
+        timed_out.to_string().contains("nobody answered"),
+        "a site question that runs out of time is told as unanswered: {timed_out}"
+    );
     let question = swage_storage::store::ApprovalStore::get_approval(
         &*state.storage,
         question_id.expect("site approval event"),

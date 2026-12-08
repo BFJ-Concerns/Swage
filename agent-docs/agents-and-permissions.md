@@ -400,10 +400,15 @@ plugin and nested Python dispatchers:
   interception) — unsent until its host is configured or decided. While a
   browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
   held request is decided by that call as above and then goes on unchanged,
-  a POST with its body included, or fails. A site question cancelled by
-  stopping the turn aborts the held request: the page keeps the document
-  it had loaded, and the stop is reported with the browser's next
-  observation. With no call running, an
+  a POST with its body included, or fails. Every refused request fails as
+  aborted, so the page keeps the document it had loaded rather than
+  Chromium's error page; a `browser_navigate` waiting on it is ended by the
+  refusal (`SiteGate::refused`), and chromiumoxide's wait for that
+  navigation is released (`release_abandoned_navigation`). The person's
+  answer is awaited in a task of its own, so a site question whose timer
+  ends the turn still tells the page it went unanswered; a question
+  cancelled by stopping the turn reads as cancelled. Either is reported
+  with the browser's next observation. With no call running, an
   undecided host is refused and reported with the next observation. A
   decided host is kept for the page only while later calls run under the
   same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset
