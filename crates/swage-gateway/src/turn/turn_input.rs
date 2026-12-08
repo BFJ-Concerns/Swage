@@ -9,6 +9,7 @@
 //! entry point admits through `resolve_turn_model_and_attachments`, so the
 //! admission decision cannot drift from execution.
 
+use swage_protocol::plugin::ReplyControlRequest;
 use swage_storage::MessageOrigin;
 
 use super::{
@@ -30,6 +31,9 @@ pub struct TurnInput {
     pub text: String,
     pub attachments: Vec<MessageAttachment>,
     pub origin: MessageOrigin,
+    /// What a plugin's reply control asked of the reply it started, for
+    /// that plugin's hooks, slots and steps in this turn.
+    pub reply_request: Option<Box<ReplyControlRequest>>,
 }
 
 impl Default for TurnInput {
@@ -45,6 +49,7 @@ impl TurnInput {
             text: text.into(),
             attachments: Vec::new(),
             origin: MessageOrigin::User,
+            reply_request: None,
         }
     }
 
@@ -54,11 +59,19 @@ impl TurnInput {
             text: text.into(),
             attachments,
             origin: MessageOrigin::User,
+            reply_request: None,
         }
     }
 
     pub fn with_client_id(mut self, client_id: Option<Uuid>) -> Self {
         self.client_id = client_id;
+        self
+    }
+
+    /// Hand a plugin's reply-control request to the plugin's own hooks,
+    /// slots and steps in the turn.
+    pub fn with_reply_request(mut self, request: ReplyControlRequest) -> Self {
+        self.reply_request = Some(Box::new(request));
         self
     }
 

@@ -441,7 +441,11 @@ async fn get_run_shows_worker_liveness_before_first_evidence_and_after_settlemen
             "dispatch precedes the first provider evidence"
         );
         assert!(
-            state.active_workflow_workers.lock().await.is_empty(),
+            state
+                .active_workflow_workers
+                .lock()
+                .expect("workflow worker liveness")
+                .is_empty(),
             "settled success evicts every live overlay"
         );
         let journal = storage
@@ -510,7 +514,11 @@ async fn get_run_keeps_liveness_across_live_to_durable_handoff() {
         release.send(()).expect("release parked worker");
         wait_for_run_state(&storage, started.id, "completed").await;
         assert!(
-            state.active_workflow_workers.lock().await.is_empty(),
+            state
+                .active_workflow_workers
+                .lock()
+                .expect("workflow worker liveness")
+                .is_empty(),
             "worker settles and evicts its live overlay while run detail is paused"
         );
         pause.release.add_permits(1);
@@ -877,7 +885,7 @@ async fn review_fix_3_live_worker_liveness() {
             if state
                 .active_workflow_workers
                 .lock()
-                .await
+                .expect("workflow worker liveness")
                 .values()
                 .any(|live| live.first_evidence_at.is_some())
             {

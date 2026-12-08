@@ -86,6 +86,11 @@ for validating arguments). The gateway checks the declared schema before
 starting a run, including inline runs, child calls and saved succession
 workflows. The engine runs the script body with the original arguments.
 
+When saving by name, a script's `meta.name` takes precedence over the name
+supplied with the draft. An update keeps the stored workflow's name. The
+header's `description` takes precedence over the supplied description in
+both cases.
+
 A script may open with `export const defaults = { ... };` to set default
 options (agent name, model, schema) merged into every `agent()` and
 `agentStart()` call. Call-site values override; unset fields fall through to

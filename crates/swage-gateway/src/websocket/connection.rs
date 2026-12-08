@@ -335,9 +335,10 @@ async fn forward_events<S>(
 
 /// The events to send for one event of the session's stream. Streamed text
 /// is held back while its end could be the start of a registered value, so a
-/// value split across two tokens is masked whole; any other event first
-/// releases what is held, so the text it follows reaches the client ahead
-/// of it.
+/// value split across two tokens is masked whole. An event of the turn first
+/// releases what is held, so the text it follows reaches the client ahead of
+/// it; an answer to the client's own request on the connection interrupts no
+/// text, so it goes out at once and leaves the text held.
 fn held_back_stream(
     streamed: &mut swage_core::secret_masking::StreamMasking,
     event: ServerEvent,
@@ -345,6 +346,11 @@ fn held_back_stream(
 ) -> Vec<ServerEvent> {
     let values = secret_values.current();
     match event {
+        ServerEvent::Subscribed { .. }
+        | ServerEvent::SkillActivated { .. }
+        | ServerEvent::SkillAlreadyActive { .. }
+        | ServerEvent::SkillDeactivated { .. }
+        | ServerEvent::ApprovalDecisionError { .. } => vec![event],
         ServerEvent::Token { content } => {
             let content = streamed.push(&content, &values);
             if content.is_empty() {
@@ -510,6 +516,62 @@ mod tests {
             frames
                 .iter()
                 .all(|event| !event.to_string().contains("7F29"))
+        );
+    }
+
+    /// A subscription acknowledged between the two pieces of a registered
+    /// value interrupts nothing: the value still reaches the client masked
+    /// whole, and the acknowledgement is delivered.
+    #[tokio::test]
+    async fn an_acknowledgement_between_tokens_does_not_split_a_masked_value() {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (_broadcast_sender, broadcast) = broadcast::channel(4);
+        let (sink, output) = futures::channel::mpsc::unbounded::<Message>();
+        let forwarding = tokio::spawn(forward_events(
+            sink,
+            Uuid::new_v4(),
+            receiver,
+            broadcast,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            store_masking(&["verifier-canary-7F29"]),
+        ));
+        let token = |content: &str| ServerEvent::Token {
+            content: content.into(),
+        };
+        sender.send(token("the key is verifier-canary-")).unwrap();
+        sender
+            .send(ServerEvent::Subscribed {
+                channels: vec!["context".into()],
+            })
+            .unwrap();
+        sender.send(token("7F29 and more")).unwrap();
+        sender
+            .send(ServerEvent::Shutdown {
+                reason: "test finished".into(),
+            })
+            .unwrap();
+        forwarding.await.unwrap();
+
+        let frames: Vec<serde_json::Value> = output
+            .filter_map(|message| async move {
+                match message {
+                    Message::Text(text) => Some(serde_json::from_str(&text).unwrap()),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await;
+        let streamed: String = frames
+            .iter()
+            .filter(|event| event["type"] == "token")
+            .map(|event| event["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(streamed, "the key is [REDACTED_SECRET] and more");
+        assert!(frames.iter().any(|event| event["type"] == "subscribed"));
+        assert!(
+            frames
+                .iter()
+                .all(|event| !event.to_string().contains("verifier-canary"))
         );
     }
 

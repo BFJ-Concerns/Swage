@@ -11,7 +11,7 @@
 //! | `invalid_output_retries_with_visible_event_then_succeeds` | Typed Agent Output — retry succeeds | extraction + validation + events + gateway |
 //! | `zero_retries_causes_immediate_failure` | Zero-retry failure proof | config + validation + events + gateway |
 //! | `no_schema_preserves_existing_behaviour` | No-schema preserved behaviour | config absence + gateway |
-//! | `tokens_stream_during_both_initial_and_retry_attempts` | Streaming during validation proof | validation + gateway |
+//! | `only_validated_retry_text_reaches_the_client` | Accepted text after the retry event | validation + gateway |
 
 #![allow(clippy::unwrap_used)]
 
@@ -556,18 +556,10 @@ async fn no_schema_preserves_existing_behaviour() {
     );
 }
 
-/// Configure a schema and have the first response fail validation. Verify
-/// that tokens stream for both the initial attempt and the retry attempt,
-/// proving that validation does not block the token stream.
-///
-/// Proves the streaming-during-validation requirement: each retry attempt
-/// streams independently, and the client receives tokens from each attempt.
-///
-/// Before implementation: FAILS — no retry streaming exists.
-/// After implementation: tokens from both attempts arrive, separated by
-/// the retry event.
+/// The client receives the retry notice followed by the accepted reply's
+/// text. Tokens from the rejected attempt never enter the reply.
 #[tokio::test(flavor = "multi_thread")]
-async fn tokens_stream_during_both_initial_and_retry_attempts() {
+async fn only_validated_retry_text_reaches_the_client() {
     let _guard = SwageHomeGuard::isolate();
     let schema = json!({
         "type": "object",
@@ -578,8 +570,7 @@ async fn tokens_stream_during_both_initial_and_retry_attempts() {
     });
     let config = config_with_schema(schema, 3);
 
-    // Round 1: invalid JSON (missing "name" field) — streamed as tokens.
-    // Round 2: valid JSON — streamed as tokens.
+    // The first attempt lacks the required name. The retry provides it.
     let provider = MockProvider::new(vec![
         vec![
             StreamChunk::Delta {
@@ -623,28 +614,22 @@ async fn tokens_stream_during_both_initial_and_retry_attempts() {
 
     let events = ws_collect_until(&mut stream, "turn_complete", Duration::from_secs(5)).await;
 
-    // Should have tokens from both attempts. The exact content depends on
-    // whether the gateway forwards tokens during validation retries.
-    let all_tokens: Vec<&str> = events
+    let retry_index = events
         .iter()
-        .filter(|e| e["type"] == "token")
-        .filter_map(|e| e["content"].as_str())
+        .position(|event| event["type"] == "output_schema_retry")
+        .expect("expected the client to receive a retry event");
+    assert!(
+        events[..retry_index]
+            .iter()
+            .all(|event| event["type"] != "token"),
+        "no reply tokens should precede the retry event: {events:?}"
+    );
+    let shown: String = events[retry_index + 1..]
+        .iter()
+        .filter(|event| event["type"] == "token")
+        .map(|event| event["content"].as_str().expect("token text"))
         .collect();
-
-    // At minimum, tokens from the first attempt and the retry attempt.
-    assert!(
-        all_tokens.len() >= 4,
-        "expected tokens from both attempts (at least 4); got {}: {:?}",
-        all_tokens.len(),
-        all_tokens,
-    );
-
-    // The retry event should appear between the two sets of tokens.
-    let retry_event = events.iter().find(|e| e["type"] == "output_schema_retry");
-    assert!(
-        retry_event.is_some(),
-        "expected output_schema_retry event between streaming attempts; got events: {events:?}"
-    );
+    assert_eq!(shown, r#"{"name": "Alice"}"#);
 
     // And the turn should complete successfully with structured_output.
     let turn_complete = events.iter().find(|e| e["type"] == "turn_complete");

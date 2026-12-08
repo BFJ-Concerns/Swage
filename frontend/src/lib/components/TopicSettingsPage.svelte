@@ -5,7 +5,7 @@
 <script lang="ts">
   import { topicSettingsLabels as labels } from "../protocol/settings-labels";
   import { sessionOutcomeLabel } from "../session-outcome";
-  import { onMount, untrack } from "svelte";
+  import { untrack } from "svelte";
   import { watchSessionList } from "../session-list-updates";
   import WorkspaceAccessOptions from "./WorkspaceAccessOptions.svelte";
   import {
@@ -57,7 +57,7 @@
   // Attaching decides whether the new folder becomes the topic's working
   // folder from this list, so the form waits for a real load rather than
   // reading an empty placeholder as "no attachments yet".
-  let worktopicsLoaded = $state(false);
+  let workspacesLoaded = $state(false);
   let sessions = $state<ConversationSummary[]>([]);
   let sessionCount = $state(0);
   let sessionRetry = $state(0);
@@ -97,7 +97,21 @@
     });
   });
 
-  onMount(loadTopicSettings);
+  const topicId = $derived(topic?.id);
+  let workspaceLoad = 0;
+  $effect(() => {
+    const selected = topicId;
+    untrack(() => {
+      workspaceLoad += 1;
+      workspaces = [];
+      workspacesLoaded = false;
+      sessionCount = 0;
+      relinkDrafts = {};
+      isLoading = false;
+      if (selected) void loadTopicSettings();
+    });
+    return () => { workspaceLoad += 1; };
+  });
 
   $effect(() => {
     const topicId = topic?.id;
@@ -204,24 +218,29 @@
 
   async function loadTopicSettings(): Promise<void> {
     if (!topic) return;
+    const topicId = topic.id;
+    const generation = ++workspaceLoad;
     isLoading = true;
     error = null;
     try {
       const [workspaceList, sessionList] = await Promise.all([
-        listTopicWorkspaces(topic.id),
-        tab === "sessions" ? Promise.resolve(null) : listTopicSessions(topic.id),
+        listTopicWorkspaces(topicId),
+        tab === "sessions" ? Promise.resolve(null) : listTopicSessions(topicId),
       ]);
+      if (generation !== workspaceLoad || topic?.id !== topicId) return;
       if (sessionList) sessionCount = sessionList.length;
       workspaces = workspaceList;
-      worktopicsLoaded = true;
+      workspacesLoaded = true;
       relinkDrafts = Object.fromEntries(
         workspaceList.map((workspace) => [workspace.id, relinkDrafts[workspace.id] ?? ""]),
       );
       error = null;
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to load topic settings.";
+      if (generation === workspaceLoad && topic?.id === topicId) {
+        error = err instanceof Error ? err.message : "Failed to load topic settings.";
+      }
     } finally {
-      isLoading = false;
+      if (generation === workspaceLoad && topic?.id === topicId) isLoading = false;
     }
   }
 
@@ -285,7 +304,7 @@
   }
 
   async function attachWorkspace(): Promise<void> {
-    if (!topic || !worktopicsLoaded || !workspacePath.trim()) return;
+    if (!topic || !workspacesLoaded || !workspacePath.trim()) return;
     isMutating = true;
     try {
       await attachTopicWorkspace(topic.id, {
@@ -433,7 +452,7 @@
           </label>
           <div class="workspace-form-actions">
             <WorkspaceAccessOptions bind:canWrite={workspaceCanWrite} disabled={isMutating} />
-            <button type="submit" disabled={isMutating || !worktopicsLoaded || !workspacePath.trim()}>
+            <button type="submit" disabled={isMutating || !workspacesLoaded || !workspacePath.trim()}>
               {isMutating ? "Saving…" : "Attach workspace"}
             </button>
           </div>
@@ -477,7 +496,7 @@
               </div>
             </article>
           {:else}
-            {#if worktopicsLoaded && !isLoading}
+            {#if workspacesLoaded && !isLoading}
               <p class="shell-empty">No workspace folders are attached to this topic.</p>
             {/if}
           {/each}

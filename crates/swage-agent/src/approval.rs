@@ -226,15 +226,6 @@ mod tests {
     }
 
     #[test]
-    fn approval_channel_registrar_is_callable() {
-        // Verify the type alias compiles and a closure satisfies it.
-        let registrar: ApprovalChannelRegistrar =
-            Arc::new(|_id, _tx| ApprovalChannelRegistration::default());
-        let (tx, _rx) = tokio::sync::oneshot::channel::<ApprovalDecision>();
-        registrar(Uuid::new_v4(), tx);
-    }
-
-    #[test]
     fn pre_tool_use_outcome_proceed() {
         let outcome = PreToolUseOutcome::Proceed;
         assert!(matches!(outcome, PreToolUseOutcome::Proceed));

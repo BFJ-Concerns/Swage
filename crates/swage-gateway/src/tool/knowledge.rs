@@ -39,7 +39,7 @@ use crate::knowledge;
 use crate::state::AppState;
 use crate::tool::Tool;
 use crate::tool::tool_result_read::stored_tool_call_in_current_thread;
-use crate::tool::url_fetch::{html_to_text, text_content_type};
+use crate::tool::url_fetch::{decode_retained_body, html_to_text, text_content_type};
 use crate::tool::workspace::validate_path;
 
 const SEARCH_TOOL: &str = "knowledge_search";
@@ -618,10 +618,11 @@ async fn retained_fetch(
 
 /// The platform's own extraction of a retained body, and its label.
 fn platform_extraction(media_type: &str, bytes: &[u8]) -> (String, &'static str) {
+    let text = decode_retained_body(media_type, bytes);
     if text_content_type(media_type) == Some(true) {
-        (html_to_text(bytes), "platform:html-to-text")
+        (html_to_text(text.as_bytes()), "platform:html-to-text")
     } else {
-        (String::from_utf8_lossy(bytes).into_owned(), "platform:text")
+        (text, "platform:text")
     }
 }
 
@@ -1074,6 +1075,35 @@ impl Tool for KnowledgeCurateOrientationTool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retained_fetch_extraction_uses_the_body_charset() {
+        for (media_type, bytes, expected) in [
+            (
+                "text/html",
+                b"<meta charset=windows-1252><p>caf\xe9</p>".as_slice(),
+                "café",
+            ),
+            (
+                "text/html; charset=windows-1252",
+                b"<p>caf\xe9</p>".as_slice(),
+                "café",
+            ),
+            (
+                "text/plain; charset=iso-8859-1",
+                b"caf\xe9".as_slice(),
+                "café",
+            ),
+            (
+                "application/json; charset=windows-1252",
+                b"{\"word\":\"caf\xe9\"}".as_slice(),
+                r#"{"word":"café"}"#,
+            ),
+        ] {
+            let (text, _) = super::platform_extraction(media_type, bytes);
+            assert_eq!(text.trim(), expected, "{media_type}");
+        }
+    }
+
     use std::sync::Arc;
 
     use tokio::sync::mpsc;

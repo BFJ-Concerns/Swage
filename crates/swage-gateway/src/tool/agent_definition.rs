@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use swage_core::{GatewayError, ToolError};
 use swage_storage::{AgentDefinition, NewAgentDefinition};
 use swage_tool::context::ToolContext;
+use swage_tool::normalisation::{IgnoredArguments, without_ignored_arguments};
 use swage_tool::tool::ToolDisplayHints;
 use uuid::Uuid;
 
@@ -351,6 +352,28 @@ impl Tool for AgentDefinitionTool {
             "required": ["action"],
             "additionalProperties": false
         })
+    }
+
+    fn normalise_call(&self, params: Value) -> Value {
+        without_ignored_arguments(
+            params,
+            "action",
+            &[IgnoredArguments {
+                action: "list",
+                arguments: &[
+                    "id",
+                    "scope",
+                    "display_name",
+                    "description",
+                    "instructions",
+                    "model_id",
+                    "tool_permissions",
+                    "skills",
+                    "output_schema",
+                    "output_max_retries",
+                ],
+            }],
+        )
     }
 
     fn requires_device_execution(&self) -> bool {
@@ -748,6 +771,47 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].instructions, "Answer in one sentence.");
         assert_eq!(definition_changes(&storage).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_list_dispatch_discards_only_declared_unused_arguments() {
+        let (ctx, _, _, _) = session_ctx().await;
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all(
+                [Arc::new(AgentDefinitionTool) as Arc<dyn Tool>],
+            );
+        let plain = dispatcher
+            .dispatch(NAME, json!({"action": "list"}), &ctx, "gateway")
+            .await
+            .unwrap();
+        let padded = dispatcher
+            .dispatch(
+                NAME,
+                json!({
+                    "action": "list",
+                    "scope": "",
+                    "tool_permissions": {},
+                    "id": null,
+                    "output_max_retries": "",
+                }),
+                &ctx,
+                "gateway",
+            )
+            .await
+            .unwrap();
+        assert_eq!(padded.result, plain.result);
+
+        for params in [
+            json!({"action": "list", "max_schema_retries": ""}),
+            json!({"action": "update", "id": "heron", "scope": ""}),
+        ] {
+            assert!(
+                dispatcher
+                    .dispatch(NAME, params, &ctx, "gateway")
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     /// A topic-scoped definition belongs to the calling session's topic, which

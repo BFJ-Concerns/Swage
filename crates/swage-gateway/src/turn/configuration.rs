@@ -211,22 +211,19 @@ pub(crate) fn build_agent_config_with_workspace(
 /// How far `model`'s earlier reasoning is sent back on a turn `config` runs:
 /// its own setting; where it sets none, the reach a session's draw names in
 /// place of the default (`drawn`); otherwise its provider's default. A model
-/// whose provider is not configured is sent none.
+/// whose provider is missing or cannot replay reasoning is sent none.
 pub(crate) fn turn_reasoning_replay(
     config: &swage_config::ResolvedConfig,
     model: &swage_config::ModelEndpointConfig,
     drawn: Option<swage_core::ReasoningReplay>,
 ) -> swage_core::ReasoningReplay {
-    config.providers.entries.get(&model.provider_id).map_or(
-        swage_core::ReasoningReplay::Off,
-        |provider| {
-            model
-                .capabilities
-                .reasoning_replay
-                .or(drawn)
-                .unwrap_or_else(|| provider.protocol.default_reasoning_replay())
-        },
-    )
+    config
+        .providers
+        .entries
+        .get(&model.provider_id)
+        .map_or(swage_core::ReasoningReplay::Off, |provider| {
+            model.reasoning_replay(&provider.protocol, drawn)
+        })
 }
 
 pub(crate) async fn build_agent_config_for_topic_workspace(
@@ -669,18 +666,24 @@ fn expanded_approval_entries(
         .collect()
 }
 
-/// What a turn's tools may do: the grants of `config`, bundles expanded,
-/// and the `approvals` its calls meet as its dispatcher enforces them
+/// What a turn's tools may do: the grants its dispatcher decides calls
+/// under (`ToolDispatcher::permissions`), bundles expanded, and the
+/// `approvals` its calls meet as that dispatcher enforces them
 /// (`ToolDispatcher::enforced_approvals`), written as approval entries are
-/// configured.
+/// configured. The dispatcher's grants, not the configuration's, so the
+/// install's denials that a topic's own list replaces still show.
 pub(crate) fn effective_tool_permissions_record(
-    config: &swage_config::ResolvedConfig,
+    permissions: &swage_tool::permission::PermissionConfig,
     approvals: &[swage_tool::permission::RequireApprovalEntry],
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
-    let permissions = &config.runtime.tools.permissions;
-    let allow = expanded_allow(permissions)
-        .map(|tools| tools.into_iter().collect::<Vec<_>>())
-        .unwrap_or_else(|| vec!["*".to_string()]);
+    let allow = if permissions.allow.iter().any(|tool| tool == "*") {
+        vec!["*".to_string()]
+    } else {
+        let bundles = permissions.bundles.clone().into_iter().collect();
+        expanded_names(permissions.allow.clone(), &bundles)
+            .into_iter()
+            .collect()
+    };
     let approvals: Vec<_> = approvals
         .iter()
         .map(|entry| match (entry.timeout_secs, &entry.timeout_policy) {
@@ -870,7 +873,7 @@ mod tests {
     /// A model's own setting decides how far its reasoning is sent back,
     /// whatever a session's draw names; a draw decides only for a model that
     /// sets none; with neither, the provider's default applies, and a model
-    /// whose provider is not configured is sent none.
+    /// whose provider is missing or cannot replay reasoning is sent none.
     #[test]
     fn a_draw_moves_only_the_default_reach_and_never_a_models_own_setting() {
         use swage_core::ReasoningReplay::{EveryRequest, Off, ToolRounds};
@@ -907,6 +910,22 @@ mod tests {
             turn_reasoning_replay(&config, &model("elsewhere", None), Some(EveryRequest)),
             Off
         );
+        for protocol in [
+            swage_config::Protocol::Codex,
+            swage_config::Protocol::Plugin,
+        ] {
+            config.providers.entries.get_mut("house").unwrap().protocol = protocol;
+            for override_reach in [None, Some(EveryRequest)] {
+                assert_eq!(
+                    turn_reasoning_replay(
+                        &config,
+                        &model("house", override_reach),
+                        Some(ToolRounds)
+                    ),
+                    Off,
+                );
+            }
+        }
     }
 
     #[test]
@@ -1337,10 +1356,38 @@ mod tests {
             require_approval: crate::turn::expand_require_approval_entries(config),
         };
         serde_json::to_value(effective_tool_permissions_record(
-            config,
+            &grants,
             &swage_tool::dispatch::enforced_approvals(&grants, policy.as_ref(), tools),
         ))
         .unwrap()
+    }
+
+    /// A topic's own deny list replaces the install's in its resolved
+    /// configuration, but the dispatcher still refuses what the install
+    /// denies, so the record names both, and the allowed bundles it lists
+    /// are the tools they hold.
+    #[test]
+    fn effective_permission_record_names_the_install_denials_a_topic_list_replaced() {
+        let mut install = swage_config::ResolvedConfig::default();
+        install.runtime.tools.permissions.deny = vec!["shell".into()];
+        let mut topic = swage_config::ResolvedConfig::default();
+        topic.runtime.tools.permissions.deny = vec!["web_search".into()];
+        topic.runtime.tools.permissions.allow = vec!["files".into(), "url_fetch".into()];
+        topic.runtime.tools.permissions.bundles = [(
+            "files".into(),
+            vec!["file_write".into(), "file_read".into()],
+        )]
+        .into();
+
+        let permissions = super::super::build_permission_config(
+            &topic,
+            &install,
+            &crate::question::SessionAnswers::default(),
+        );
+        let record = effective_tool_permissions_record(&permissions, &[]);
+
+        assert_eq!(record.deny, vec!["web_search", "shell"]);
+        assert_eq!(record.allow, vec!["file_read", "file_write", "url_fetch"]);
     }
 
     /// The record's approvals are the ones the turn's call policy enforces:

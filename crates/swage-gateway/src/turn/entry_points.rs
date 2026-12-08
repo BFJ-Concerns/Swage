@@ -8,9 +8,9 @@
 //! coordinator, `process_turn_with_composition_and_focus`.
 
 use super::{
-    AppState, Arc, CancellationToken, DispatchContextComposition, GatewayError, Mutex,
-    ProviderFailureObserver, ServerEvent, SubscriptionState, TurnAttendance, TurnAuthority,
-    TurnInput, Uuid, mpsc, process_turn_with_composition_and_focus,
+    AppState, Arc, CancellationToken, DispatchContextComposition, GatewayError, Mutex, ServerEvent,
+    SubscriptionState, TurnAttendance, TurnAuthority, TurnInput, Uuid, WorkflowTurnObserver, mpsc,
+    process_turn_with_composition_and_focus,
 };
 
 /// Orchestrate a complete agent turn: user message → provider stream → storage.
@@ -74,13 +74,13 @@ pub(crate) async fn process_person_turn(
         }
     };
     let events = crate::turn_queue::deliver_turn_to_session(state, session_id, turn.id).await;
-    if let Some(client_id) = input.client_id {
-        let _ = events.send(ServerEvent::TurnStarted {
-            turn_id: turn.id,
-            thread_id: turn.thread_id,
-            client_id: Some(client_id),
-        });
-    }
+    // Every view on the session learns of the turn before its output, so one
+    // that settled an earlier turn from the record knows this output is new.
+    let _ = events.send(ServerEvent::TurnStarted {
+        turn_id: turn.id,
+        thread_id: turn.thread_id,
+        client_id: input.client_id,
+    });
     Box::pin(process_turn_with_existing_turn(
         state,
         session_id,
@@ -320,7 +320,7 @@ pub(crate) async fn process_turn_with_composition_and_model(
     agent_call_scope: Option<Uuid>,
     requested_model: Option<String>,
     admitted_workflow_model: Option<Box<crate::turn::WorkflowTurnModel>>,
-    provider_failure_observer: Option<ProviderFailureObserver>,
+    workflow_observer: Option<WorkflowTurnObserver>,
     workflow_run_id: Option<Uuid>,
     reuse_persisted_input: bool,
 ) -> Result<(), GatewayError> {
@@ -341,7 +341,7 @@ pub(crate) async fn process_turn_with_composition_and_model(
         None,
         requested_model,
         admitted_workflow_model,
-        provider_failure_observer,
+        workflow_observer,
         workflow_run_id,
         reuse_persisted_input,
     )

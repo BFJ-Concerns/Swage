@@ -324,6 +324,20 @@ pub fn parse_workflow(source: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+impl WorkflowEngineError {
+    /// What a script's own exception said — the first line of the error it
+    /// threw — read back from `recorded`, the text a run keeps for its
+    /// failure (this error's `Display`). `None` where the failure was not the
+    /// script's own exception.
+    pub fn thrown_by_script(recorded: &str) -> Option<&str> {
+        let thrown = recorded.strip_prefix(SCRIPT_FAILURE)?;
+        thrown.lines().next().filter(|line| !line.trim().is_empty())
+    }
+}
+
+/// How [`WorkflowEngineError::Script`] opens when displayed.
+const SCRIPT_FAILURE: &str = "workflow script failed: ";
+
 impl From<IsolateError> for WorkflowEngineError {
     fn from(error: IsolateError) -> Self {
         match error {
@@ -1142,6 +1156,22 @@ const HOST_SHIM: &str = r#"
 
 #[cfg(test)]
 mod tests {
+
+    /// The text a run records for a script's own exception reads back as
+    /// the exception's first line; any other failure reads back as none.
+    #[test]
+    fn a_scripts_thrown_message_reads_back_from_the_recorded_failure() {
+        let recorded =
+            WorkflowEngineError::Script("Error: only signed reports\n    at x:1:2".into())
+                .to_string();
+        assert_eq!(
+            WorkflowEngineError::thrown_by_script(&recorded),
+            Some("Error: only signed reports")
+        );
+        let runtime = WorkflowEngineError::Runtime("no runtime".into()).to_string();
+        assert_eq!(WorkflowEngineError::thrown_by_script(&runtime), None);
+    }
+
     use std::{
         collections::VecDeque,
         sync::{

@@ -327,6 +327,11 @@ impl ToolDispatcher {
         self.call_policy.as_ref()
     }
 
+    /// The grants this dispatcher decides calls under.
+    pub fn permissions(&self) -> &PermissionConfig {
+        &self.permissions
+    }
+
     /// The approvals this dispatcher's calls meet (`enforced_approvals`
     /// over its registered tools).
     pub fn enforced_approvals(&self) -> Vec<RequireApprovalEntry> {

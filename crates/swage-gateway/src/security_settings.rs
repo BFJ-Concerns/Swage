@@ -1227,16 +1227,14 @@ mod tests {
         let (state, _, root) = fixture().await;
         let mut general = general_save_from_reading(&state).await;
         general["tools"]["max_output_bytes"] = serde_json::json!(123_456);
+        let request = serde_json::from_value(general).expect("build a writable settings request");
         let path = root.path().join("config.toml");
         let (waiting, resume) = crate::settings::config_write_pause::before_write(path.clone());
         let general_state = state.clone();
         let general_save = tokio::spawn(async move {
-            crate::settings::save_settings(
-                &general_state,
-                serde_json::from_value(general).unwrap(),
-            )
-            .await
-            .unwrap();
+            crate::settings::save_settings(&general_state, request)
+                .await
+                .unwrap();
         });
         // The general save has read the file and is about to replace it.
         waiting.await.unwrap();
@@ -1278,13 +1276,17 @@ mod tests {
         );
     }
 
-    /// A general save built from the settings reading the way a client
-    /// builds one: everything but the security fields and the restart flags.
+    /// Copy the writable fields of the settings reading into a general save.
     async fn general_save_from_reading(state: &AppState) -> serde_json::Value {
         let mut general =
             serde_json::to_value(crate::settings::load_settings(state).await.unwrap()).unwrap();
         let fields = general.as_object_mut().unwrap();
-        for field in ["sandbox", "restart_required", "can_restart"] {
+        for field in [
+            "sandbox",
+            "model_effort_levels",
+            "restart_required",
+            "can_restart",
+        ] {
             fields.remove(field);
         }
         fields["tools"]
