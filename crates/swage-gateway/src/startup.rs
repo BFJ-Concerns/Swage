@@ -918,7 +918,10 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(WebSearchTool {
             provider_config: config.runtime.tools.search.clone(),
         }),
-        Arc::new(UrlFetchTool::default()),
+        Arc::new(UrlFetchTool {
+            max_output_bytes: max_output,
+            ..UrlFetchTool::default()
+        }),
         Arc::new(ToolResultReadTool {
             max_output_bytes: max_output,
         }),

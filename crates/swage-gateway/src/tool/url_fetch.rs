@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
 use serde_json::{Value, json};
 use swage_core::{ToolError, tool_result_reference};
 use swage_tool::context::ToolContext;
@@ -228,14 +229,17 @@ impl UrlFetchTool {
             });
         }
 
-        // Stream the response body with a running byte counter. Store the surface
-        // needed for the requested offset, but keep draining under the request
-        // timeout so returned metadata can say that bytes were omitted.
+        // Offsets and limits count decoded UTF-8 bytes. Capture one extra
+        // character for text so the output helper can distinguish an empty
+        // page from a budget too small to fit its next character.
         let capture_limit = if is_html {
             self.max_output_bytes
         } else {
-            offset_bytes.saturating_add(self.max_output_bytes)
+            offset_bytes
+                .saturating_add(self.max_output_bytes)
+                .saturating_add(4)
         };
+        let mut body = CapturedBody::new(&content_type, capture_limit);
         // Every body is retained as fetched, whatever its size: the file is
         // what a later knowledge_record captures, so the knowledge base holds
         // the bytes the platform fetched and never the model's retelling.
@@ -253,8 +257,6 @@ impl UrlFetchTool {
                 .map_err(|error| {
                     self.fetch_error(format!("Failed to create raw body artifact: {error}"))
                 })?;
-        let mut body_bytes: Vec<u8> = Vec::new();
-        let mut total_body_bytes = 0usize;
         loop {
             let chunk = response
                 .chunk()
@@ -267,22 +269,14 @@ impl UrlFetchTool {
             writer.write_all(&chunk).await.map_err(|error| {
                 self.fetch_error(format!("Failed to write raw body artifact: {error}"))
             })?;
-            total_body_bytes += chunk.len();
-            let remaining = capture_limit.saturating_sub(body_bytes.len());
-            let to_take = chunk.len().min(remaining);
-            body_bytes.extend_from_slice(&chunk[..to_take]);
+            body.decode(&chunk, false);
         }
         writer.flush().await.map_err(|error| {
             self.fetch_error(format!("Failed to write raw body artifact: {error}"))
         })?;
         drop(writer);
 
-        // Dispatch on content type.
-        let text = if is_html {
-            html_to_text(&body_bytes)
-        } else {
-            captured_text(&body_bytes, total_body_bytes > body_bytes.len())
-        };
+        body.decode(&[], true);
 
         let retained = RetainedBody {
             artifact_path: &raw_body_artifact_path.reported,
@@ -291,19 +285,19 @@ impl UrlFetchTool {
         };
         let mut value = if is_html {
             fetch_html_output_value(
-                &text,
+                &html_to_text(body.text.as_bytes()),
                 self.max_output_bytes,
-                total_body_bytes,
-                body_bytes.len(),
+                body.total_bytes,
+                body.text.len(),
                 &retained,
             )
         } else {
             fetch_text_output_value(
-                &text,
+                &body.text,
                 &url,
                 self.max_output_bytes,
                 offset_bytes,
-                total_body_bytes,
+                body.total_bytes,
                 &retained,
             )
             .map_err(|message| ToolError::InvalidParameters {
@@ -317,8 +311,7 @@ impl UrlFetchTool {
     }
 }
 
-/// Returns whether a supported media type is HTML. Parameter values do not
-/// affect how the body is handled.
+/// Classify the media type separately from its charset.
 pub(super) fn text_content_type(header: &str) -> Option<bool> {
     let media_type = header.split(';').next()?.trim();
     let (kind, subtype) = media_type.split_once('/')?;
@@ -475,44 +468,52 @@ fn fetch_html_output_value(
     value
 }
 
-/// The text of a captured text or JSON body. A body cut at the capture
-/// limit can end part-way through a character; that partial character is
-/// left for the continuation to return whole, so the output never ends in a
-/// replacement character and its `next_offset_bytes` falls on a character
-/// boundary of the body.
-fn captured_text(body_bytes: &[u8], cut: bool) -> String {
-    let complete = if cut {
-        &body_bytes[..complete_characters_end(body_bytes)]
-    } else {
-        body_bytes
-    };
-    String::from_utf8_lossy(complete).into_owned()
+/// Decode the response incrementally, retaining a bounded UTF-8 prefix
+/// and counting the bytes a caller can address across continuations.
+struct CapturedBody {
+    decoder: Decoder,
+    buffer: String,
+    text: String,
+    limit: usize,
+    total_bytes: usize,
 }
 
-/// Where the last complete UTF-8 character of `bytes` ends: the whole length
-/// unless the bytes end with the start of a character whose remaining bytes
-/// are missing.
-fn complete_characters_end(bytes: &[u8]) -> usize {
-    let Some(lead) = bytes
-        .iter()
-        .rev()
-        .take(4)
-        .position(|byte| byte & 0b1100_0000 != 0b1000_0000)
-        .map(|from_end| bytes.len() - 1 - from_end)
-    else {
-        return bytes.len();
-    };
-    let width = match bytes[lead] {
-        byte if byte & 0b1000_0000 == 0 => 1,
-        byte if byte & 0b1110_0000 == 0b1100_0000 => 2,
-        byte if byte & 0b1111_0000 == 0b1110_0000 => 3,
-        byte if byte & 0b1111_1000 == 0b1111_0000 => 4,
-        _ => return bytes.len(),
-    };
-    if bytes.len() - lead < width {
-        lead
-    } else {
-        bytes.len()
+impl CapturedBody {
+    fn new(content_type: &str, limit: usize) -> Self {
+        let encoding = content_type
+            .parse::<mime::Mime>()
+            .ok()
+            .and_then(|media_type| {
+                Encoding::for_label(media_type.get_param(mime::CHARSET)?.as_str().as_bytes())
+            })
+            .unwrap_or(UTF_8);
+        Self {
+            decoder: encoding.new_decoder(),
+            buffer: String::with_capacity(8192),
+            text: String::new(),
+            limit,
+            total_bytes: 0,
+        }
+    }
+
+    fn decode(&mut self, mut bytes: &[u8], last: bool) {
+        loop {
+            self.buffer.clear();
+            let (result, read, _) = self.decoder.decode_to_string(bytes, &mut self.buffer, last);
+            // Once a character crosses the limit, any later text is outside
+            // the prefix too, even if a subsequent character is shorter.
+            if self.total_bytes < self.limit {
+                let end = self
+                    .buffer
+                    .floor_char_boundary(self.limit - self.total_bytes);
+                self.text.push_str(&self.buffer[..end]);
+            }
+            self.total_bytes += self.buffer.len();
+            if result == CoderResult::InputEmpty {
+                break;
+            }
+            bytes = &bytes[read..];
+        }
     }
 }
 
@@ -1048,16 +1049,50 @@ mod tests {
     /// Fetch `body` from `offset` as the tool does: capture up to the
     /// offset plus the output limit, then decode and cut the capture.
     fn fetch_body_from(body: &str, max_output_bytes: usize, offset: usize) -> Value {
-        let captured = &body.as_bytes()[..(offset + max_output_bytes).min(body.len())];
+        let mut captured = CapturedBody::new("text/plain", offset + max_output_bytes + 4);
+        captured.decode(body.as_bytes(), true);
         fetch_text_output_value(
-            &captured_text(captured, captured.len() < body.len()),
-            "https://example.com/data.txt",
+            &captured.text,
+            "https://example.com",
             max_output_bytes,
             offset,
-            body.len(),
+            captured.total_bytes,
             &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
         )
         .expect("continuable text output")
+    }
+
+    #[test]
+    fn a_declared_legacy_charset_uses_decoded_continuation_offsets() {
+        for charset in ["ISO-8859-1", "windows-1252"] {
+            let mut offset = 0;
+            let mut read = String::new();
+            loop {
+                let mut body =
+                    CapturedBody::new(&format!("text/plain; Charset=\"{charset}\""), offset + 7);
+                for chunk in [b"caf\xe9 ".as_slice(), b"d\xe9j\xe0 \x80"] {
+                    body.decode(chunk, false);
+                }
+                body.decode(&[], true);
+                let value = fetch_text_output_value(
+                    &body.text,
+                    "https://example.com",
+                    3,
+                    offset,
+                    body.total_bytes,
+                    &retained("raw-body.txt", "text/plain"),
+                )
+                .unwrap();
+                read.push_str(value["output"].as_str().unwrap());
+                let Some(next) = value["next_offset_bytes"].as_u64() else {
+                    break;
+                };
+                offset = next as usize;
+                assert_eq!(offset, read.len());
+                assert_eq!(value["total_bytes"], json!("café déjà €".len()));
+            }
+            assert_eq!(read, "café déjà €");
+        }
     }
 
     /// A text body whose capture limit falls inside a character is read to
@@ -1083,15 +1118,17 @@ mod tests {
     }
 
     #[test]
-    fn complete_characters_end_drops_only_a_partial_last_character() {
+    fn utf8_decoding_keeps_a_character_split_across_chunks() {
         let emoji = "😀".as_bytes();
-        for cut in 1..4 {
-            let bytes = [b"ab".as_slice(), &emoji[..cut]].concat();
-            assert_eq!(complete_characters_end(&bytes), 2);
+        for split in 1..emoji.len() {
+            let mut body = CapturedBody::new("text/plain", 5);
+            body.decode(b"a", false);
+            body.decode(&emoji[..split], false);
+            body.decode(&emoji[split..], false);
+            body.decode(b"b", true);
+            assert_eq!(body.text, "a😀");
+            assert_eq!(body.total_bytes, 6);
         }
-        assert_eq!(complete_characters_end("ab😀".as_bytes()), 6);
-        assert_eq!(complete_characters_end(b"plain"), 5);
-        assert_eq!(complete_characters_end(b""), 0);
     }
 
     #[test]
