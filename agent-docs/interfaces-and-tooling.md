@@ -491,6 +491,12 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 | `openrouter` | false | as `openai` | true |
 | `codex`, `plugin` | false | plugin adapter: the field stays on the handed message only when accepted | true |
 
+- Settings: `POST /api/settings/provider-capabilities`
+  (`describe_provider_capabilities`, `settings.rs`) answers each protocol's
+  two defaults as `ProtocolDefault { answer, grounds }`; the model row
+  (`ProviderModelManagement.svelte`) shows them as its **Protocol default**
+  choice and sets or clears the model's own value in
+  `capabilities`, which a save carries whole.
 - `ProviderConfig::with_supplied_reasoning` (set in `startup.rs` provider
   construction) carries the resolved answer; `with_accepted_reasoning`
   strips `ProviderMessage.supplied_reasoning` before each adapter builds

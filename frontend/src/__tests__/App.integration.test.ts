@@ -176,6 +176,10 @@ vi.mock("../lib/api/operator", () => ({
 }));
 
 vi.mock("../lib/api/settings", () => ({
+  describeProviderCapabilities: vi.fn(async (request: { protocol: string }) => ({
+    sends_earlier_reasoning: request.protocol !== "plugin" && request.protocol !== "codex",
+    effort_levels: {},
+  })),
   discoverModels: vi.fn(),
   fetchSettings: vi.fn(),
   fetchProviderSecrets: vi.fn(),

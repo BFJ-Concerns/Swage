@@ -11,7 +11,7 @@ use futures::{Stream, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use swage_core::{
-    ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
+    ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
     EffortControl, FinishReason, NativeReasoning, NativeReasoningFormat,
     ProviderAttemptDestination, ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest,
     ToolCompletionResponse, ToolReplayPart,
@@ -21,6 +21,9 @@ use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
+};
+pub(crate) use swage_config::effort_control::{
+    is_openai_reasoning_model, openai_model_effort_capability as model_effort_capability,
 };
 
 /// The name this adapter's reasoning is kept under when its configuration
@@ -38,43 +41,6 @@ const OPENAI_REQUEST_DIVERGENCES: &[(&str, &str)] = &[(
 // ---------------------------------------------------------------------------
 // OpenAI wire types
 // ---------------------------------------------------------------------------
-
-/// The effort control OpenAI documents for its GPT reasoning models, shared
-/// by Chat Completions (`reasoning_effort`) and the Responses API
-/// (`reasoning.effort`): `none` through `xhigh`, where `none` is the
-/// model's own off. `max` is not a level the control accepts.
-pub(crate) fn openai_effort_capability() -> EffortCapability {
-    EffortCapability::Levels {
-        levels: vec![
-            Effort::Minimal,
-            Effort::Low,
-            Effort::Medium,
-            Effort::High,
-            Effort::Xhigh,
-        ],
-        can_disable: true,
-    }
-}
-
-/// Whether a model id names one of OpenAI's own reasoning models — the
-/// models the documented control is known to accept. The Chat Completions
-/// adapter also serves arbitrary OpenAI-compatible endpoints, whose models
-/// the adapter cannot vouch for: those answer `None`, and the catalogue's
-/// own declaration governs.
-pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase();
-    model.starts_with("gpt-5")
-        || model == "gpt-6"
-        || model.starts_with("gpt-6.")
-        || model.starts_with("gpt-6-")
-        || model.starts_with("o1")
-        || model.starts_with("o3")
-        || model.starts_with("o4")
-}
-
-pub(crate) fn model_effort_capability(model: &str) -> Option<EffortCapability> {
-    is_openai_reasoning_model(model).then(openai_effort_capability)
-}
 
 /// The `reasoning_effort` / `reasoning.effort` value for a resolved control.
 /// Expresses the control only — a level here is one the wire accepts.
@@ -1286,8 +1252,9 @@ impl LlmProvider for OpenAiProvider {
 mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
-    use swage_core::ReasoningReplay;
+    use swage_config::effort_control::openai_effort_capability;
     use swage_core::{ChatMessage, Role, ToolCall};
+    use swage_core::{Effort, ReasoningReplay};
 
     #[tokio::test]
     async fn captured_proxy_stream_preserves_usage_before_completion() {

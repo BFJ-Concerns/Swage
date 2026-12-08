@@ -2,6 +2,7 @@
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { ReasoningReplay } from "../../protocol/ReasoningReplay";
   import type { Effort } from "../../protocol/Effort";
+  import type { ProtocolDefault } from "../../protocol/ProtocolDefault";
   import type { DiscoveredModel, ModelSettings, SettingsResponse } from "../../types";
 
   interface Props {
@@ -12,6 +13,9 @@
     defaultModel: string;
     codexUsable: boolean;
     supportsReasoningReplay: boolean;
+    /** The protocol's answers for a row that sets neither; null until the gateway has answered. */
+    acceptsSuppliedReasoning: ProtocolDefault | null;
+    dropsEarlierReasoning: ProtocolDefault | null;
     selected: boolean;
     query: string;
     discoveredModels: DiscoveredModel[];
@@ -27,7 +31,7 @@
     ondiscoveradd: (model: DiscoveredModel) => void;
   }
 
-  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, supportsReasoningReplay, selected, query, discoveredModels, addedModelIds, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, ondiscoveradd }: Props = $props();
+  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, selected, query, discoveredModels, addedModelIds, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, ondiscoveradd }: Props = $props();
 
   const effortLabel = settingsLabels["models.*.default_effort"];
   const effortLabels: Record<Effort, string> = {
@@ -40,6 +44,29 @@
   function setReasoningReplay(model: ModelSettings, value: string): void {
     const replay = value === "" ? undefined : (value as ReasoningReplay);
     model.capabilities = { ...model.capabilities, reasoning_replay: replay };
+  }
+
+  const suppliedReasoningLabel = settingsLabels["models.*.capabilities.accepts_supplied_reasoning"];
+  const earlierReasoningLabel = settingsLabels["models.*.capabilities.drops_earlier_reasoning"];
+  type ReasoningAnswer = "accepts_supplied_reasoning" | "drops_earlier_reasoning";
+  const answerWords: Record<ReasoningAnswer, { yes: string; no: string }> = {
+    accepts_supplied_reasoning: { yes: "Accepted", no: "Not accepted" },
+    drops_earlier_reasoning: { yes: "Dropped", no: "Kept" },
+  };
+
+  /** The option that leaves a row to its protocol, naming the answer it then takes. */
+  function protocolDefaultLabel(field: ReasoningAnswer, answer: ProtocolDefault | null): string {
+    if (!answer) return "Protocol default";
+    return `Protocol default (${answer.answer ? answerWords[field].yes : answerWords[field].no})`;
+  }
+
+  /** Set one of a model's reasoning answers; "" leaves its protocol's default. */
+  function setReasoningAnswer(model: ModelSettings, field: ReasoningAnswer, value: string): void {
+    model.capabilities = { ...model.capabilities, [field]: value === "" ? undefined : value === "true" };
+  }
+
+  function answerValue(setting: boolean | null | undefined): string {
+    return setting === true ? "true" : setting === false ? "false" : "";
   }
 
   function addManual(): void {
@@ -76,6 +103,8 @@
           {#if supportsReasoningReplay}
             <label class="model-effort" title="Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back on every request wherever Swage knows the form the provider takes it in, which excludes Codex and a plugin's adapter."><span aria-hidden="true">{reasoningReplayLabel}</span><select aria-label={`${reasoningReplayLabel} for ${modelKey}`} value={model.capabilities?.reasoning_replay ?? ""} onchange={(event) => setReasoningReplay(model, event.currentTarget.value)}><option value="">Provider default</option><option value="every_request">Sent back</option><option value="tool_rounds">Within a turn only</option><option value="off">Not sent back</option></select></label>
           {/if}
+          <label class="model-effort" title={`Whether the model takes reasoning a plugin's step supplies on a reply, sent in its provider's own form.${acceptsSuppliedReasoning ? ` Protocol default: ${acceptsSuppliedReasoning.grounds}.` : ""}`}><span aria-hidden="true">{suppliedReasoningLabel}</span><select aria-label={`${suppliedReasoningLabel} for ${modelKey}`} value={answerValue(model.capabilities?.accepts_supplied_reasoning)} onchange={(event) => setReasoningAnswer(model, "accepts_supplied_reasoning", event.currentTarget.value)}><option value="">{protocolDefaultLabel("accepts_supplied_reasoning", acceptsSuppliedReasoning)}</option><option value="true">{answerWords.accepts_supplied_reasoning.yes}</option><option value="false">{answerWords.accepts_supplied_reasoning.no}</option></select></label>
+          <label class="model-effort" title={`Whether the provider drops reasoning from replies before the latest user message, so the model no longer sees it.${dropsEarlierReasoning ? ` Protocol default: ${dropsEarlierReasoning.grounds}.` : ""}`}><span aria-hidden="true">{earlierReasoningLabel}</span><select aria-label={`${earlierReasoningLabel} for ${modelKey}`} value={answerValue(model.capabilities?.drops_earlier_reasoning)} onchange={(event) => setReasoningAnswer(model, "drops_earlier_reasoning", event.currentTarget.value)}><option value="">{protocolDefaultLabel("drops_earlier_reasoning", dropsEarlierReasoning)}</option><option value="true">{answerWords.drops_earlier_reasoning.yes}</option><option value="false">{answerWords.drops_earlier_reasoning.no}</option></select></label>
           {#if defaultModel === modelKey}<span class="fact-strong">Default</span>{/if}
         </div>
         <div class="opt-row row-actions">

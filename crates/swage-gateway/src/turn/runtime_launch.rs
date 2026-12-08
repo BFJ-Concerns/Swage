@@ -29,21 +29,23 @@ pub(crate) fn effort_capability_for_model(
     catalogue_entry: &str,
     provider: Option<&dyn swage_provider::LlmProvider>,
 ) -> swage_core::EffortCapability {
-    use swage_config::Protocol;
-
     let entry = config.models.entries.get(catalogue_entry);
     let model = entry.map_or(catalogue_entry, |entry| &entry.model_id);
-    if let Some(declared) = entry.and_then(|entry| entry.capabilities.effort.clone()) {
-        return declared;
+    match entry.and_then(|entry| {
+        config
+            .providers
+            .entries
+            .get(&entry.provider_id)
+            .map(|endpoint| (endpoint, entry))
+    }) {
+        Some((endpoint, entry)) => endpoint
+            .protocol
+            .served_effort_capability(model, entry.capabilities.effort.clone()),
+        None => entry
+            .and_then(|entry| entry.capabilities.effort.clone())
+            .or_else(|| provider.and_then(|provider| provider.effort_capability(model)))
+            .unwrap_or(swage_core::EffortCapability::None),
     }
-    match entry.and_then(|entry| config.providers.entries.get(&entry.provider_id)) {
-        Some(endpoint) if endpoint.protocol == Protocol::Codex => {
-            crate::codex::effort_capability(model)
-        }
-        Some(endpoint) => swage_provider::documented_effort_capability(&endpoint.protocol, model),
-        None => provider.and_then(|provider| provider.effort_capability(model)),
-    }
-    .unwrap_or(swage_core::EffortCapability::None)
 }
 
 /// The effort a turn on `config`'s selected model would be served at when it

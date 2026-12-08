@@ -16,7 +16,8 @@ use crate::state::AppState;
 mod anthropic_discovery;
 
 pub use swage_protocol::client::settings::{
-    DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProviderSettings,
+    DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProtocolDefault,
+    ProviderCapabilitiesRequest, ProviderCapabilitiesResponse, ProviderSettings,
     RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
 };
 
@@ -156,23 +157,20 @@ pub(crate) struct ProviderOverview<'a> {
 }
 
 pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview<'_> {
-    let base_url = provider
-        .base_url
-        .as_deref()
-        .and_then(|url| url::Url::parse(url).ok())
-        .map(|mut url| {
-            let _ = url.set_password(None);
-            let _ = url.set_username("");
-            url.set_query(None);
-            url.set_fragment(None);
-            url.into()
-        });
     ProviderOverview {
         display_name: provider.display_name.as_deref(),
         protocol: &provider.protocol,
-        base_url,
+        base_url: provider.base_url.as_deref().and_then(told_base_url),
         has_credential: provider.has_credential,
     }
+}
+
+/// A Base URL as records and listings tell it: its origin alone, since some
+/// providers take a key in the URL's path, user, password or query.
+fn told_base_url(url: &str) -> Option<String> {
+    url::Url::parse(url.trim())
+        .ok()
+        .map(|parsed| parsed.origin().ascii_serialization())
 }
 
 pub(crate) fn configured_provider_protocol(
@@ -245,7 +243,7 @@ fn provider_snapshot(
     settings: &SettingsResponse,
     id: &str,
     include_default: bool,
-    credential_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    credential: Option<String>,
 ) -> Option<serde_json::Value> {
     let models: std::collections::BTreeMap<_, _> = settings
         .models
@@ -260,8 +258,8 @@ fn provider_snapshot(
     if let Some(provider) = provider {
         let mut visible = json!(provider);
         visible["base_url"] = json!(provider_overview(provider).base_url);
-        if let Some(updated_at) = credential_updated_at {
-            visible["api_key"] = json!(format!("Updated {}", updated_at.to_rfc3339()));
+        if let Some(credential) = credential {
+            visible["api_key"] = json!(credential);
         }
         view["providers"] = json!({ (id): visible });
     }
@@ -320,16 +318,31 @@ impl SettingsAudit<'_> {
                 Some(install_snapshot(self.after, default_provider.is_none())?),
             ),
             SettingsEntity::ModelProvider(id) => {
-                let include_default = default_provider == Some(id);
+                // A provider that gains or loses the default model shows it
+                // on both sides: the model it replaced, or the one that
+                // replaced it.
+                let lost_default = self
+                    .before
+                    .models
+                    .get(&self.before.default_model)
+                    .is_some_and(|model| model.provider_id == id);
+                let include_default = lost_default || default_provider == Some(id);
                 let rotation = self.rotations.get(id);
                 let mut prior = provider_snapshot(
                     self.before,
                     id,
                     include_default,
-                    rotation.map(|pair| pair.0),
+                    rotation.map(|pair| format!("Stored {}", pair.0.to_rfc3339())),
+                )
+                .or_else(|| {
+                    include_default.then(|| json!({ "default_model": self.before.default_model }))
+                });
+                let mut new = provider_snapshot(
+                    self.after,
+                    id,
+                    include_default,
+                    rotation.map(|pair| format!("Replaced {}", pair.1.to_rfc3339())),
                 );
-                let mut new =
-                    provider_snapshot(self.after, id, include_default, rotation.map(|pair| pair.1));
                 if let (Some(before), Some(after), Some(prior), Some(new)) = (
                     self.before.providers.get(id),
                     self.after.providers.get(id),
@@ -453,6 +466,12 @@ pub async fn save_settings(
                     baseline.models,
                     request.models,
                     &document.models,
+                )?;
+                request.generation_presets = apply_catalogue_edits(
+                    "Generation preset",
+                    baseline.generation_presets,
+                    request.generation_presets,
+                    &document.generation_presets,
                 )?;
                 if let Some(model) = request.models.get(&request.default_model) {
                     request.default_provider.clone_from(&model.provider_id);
@@ -757,21 +776,27 @@ pub async fn change_settings(
         rotations: &rotations,
     };
     let mut changed = audit.record(state, entity).await?;
-    if matches!(entity, SettingsEntity::Document) {
-        let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
-            .into_iter()
-            .flat_map(|settings| {
-                settings
-                    .providers
-                    .keys()
-                    .chain(settings.models.values().map(|model| &model.provider_id))
-            })
-            .collect();
-        for id in providers {
-            changed |= audit
-                .record(state, SettingsEntity::ModelProvider(id))
-                .await?;
-        }
+    // Every other provider the edit changed has its own record too: a
+    // page save can touch any of them, and moving the default model from
+    // one provider to another changes the provider that lost it.
+    let addressed = match entity {
+        SettingsEntity::Document => None,
+        SettingsEntity::ModelProvider(id) => Some(id),
+    };
+    let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
+        .into_iter()
+        .flat_map(|settings| {
+            settings
+                .providers
+                .keys()
+                .chain(settings.models.values().map(|model| &model.provider_id))
+        })
+        .filter(|id| Some(id.as_str()) != addressed)
+        .collect();
+    for id in providers {
+        changed |= audit
+            .record(state, SettingsEntity::ModelProvider(id))
+            .await?;
     }
     if changed {
         let _ = state
@@ -819,21 +844,19 @@ pub async fn discover_models(
     };
 
     let mut models = match provider.protocol {
-        swage_config::Protocol::OpenRouter => discover_openrouter_models().await?,
-        swage_config::Protocol::OpenAi | swage_config::Protocol::OpenAiResponses => {
-            if let Some(base_url) = provider.base_url.as_deref() {
-                let api_key = discovery_credential_for_endpoint(
-                    state,
-                    &provider_id,
-                    &provider,
-                    base_url,
-                    draft_api_key,
-                )
-                .await?;
-                discover_openai_compatible_models(base_url, api_key.as_deref()).await?
-            } else {
-                configured_models(&config.models, &provider_id)
-            }
+        swage_config::Protocol::OpenAi
+        | swage_config::Protocol::OpenAiResponses
+        | swage_config::Protocol::OpenRouter => {
+            let base_url = provider.request_base_url();
+            let api_key = discovery_credential_for_endpoint(
+                state,
+                &provider_id,
+                &provider,
+                base_url,
+                draft_api_key,
+            )
+            .await?;
+            discover_openai_compatible_models(&provider, api_key.as_deref()).await?
         }
         swage_config::Protocol::Plugin => {
             let adapter = provider
@@ -874,11 +897,7 @@ pub async fn discover_models(
             .map_err(|error| ApiError::validation(error.to_string()))?
         }
         swage_config::Protocol::Anthropic => {
-            let base_url = provider
-                .base_url
-                .as_deref()
-                .filter(|url| !url.trim().is_empty())
-                .unwrap_or(anthropic_discovery::DEFAULT_BASE_URL);
+            let base_url = provider.request_base_url();
             let api_key = discovery_credential_for_endpoint(
                 state,
                 &provider_id,
@@ -887,7 +906,7 @@ pub async fn discover_models(
                 draft_api_key,
             )
             .await?;
-            anthropic_discovery::discover_models(base_url, api_key.as_deref()).await?
+            anthropic_discovery::discover_models(&provider, api_key.as_deref()).await?
         }
         swage_config::Protocol::Google => configured_models(&config.models, &provider_id),
         swage_config::Protocol::Codex => {
@@ -936,6 +955,36 @@ pub async fn discover_models(
     Ok(ModelDiscoveryResponse {
         provider_id,
         models,
+    })
+}
+
+/// What a turn on a provider of `request.protocol` does with each model
+/// row: the effort levels it is served at as asked, and whether its earlier
+/// reasoning can be sent back. The Settings page asks this of rows it has
+/// not saved yet, and reads the same answers a turn does.
+pub fn describe_provider_capabilities(
+    request: ProviderCapabilitiesRequest,
+) -> Result<ProviderCapabilitiesResponse, ApiError> {
+    let protocol = configured_provider_protocol(&request.protocol)?;
+    let effort_levels = request
+        .models
+        .into_iter()
+        .map(|(key, model)| {
+            let levels = protocol
+                .served_effort_capability(&model.model_id, model.effort)
+                .levels_served_as_asked();
+            (key, levels)
+        })
+        .collect();
+    let protocol_default = |(answer, grounds): (bool, &str)| ProtocolDefault {
+        answer,
+        grounds: grounds.to_owned(),
+    };
+    Ok(ProviderCapabilitiesResponse {
+        sends_earlier_reasoning: protocol.supports_reasoning_replay(),
+        effort_levels,
+        accepts_supplied_reasoning: protocol_default(protocol.accepts_supplied_reasoning()),
+        drops_earlier_reasoning: protocol_default(protocol.drops_earlier_reasoning()),
     })
 }
 
@@ -1299,7 +1348,9 @@ async fn discovery_credential_for_endpoint(
 ) -> Result<Option<String>, ApiError> {
     let api_key = match draft_api_key {
         Some(key) => Some(key),
-        None => discovery_credential(state, provider).await,
+        None => crate::startup::provider_api_key(provider, &state.secret_manager)
+            .await
+            .map_err(|error| ApiError::validation(error.to_string()))?,
     };
     let verdict = swage_provider::PlaintextCredentialVerdict::judge(
         swage_provider::PlaintextExposure::of_request(base_url, api_key.is_some()),
@@ -1311,85 +1362,56 @@ async fn discovery_credential_for_endpoint(
     Ok(api_key)
 }
 
-/// Resolve the credential a discovery request should present, mirroring the
-/// runtime order: governed secret reference first, then the legacy
-/// environment-variable fallback. Discovery proceeds unauthenticated when
-/// neither resolves — the endpoint's own response reports whether it minds.
-async fn discovery_credential(
-    state: &AppState,
-    provider: &swage_config::ProviderEndpointConfig,
-) -> Option<String> {
-    if let Some(reference) = provider.api_key_secret_ref.as_deref() {
-        match state.secret_manager.resolve(reference).await {
-            Ok(resolved) => return Some(resolved.value),
-            Err(error) => {
-                tracing::warn!("model discovery could not resolve {reference}: {error}");
-            }
-        }
-    }
-    if let Some(api_key_env) = provider.api_key_env.as_deref()
-        && let Ok(value) = std::env::var(api_key_env)
-    {
-        return Some(value);
-    }
-    None
-}
-
 async fn discover_openai_compatible_models(
-    base_url: &str,
+    provider: &swage_config::ProviderEndpointConfig,
     api_key: Option<&str>,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
-    let client = reqwest::Client::new();
-    let mut last_error = None;
-
-    for url in openai_compatible_model_urls(base_url) {
-        let mut request = client.get(&url);
-        if let Some(api_key) = api_key {
-            request = request.bearer_auth(api_key);
-        }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                last_error = Some(format!("{url}: {error}"));
-                continue;
-            }
-        };
-
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            last_error = Some(format!("{url}: HTTP 404"));
-            continue;
-        }
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(ApiError::validation(format!(
-                "model discovery failed: {url} returned HTTP {status}: {body}"
-            )));
-        }
-
-        let body: serde_json::Value = response.json().await.map_err(|error| {
-            ApiError::validation(format!("model discovery response failed: {error}"))
-        })?;
-        return parse_openai_compatible_models(&body);
+    let url = listing_url(provider)?;
+    let endpoint = endpoint_origin(&url);
+    let mut request = reqwest::Client::new().get(url);
+    if let Some(api_key) = api_key {
+        request = request.bearer_auth(api_key);
     }
-
-    Err(ApiError::validation(format!(
-        "model discovery failed: {}",
-        last_error.unwrap_or_else(|| "no model endpoint candidates were available".to_string())
-    )))
+    let response = request.send().await.map_err(|error| {
+        ApiError::validation(format!(
+            "model discovery at {endpoint} failed: {}",
+            error.without_url()
+        ))
+    })?;
+    if !response.status().is_success() {
+        return Err(ApiError::validation(format!(
+            "model discovery at {endpoint} returned HTTP {}",
+            response.status()
+        )));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|error| {
+        ApiError::validation(format!(
+            "model discovery at {endpoint} answered with an unreadable listing: {}",
+            error.without_url()
+        ))
+    })?;
+    parse_openai_compatible_models(&body)
 }
 
-fn openai_compatible_model_urls(base_url: &str) -> Vec<String> {
-    let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Vec::new();
+/// The model listing for `provider`, at the address its turns' requests
+/// share (`swage_provider::model_listing_url`).
+pub(super) fn listing_url(
+    provider: &swage_config::ProviderEndpointConfig,
+) -> Result<reqwest::Url, ApiError> {
+    let invalid = || ApiError::validation("the provider's Base URL is not a valid address".into());
+    let url = swage_provider::model_listing_url(&provider.protocol, provider.request_base_url())
+        .ok_or_else(invalid)?;
+    let url = reqwest::Url::parse(url.trim()).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(invalid());
     }
+    Ok(url)
+}
 
-    let mut urls = vec![format!("{base}/models")];
-    if !base.ends_with("/v1") {
-        urls.push(format!("{base}/v1/models"));
-    }
-    urls
+/// An endpoint named by its origin alone, as a discovery error tells it:
+/// a key some providers take in the path or query stays out of the message.
+pub(super) fn endpoint_origin(url: &reqwest::Url) -> String {
+    url.origin().ascii_serialization()
 }
 
 fn parse_openai_compatible_models(
@@ -1414,44 +1436,6 @@ fn parse_openai_compatible_models(
                     .or_else(|| item.get("context_window"))
                     .and_then(|value| value.as_u64())
                     .and_then(|value| u32::try_from(value).ok()),
-            })
-        })
-        .collect();
-    Ok(models)
-}
-
-async fn discover_openrouter_models() -> Result<Vec<DiscoveredModel>, ApiError> {
-    let body: serde_json::Value = reqwest::Client::new()
-        .get("https://openrouter.ai/api/v1/models")
-        .send()
-        .await
-        .map_err(|error| ApiError::validation(format!("model discovery failed: {error}")))?
-        .json()
-        .await
-        .map_err(|error| {
-            ApiError::validation(format!("model discovery response failed: {error}"))
-        })?;
-
-    let models = body
-        .get("data")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let id = item.get("id")?.as_str()?.to_string();
-            let name = item
-                .get("name")
-                .and_then(|value| value.as_str())
-                .unwrap_or(&id)
-                .to_string();
-            let context_window = item
-                .get("context_length")
-                .and_then(|value| value.as_u64())
-                .and_then(|value| u32::try_from(value).ok());
-            Some(DiscoveredModel {
-                id,
-                name,
-                context_window,
             })
         })
         .collect();
@@ -1525,18 +1509,88 @@ mod tests {
         );
     }
 
+    #[test]
+    fn provider_capabilities_answer_draft_rows_as_a_turn_would_serve_them() {
+        use swage_core::{Effort, EffortCapability};
+        use swage_protocol::client::settings::{ModelCapabilitiesDraft, ProviderProtocol};
+
+        let row = |model_id: &str, effort: Option<EffortCapability>| ModelCapabilitiesDraft {
+            model_id: model_id.into(),
+            effort,
+        };
+        let budget = EffortCapability::Budget {
+            min_tokens: 128,
+            max_tokens: 4096,
+            can_disable: false,
+        };
+        let anthropic = describe_provider_capabilities(ProviderCapabilitiesRequest {
+            protocol: ProviderProtocol::Anthropic,
+            models: [
+                ("added".to_string(), row("claude-opus-5-5", None)),
+                (
+                    "budgeted".to_string(),
+                    row("claude-opus-5-5", Some(budget.clone())),
+                ),
+            ]
+            .into(),
+        })
+        .unwrap();
+        assert!(anthropic.sends_earlier_reasoning);
+        assert_eq!(
+            anthropic.effort_levels["added"],
+            [
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::Xhigh,
+                Effort::Max
+            ]
+        );
+        assert!(anthropic.effort_levels["budgeted"].is_empty());
+
+        let plugin = describe_provider_capabilities(ProviderCapabilitiesRequest {
+            protocol: ProviderProtocol::Plugin,
+            models: [
+                ("declared".to_string(), row("claude-opus-5-5", Some(budget))),
+                ("undeclared".to_string(), row("claude-opus-5-5", None)),
+            ]
+            .into(),
+        })
+        .unwrap();
+        assert!(!plugin.sends_earlier_reasoning);
+        // A plugin's adapter is handed the resolved control whatever its
+        // shape, and documents none of its own.
+        assert!(plugin.effort_levels["declared"].contains(&Effort::Xhigh));
+        assert!(plugin.effort_levels["undeclared"].is_empty());
+
+        // A row that sets neither reasoning answer takes its protocol's,
+        // and the page is told what each rests on.
+        let (accepts, accepts_grounds) =
+            swage_config::Protocol::Anthropic.accepts_supplied_reasoning();
+        assert_eq!(anthropic.accepts_supplied_reasoning.answer, accepts);
+        assert_eq!(
+            anthropic.accepts_supplied_reasoning.grounds,
+            accepts_grounds
+        );
+        let (drops, drops_grounds) = swage_config::Protocol::Plugin.drops_earlier_reasoning();
+        assert_eq!(plugin.drops_earlier_reasoning.answer, drops);
+        assert_eq!(plugin.drops_earlier_reasoning.grounds, drops_grounds);
+        let chat = describe_provider_capabilities(ProviderCapabilitiesRequest {
+            protocol: ProviderProtocol::OpenAi,
+            models: std::collections::BTreeMap::new(),
+        })
+        .unwrap();
+        assert!(chat.accepts_supplied_reasoning.answer);
+        assert!(!anthropic.accepts_supplied_reasoning.answer);
+    }
+
     #[tokio::test]
     async fn model_discovery_uses_configured_entries_for_providers_without_live_discovery() {
         use std::sync::Arc;
         use swage_config::{ModelEndpointConfig, Protocol, ProviderEndpointConfig};
 
         let mut config = swage_config::ResolvedConfig::default();
-        for (id, protocol) in [
-            ("google", Protocol::Google),
-            ("openai", Protocol::OpenAi),
-            ("responses", Protocol::OpenAiResponses),
-            ("empty", Protocol::Google),
-        ] {
+        for (id, protocol) in [("google", Protocol::Google), ("empty", Protocol::Google)] {
             config.providers.entries.insert(
                 id.into(),
                 ProviderEndpointConfig {
@@ -1573,7 +1627,7 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        for id in ["google", "openai", "responses"] {
+        for id in ["google"] {
             let all = discover_models(&state, id.into(), None, None)
                 .await
                 .unwrap();
@@ -1605,7 +1659,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let base_url = format!("http://{}/prefix/v1/", listener.local_addr().unwrap());
+        // A turn sends to `<base>/v1/messages`, so the listing is `<base>/v1/models`.
+        let base_url = format!("http://{}/prefix", listener.local_addr().unwrap());
         let endpoint = axum::Router::new().route(
             "/prefix/v1/models",
             axum::routing::get(
@@ -1663,7 +1718,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let endpoint = axum::Router::new().route(
             "/v1/models",
             axum::routing::get(|| async {
@@ -1705,6 +1760,86 @@ mod tests {
         assert_eq!(response.models[0].name, "Live Model");
         assert_eq!(response.models[0].context_window, Some(8192));
         server.abort();
+    }
+
+    /// A failed listing names the endpoint by its origin, so a key carried
+    /// in the Base URL's path stays out of the message, and leaves the
+    /// endpoint's own reply out of it.
+    #[tokio::test]
+    async fn a_failed_discovery_names_the_endpoint_by_its_origin() {
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                "secret-echo in the reply",
+            )
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        for protocol in ["openai", "openai-responses", "openrouter", "anthropic"] {
+            let draft = serde_json::from_value(json!({
+                "protocol": protocol, "base_url": format!("{origin}/key-in-path/v1")
+            }))
+            .unwrap();
+            let message = discover_models(&state, "draft".into(), None, Some(draft))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains(&format!("model discovery at {origin} returned HTTP 401")),
+                "{message}"
+            );
+            assert!(!message.contains("key-in-path"), "{message}");
+            assert!(!message.contains("secret-echo"), "{message}");
+        }
+        server.abort();
+    }
+
+    /// Discovery takes the key a turn would send, so a provider whose
+    /// environment credential is missing fails discovery as it would fail
+    /// a turn, on every protocol that lists models from its endpoint.
+    #[tokio::test]
+    async fn discovery_fails_where_a_turn_would_have_no_key() {
+        use std::sync::Arc;
+
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        for protocol in ["openai", "openai-responses", "openrouter", "anthropic"] {
+            let draft = serde_json::from_value(json!({
+                "protocol": protocol,
+                "base_url": "http://127.0.0.1:9/probe",
+                "api_key_env": "SWAGE_DISCOVERY_TEST_MISSING_KEY",
+            }))
+            .unwrap();
+            let message = discover_models(&state, "probe".into(), None, Some(draft))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("SWAGE_DISCOVERY_TEST_MISSING_KEY"),
+                "{protocol}: {message}"
+            );
+        }
     }
 
     /// Model discovery sends the provider's credential to its base URL, so
@@ -1969,6 +2104,7 @@ mod tests {
             providers: stale.providers.clone(),
             default_model: stale.default_model.clone(),
             models: stale.models.clone(),
+            generation_presets: stale.generation_presets.clone(),
         });
         stale.providers.get_mut("local").unwrap().display_name = Some("Local gateway".into());
 
@@ -1989,6 +2125,125 @@ mod tests {
             saved.providers["local"].display_name.as_deref(),
             Some("Local gateway")
         );
+    }
+
+    /// A page that has not seen a model bound to a new generation preset
+    /// elsewhere saves its own edit, and the model keeps its preset.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_keeps_a_generation_preset_added_elsewhere() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let initial = save_settings(&state, succession_settings_request(None))
+            .await
+            .unwrap();
+
+        let mut stale = saved_document(&initial);
+        stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            default_provider: stale.default_provider.clone(),
+            providers: stale.providers.clone(),
+            default_model: stale.default_model.clone(),
+            models: stale.models.clone(),
+            generation_presets: stale.generation_presets.clone(),
+        });
+        stale.providers.get_mut("local").unwrap().display_name = Some("Local gateway".into());
+
+        let mut elsewhere = saved_document(&initial);
+        elsewhere.generation_presets.insert(
+            "careful".into(),
+            serde_json::from_value(json!({"max_tokens": null, "temperature": 0.2})).unwrap(),
+        );
+        elsewhere.models.get_mut("kept").unwrap().generation_preset = Some("careful".into());
+        save_settings(&state, elsewhere).await.unwrap();
+
+        let saved = save_settings(&state, stale).await.unwrap();
+        assert_eq!(
+            saved.models["kept"].generation_preset.as_deref(),
+            Some("careful")
+        );
+        assert!(saved.generation_presets.contains_key("careful"));
+        assert_eq!(
+            saved.providers["local"].display_name.as_deref(),
+            Some("Local gateway")
+        );
+    }
+
+    /// A model's two reasoning answers, in a capabilities block that holds
+    /// nothing else, are kept through a save that edits something else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_keeps_a_models_reasoning_answers_through_an_unrelated_edit() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut request = succession_settings_request(None);
+        request.models.get_mut("kept").unwrap().capabilities =
+            swage_protocol::client::settings::ModelCapabilitiesConfig {
+                accepts_supplied_reasoning: Some(true),
+                drops_earlier_reasoning: Some(false),
+                ..Default::default()
+            };
+        let initial = save_settings(&state, request).await.unwrap();
+
+        let mut edit = saved_document(&initial);
+        edit.providers.get_mut("local").unwrap().display_name = Some("Local gateway".into());
+        let saved = save_settings(&state, edit).await.unwrap();
+
+        let capabilities = &saved.models["kept"].capabilities;
+        assert_eq!(capabilities.accepts_supplied_reasoning, Some(true));
+        assert_eq!(capabilities.drops_earlier_reasoning, Some(false));
+        let reloaded = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .unwrap();
+        let kept = &reloaded.models.entries["kept"].capabilities;
+        assert_eq!(kept.accepts_supplied_reasoning, Some(true));
+        assert_eq!(kept.drops_earlier_reasoning, Some(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_refuses_a_default_effort_no_request_would_carry() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut request = succession_settings_request(None);
+        request.models.get_mut("kept").unwrap().default_effort =
+            Some(swage_protocol::client::settings::Effort::High);
+        let error = save_settings(&state, request).await.unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("models.entries.kept.default_effort")
+                && error.message().contains("remove the setting"),
+            "{}",
+            error.message()
+        );
+        assert!(!global_config_path(&state.config_root).exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2016,6 +2271,7 @@ mod tests {
             providers: removal.providers.clone(),
             default_model: removal.default_model.clone(),
             models: removal.models.clone(),
+            generation_presets: removal.generation_presets.clone(),
         });
         removal.default_provider.clear();
         removal.providers.clear();
@@ -2180,6 +2436,27 @@ mod tests {
             "rotated-fixture-key"
         );
         assert!(after.revealed_value.is_none());
+        let events = state.storage.list_audit_events().await.unwrap();
+        let rotation = events
+            .iter()
+            .find(|event| event.entity_kind == "model_provider" && event.entity_id == "local")
+            .unwrap();
+        let key = |side: &str| {
+            rotation.metadata[side]["providers"]["local"]["api_key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(
+            key("prior_state").starts_with("Stored "),
+            "{}",
+            key("prior_state")
+        );
+        assert!(
+            key("new_state").starts_with("Replaced "),
+            "{}",
+            key("new_state")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2426,8 +2703,8 @@ mod tests {
             json!([{
                 "path": ["providers", "local", "base_url"],
                 "label": "Providers › local › Base URL",
-                "prior": "https://127.0.0.1:65535/v1",
-                "new": "https://127.0.0.1:65535/v1 (redacted details changed)",
+                "prior": "https://127.0.0.1:65535",
+                "new": "https://127.0.0.1:65535 (redacted details changed)",
             }])
         );
         assert!(
@@ -2440,6 +2717,59 @@ mod tests {
             Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
         ));
         assert!(signals.try_recv().is_err());
+    }
+
+    /// A key carried in the Base URL's path stays out of the record, and a
+    /// default model moved to a new provider reads, on both providers'
+    /// records, from the model it replaced to the one that replaced it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_records_keep_the_path_out_and_show_a_moved_default() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        save_settings(&state, succession_settings_request(None))
+            .await
+            .unwrap();
+        let mut moved = succession_settings_request(None);
+        let mut remote = moved.providers["local"].clone();
+        remote.base_url = Some("https://127.0.0.1:65535/fixture-path-key/v1".into());
+        moved.providers.insert("remote".into(), remote);
+        let mut fresh = moved.models["kept"].clone();
+        fresh.provider_id = "remote".into();
+        moved.models.insert("fresh".into(), fresh);
+        moved.default_model = "fresh".into();
+        moved.default_provider = "remote".into();
+        save_settings(&state, moved).await.unwrap();
+
+        // Newest first.
+        let events = state.storage.list_audit_events().await.unwrap();
+        let latest = |id: &str| {
+            events
+                .iter()
+                .find(|event| event.entity_kind == "model_provider" && event.entity_id == id)
+                .unwrap()
+                .metadata
+                .clone()
+        };
+        let remote = latest("remote");
+        assert!(!remote.to_string().contains("fixture-path-key"), "{remote}");
+        assert_eq!(
+            remote["new_state"]["providers"]["remote"]["base_url"],
+            "https://127.0.0.1:65535"
+        );
+        assert_eq!(remote["prior_state"]["default_model"], "kept");
+        assert_eq!(remote["new_state"]["default_model"], "fresh");
+        let local = latest("local");
+        assert_eq!(local["prior_state"]["default_model"], "kept");
+        assert_eq!(local["new_state"]["default_model"], "fresh");
     }
 
     #[tokio::test]
@@ -2849,21 +3179,6 @@ mod tests {
     }
 
     #[test]
-    fn openai_compatible_model_urls_accept_v1_and_plain_roots() {
-        assert_eq!(
-            openai_compatible_model_urls("http://127.0.0.1:8080/v1"),
-            vec!["http://127.0.0.1:8080/v1/models"]
-        );
-        assert_eq!(
-            openai_compatible_model_urls("http://127.0.0.1:8080"),
-            vec![
-                "http://127.0.0.1:8080/models",
-                "http://127.0.0.1:8080/v1/models"
-            ]
-        );
-    }
-
-    #[test]
     fn parse_openai_compatible_models_reads_openai_shape() {
         let models = parse_openai_compatible_models(&json!({
             "data": [
@@ -3012,7 +3327,10 @@ mod tests {
                 default_effort: Some(swage_protocol::client::settings::Effort::Low),
                 capabilities: swage_config::ModelCapabilitiesConfig {
                     reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
-                    effort: None,
+                    effort: Some(swage_core::EffortCapability::Levels {
+                        levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                        can_disable: false,
+                    }),
                     output_limit: None,
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
@@ -3063,7 +3381,10 @@ mod tests {
                     default_effort: Some(swage_protocol::client::settings::Effort::High),
                     capabilities: swage_protocol::client::settings::ModelCapabilitiesConfig {
                         reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
-                        effort: None,
+                        effort: Some(swage_core::EffortCapability::Levels {
+                            levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                            can_disable: false,
+                        }),
                         output_limit: None,
                         accepts_supplied_reasoning: None,
                         drops_earlier_reasoning: None,

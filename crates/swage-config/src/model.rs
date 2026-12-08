@@ -168,6 +168,21 @@ impl ModelEndpointConfig {
     }
 }
 
+impl ProviderEndpointConfig {
+    /// The base a turn's adapter joins its request paths to: the configured
+    /// Base URL, else the protocol's own public endpoint. Empty for Codex and
+    /// plugin providers, which have no default.
+    pub fn request_base_url(&self) -> &str {
+        self.base_url.as_deref().unwrap_or(match self.protocol {
+            Protocol::OpenAi | Protocol::OpenAiResponses => "https://api.openai.com/v1",
+            Protocol::Anthropic => "https://api.anthropic.com",
+            Protocol::Google => "https://generativelanguage.googleapis.com",
+            Protocol::OpenRouter => "https://openrouter.ai/api/v1",
+            Protocol::Codex | Protocol::Plugin => "",
+        })
+    }
+}
+
 impl Protocol {
     /// Whether Swage can send this protocol's earlier reasoning back.
     pub fn supports_reasoning_replay(&self) -> bool {
@@ -178,6 +193,27 @@ impl Protocol {
             | Self::Google
             | Self::OpenRouter => true,
             Self::Codex | Self::Plugin => false,
+        }
+    }
+
+    /// Whether this protocol's adapter puts the effort control `capability`
+    /// describes into a request. The Anthropic and OpenAI-family adapters
+    /// send a named level, Gemini a thinking budget, and Codex a named level
+    /// with no off switch; a plugin's adapter is handed the resolved control
+    /// whatever its shape. A capability the adapter would drop is one the
+    /// product cannot honour.
+    pub fn carries_effort(&self, capability: &swage_core::EffortCapability) -> bool {
+        use swage_core::EffortCapability;
+
+        match (self, capability) {
+            (_, EffortCapability::None) | (Self::Plugin, _) => true,
+            (
+                Self::OpenAi | Self::OpenAiResponses | Self::Anthropic | Self::OpenRouter,
+                EffortCapability::Levels { .. },
+            ) => true,
+            (Self::Google, EffortCapability::Budget { .. }) => true,
+            (Self::Codex, EffortCapability::Levels { can_disable, .. }) => !can_disable,
+            _ => false,
         }
     }
 

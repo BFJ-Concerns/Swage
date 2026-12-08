@@ -544,7 +544,8 @@ pub struct SettingsResponse {
     pub can_restart: bool,
 }
 
-/// Providers, models and defaults the Settings page read before editing.
+/// Providers, models, generation presets and defaults the Settings page
+/// read before editing.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCatalogueBaseline {
@@ -552,6 +553,7 @@ pub struct ModelCatalogueBaseline {
     pub providers: HashMap<String, SaveProviderSettings>,
     pub default_model: String,
     pub models: HashMap<String, ModelSettings>,
+    pub generation_presets: HashMap<String, GenerationPresetConfig>,
 }
 
 /// A general settings save. The sandbox and approval requirements are saved
@@ -592,6 +594,53 @@ pub struct ModelDiscoveryResponse {
     pub provider_id: String,
     pub models: Vec<DiscoveredModel>,
 }
+/// A provider's protocol and model rows as the Settings page holds them,
+/// saved or not, to be answered with what a turn on that provider does
+/// with each model.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCapabilitiesRequest {
+    pub protocol: ProviderProtocol,
+    /// Model rows keyed as in the catalogue.
+    pub models: BTreeMap<String, ModelCapabilitiesDraft>,
+}
+
+/// One model row: the model the provider serves, and the effort control the
+/// row declares, if it declares one.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct ModelCapabilitiesDraft {
+    pub model_id: String,
+    #[serde(default)]
+    pub effort: Option<EffortCapability>,
+}
+
+/// What a turn on the provider does with each model row.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProviderCapabilitiesResponse {
+    /// Whether the provider can be sent a model's earlier reasoning, and so
+    /// whether a row's earlier-reasoning setting can be honoured.
+    pub sends_earlier_reasoning: bool,
+    /// The effort levels each row's model is served at as asked, lowest
+    /// first; empty where the provider's requests carry no effort for it.
+    pub effort_levels: BTreeMap<String, Vec<Effort>>,
+    /// Whether a model on the provider takes reasoning a plugin's step
+    /// supplies, where its row sets nothing.
+    pub accepts_supplied_reasoning: ProtocolDefault,
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message, where a row sets nothing.
+    pub drops_earlier_reasoning: ProtocolDefault,
+}
+
+/// The answer a provider's protocol gives a model that sets nothing of its
+/// own, and what that answer rests on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProtocolDefault {
+    pub answer: bool,
+    pub grounds: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct RestartStatusResponse {

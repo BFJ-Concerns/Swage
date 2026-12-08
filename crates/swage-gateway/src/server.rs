@@ -655,6 +655,10 @@ pub fn build_router(state: AppState) -> Router {
                 .post(handlers::providers::discover_draft_provider_models),
         )
         .route(
+            "/api/settings/provider-capabilities",
+            post(handlers::providers::describe_provider_capabilities),
+        )
+        .route(
             "/api/settings/providers/{id}/sign-in",
             get(handlers::providers::provider_sign_in_state)
                 .post(handlers::providers::start_provider_sign_in)

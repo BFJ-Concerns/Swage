@@ -11,10 +11,7 @@ use swage_agent::{
     extraction::{extract_json_values, mask_reply_secrets},
 };
 use swage_codex::{AppServerClient, ClientError, ContentItem, DynamicToolSpec, ToolCallResponse};
-use swage_core::{
-    ChatMessage, Effort, EffortCapability, EffortControl, FinishReason, ResolvedEffort, Role,
-    StorageError,
-};
+use swage_core::{ChatMessage, EffortControl, FinishReason, ResolvedEffort, Role, StorageError};
 use swage_storage::{
     model::{AppendMessage, NewAuditEvent, NewToolCall, ThreadState, TurnState},
     store::Storage,
@@ -163,19 +160,6 @@ pub struct CodexTurnRequest {
     /// context the thread is handed, and after each completed round, whose
     /// text is held while any step is served there.
     pub model_call_steps: Option<Arc<dyn ModelCallSteps>>,
-}
-
-/// Codex's app-server accepts the documented named per-turn effort control
-/// for current Codex models. Other route model ids defer to the catalogue.
-pub fn effort_capability(model: &str) -> Option<EffortCapability> {
-    model
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("gpt-5.")
-        .then_some(EffortCapability::Levels {
-            levels: vec![Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh],
-            can_disable: false,
-        })
 }
 
 fn codex_effort(control: EffortControl) -> Option<String> {
@@ -1157,6 +1141,7 @@ fn provider_error(error: swage_codex::ClientError) -> AgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swage_core::Effort;
     use swage_storage::{NewTurn, SessionStore, ThreadStore, TurnStore};
     use swage_tool::permission::RequireApprovalEntry;
     use swage_tool::tool::Tool;
@@ -1634,7 +1619,8 @@ mod tests {
         ] {
             let resolved = swage_core::resolve_effort(
                 requested,
-                &effort_capability("gpt-5.3-codex").expect("documented Codex model"),
+                &swage_config::effort_control::codex_effort_capability("gpt-5.3-codex")
+                    .expect("documented Codex model"),
             );
             let notifications = successful_turn_notifications();
             let scenario = json!({"keepOpen":true,"steps":[

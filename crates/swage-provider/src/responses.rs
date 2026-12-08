@@ -1276,8 +1276,8 @@ fn content_bytes(value: &Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::openai_effort_capability;
     use crate::test_support::{empty_completion_request, local_provider_config};
+    use swage_config::effort_control::openai_effort_capability;
     use swage_core::ReasoningReplay;
     use swage_core::{ChatMessage, Role, ToolCall};
 

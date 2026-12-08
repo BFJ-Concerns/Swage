@@ -613,25 +613,25 @@ pub(crate) async fn create_voice_provider(
     }
 }
 
-fn provider_base_url(config: &swage_config::ProviderEndpointConfig) -> &str {
-    config.base_url.as_deref().unwrap_or(match config.protocol {
-        swage_config::Protocol::OpenAi | swage_config::Protocol::OpenAiResponses => {
-            "https://api.openai.com/v1"
-        }
-        swage_config::Protocol::Anthropic => "https://api.anthropic.com",
-        swage_config::Protocol::Google => "https://generativelanguage.googleapis.com",
-        swage_config::Protocol::OpenRouter => "https://openrouter.ai/api/v1",
-        swage_config::Protocol::Codex | swage_config::Protocol::Plugin => "",
-    })
-}
-
 async fn resolve_provider_config(
     provider: &swage_config::ProviderEndpointConfig,
     model: &swage_config::ModelEndpointConfig,
     secret_manager: &crate::secret::SecretManager,
 ) -> Result<swage_provider::ProviderConfig, swage_core::ProviderError> {
-    let base_url = provider_base_url(provider).to_string();
+    let base_url = provider.request_base_url().to_string();
+    Ok(match provider_api_key(provider, secret_manager).await? {
+        Some(api_key) => swage_provider::ProviderConfig::new(api_key, &model.model_id, base_url),
+        None => swage_provider::ProviderConfig::keyless(&model.model_id, base_url),
+    })
+}
 
+/// The key sent to `provider`'s endpoint, by turns and model discovery
+/// alike: its governed credential, which must be stored as a provider key,
+/// else the environment variable it names, else none.
+pub(crate) async fn provider_api_key(
+    provider: &swage_config::ProviderEndpointConfig,
+    secret_manager: &crate::secret::SecretManager,
+) -> Result<Option<String>, swage_core::ProviderError> {
     if let Some(reference) = provider.api_key_secret_ref.as_deref() {
         let resolved = secret_manager.resolve(reference).await.map_err(|error| {
             swage_core::ProviderError::Auth {
@@ -646,28 +646,16 @@ async fn resolve_provider_config(
                 ),
             });
         }
-        return Ok(swage_provider::ProviderConfig::new(
-            resolved.value,
-            &model.model_id,
-            base_url,
-        ));
+        return Ok(Some(resolved.value));
     }
-
     if let Some(api_key_env) = provider.api_key_env.as_deref() {
-        let api_key = std::env::var(api_key_env).map_err(|_| swage_core::ProviderError::Auth {
-            provider: format!("environment variable '{api_key_env}' is not set"),
-        })?;
-        return Ok(swage_provider::ProviderConfig::new(
-            api_key,
-            &model.model_id,
-            base_url,
-        ));
+        return std::env::var(api_key_env)
+            .map(Some)
+            .map_err(|_| swage_core::ProviderError::Auth {
+                provider: format!("environment variable '{api_key_env}' is not set"),
+            });
     }
-
-    Ok(swage_provider::ProviderConfig::keyless(
-        &model.model_id,
-        base_url,
-    ))
+    Ok(None)
 }
 
 async fn create_telegram_client(
@@ -1269,7 +1257,7 @@ fn same_connection(
     let resolved =
         |endpoint: &swage_config::ProviderEndpointConfig| swage_config::ProviderEndpointConfig {
             display_name: None,
-            base_url: Some(provider_base_url(endpoint).to_owned()),
+            base_url: Some(endpoint.request_base_url().to_owned()),
             ..endpoint.clone()
         };
     resolved(a) == resolved(b)
@@ -1286,7 +1274,7 @@ pub(crate) fn selected_provider_route(config: &swage_config::ResolvedConfig) -> 
     Some(format!(
         "provider '{}' at {}",
         model.provider_id,
-        provider_base_url(provider)
+        provider.request_base_url()
     ))
 }
 
@@ -1400,7 +1388,7 @@ async fn create_provider_with_retry(
                 );
                 ProviderConfig::keyless(
                     &model_endpoint.model_id,
-                    provider_base_url(provider_endpoint),
+                    provider_endpoint.request_base_url(),
                 )
             }
         };

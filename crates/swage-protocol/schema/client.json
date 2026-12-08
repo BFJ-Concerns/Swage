@@ -1838,6 +1838,7 @@
             "read",
             "write"
           ],
+          "description": "What the topic's sessions may do in the folder. Left out, they may\nread it and change its files; an empty list lets them read it alone.",
           "items": {
             "type": "string"
           },
@@ -3818,15 +3819,45 @@
       },
       "type": "object"
     },
+    "ModelCapabilitiesDraft": {
+      "additionalProperties": false,
+      "description": "One model row: the model the provider serves, and the effort control the\nrow declares, if it declares one.",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "model_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model_id"
+      ],
+      "type": "object"
+    },
     "ModelCatalogueBaseline": {
       "additionalProperties": false,
-      "description": "Providers, models and defaults the Settings page read before editing.",
+      "description": "Providers, models, generation presets and defaults the Settings page\nread before editing.",
       "properties": {
         "default_model": {
           "type": "string"
         },
         "default_provider": {
           "type": "string"
+        },
+        "generation_presets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GenerationPresetConfig"
+          },
+          "type": "object"
         },
         "models": {
           "additionalProperties": {
@@ -3845,7 +3876,8 @@
         "default_provider",
         "providers",
         "default_model",
-        "models"
+        "models",
+        "generation_presets"
       ],
       "type": "object"
     },
@@ -4853,6 +4885,22 @@
       ],
       "type": "object"
     },
+    "ProtocolDefault": {
+      "description": "The answer a provider's protocol gives a model that sets nothing of its\nown, and what that answer rests on.",
+      "properties": {
+        "answer": {
+          "type": "boolean"
+        },
+        "grounds": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer",
+        "grounds"
+      ],
+      "type": "object"
+    },
     "ProvidedHook": {
       "description": "A hook a plugin attaches: where, and what it may do there.",
       "properties": {
@@ -5018,6 +5066,61 @@
         "route_id",
         "started_at_ms",
         "outcome"
+      ],
+      "type": "object"
+    },
+    "ProviderCapabilitiesRequest": {
+      "additionalProperties": false,
+      "description": "A provider's protocol and model rows as the Settings page holds them,\nsaved or not, to be answered with what a turn on that provider does\nwith each model.",
+      "properties": {
+        "models": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelCapabilitiesDraft"
+          },
+          "description": "Model rows keyed as in the catalogue.",
+          "type": "object"
+        },
+        "protocol": {
+          "$ref": "#/$defs/ProviderProtocol"
+        }
+      },
+      "required": [
+        "protocol",
+        "models"
+      ],
+      "type": "object"
+    },
+    "ProviderCapabilitiesResponse": {
+      "description": "What a turn on the provider does with each model row.",
+      "properties": {
+        "accepts_supplied_reasoning": {
+          "$ref": "#/$defs/ProtocolDefault",
+          "description": "Whether a model on the provider takes reasoning a plugin's step\nsupplies, where its row sets nothing."
+        },
+        "drops_earlier_reasoning": {
+          "$ref": "#/$defs/ProtocolDefault",
+          "description": "Whether the provider drops reasoning from replies before the latest\nuser message, where a row sets nothing."
+        },
+        "effort_levels": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/Effort"
+            },
+            "type": "array"
+          },
+          "description": "The effort levels each row's model is served at as asked, lowest\nfirst; empty where the provider's requests carry no effort for it.",
+          "type": "object"
+        },
+        "sends_earlier_reasoning": {
+          "description": "Whether the provider can be sent a model's earlier reasoning, and so\nwhether a row's earlier-reasoning setting can be honoured.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sends_earlier_reasoning",
+        "effort_levels",
+        "accepts_supplied_reasoning",
+        "drops_earlier_reasoning"
       ],
       "type": "object"
     },
@@ -14299,6 +14402,12 @@
     "propose_turn_graph_request": {
       "$ref": "#/$defs/ProposeTurnGraphRequest"
     },
+    "provider_capabilities": {
+      "$ref": "#/$defs/ProviderCapabilitiesResponse"
+    },
+    "provider_capabilities_request": {
+      "$ref": "#/$defs/ProviderCapabilitiesRequest"
+    },
     "provider_sign_in_state": {
       "$ref": "#/$defs/ProviderSignInState"
     },
@@ -14621,6 +14730,8 @@
     "page_token_query",
     "save_security_settings",
     "model_discovery",
+    "provider_capabilities_request",
+    "provider_capabilities",
     "save_provider_settings",
     "restart_status",
     "provider_sign_in_state",

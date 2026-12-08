@@ -69,6 +69,8 @@ pub struct CreateWorkspaceAttachmentRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub active_session_id: Option<Uuid>,
+    /// What the topic's sessions may do in the folder. Left out, they may
+    /// read it and change its files; an empty list lets them read it alone.
     #[serde(default = "default_workspace_permissions")]
     #[ts(optional, as = "Option<_>")]
     pub permissions: Vec<String>,
