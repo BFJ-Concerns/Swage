@@ -209,9 +209,27 @@ async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() 
     let mut vision = text_only.clone();
     vision.capabilities.reads_images = None;
     config.models.entries.insert("vision".into(), vision);
+    // The selected model's adapter is built for real; it reaches a loopback
+    // listener that keeps what the request carried.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.providers.entries.get_mut("openai").unwrap().base_url =
+        Some(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let received = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt as _;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 8192];
+        while !String::from_utf8_lossy(&request).contains("cG5nLWJ5dGVz") {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    });
     let (state, session_id) =
         make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
-    // Uploads are kept for whichever model a session uses.
+    // The default model's answer does not narrow what uploads are kept.
     assert!(state.workflow_capabilities.vision());
 
     let image = || {
@@ -264,6 +282,14 @@ async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() 
         assert!(!refused(error), "{error}");
     }
     assert!(!storage.db.lock().await.messages.is_empty());
+    let request = tokio::time::timeout(Duration::from_secs(10), received)
+        .await
+        .expect("the selected model is asked")
+        .unwrap();
+    assert!(
+        request.contains("cG5nLWJ5dGVz"),
+        "the request carries the image: {request}"
+    );
 }
 
 fn google_vision_config() -> swage_config::ResolvedConfig {
