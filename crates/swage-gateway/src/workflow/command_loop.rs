@@ -28,6 +28,7 @@ use super::budget::{
     RouteAdmission, RouteTokenBudgetState, closing_partition_remaining,
     completed_fallback_agent_usage_before, record_agent_budget_refusal, route_is_exhausted,
     route_was_winding_down_before, terminal_budget_reading, token_reservation_per_call,
+    wind_down_reading,
 };
 use super::captured_sources::complete_captured_sources;
 use super::child_run::{
@@ -705,14 +706,7 @@ async fn run_host_commands_inner(
                             let reserve = route_limit.reserved_closing_tokens.unwrap_or(0);
                             let closing_limit = transition_spent.saturating_add(reserve);
                             drop(accounting);
-                            let reading = serde_json::json!({
-                                "spent": transition_spent,
-                                "remaining": 0,
-                                "working_remaining": 0,
-                                "closing_remaining": reserve,
-                                "closing_limit": closing_limit,
-                                "winding_down": true,
-                            });
+                            let reading = wind_down_reading(Some(route), transition_spent, reserve);
                             match state
                                 .complete_workflow_journal_entry(entry.id, reading)
                                 .await
@@ -761,13 +755,7 @@ async fn run_host_commands_inner(
                                 .0
                                 .saturating_add(accounting.replayed_working_credit);
                         let reserve = budget.reserved_closing_tokens.unwrap_or(0);
-                        let reading = serde_json::json!({
-                            "spent": transition_spent,
-                            "remaining": 0,
-                            "working_remaining": 0,
-                            "closing_remaining": reserve,
-                            "winding_down": true,
-                        });
+                        let reading = wind_down_reading(None, transition_spent, reserve);
                         match state
                             .complete_workflow_journal_entry(entry.id, reading)
                             .await
@@ -837,14 +825,7 @@ async fn run_host_commands_inner(
                         drop(accounting);
                         seq.fetch_add(1, Ordering::SeqCst);
                         let result = if transition {
-                            let reading = serde_json::json!({
-                                "spent": transition_spent,
-                                "remaining": 0,
-                                "working_remaining": 0,
-                                "closing_remaining": reserve,
-                                "closing_limit": closing_limit,
-                                "winding_down": true,
-                            });
+                            let reading = wind_down_reading(Some(route), transition_spent, reserve);
                             let recorded = match state
                                 .create_workflow_journal_intent(NewWorkflowJournalIntent {
                                     run_id,
@@ -933,13 +914,7 @@ async fn run_host_commands_inner(
                             if working_available < reservation {
                                 seq.fetch_add(1, Ordering::SeqCst);
                                 let transition_spent = accounting.spent;
-                                let reading = serde_json::json!({
-                                    "spent": transition_spent,
-                                    "remaining": 0,
-                                    "working_remaining": 0,
-                                    "closing_remaining": reserve,
-                                    "winding_down": true,
-                                });
+                                let reading = wind_down_reading(None, transition_spent, reserve);
                                 let recorded = match state
                                     .create_workflow_journal_intent(NewWorkflowJournalIntent {
                                         run_id,

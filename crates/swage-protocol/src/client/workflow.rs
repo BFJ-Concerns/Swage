@@ -837,6 +837,14 @@ pub struct WorkflowEffectDetail {
     pub idempotency_key: Uuid,
 }
 
+/// The token ledger whose working allowance triggered wind-down.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkflowBudgetLedger {
+    Fallback,
+    ProviderRoute { provider_route: String },
+}
+
 /// A completed workflow journal entry's client-visible result. Durable
 /// storage keeps this as JSON, but clients receive only one of these
 /// kind-specific shapes.
@@ -951,6 +959,7 @@ pub enum WorkflowJournalResult {
         sources: Value,
     },
     WindDown {
+        ledger: WorkflowBudgetLedger,
         spent: u64,
         remaining: u64,
         working_remaining: u64,

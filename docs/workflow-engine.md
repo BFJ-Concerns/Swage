@@ -395,6 +395,9 @@ map is empty when there are no explicit route budgets. The synchronous
 end-state values during replay, so branching on them would produce
 non-deterministic results.
 
+A completed wind-down journal entry identifies its ledger as
+`{"kind":"fallback"}` or `{"kind":"provider_route","provider_route":"…"}`.
+
 ## Durable run parking
 
 Long timers park the run to disk rather than holding an engine thread open.

@@ -11264,6 +11264,39 @@
         },
         "type": "object"
       },
+      "WorkflowBudgetLedger": {
+        "description": "The token ledger whose working allowance triggered wind-down.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "fallback",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "provider_route",
+                "type": "string"
+              },
+              "provider_route": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "provider_route"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WorkflowCallUsage": {
         "description": "What a worker call cost, or why that is not known.\n\nA call whose provider reported no usage is not a call that spent nothing:\nthe two are different facts and the record keeps them apart. Absence is\nalways the `unavailable` variant carrying its reason, never zero counts.",
         "oneOf": [
@@ -12248,6 +12281,9 @@
                 "const": "wind_down",
                 "type": "string"
               },
+              "ledger": {
+                "$ref": "#/components/schemas/WorkflowBudgetLedger"
+              },
               "remaining": {
                 "format": "uint64",
                 "minimum": 0,
@@ -12269,6 +12305,7 @@
             },
             "required": [
               "kind",
+              "ledger",
               "spent",
               "remaining",
               "working_remaining",

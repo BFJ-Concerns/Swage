@@ -10,7 +10,10 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use swage_protocol::client::workflow::{WorkflowBudget, WorkflowCallUsage, WorkflowRouteBudget};
+use swage_protocol::client::workflow::{
+    WorkflowBudget, WorkflowBudgetLedger, WorkflowCallUsage, WorkflowJournalResult,
+    WorkflowRouteBudget,
+};
 use swage_storage::{NewWorkflowJournalIntent, WorkflowJournalRecord};
 use swage_workflow::{AgentCallRequest, WorkflowHostError, journal_args_hash};
 use tokio::sync::Mutex;
@@ -46,6 +49,25 @@ impl RouteTokenBudgetState {
     pub(super) fn ledger_mut(&mut self, route: &str) -> &mut TokenBudgetState {
         self.ledgers.entry(route.to_string()).or_default()
     }
+}
+
+pub(super) fn wind_down_reading(route: Option<&str>, spent: u64, reserve: u64) -> Value {
+    let ledger = match route {
+        Some(route) => WorkflowBudgetLedger::ProviderRoute {
+            provider_route: route.into(),
+        },
+        None => WorkflowBudgetLedger::Fallback,
+    };
+    serde_json::to_value(WorkflowJournalResult::WindDown {
+        ledger,
+        spent,
+        remaining: 0,
+        working_remaining: 0,
+        closing_remaining: reserve,
+        closing_limit: route.map(|_| spent.saturating_add(reserve)),
+        winding_down: true,
+    })
+    .expect("wind-down reading serialises")
 }
 
 impl std::ops::Deref for RouteTokenBudgetState {

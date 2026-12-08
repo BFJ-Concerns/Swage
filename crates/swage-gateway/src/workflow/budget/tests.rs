@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use axum::extract::State;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
-    StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget, WorkflowCallUsage,
-    WorkflowJournalEntryKind, WorkflowJournalEntryStatus, WorkflowJournalResult, WorkflowRunEnding,
-    WorkflowRunState,
+    StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget, WorkflowBudgetLedger,
+    WorkflowCallUsage, WorkflowJournalEntryKind, WorkflowJournalEntryStatus, WorkflowJournalResult,
+    WorkflowRunEnding, WorkflowRunState,
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowScript, SessionStore, SqliteStorage,
@@ -2130,6 +2130,7 @@ async fn saved_run_winds_down_into_reserve_and_replays_the_boundary() {
     assert!(matches!(
         wind_down.result,
         Some(WorkflowJournalResult::WindDown {
+            ledger: WorkflowBudgetLedger::Fallback,
             winding_down: true,
             ..
         })
@@ -2700,9 +2701,10 @@ async fn route_budgets_isolate_admission_and_journal_their_balances() {
     assert!(matches!(
         wind_down.result.as_ref(),
         Some(WorkflowJournalResult::WindDown {
+            ledger: WorkflowBudgetLedger::ProviderRoute { provider_route },
             closing_limit: Some(2),
             ..
-        })
+        }) if provider_route == "alpha-route"
     ));
     let terminal = detail
         .journal
@@ -3243,7 +3245,12 @@ async fn replay_completes_a_started_route_wind_down_once() {
         .collect::<Vec<_>>();
     assert_eq!(transitions.len(), 1, "the intent completes in place");
     assert_eq!(transitions[0].status, "completed");
-    assert_eq!(transitions[0].result.as_ref().unwrap()["closing_limit"], 8);
+    let reading = transitions[0].result.as_ref().unwrap();
+    assert_eq!(
+        reading["ledger"],
+        serde_json::json!({"kind": "provider_route", "provider_route": "alpha-route"})
+    );
+    assert_eq!(reading["closing_limit"], 8);
     assert_eq!(
         transitions[0].result.as_ref().unwrap()["closing_remaining"],
         4
