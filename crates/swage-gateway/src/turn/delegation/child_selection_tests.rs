@@ -33,7 +33,7 @@ async fn delegated_child_effort_uses_selected_provider() {
                 model_id: if id == "second" {
                     "gpt-5.6-terra"
                 } else {
-                    "parent-model"
+                    "gpt-5.6-sol"
                 }
                 .into(),
                 default_effort: Some(swage_core::Effort::High),

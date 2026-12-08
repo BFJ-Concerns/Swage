@@ -970,9 +970,9 @@ pub fn describe_provider_capabilities(
         .models
         .into_iter()
         .map(|(key, model)| {
-            let levels =
-                crate::turn::served_effort_capability(&protocol, &model.model_id, model.effort)
-                    .levels_served_as_asked();
+            let levels = protocol
+                .served_effort_capability(&model.model_id, model.effort)
+                .levels_served_as_asked();
             (key, levels)
         })
         .collect();
@@ -2151,6 +2151,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_refuses_a_default_effort_no_request_would_carry() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut request = succession_settings_request(None);
+        request.models.get_mut("kept").unwrap().default_effort =
+            Some(swage_protocol::client::settings::Effort::High);
+        let error = save_settings(&state, request).await.unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("models.entries.kept.default_effort")
+                && error.message().contains("remove the setting"),
+            "{}",
+            error.message()
+        );
+        assert!(!global_config_path(&state.config_root).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn settings_save_removes_the_default_provider_when_there_are_no_models() {
         let home = SwageHomeGuard::new();
         let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -3231,7 +3259,10 @@ mod tests {
                 default_effort: Some(swage_protocol::client::settings::Effort::Low),
                 capabilities: swage_config::ModelCapabilitiesConfig {
                     reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
-                    effort: None,
+                    effort: Some(swage_core::EffortCapability::Levels {
+                        levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                        can_disable: false,
+                    }),
                     output_limit: None,
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
@@ -3282,7 +3313,10 @@ mod tests {
                     default_effort: Some(swage_protocol::client::settings::Effort::High),
                     capabilities: swage_protocol::client::settings::ModelCapabilitiesConfig {
                         reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
-                        effort: None,
+                        effort: Some(swage_core::EffortCapability::Levels {
+                            levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                            can_disable: false,
+                        }),
                         output_limit: None,
                         accepts_supplied_reasoning: None,
                         drops_earlier_reasoning: None,

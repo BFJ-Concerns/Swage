@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use swage_core::ToolResult;
 use swage_core::{
-    ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
+    ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
     EffortControl, FinishReason, NativeReasoning, NativeReasoningFormat,
     ProviderAttemptDestination, ProviderContentBlockWitness, ProviderError,
     ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall, ToolCompletionRequest,
@@ -19,6 +19,9 @@ use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destinat
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
     spawn_stream_forwarder, stream_ended_early,
+};
+use swage_config::effort_control::{
+    anthropic_effort_capability as model_effort_capability, matches_anthropic_model_id,
 };
 
 /// The name this adapter's reasoning is kept under when its configuration
@@ -94,60 +97,6 @@ struct AnthropicThinkingConfig {
     display: Option<&'static str>,
 }
 
-/// The effort control Anthropic documents for the Messages API, per model:
-/// named levels on `output_config.effort`, with adaptive thinking beside
-/// them, and `thinking.type = "disabled"` as a true off where the model has
-/// one. The levels are those platform.claude.com/docs/en/build-with-claude/effort
-/// gives each model (read 2026-12-08): `low`, `medium` and `high` on every
-/// model that takes effort, `max` on Opus 4.6 and later, Sonnet 4.6 and
-/// later and Haiku 5.5, and `xhigh` on the same models less Opus 4.6,
-/// Sonnet 4.6 and Mythos Preview. Whether thinking can be switched off is
-/// the "disabled" column of the per-model table at
-/// platform.claude.com/docs/en/build-with-claude/thinking (read
-/// 2026-12-08): Fable, Mythos, Opus 5.5 and Sonnet 5.5 refuse it. An id matches exactly or with a dated snapshot
-/// suffix, as `anthropic_output_limit` matches it. `None` for a model the
-/// page does not list, whose effort the adapter cannot vouch for.
-pub(crate) fn model_effort_capability(model: &str) -> Option<EffortCapability> {
-    const TO_XHIGH_AND_MAX: &[Effort] = &[
-        Effort::Low,
-        Effort::Medium,
-        Effort::High,
-        Effort::Xhigh,
-        Effort::Max,
-    ];
-    const TO_MAX: &[Effort] = &[Effort::Low, Effort::Medium, Effort::High, Effort::Max];
-    const TO_HIGH: &[Effort] = &[Effort::Low, Effort::Medium, Effort::High];
-    // Longer ids first, so `claude-opus-5-5` is not read as `claude-opus-5`.
-    const DOCUMENTED: &[(&str, &[Effort], bool)] = &[
-        ("claude-fable-5-2", TO_XHIGH_AND_MAX, false),
-        ("claude-mythos-5-2", TO_XHIGH_AND_MAX, false),
-        ("claude-fable-5-1", TO_XHIGH_AND_MAX, false),
-        ("claude-mythos-5-1", TO_XHIGH_AND_MAX, false),
-        ("claude-mythos-preview", TO_MAX, false),
-        ("claude-fable-5", TO_XHIGH_AND_MAX, false),
-        ("claude-mythos-5", TO_XHIGH_AND_MAX, false),
-        ("claude-opus-5-5", TO_XHIGH_AND_MAX, false),
-        ("claude-opus-5", TO_XHIGH_AND_MAX, true),
-        ("claude-sonnet-5-5", TO_XHIGH_AND_MAX, false),
-        ("claude-sonnet-5", TO_XHIGH_AND_MAX, true),
-        ("claude-haiku-5-5", TO_XHIGH_AND_MAX, true),
-        ("claude-opus-4-8", TO_XHIGH_AND_MAX, true),
-        ("claude-opus-4-7", TO_XHIGH_AND_MAX, true),
-        ("claude-opus-4-6", TO_MAX, true),
-        ("claude-sonnet-4-6", TO_MAX, true),
-        ("claude-opus-4-5", TO_HIGH, true),
-        ("claude-opus-4-5@20251101", TO_HIGH, true),
-    ];
-    let model = model.trim().to_ascii_lowercase();
-    DOCUMENTED
-        .iter()
-        .find(|(id, _, _)| matches_anthropic_model_id(&model, id))
-        .map(|(_, levels, can_disable)| EffortCapability::Levels {
-            levels: levels.to_vec(),
-            can_disable: *can_disable,
-        })
-}
-
 /// The Messages API's largest `max_tokens` for the model ids and aliases
 /// Anthropic documents at platform.claude.com/docs/en/models/overview and its
 /// linked model pages (read 2026-10-19): 128K on the listed 5-generation ids,
@@ -181,15 +130,6 @@ pub(crate) fn anthropic_output_limit(model: &str) -> Option<u32> {
         .iter()
         .find(|(id, _)| matches_anthropic_model_id(&model, id))
         .map(|(_, limit)| *limit)
-}
-
-fn matches_anthropic_model_id(model: &str, id: &str) -> bool {
-    model.strip_prefix(id).is_some_and(|suffix| {
-        suffix.is_empty()
-            || suffix.strip_prefix('-').is_some_and(|date| {
-                date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())
-            })
-    })
 }
 
 // Sampling controls are accepted by older Claude models. Opus 4.7 and
@@ -1738,7 +1678,7 @@ impl LlmProvider for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swage_core::ReasoningReplay;
+    use swage_core::{Effort, ReasoningReplay};
 
     #[tokio::test]
     async fn continuity_recorded_proxy_summary_decodes_through_complete() {

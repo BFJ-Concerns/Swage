@@ -24,6 +24,7 @@ use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
     spawn_stream_forwarder, stream_ended_early,
 };
+use swage_config::effort_control::google_effort_capability;
 
 /// The name this adapter's reasoning is kept under when its configuration
 /// names no provider.
@@ -168,28 +169,6 @@ struct GenerateContentRequest {
 #[serde(rename_all = "camelCase")]
 struct GeminiThinkingConfig {
     thinking_budget: u32,
-}
-
-/// The documented Gemini 2.5 Flash control is a numeric thinking budget from
-/// zero through 24,576 tokens. The adapter vouches only for that family;
-/// catalogue declarations govern every other Google model.
-pub(crate) fn google_effort_capability(model: &str) -> Option<EffortCapability> {
-    let model = model.trim().to_ascii_lowercase();
-    if model.starts_with("gemini-2.5-flash-lite") {
-        Some(EffortCapability::Budget {
-            min_tokens: 512,
-            max_tokens: 24_576,
-            can_disable: true,
-        })
-    } else if model.starts_with("gemini-2.5-flash") {
-        Some(EffortCapability::Budget {
-            min_tokens: 1,
-            max_tokens: 24_576,
-            can_disable: true,
-        })
-    } else {
-        None
-    }
 }
 
 /// The request builder expresses an already-resolved control only.

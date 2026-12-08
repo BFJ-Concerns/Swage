@@ -477,6 +477,7 @@ default = "model-a"
 provider_id = "test"
 model_id = "global-model"
 default_effort = "low"
+capabilities.effort = { control = "levels", levels = ["low", "high"], can_disable = false }
 "#,
         )
         .expect("write global config");
@@ -487,6 +488,7 @@ default_effort = "low"
 provider_id = "test"
 model_id = "topic-model"
 default_effort = "high"
+capabilities.effort = { control = "levels", levels = ["low", "high"], can_disable = false }
 "#,
         )
         .expect("write topic config");

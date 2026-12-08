@@ -326,8 +326,9 @@ mod tests {
             },
             "default_model": "local:fast",
             "models": {
-                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": []},
-                "other:fast": {"provider_id": "other", "model_id": "other-wire", "aliases": []}
+                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}},
+                "local:plain": {"provider_id": "local", "model_id": "plain-wire", "aliases": []},
+                "other:fast": {"provider_id": "other", "model_id": "other-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}}
             },
             "generation_presets": {},
         }))
@@ -403,6 +404,30 @@ mod tests {
         // The same value again changes nothing, so nothing more is recorded.
         ModelProviderTool.execute(update, &context).await.unwrap();
         assert_eq!(provider_changes(&state).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_effort_no_request_would_carry_is_refused() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let error = ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain", "default_effort": "high"
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("model 'local:plain'") && error.contains("remove the setting"),
+            "{error}"
+        );
+        assert_eq!(
+            state.active_config().models.entries["local:plain"].default_effort,
+            None
+        );
+        assert!(provider_changes(&state).await.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
