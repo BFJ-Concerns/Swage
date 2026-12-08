@@ -1702,12 +1702,11 @@ struct GateStateDigest {
     /// read until they run.
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_session_message: Option<DigestMessage>,
-    /// The topic's workflow runs that have not ended, each with the events
-    /// it has posted that no wake has yet carried. A pipeline parked on a
-    /// decision is one of these; a schedule whose task is to steer such
-    /// runs judges "is there work" from this list, not from the clock.
+    /// The newest workflows in the topic that have not ended, with a
+    /// bounded list of pending events for each.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     open_workflow_runs: Vec<DigestWorkflowRun>,
+    more_open_workflow_runs: bool,
     ended_workflow_runs: Vec<swage_protocol::client::workflow::WorkflowRunEndingNotice>,
     more_ended_workflow_runs: bool,
     /// What the gate declared it observes, read from the scheduled
@@ -1921,6 +1920,7 @@ struct DigestWorkflowRun {
     script_name: Option<String>,
     state: String,
     pending_events: Vec<DigestWorkflowEvent>,
+    more_pending_events: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2031,6 +2031,7 @@ async fn read_gate_state_digest(
     };
     let consumer = format!("schedule:{}", schedule.id);
     let mut open_workflow_runs = Vec::new();
+    let mut more_open_workflow_runs = false;
     let mut ended_workflow_runs = Vec::new();
     let mut more_ended_workflow_runs = false;
     if let Some(topic_id) = topic_id {
@@ -2043,27 +2044,19 @@ async fn read_gate_state_digest(
             .list_unacknowledged_workflow_runs(topic_id, &consumer, GATE_DIGEST_RUNS + 1)
             .await?;
         more_ended_workflow_runs = ended.len() > GATE_DIGEST_RUNS;
-        ended.truncate(GATE_DIGEST_RUNS);
-        for run in ended {
-            ended_workflow_runs.push(
-                crate::workflow::ending_notice(run)
-                    .map_err(|error| GatewayError::ConfigError(error.message().to_owned()))?,
-            );
-        }
         for run in open {
             if crate::tool::workflow_run_status::is_terminal_run_state(&run.state)
-                || ended_workflow_runs
-                    .iter()
-                    .any(|ending| ending.run_id == run.id)
+                || ended.iter().any(|ending| ending.id == run.id)
             {
                 continue;
             }
             if open_workflow_runs.len() == GATE_DIGEST_RUNS {
+                more_open_workflow_runs = true;
                 break;
             }
-            let pending_events = storage
-                .list_pending_workflow_run_events(run.id)
-                .await?
+            let pending = storage.list_pending_workflow_run_events(run.id).await?;
+            let more_pending_events = pending.len() > GATE_DIGEST_WORKFLOW_EVENTS;
+            let pending_events = pending
                 .into_iter()
                 .take(GATE_DIGEST_WORKFLOW_EVENTS)
                 .map(|event| DigestWorkflowEvent {
@@ -2078,7 +2071,15 @@ async fn read_gate_state_digest(
                 script_name: run.script_name,
                 state: run.state,
                 pending_events,
+                more_pending_events,
             });
+        }
+        ended.truncate(GATE_DIGEST_RUNS);
+        for run in ended {
+            ended_workflow_runs.push(
+                crate::workflow::ending_notice(run)
+                    .map_err(|error| GatewayError::ConfigError(error.message().to_owned()))?,
+            );
         }
     }
 
@@ -2117,6 +2118,7 @@ async fn read_gate_state_digest(
         recent_runs,
         latest_session_message,
         open_workflow_runs,
+        more_open_workflow_runs,
         ended_workflow_runs,
         more_ended_workflow_runs,
         observations,
@@ -2978,9 +2980,8 @@ mod tests {
         );
     }
 
-    /// A schedule that steers workflow runs needs to see which runs are
-    /// still open and what each is waiting on: a parked pipeline's hold is
-    /// an undelivered event, and an ended run is not state at all.
+    /// Decisions can sit beyond either the open-run or pending-event limit.
+    /// A digest with no visible decision still reports both omissions.
     #[tokio::test(flavor = "multi_thread")]
     async fn gate_state_digest_carries_open_workflow_runs_and_their_pending_events() {
         use swage_storage::{
@@ -2999,7 +3000,11 @@ mod tests {
             budget: serde_json::Value::Null,
             ..swage_storage::fixtures::new_workflow_run(topic.id)
         };
-        for _ in 0..GATE_DIGEST_RUNS {
+        let hidden = storage
+            .create_workflow_run(new_run("oldest"))
+            .await
+            .unwrap();
+        for _ in 1..GATE_DIGEST_RUNS {
             storage.create_workflow_run(new_run("older")).await.unwrap();
         }
         let holding = storage
@@ -3019,11 +3024,11 @@ mod tests {
         storage
             .create_workflow_run_event(event(
                 holding.id,
-                "decision.needed",
+                "agent.review",
                 serde_json::json!({"stage": "restate", "nonce": "restate-1"}),
             ))
             .await
-            .expect("hold event");
+            .expect("review event");
         let ended = storage
             .create_workflow_run(new_run("docs-update"))
             .await
@@ -3033,12 +3038,28 @@ mod tests {
             .await
             .expect("end the run");
 
-        for _ in 1..=GATE_DIGEST_WORKFLOW_EVENTS {
+        for _ in 1..GATE_DIGEST_WORKFLOW_EVENTS {
             storage
                 .create_workflow_run_event(event(holding.id, "agent.review", serde_json::json!({})))
                 .await
                 .expect("additional pending event");
         }
+        let extra = storage
+            .create_workflow_run_event(event(
+                holding.id,
+                "decision.needed",
+                serde_json::json!({"nonce": "extra-decision"}),
+            ))
+            .await
+            .unwrap();
+        storage
+            .create_workflow_run_event(event(
+                hidden.id,
+                "decision.needed",
+                serde_json::json!({"nonce": "hidden-decision"}),
+            ))
+            .await
+            .unwrap();
         for _ in 0..GATE_DIGEST_RUNS {
             let finished = storage
                 .create_workflow_run(new_run("finished"))
@@ -3082,6 +3103,13 @@ mod tests {
             GATE_DIGEST_RUNS,
             "only the newest open runs enter the digest"
         );
+        assert!(digest.more_open_workflow_runs);
+        assert!(
+            digest
+                .open_workflow_runs
+                .iter()
+                .all(|run| run.run_id != hidden.id)
+        );
         assert_eq!(digest.ended_workflow_runs.len(), GATE_DIGEST_RUNS);
         assert!(digest.more_ended_workflow_runs);
         let notices = serde_json::to_value(&digest).expect("digest JSON");
@@ -3107,6 +3135,12 @@ mod tests {
         assert_eq!(open.run_id, holding.id);
         assert_eq!(open.state, "running");
         assert_eq!(open.pending_events.len(), GATE_DIGEST_WORKFLOW_EVENTS);
+        assert!(open.more_pending_events);
+        assert!(
+            digest.open_workflow_runs[1..]
+                .iter()
+                .all(|run| !run.more_pending_events)
+        );
         assert_eq!(
             open.pending_events.last().unwrap().seq,
             open.pending_events[0].seq + GATE_DIGEST_WORKFLOW_EVENTS as u64 - 1
@@ -3119,12 +3153,32 @@ mod tests {
                 .len(),
             GATE_DIGEST_WORKFLOW_EVENTS + 1
         );
-        assert_eq!(open.pending_events[0].kind, "decision.needed");
+        assert_eq!(open.pending_events[0].kind, "agent.review");
         assert!(open.pending_events[0].payload_excerpt.contains("restate-1"));
 
         let prompt = build_gate_prompt(&schedule, schedule.gate.as_ref().expect("gate"), &digest);
         assert!(prompt.contains("open_workflow_runs"));
-        assert!(prompt.contains("decision.needed"));
-        assert!(prompt.contains("parked on a decision"));
+        assert!(!prompt.contains("decision.needed"));
+        assert!(prompt.contains(r#""more_open_workflow_runs": true"#));
+        assert!(prompt.contains(r#""more_pending_events": true"#));
+        assert!(!prompt.contains("extra-decision"));
+        assert!(!prompt.contains("hidden-decision"));
+
+        storage
+            .update_workflow_run_state(hidden.id, "completed", None, None, None)
+            .await
+            .unwrap();
+        storage
+            .mark_workflow_run_event_delivered(holding.id, extra.seq, 0)
+            .await
+            .unwrap();
+        let exact = read_gate_state_digest(&dyn_storage, &schedule)
+            .await
+            .unwrap();
+        assert_eq!(exact.open_workflow_runs.len(), GATE_DIGEST_RUNS);
+        assert!(!exact.more_open_workflow_runs);
+        let open = &exact.open_workflow_runs[0];
+        assert_eq!(open.pending_events.len(), GATE_DIGEST_WORKFLOW_EVENTS);
+        assert!(!open.more_pending_events);
     }
 }
