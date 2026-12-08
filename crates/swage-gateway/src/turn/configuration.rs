@@ -227,6 +227,18 @@ pub(crate) fn turn_reasoning_replay(
         })
 }
 
+/// Whether a session's draw can decide how many tool-result images a turn
+/// `config` runs sends: its model reads images and no count is configured.
+pub(crate) fn recent_result_images_drawn(config: &swage_config::ResolvedConfig) -> bool {
+    reads_images(config) && config.runtime.tools.recent_result_images.is_none()
+}
+
+fn reads_images(config: &swage_config::ResolvedConfig) -> bool {
+    config
+        .session_model()
+        .is_some_and(|model| model.reads_images.answer)
+}
+
 /// How many of the most recent tool-result images a turn `config` runs
 /// sends its model as images: none where the model reads no images; else the
 /// configured count; where none is configured, the count a session's draw
@@ -235,10 +247,7 @@ pub(crate) fn turn_recent_result_images(
     config: &swage_config::ResolvedConfig,
     drawn: Option<u32>,
 ) -> u32 {
-    let reads_images = config
-        .session_model()
-        .is_some_and(|model| model.reads_images.answer);
-    if !reads_images {
+    if !reads_images(config) {
         return 0;
     }
     config
