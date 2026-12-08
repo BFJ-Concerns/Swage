@@ -362,7 +362,7 @@ async fn a_fresh_reply_is_not_started_while_the_conversation_is_answering() {
         "no branch is left behind"
     );
     let recorded = invocations(&conversation).await;
-    assert_eq!(recorded[0]["outcome"], "succeeded");
+    assert_eq!(recorded[0]["outcome"], "fresh_reply_not_started");
     assert!(
         recorded[0]["fresh_reply"]["not_started"]
             .as_str()
