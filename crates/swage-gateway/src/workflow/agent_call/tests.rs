@@ -2701,6 +2701,55 @@ async fn declared_fallback_retries_a_pre_output_failure_with_tools_configured() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unbounded_workflow_allows_fallback_after_a_failed_dispatch() {
+    let (state, storage, provider, topic_id) = fallback_test_state(vec![
+        scripted_text_output("not JSON"),
+        vec![swage_core::StreamChunk::Error {
+            message: "primary failed before output".into(),
+        }],
+        scripted_text_output("fallback answer"),
+    ])
+    .await;
+    let source = r#"
+        try {
+            await agent("return a JSON object", {
+                model: "pinned", schema: {type: "object"}, maxAttempts: 1
+            });
+        } catch (error) {
+            if (!String(error).includes("SchemaExhaustedError")) throw error;
+        }
+        const snapshot = await budgetSnapshot();
+        const answer = await agent("answer", {model: "pinned", fallbackModel: "fallback"});
+        return {snapshot, answer};
+    "#;
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: source.into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(run.state, "completed", "run error: {:?}", run.error_message);
+    let output = run.final_output.expect("workflow output");
+    assert_eq!(output["snapshot"]["usage_unavailable_calls"], 1);
+    assert_eq!(output["answer"], "fallback answer");
+    let requests = provider.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].model.as_deref(), Some("fallback-wire"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn continuation_ignores_declared_fallback_and_keeps_its_creation_model() {
     let (state, storage, provider, topic_id) = fallback_test_state(vec![
         scripted_text_output("created by pinned"),

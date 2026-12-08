@@ -109,7 +109,7 @@ impl RouteAdmission {
         } else {
             &mut accounting.default
         };
-        if ledger.usage_unavailable_calls > 0 {
+        if budget.max_total_tokens.is_some() && ledger.usage_unavailable_calls > 0 {
             Err(WorkflowHostError::Message(format!(
                 "BudgetUsageUnavailableError: token usage unavailable for {} completed call(s)",
                 ledger.usage_unavailable_calls
