@@ -575,7 +575,14 @@ async fn step_failure_reports_on_the_reply_and_preserves_the_fallback() {
     assert_eq!(turn.state, swage_storage::TurnState::Completed);
     assert_eq!(turn.assistant_response.as_deref(), Some("answer"));
     assert_eq!(turn.step_failure_notices, [FAILURE]);
-    assert_eq!(conversation.requests.lock().unwrap().len(), 2);
+    let requests = conversation.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    // The failed step's fallback is the input it was handed, so the model
+    // sees what the earlier steps added, the same as without a policy.
+    assert_eq!(requests[1].messages.len(), requests[0].messages.len());
+    let (own, other) = told(&requests[1]);
+    assert_eq!(own["control"], "redo");
+    assert_eq!(other, Value::Null);
     let detail = crate::service::ConversationService::new(
         conversation.storage.clone(),
         conversation.storage.clone(),
