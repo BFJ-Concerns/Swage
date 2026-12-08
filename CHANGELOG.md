@@ -214,6 +214,8 @@ All notable changes to Swage are documented in this file.
 - Workflow budget readings include settled usage on every provider route.
 - Wind-down journal entries identify the ledger whose working allowance ran out.
 - `run_event_post` accepts only runs in the calling session's topic.
+- Schedule gates read up to five open workflow runs, five unseen workflow
+  endings and five pending events per open run.
 
 - A turn that ended without a reply can be opened in the turn inspector from its last message, so a turn that failed before the model answered can still be looked into.
 - A turn that fails before its agent runs — refused at admission because a configuration file cannot be read, or stopped by a draw, delivery or assembly failure — keeps the message it was asked and the cause it was shown, so the conversation reads the same after a reload and `GET /api/turns/{id}` carries the cause in `failure_message`. A memory curation pass whose topic configuration cannot be read fails its turn instead of leaving it pending, so the next pass runs once the file is mended.

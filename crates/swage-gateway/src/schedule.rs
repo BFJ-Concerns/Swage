@@ -1673,8 +1673,10 @@ struct GateReply {
     reasoning: String,
 }
 
-/// How many recent runs the gate's state digest carries.
+/// Maximum entries in each of the gate digest's run lists.
 const GATE_DIGEST_RUNS: usize = 5;
+/// Maximum pending events per workflow run, starting with the oldest.
+const GATE_DIGEST_WORKFLOW_EVENTS: usize = 5;
 /// Cap on any free-text excerpt entering the digest. The digest is prompt
 /// input, so every free-text field is bounded; the full texts stay on the
 /// run rows.
@@ -2038,10 +2040,10 @@ async fn read_gate_state_digest(
         #[cfg(test)]
         digest_transition_hook(storage, schedule.id).await;
         let mut ended = storage
-            .list_unacknowledged_workflow_runs(topic_id, &consumer, 101)
+            .list_unacknowledged_workflow_runs(topic_id, &consumer, GATE_DIGEST_RUNS + 1)
             .await?;
-        more_ended_workflow_runs = ended.len() > 100;
-        ended.truncate(100);
+        more_ended_workflow_runs = ended.len() > GATE_DIGEST_RUNS;
+        ended.truncate(GATE_DIGEST_RUNS);
         for run in ended {
             ended_workflow_runs.push(
                 crate::workflow::ending_notice(run)
@@ -2056,10 +2058,14 @@ async fn read_gate_state_digest(
             {
                 continue;
             }
+            if open_workflow_runs.len() == GATE_DIGEST_RUNS {
+                break;
+            }
             let pending_events = storage
                 .list_pending_workflow_run_events(run.id)
                 .await?
                 .into_iter()
+                .take(GATE_DIGEST_WORKFLOW_EVENTS)
                 .map(|event| DigestWorkflowEvent {
                     seq: event.seq,
                     kind: event.kind,
@@ -2993,6 +2999,9 @@ mod tests {
             budget: serde_json::Value::Null,
             ..swage_storage::fixtures::new_workflow_run(topic.id)
         };
+        for _ in 0..GATE_DIGEST_RUNS {
+            storage.create_workflow_run(new_run("older")).await.unwrap();
+        }
         let holding = storage
             .create_workflow_run(new_run("build-verify"))
             .await
@@ -3024,6 +3033,22 @@ mod tests {
             .await
             .expect("end the run");
 
+        for _ in 1..=GATE_DIGEST_WORKFLOW_EVENTS {
+            storage
+                .create_workflow_run_event(event(holding.id, "agent.review", serde_json::json!({})))
+                .await
+                .expect("additional pending event");
+        }
+        for _ in 0..GATE_DIGEST_RUNS {
+            let finished = storage
+                .create_workflow_run(new_run("finished"))
+                .await
+                .unwrap();
+            storage
+                .update_workflow_run_state(finished.id, "completed", None, None, None)
+                .await
+                .unwrap();
+        }
         let schedule = storage
             .create_schedule(NewSchedule {
                 id: Uuid::new_v4(),
@@ -3054,27 +3079,46 @@ mod tests {
 
         assert_eq!(
             digest.open_workflow_runs.len(),
-            1,
-            "an ended run is not state"
+            GATE_DIGEST_RUNS,
+            "only the newest open runs enter the digest"
         );
+        assert_eq!(digest.ended_workflow_runs.len(), GATE_DIGEST_RUNS);
+        assert!(digest.more_ended_workflow_runs);
         let notices = serde_json::to_value(&digest).expect("digest JSON");
         assert_eq!(
             notices["ended_workflow_runs"][0]["run_id"],
             serde_json::json!(ended.id),
-            "the gate must discover unseen endings"
+            "the gate includes the earliest unseen ending first"
         );
         let next = read_gate_state_digest(&dyn_storage, &schedule)
             .await
             .expect("next digest");
+        assert_eq!(next.ended_workflow_runs.len(), 1);
+        assert!(!next.more_ended_workflow_runs);
         assert!(
-            next.ended_workflow_runs.is_empty(),
+            digest
+                .ended_workflow_runs
+                .iter()
+                .all(|run| run.run_id != next.ended_workflow_runs[0].run_id),
             "acknowledged endings must not repeat"
         );
 
         let open = &digest.open_workflow_runs[0];
         assert_eq!(open.run_id, holding.id);
         assert_eq!(open.state, "running");
-        assert_eq!(open.pending_events.len(), 1);
+        assert_eq!(open.pending_events.len(), GATE_DIGEST_WORKFLOW_EVENTS);
+        assert_eq!(
+            open.pending_events.last().unwrap().seq,
+            open.pending_events[0].seq + GATE_DIGEST_WORKFLOW_EVENTS as u64 - 1
+        );
+        assert_eq!(
+            storage
+                .list_pending_workflow_run_events(holding.id)
+                .await
+                .unwrap()
+                .len(),
+            GATE_DIGEST_WORKFLOW_EVENTS + 1
+        );
         assert_eq!(open.pending_events[0].kind, "decision.needed");
         assert!(open.pending_events[0].payload_excerpt.contains("restate-1"));
 
