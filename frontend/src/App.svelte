@@ -64,6 +64,7 @@
     (conversationId, threadId) => new Set(streamingStore.streamFor(conversationId).waitingSends
       .filter((send) => send.thread_id === threadId && waitingSendsBeforeReconnect.has(send))
       .map((send) => send.client_id)),
+    (conversationId, threadId) => router.replaceConversationThread(conversationId, threadId),
   );
 
   // A turn can outlive its socket and the view that sent it. Keep its
@@ -376,13 +377,6 @@
     await router.navigate(next ? conversationPath(next.id) : "/", { replace: true });
   }
 
-  function publishThreadSwitch(conversationId: string | undefined, previous: string | null) {
-    const thread = conversationStore.activeThreadId ?? null;
-    if (conversationId && conversationStore.activeConversation?.id === conversationId && thread !== previous) {
-      router.replaceConversationThread(conversationId, thread);
-    }
-  }
-
   // Child components use the same navigation path as conversation links.
   const routerAwareStore: ConversationStore = {
     get conversations() {
@@ -436,23 +430,10 @@
           return;
         }
       }
-      const reading = conversationStore.selectThread!(threadId);
-      publishThreadSwitch(id, previous);
-      await reading;
+      await conversationStore.selectThread!(threadId);
     },
-    async branchFrom(messageId, before, signal) {
-      const id = conversationStore.activeConversation?.id;
-      const previous = conversationStore.activeThreadId ?? null;
-      const child = await conversationStore.branchFrom!(messageId, before, signal);
-      if (child) publishThreadSwitch(id, previous);
-      return child;
-    },
-    async openBranch(conversationId, branch) {
-      const previous = conversationStore.activeThreadId ?? null;
-      const reading = conversationStore.openBranch!(conversationId, branch);
-      publishThreadSwitch(conversationId, previous);
-      await reading;
-    },
+    branchFrom: (messageId, before, signal) => conversationStore.branchFrom!(messageId, before, signal),
+    openBranch: (conversationId, branch) => conversationStore.openBranch!(conversationId, branch),
     abandonActiveBranch: () => conversationStore.abandonActiveBranch!(),
   };
 

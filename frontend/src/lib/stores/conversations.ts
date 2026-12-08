@@ -163,6 +163,7 @@ const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "a
 export function createConversationStore(
   onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: ReadonlySet<string>) => void,
   waitingSendsToCheck?: (id: string, threadId: string | null) => ReadonlySet<string>,
+  onThreadSwitch?: (conversationId: string, threadId: string | null) => void,
 ): ConversationStore & {
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
@@ -243,6 +244,7 @@ export function createConversationStore(
     if (get(activeThreadIdStore) !== threadId) {
       activeThreadIdStore.set(threadId);
       activeConversationStore.set({ ...active, messages: [] });
+      onThreadSwitch?.(active.id, threadId);
     }
     await refreshConversationRecord(active.id, threadId, {
       isCurrent: () => selectionRequest === conversation && threadSelection === selection &&
@@ -881,13 +883,15 @@ export function createConversationStore(
     async abandonActiveBranch() {
       const activeThreadId = get(activeThreadIdStore);
       if (activeThreadId === null) return;
+      const conversation = selectionRequest;
       const thread = await api.abandonThread(activeThreadId);
+      if (selectionRequest !== conversation) return;
       branchesStore.update((branches) =>
         branches.map((branch) =>
           branch.child_thread_id === activeThreadId ? { ...branch, state: thread.state } : branch,
         ),
       );
-      await showThread(null);
+      if (get(activeThreadIdStore) === activeThreadId) await showThread(null);
     },
   };
 }
