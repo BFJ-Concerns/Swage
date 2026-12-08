@@ -342,7 +342,7 @@ pub(super) async fn parked_on_a_hold(
 
 pub(super) async fn workflow_thread_exit(run_id: Uuid) {
     while workflow_thread_exists(run_id) {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
@@ -353,7 +353,7 @@ pub(super) async fn active_workflow_run_release(state: &AppState, run_id: Uuid) 
         .await
         .contains_key(&run_id)
     {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
@@ -553,6 +553,11 @@ pub(super) async fn fallback_test_state_with_tools(
     (state, storage, provider, topic.id)
 }
 
+/// How often a wait below reads the state it is waiting for. Each read takes
+/// the store's lock, so a wait that read without pausing would compete with
+/// the run it waits on for every query that run makes.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+
 pub(super) async fn wait_for_provider_requests(
     provider: &ScriptedRecordingProvider,
     expected: usize,
@@ -562,7 +567,7 @@ pub(super) async fn wait_for_provider_requests(
             if provider.requests.lock().expect("requests").len() >= expected {
                 return;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     })
     .await
@@ -597,7 +602,7 @@ pub(super) async fn wait_for_worker_turn_cancelled(storage: &SqliteStorage) {
                     }
                 }
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     })
     .await
@@ -745,6 +750,7 @@ pub(super) async fn wait_for_run_state_in(
     run_id: Uuid,
     expected: &[&str],
 ) -> WorkflowRunRecord {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let run = storage
             .get_workflow_run(run_id)
@@ -760,7 +766,12 @@ pub(super) async fn wait_for_run_state_in(
                 run.state, run.error_message
             );
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run {run_id} stayed {} instead of reaching one of {expected:?}",
+            run.state
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
@@ -805,6 +816,9 @@ pub(super) fn workflow_journey(
 pub(super) struct WorkflowTestApi {
     pub(super) address: std::net::SocketAddr,
     pub(super) server: tokio::task::JoinHandle<()>,
+    /// One client for every request the test makes: building one loads the
+    /// platform's certificate store, which a polling loop must not repeat.
+    client: reqwest::Client,
 }
 
 impl WorkflowTestApi {
@@ -819,7 +833,11 @@ impl WorkflowTestApi {
                 .await
                 .expect("serve workflow gateway");
         });
-        Self { address, server }
+        Self {
+            address,
+            server,
+            client: reqwest::Client::new(),
+        }
     }
 
     pub(super) fn run_url(&self, id: Uuid) -> String {
@@ -831,7 +849,7 @@ impl WorkflowTestApi {
         topic: Uuid,
         request: StartInlineWorkflowRunRequest,
     ) -> WorkflowRun {
-        reqwest::Client::new()
+        self.client
             .post(format!(
                 "http://{}/api/topics/{topic}/workflow-runs",
                 self.address
@@ -848,7 +866,9 @@ impl WorkflowTestApi {
     }
 
     pub(super) async fn detail(&self, id: Uuid) -> WorkflowRunDetailResponse {
-        reqwest::get(self.run_url(id))
+        self.client
+            .get(self.run_url(id))
+            .send()
             .await
             .expect("request workflow detail")
             .error_for_status()
@@ -859,7 +879,7 @@ impl WorkflowTestApi {
     }
 
     pub(super) async fn cancel(&self, id: Uuid) -> WorkflowRun {
-        reqwest::Client::new()
+        self.client
             .post(format!("{}/cancel", self.run_url(id)))
             .send()
             .await
@@ -869,6 +889,26 @@ impl WorkflowTestApi {
             .json()
             .await
             .expect("workflow cancellation deserialises")
+    }
+
+    /// The run's holds once it has raised `count` of them; panics if it has
+    /// not within ten seconds.
+    pub(super) async fn wait_for_holds(
+        &self,
+        id: Uuid,
+        count: usize,
+    ) -> Vec<swage_protocol::client::workflow::WorkflowRunHold> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let holds = self.detail(id).await.holds;
+                if holds.len() == count {
+                    return holds;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("run {id} did not raise {count} holds"))
     }
 }
 
@@ -890,7 +930,7 @@ pub(super) async fn wait_for_terminal(state: &AppState, id: Uuid) {
             if run.state != "running" {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     })
     .await
@@ -926,7 +966,7 @@ pub(super) async fn wait_for_open_worker_round(storage: &SqliteStorage) {
                     }
                 }
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     })
     .await

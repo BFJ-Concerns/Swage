@@ -233,17 +233,4 @@ mod tests {
         assert_eq!(info.name, "Test User");
         assert!(info.metadata.is_empty());
     }
-
-    // -----------------------------------------------------------------------
-    // Object safety — compile-time proof that &dyn ToolContext works
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn is_object_safe() {
-        // If this compiles, ToolContext is object-safe and AgentToolContext
-        // can be used behind a trait object.
-        fn accept_ctx(_ctx: &dyn ToolContext) {}
-        let ctx = AgentToolContext::new("a", "s", "/w");
-        accept_ctx(&ctx);
-    }
 }

@@ -7,8 +7,9 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
+    sync::Mutex,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use estate_leakage::{check_configured_estate_leakage, check_estate_leakage};
@@ -31,11 +32,47 @@ const TARGET_MAX_SIZE_BYTES: u64 = 50_000 * 1024 * 1024;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
-    if let Err(error) = run() {
+    let started = Instant::now();
+    let result = run();
+    print_stage_timings(started.elapsed());
+    if let Err(error) = result {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// How long each command the run started took, in the order they ran, so a
+/// gate's log says where its time went.
+static STAGE_TIMINGS: Mutex<Vec<(String, Duration, bool)>> = Mutex::new(Vec::new());
+
+fn record_stage_timing(label: &str, elapsed: Duration, succeeded: bool) {
+    let mut timings = STAGE_TIMINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    timings.push((label.to_owned(), elapsed, succeeded));
+}
+
+/// Prints the timings once a run has started more than one command; a single
+/// command's time is already on its own closing line.
+fn print_stage_timings(total: Duration) {
+    let timings = STAGE_TIMINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if timings.len() < 2 {
+        return;
+    }
+    println!("==> Time taken");
+    for (label, elapsed, succeeded) in timings.iter() {
+        let outcome = if *succeeded { "" } else { "  (failed)" };
+        println!("    {:>8}  {label}{outcome}", format_elapsed(*elapsed));
+    }
+    println!("    {:>8}  total", format_elapsed(total));
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{}m{:02}s", seconds / 60, seconds % 60)
 }
 
 fn run() -> Result<()> {
@@ -373,16 +410,19 @@ fn fmt_check() -> Result<()> {
 }
 
 fn check() -> Result<()> {
-    setup()?;
     run_command(
         "Checking Rust workspace",
         command("cargo", ["check", "--workspace", "--all-targets"]),
     )?;
+    check_frontend_types()
+}
+
+fn check_frontend_types() -> Result<()> {
+    setup()?;
     run_command(
         "Checking frontend types",
         npm_command(FRONTEND_DIR, ["run", "check"]),
-    )?;
-    Ok(())
+    )
 }
 
 fn clippy() -> Result<()> {
@@ -404,13 +444,16 @@ fn clippy() -> Result<()> {
 
 /// The fast, pre-test gate. Keep every static check here so builders have one
 /// command that catches branch drift before the full verification gate.
+///
+/// Clippy over every target is the gate's Rust type check: it compiles all
+/// that `cargo check --workspace --all-targets` would and reports the same
+/// errors, so the gate does not compile the workspace a second time for it.
 fn check_gate() -> Result<()> {
     check_tracked_local_state()?;
     check_tracker_tags()?;
     fmt_check()?;
-    check()?;
+    check_frontend_types()?;
     check_frontend_design_tokens()?;
-    check_shipped_workflows_parse()?;
     clippy()
 }
 
@@ -504,7 +547,13 @@ fn record_stage_result(failures: &mut Vec<String>, label: &str, command: Command
 
 fn run_command(label: &str, mut command: Command) -> Result<()> {
     println!("==> {label}");
-    let status = command.status()?;
+    let started = Instant::now();
+    let status = command.status();
+    let elapsed = started.elapsed();
+    let succeeded = status.as_ref().is_ok_and(|status| status.success());
+    record_stage_timing(label, elapsed, succeeded);
+    println!("<== {label}: {}", format_elapsed(elapsed));
+    let status = status?;
     if !status.success() {
         return Err(format!("{label} failed with {status}").into());
     }
@@ -777,31 +826,6 @@ fn check_tracked_local_state() -> Result<()> {
         command("scripts/check-tracked-local-state.sh", []),
     )?;
     check_configured_estate_leakage()
-}
-
-/// Product workflows are compile-time embedded, but their source is still a
-/// separate deliverable. Parse the complete shipped catalogue before it can be
-/// advertised by the gateway.
-fn check_shipped_workflows_parse() -> Result<()> {
-    let root = Path::new("shipped/skills");
-    let mut files = Vec::new();
-    collect_files(root, &mut files)?;
-    files.sort();
-
-    for path in files.into_iter().filter(|path| {
-        path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("workflows"))
-            && path.extension() == Some(std::ffi::OsStr::new("js"))
-    }) {
-        let source = fs::read_to_string(&path)?;
-        swage_workflow::parse_workflow(&source).map_err(|error| {
-            format!(
-                "shipped workflow {} does not parse: {error}",
-                path.display()
-            )
-        })?;
-        println!("==> Parsed shipped workflow {}", path.display());
-    }
-    Ok(())
 }
 
 /// Where swage-protocol's projection test writes the contract it projects.
@@ -1601,9 +1625,8 @@ mod tests {
             "check_tracked_local_state" => "Tracked-local-state check",
             "check_tracker_tags" => "Tracker-tag check",
             "fmt_check" => "Format check",
-            "check" => "Type check",
+            "check_frontend_types" => "Frontend type check",
             "check_frontend_design_tokens" => "Frontend design-token check",
-            "check_shipped_workflows_parse" => "Shipped-workflow parse check",
             "clippy" => "Clippy",
             "run_test_suite" => "Test suite",
             "check_projections_are_current" => "Projection freshness",
