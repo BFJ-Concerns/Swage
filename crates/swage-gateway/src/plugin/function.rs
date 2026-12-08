@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use swage_config::model::ExperimentationConfig;
 use swage_plugin::{HostGrant, PluginManifest, PluginRuntime};
 use swage_protocol::client::turn_graph::{HookAttachment, HookPoint};
+use swage_protocol::plugin::ConversationPosition;
 use swage_provider::attribution::CompletionAttribution;
 use uuid::Uuid;
 
@@ -267,6 +268,7 @@ impl PluginService {
         config: &ExperimentationConfig,
         topic_id: Option<Uuid>,
         attribution: Option<CompletionAttribution>,
+        conversation_position: Option<ConversationPosition>,
         offered: impl Fn(&str) -> bool,
     ) {
         let scoped = self.scoped_functions(topic_id);
@@ -288,7 +290,9 @@ impl PluginService {
                 )
                 .await
                 && let Some(tool) = binding.tool(self)
-                && let Err(error) = registry.register(std::sync::Arc::new(tool.bound(binding)))
+                && let Err(error) = registry.register(std::sync::Arc::new(
+                    tool.bound(binding, conversation_position),
+                ))
             {
                 tracing::error!(%error, "plugin tool could not be registered");
             }

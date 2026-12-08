@@ -1,4 +1,5 @@
 use swage_protocol::client::question::LocationAccess;
+use swage_protocol::plugin::ConversationPosition;
 use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
 
 use super::sandbox_policy::{PolicySource, TurnSandbox};
@@ -128,6 +129,7 @@ pub(super) async fn session_tool_surface(
     session_metadata: Option<&serde_json::Value>,
     topic_id: Option<Uuid>,
     attribution: Option<CompletionAttribution>,
+    conversation_position: Option<ConversationPosition>,
     remembered_answers: &crate::question::SessionAnswers,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
 ) -> SessionToolSurface {
@@ -154,6 +156,7 @@ pub(super) async fn session_tool_surface(
                 &config.experimentation,
                 topic_id,
                 attribution,
+                conversation_position,
                 |name| tool_permission_offers(&permissions, &protocol, name),
             )
             .await;
@@ -1513,6 +1516,7 @@ pub(crate) async fn build_gateway_dispatcher(
                     session_id,
                     turn_id,
                 }),
+                None,
                 &remembered_answers,
                 browser,
             )
@@ -1662,6 +1666,7 @@ impl DelegatedTools {
         &self,
         session: &swage_storage::Session,
         turn_id: Uuid,
+        conversation_position: Option<ConversationPosition>,
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
@@ -1684,6 +1689,7 @@ impl DelegatedTools {
                         session_id: session.id,
                         turn_id: Some(turn_id),
                     }),
+                    conversation_position,
                     |name| {
                         tool_permission_offers(&self.environment.permissions, &self.protocol, name)
                     },

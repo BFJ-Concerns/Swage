@@ -17,6 +17,7 @@ mod completion;
 mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
+pub(crate) mod conversation_position;
 pub(crate) mod curation;
 pub(crate) mod function;
 pub(crate) mod invocation;

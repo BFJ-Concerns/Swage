@@ -30,12 +30,24 @@ impl ContextSnapshotStore for SqliteStorage {
         let now = Utc::now().to_rfc3339();
 
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             // INSERT OR REPLACE: one snapshot per turn; newer report wins.
-            conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO context_snapshots (turn_id, report_json, created_at)
                  VALUES (?1, ?2, ?3)",
                 params![turn_id.to_string(), &report_json, &now],
             )?;
+            // Keep the small compaction fact with the turn for branch copies
+            // and position queries, without reading context report bodies.
+            tx.execute(
+                "UPDATE turns SET history_compacted = EXISTS (
+                    SELECT 1 FROM json_each(?2, '$.compaction_applied') AS record
+                    WHERE record.value ->> 'element' IN ('history', 'agent_history')
+                      AND CAST(record.value ->> 'messages_removed' AS INTEGER) > 0
+                 ) WHERE id = ?1",
+                params![turn_id.to_string(), &report_json],
+            )?;
+            tx.commit()?;
             Ok(())
         })
         .await

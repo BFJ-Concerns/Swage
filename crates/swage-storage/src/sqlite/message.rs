@@ -94,6 +94,38 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 
 #[async_trait]
 impl MessageStore for SqliteStorage {
+    async fn conversation_position(
+        &self,
+        thread_id: Uuid,
+        current_turn_id: Option<Uuid>,
+        reply_position: Option<i32>,
+    ) -> Result<swage_protocol::plugin::ConversationPosition, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "WITH prior AS (
+                    SELECT role, delivered, turn_id FROM messages
+                    WHERE thread_id = ?1 AND NOT transcript_only
+                      AND (?2 IS NULL OR turn_id IS NOT ?2)
+                      AND (?3 IS NULL OR position < COALESCE(
+                          (SELECT MIN(position) FROM messages WHERE thread_id = ?1 AND turn_id = ?2),
+                          ?3
+                      ))
+                 )
+                 SELECT (SELECT COUNT(*) FROM prior WHERE role = 'assistant' AND NOT delivered),
+                        (SELECT COUNT(*) FROM turns WHERE history_compacted
+                         AND id IN (SELECT turn_id FROM prior))",
+                params![thread_id.to_string(), current_turn_id.map(|id| id.to_string()), reply_position],
+                |row| {
+                    Ok(swage_protocol::plugin::ConversationPosition {
+                        prior_assistant_replies: row.get(0)?,
+                        prior_compacted_turns: row.get(1)?,
+                    })
+                },
+            )
+        })
+        .await
+    }
+
     async fn create_message(&self, mut message: NewMessage) -> Result<Message, StorageError> {
         self.mask(&mut message.content);
         self.with_conn(|conn| {

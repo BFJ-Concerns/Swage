@@ -306,6 +306,20 @@ async fn invoke_control(
         )));
     }
 
+    let conversation_position = if matches!(
+        session.origin,
+        swage_storage::SessionOrigin::MemoryCuration { .. }
+    ) {
+        None
+    } else {
+        Some(
+            state
+                .storage
+                .conversation_position(message.thread_id, message.turn_id, Some(message.position))
+                .await
+                .map_err(internal)?,
+        )
+    };
     let action = Arc::new(ReplyAction::new(
         state
             .plugin_invocations
@@ -322,6 +336,7 @@ async fn invoke_control(
         agent_id: session.agent_id.clone(),
         call_id: Some(invocation_id.to_string()),
         working_directory: scope.agent_config.working_directory.display().to_string(),
+        conversation_position,
         reply_request: None,
     };
     let host = Arc::new(ReplyControlHost {
@@ -373,6 +388,7 @@ async fn invoke_control(
                     "message_id": action.reference.message_id,
                     "thread_id": action.thread_id,
                     "reply_turn_id": action.reply_turn_id,
+                    "conversation_position": conversation_position,
                     "text": text,
                 }),
             })

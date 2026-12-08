@@ -605,6 +605,12 @@ impl ThreadStore for SqliteStorage {
                     {
                         copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id)?;
                         copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id)?;
+                        tx.execute(
+                            "UPDATE turns SET history_compacted =
+                                (SELECT history_compacted FROM turns WHERE id = ?1)
+                             WHERE id = ?2",
+                            params![original_turn_id, &child_turn_id],
+                        )?;
                     }
                     turn_id_map.insert(original_turn_id.clone(), child_turn_id);
                 }

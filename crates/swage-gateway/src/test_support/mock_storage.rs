@@ -2880,6 +2880,64 @@ impl ContextSnapshotStore for MockStorage {
 
 #[async_trait]
 impl MessageStore for MockStorage {
+    async fn conversation_position(
+        &self,
+        thread_id: Uuid,
+        current_turn_id: Option<Uuid>,
+        reply_position: Option<i32>,
+    ) -> Result<swage_protocol::plugin::ConversationPosition, StorageError> {
+        let db = self.db.lock().await;
+        let cutoff = reply_position.map(|reply_position| {
+            db.messages
+                .iter()
+                .filter(|message| {
+                    message.thread_id == thread_id
+                        && current_turn_id.is_some()
+                        && message.turn_id == current_turn_id
+                })
+                .map(|message| message.position)
+                .min()
+                .unwrap_or(reply_position)
+        });
+        let mut prior_assistant_replies = 0;
+        let mut turns = std::collections::HashSet::new();
+        for message in db.messages.iter().filter(|message| {
+            message.thread_id == thread_id
+                && message.history == swage_storage::MessageHistory::Replay
+                && (current_turn_id.is_none() || message.turn_id != current_turn_id)
+                && cutoff.is_none_or(|cutoff| message.position < cutoff)
+        }) {
+            if message.role == Role::Assistant && !message.delivered {
+                prior_assistant_replies += 1;
+            }
+            turns.extend(message.turn_id);
+        }
+        let prior_compacted_turns = turns
+            .into_iter()
+            .filter(|id| {
+                db.snapshots.get(id).is_some_and(|(report, _)| {
+                    let report: serde_json::Value = serde_json::from_str(report).unwrap();
+                    report["compaction_applied"]
+                        .as_array()
+                        .is_some_and(|records| {
+                            records.iter().any(|record| {
+                                matches!(
+                                    record["element"].as_str(),
+                                    Some("history" | "agent_history")
+                                ) && record["messages_removed"]
+                                    .as_u64()
+                                    .is_some_and(|count| count > 0)
+                            })
+                        })
+                })
+            })
+            .count() as u32;
+        Ok(swage_protocol::plugin::ConversationPosition {
+            prior_assistant_replies,
+            prior_compacted_turns,
+        })
+    }
+
     async fn create_message(&self, message: NewMessage) -> Result<Message, StorageError> {
         let m = Message {
             id: Uuid::new_v4(),
