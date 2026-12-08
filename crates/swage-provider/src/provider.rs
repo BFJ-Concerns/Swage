@@ -346,8 +346,8 @@ impl ProviderConfig {
 
     /// `messages` as a request to this model may carry them: reasoning a
     /// step supplied stays only where the model accepts supplied reasoning,
-    /// tool-result images keep their bytes only where the model reads
-    /// images, and each adapter sends what stays in its provider's own form.
+    /// images, attached or carried by tool results, stay only where the
+    /// model reads images, and each adapter sends what stays in its provider's own form.
     pub(crate) fn messages_for_model<'m>(
         &self,
         messages: &'m [ChatMessage],
@@ -356,10 +356,7 @@ impl ProviderConfig {
             && messages
                 .iter()
                 .any(|message| message.supplied_reasoning().is_some());
-        let drops_images = !self.reads_images
-            && messages
-                .iter()
-                .any(|message| message.result_images().any(|image| image.data.is_some()));
+        let drops_images = !self.reads_images && messages.iter().any(ChatMessage::carries_images);
         if !drops_reasoning && !drops_images {
             return Cow::Borrowed(messages);
         }
@@ -373,7 +370,7 @@ impl ProviderConfig {
                         message.clone()
                     };
                     if drops_images {
-                        message.without_result_image_data()
+                        message.without_images()
                     } else {
                         message
                     }

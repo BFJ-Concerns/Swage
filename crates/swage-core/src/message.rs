@@ -243,6 +243,11 @@ impl ChatMessage {
         self.0.tool_replay.as_deref()
     }
 
+    /// This message's content, open to change.
+    pub(crate) fn content_mut(&mut self) -> &mut Vec<ContentPart> {
+        &mut self.0.content
+    }
+
     /// The images this message's tool results carry, oldest first, open to
     /// change.
     pub(crate) fn result_images_mut(
