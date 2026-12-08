@@ -507,7 +507,8 @@ the last message** (Dropped or Kept). Each control's first choice,
 **Protocol default**, names the answer the protocol gives, and its tooltip
 says what that rests on; choosing it again clears the model's own answer.
 In `config.toml` the two are `accepts_supplied_reasoning` and
-`drops_earlier_reasoning` under `[models.entries.<model>.capabilities]`.
+`drops_earlier_reasoning` under `[models.entries.<model>.capabilities]`. An
+agent granted `model_provider` can also read and change both.
 
 ## Provider credentials
 
