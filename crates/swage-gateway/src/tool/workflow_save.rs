@@ -448,11 +448,16 @@ mod tests {
             .expect("operator grants the store read");
         let updated = WorkflowSaveTool
             .execute(
-                json!({"action": "update", "name": "keeper", "source": "return 2;"}),
+                json!({
+                    "action": "update",
+                    "name": "keeper",
+                    "source": r#"export const meta = {name: "another-name"}; return 2;"#
+                }),
                 &context,
             )
             .await
             .expect("the workflow updates");
+        assert_eq!(updated["name"], "keeper");
         assert_eq!(updated["version"], 2);
         assert_eq!(updated["created"], false);
         assert_eq!(
