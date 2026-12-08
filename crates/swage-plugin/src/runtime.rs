@@ -810,6 +810,20 @@ fn settle_secret_result(
                     ));
                     return;
                 }
+                // A fresh reply's data reaches later invocations of the
+                // plugin that read no secret and may call a model; masking
+                // catches only the secret's literal value, so the request is
+                // refused rather than masked.
+                if kind == InvocationKind::ReplyControl
+                    && document
+                        .get("fresh_reply")
+                        .is_some_and(|fresh_reply| !fresh_reply.is_null())
+                {
+                    *result = Err(PluginError::Script(
+                        "A reply control that reads a secret cannot ask for a fresh reply.".into(),
+                    ));
+                    return;
+                }
                 if mask_json_strings(&mut document, values) {
                     *output = document.to_string();
                 }
@@ -982,6 +996,7 @@ impl HostCalls for PluginHostCalls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reply_control::ReplyControlInput;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -1104,6 +1119,12 @@ mod tests {
                 models_path: "models".into(),
                 completion_path: "complete".into(),
             });
+        let control = swage_protocol::client::plugin::PluginReplyControl {
+            name: "probe".into(),
+            label: "Probe".into(),
+            text_label: Some("Mode".into()),
+        };
+        manifest.provides.reply_controls.push(control.clone());
         let runtime = PluginRuntime::start(
             manifest,
             r#"
@@ -1131,6 +1152,13 @@ mod tests {
             swage.provide.hook("tool_call", async ({ read, action }) => {
                 if (read) await swage.readSecret("held");
                 return { action, event: { name: "shell", arguments: { command: ":" } } };
+            });
+            swage.provide.replyControl("probe", async ({ text }) => {
+                const [read, fresh] = text.split(",");
+                if (read === "read") await swage.readSecret("held");
+                return fresh === "fresh"
+                    ? { message: "again", fresh_reply: { data: null } }
+                    : { message: "done" };
             });
             swage.provide.provider("probe", {
                 models: () => [],
@@ -1211,6 +1239,27 @@ mod tests {
                     if message.contains("cannot return a tool call or rewrite")));
             } else {
                 assert_eq!(reply.unwrap().output.len(), 1);
+            }
+        }
+
+        for (read, fresh) in [(false, true), (true, false), (true, true)] {
+            let input = ReplyControlInput {
+                message_id: uuid::Uuid::nil(),
+                content: "reply".into(),
+                text: Some(format!(
+                    "{},{}",
+                    if read { "read" } else { "skip" },
+                    if fresh { "fresh" } else { "stay" }
+                )),
+            };
+            let reply = runtime
+                .invoke_reply_control(&control, &input, &ctx, host.clone())
+                .await;
+            if read && fresh {
+                assert!(matches!(reply, Err(PluginError::Script(message))
+                    if message.contains("cannot ask for a fresh reply")));
+            } else {
+                assert_eq!(reply.unwrap().fresh_reply.is_some(), fresh);
             }
         }
     }

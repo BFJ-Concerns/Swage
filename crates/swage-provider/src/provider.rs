@@ -30,7 +30,8 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::Error { .. }
-        | StreamChunk::ProviderAnomaly { .. } => false,
+        | StreamChunk::ProviderAnomaly { .. }
+        | StreamChunk::ProviderClientUnavailable { .. } => false,
     }
 }
 
@@ -58,7 +59,8 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::Usage(_)
         | StreamChunk::Done { .. }
         | StreamChunk::Error { .. }
-        | StreamChunk::ProviderAnomaly { .. } => false,
+        | StreamChunk::ProviderAnomaly { .. }
+        | StreamChunk::ProviderClientUnavailable { .. } => false,
     }
 }
 
@@ -173,30 +175,77 @@ fn ended_early_message(protocol: &str, saw_output: bool) -> String {
     }
 }
 
+/// What a forwarder's stream ends on when its task stopped on a panic, so the
+/// caller reads a failure where the stream would otherwise just close and
+/// look like a reply with nothing in it.
+pub(crate) trait ForwarderFailure {
+    fn forwarder_failed(message: String) -> Self;
+}
+
+impl ForwarderFailure for StreamChunk {
+    fn forwarder_failed(message: String) -> Self {
+        StreamChunk::Error { message }
+    }
+}
+
+impl<T> ForwarderFailure for Result<T, ProviderError> {
+    fn forwarder_failed(message: String) -> Self {
+        Err(ProviderError::StreamError(message))
+    }
+}
+
+/// The account a forwarder's stream ends on when its task panicked.
+fn forwarder_panic_message(error: tokio::task::JoinError) -> String {
+    let payload = error.into_panic();
+    let detail = payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_owned());
+    format!("the provider call stopped on an internal error: {detail}")
+}
+
 /// Start a forwarding task when its returned stream is first polled.
 ///
 /// The task belongs to the returned stream: dropping the stream aborts the
 /// forwarder even when it is waiting for provider output or a retry timer.
 /// The task runs under the completion attribution of the code that asked for
-/// the stream, so a provider it calls still records the turn it serves.
+/// the stream, so a provider it calls still records the turn it serves. A
+/// task that panics ends the stream on a failure (`ForwarderFailure`) that
+/// says so.
 pub(crate) fn spawn_stream_forwarder<T, F, Fut>(
     forwarder: F,
 ) -> Pin<Box<dyn Stream<Item = T> + Send>>
 where
-    T: Send + 'static,
+    T: ForwarderFailure + Send + 'static,
     F: FnOnce(tokio::sync::mpsc::UnboundedSender<T>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let attribution = crate::attribution::current_attribution();
     let lazy_receiver = futures::stream::once(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = AbortTaskOnDrop(tokio::spawn(crate::attribution::carried(
+        let mut task = Some(AbortTaskOnDrop(tokio::spawn(crate::attribution::carried(
             attribution,
             forwarder(tx),
-        )));
+        ))));
         futures::stream::poll_fn(move |cx| {
-            let _keep_task_until_stream_is_dropped = &task;
-            rx.poll_recv(cx)
+            use std::task::Poll;
+            if let Some(item) = std::task::ready!(rx.poll_recv(cx)) {
+                return Poll::Ready(Some(item));
+            }
+            // The channel closed: the task has finished or is unwinding.
+            // Wait for it to settle, so a panic is told and not lost.
+            let Some(running) = task.as_mut() else {
+                return Poll::Ready(None);
+            };
+            let settled = std::task::ready!(Pin::new(&mut running.0).poll(cx));
+            task = None;
+            Poll::Ready(match settled {
+                Err(error) if error.is_panic() => {
+                    Some(T::forwarder_failed(forwarder_panic_message(error)))
+                }
+                _ => None,
+            })
         })
     });
     Box::pin(lazy_receiver.flatten())
@@ -772,6 +821,38 @@ impl LlmProvider for Arc<dyn LlmProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A forwarder that stops on a panic ends its stream on a failure that
+    /// carries the panic's words, where the stream would otherwise close and
+    /// read as a reply with nothing in it.
+    #[tokio::test]
+    async fn a_forwarder_that_panics_ends_its_stream_on_a_failure() {
+        let stream = spawn_stream_forwarder(
+            |_tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>| async {
+                panic!("no certificate store")
+            },
+        );
+        let chunks: Vec<StreamChunk> = stream.collect().await;
+        assert!(
+            matches!(chunks.as_slice(), [StreamChunk::Error { message }] if message.contains("no certificate store")),
+            "{chunks:?}"
+        );
+    }
+
+    /// A forwarder that ends on its own ends its stream with what it sent.
+    #[tokio::test]
+    async fn a_forwarder_that_returns_ends_its_stream_with_what_it_sent() {
+        let stream = spawn_stream_forwarder(|tx| async move {
+            let _ = tx.send(StreamChunk::Done {
+                finish_reason: None,
+            });
+        });
+        let chunks: Vec<StreamChunk> = stream.collect().await;
+        assert!(
+            matches!(chunks.as_slice(), [StreamChunk::Done { .. }]),
+            "{chunks:?}"
+        );
+    }
     use futures::StreamExt;
     use swage_core::{
         ChatMessage, CompletionRequest, CompletionResponse, FinishReason, Role, ToolCall,

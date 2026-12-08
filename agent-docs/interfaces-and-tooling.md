@@ -1598,7 +1598,17 @@ independently of attached workspace write permission:
 a non-truncated stream is reported inline and the artefact file is removed.
 `browser_click`, `browser_select`, and `browser_scroll` write a post-action
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. Every browser tool writes the full accessibility snapshot
+never captures. A registered secret `browser_type` entered (the executor
+reports the values it resolved, `GatewayToolContext::is_resolved_secret`)
+is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+capture is discarded when the browser's own DOM snapshot
+(`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
+in any string, before or after the capture. The snapshot covers in-process
+frames and shadow roots, open or closed; a frame rendered in another
+process (a cross-site `iframe`, `frame`, `object`, `embed` or
+`fencedframe` with no document in it) cannot be searched, so it discards
+the capture (`snapshot_may_hold`), as does a snapshot that cannot be
+taken. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
 returned snapshot was elided or cut; otherwise the result is inline with no
 artefact. `url_fetch` keeps every successfully fetched body
@@ -1721,7 +1731,7 @@ that plugin's own adapter and is refused.
 |---|---|---|
 | `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
 | `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
-| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
+| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
 
 A setting's type follows its `default` (`PluginSettingValue`: text,
 boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
@@ -1756,8 +1766,9 @@ the conversation store's `openBranch`. Audit events, all with the session:
 |---|---|---|
 | `plugin_reply_control_started` | before the handler runs | the handler does not run (500) |
 | `plugin_reply_control_call` | before each tool call | the call does not run; the handler gets the failure |
-| `plugin_reply_control_call_settled` | after each tool call | the call has run; the handler is told it failed (`HostUnavailableError`) |
-| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
+| `plugin_reply_control_call_handed_over` | when a call is handed to execution as other than it was raised (a hook's rewrite, normalised arguments), before its work starts, with `admitted_as`; `admitted_as: null` when it comes back to wait on a location question | logged; the call goes on |
+| `plugin_reply_control_call_settled` | after each tool call, with `admitted_as` where the call ran as other than raised | the call has run; the handler is told it failed (`HostUnavailableError`) |
+| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `fresh_reply_not_started` (the handler finished but the fresh reply it asked for was refused), `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
 
 A question timer running out under `interrupt`, or the gateway stopping,
 ends the action as `interrupted`.

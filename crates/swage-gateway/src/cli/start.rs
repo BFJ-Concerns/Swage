@@ -125,12 +125,13 @@ pub(super) async fn run_with_environment(
     );
     // What the gateway found about this machine's sandbox, while it can
     // still be acted on: the person starting it is the one to choose.
-    if let Some(notice) = GatewayClient::new(&address)
-        .host_sandbox()
-        .await
-        .ok()
-        .as_ref()
-        .and_then(crate::host_sandbox::notice)
+    if let Ok(client) = GatewayClient::from_local_address(&address)
+        && let Some(notice) = client
+            .host_sandbox()
+            .await
+            .ok()
+            .as_ref()
+            .and_then(crate::host_sandbox::notice)
     {
         eprintln!("{notice}");
     }
@@ -266,7 +267,8 @@ async fn poll_for_gateway(
 
         // Check for the metadata file — the gateway writes it after binding.
         if let Ok(meta) = RuntimeMetadata::load_from(metadata_path) {
-            let client = GatewayClient::new(&meta.address);
+            let client = GatewayClient::from_local_address(&meta.address)
+                .map_err(|error| error.to_string())?;
             if matches!(
                 tokio::time::timeout_at(deadline, client.health()).await,
                 Ok(Ok(()))

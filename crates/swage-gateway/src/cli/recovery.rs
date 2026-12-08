@@ -105,7 +105,14 @@ pub async fn recover_configured_gateway_metadata_at(
     let health_host = health_host(host);
     let address = format!("http://{health_host}:{port}");
 
-    if GatewayClient::new(&address).health().await.is_err() {
+    let client = match GatewayClient::from_local_address(&address) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("Could not probe the local gateway: {error}");
+            return None;
+        }
+    };
+    if client.health().await.is_err() {
         return None;
     }
 

@@ -280,6 +280,14 @@ impl CrossSiteFixture {
                 }),
             )
             .route(
+                "/later",
+                get(move || async move {
+                    Html(format!(
+                        r#"<title>Later</title><main><p>Moving on soon.</p></main><script>setTimeout(() => {{ location.href = "http://localhost:{port}/landing"; }}, 1500);</script>"#
+                    ))
+                }),
+            )
+            .route(
                 "/child-form",
                 get(move || async move {
                     Html(format!(
@@ -471,6 +479,217 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
         after.output
     );
     assert_eq!(fixture.landed(), 1);
+    host.shutdown().await;
+}
+
+/// A site refused, or left unanswered, leaves the page on the document it
+/// had: a navigation's redirect, a form's submission and a navigation the
+/// page starts by itself once no call is running all fail without
+/// Chromium's error page taking the document's place, and each says what
+/// happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_site_refused_or_unanswered_leaves_the_page_as_it_was() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let turn = host.turn("kept-page");
+    let form_url = fixture.url("/form");
+    turn.navigate(&form_url).await.expect("open the form");
+    let within = std::time::Duration::from_secs(10);
+
+    // A refused redirect ends the navigation promptly, on the form.
+    let (asker, _) = answer_sites(Err("refused here".into()));
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    let error = tokio::time::timeout(within, turn.navigate(&fixture.url("/away")))
+        .await
+        .expect("a refused redirect does not wait out Chromium's deadline")
+        .expect_err("the refused redirect fails the navigation");
+    assert!(error.to_string().contains("stayed where it was"), "{error}");
+    let page = turn.snapshot().await.expect("read the page");
+    assert_eq!(page.url, form_url, "the page is still the form");
+    drop(hold);
+
+    // A refused submission leaves the form in place.
+    let send = extract_ref_for_name(&page.output, "Send").expect("send button ref");
+    let (asker, _) = answer_sites(Err("refused here".into()));
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    tokio::time::timeout(within, turn.click(&send))
+        .await
+        .expect("a refused submission ends promptly")
+        .expect_err("the refused submission fails the click");
+    let page = turn.snapshot().await.expect("read the page");
+    assert_eq!(page.url, form_url);
+    assert!(extract_ref_for_name(&page.output, "Send").is_some());
+    drop(hold);
+
+    // A question that runs out of time is told as unanswered, and the page
+    // stays on the form.
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            swage_gateway::browser::SiteRequest::unanswered(request);
+        }
+    });
+    let error = tokio::time::timeout(within, turn.navigate(&fixture.url("/away")))
+        .await
+        .expect("an unanswered redirect ends promptly")
+        .expect_err("the unanswered redirect fails the navigation");
+    assert!(error.to_string().contains("nobody answered"), "{error}");
+    assert!(!error.to_string().contains("cancelled"), "{error}");
+    drop(hold);
+
+    // With no call running, the page's own navigation to an undecided site
+    // is refused, the page stays, and the next read says so.
+    let later_url = fixture.url("/later");
+    let (asker, _) = answer_sites(Err("not asked".into()));
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    turn.navigate(&later_url)
+        .await
+        .expect("open the page that moves on");
+    drop(hold);
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let page = turn.snapshot().await.expect("read the page");
+    assert_eq!(page.url, later_url);
+    assert!(page.output.contains("Moving on soon"), "{}", page.output);
+    assert!(page.output.contains("and stayed here"), "{}", page.output);
+    assert_eq!(fixture.landed(), 0, "nothing reached the refused site");
+    host.shutdown().await;
+}
+
+/// A `browser_navigate` given up with its turn — its site question run out
+/// of time or the turn stopped while it was open — does not hold the next
+/// navigation back, and that navigation is told what became of the site.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_navigation_given_up_with_its_turn_lets_the_next_start_at_once() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let turn = host.turn("given-up");
+    let form_url = fixture.url("/form");
+    turn.navigate(&form_url).await.expect("open the form");
+
+    for (ending, told) in [
+        ("timed out", "nobody answered whether it might"),
+        ("stopped", "was cancelled"),
+    ] {
+        let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let hold = host.hold_sites("given-up", asker, true, unrestricted());
+        let away = fixture.url("/away");
+        let request = {
+            let navigation = turn.navigate(&away);
+            tokio::pin!(navigation);
+            tokio::select! {
+                result = &mut navigation => panic!("the redirect opened without a question: {result:?}"),
+                request = requests.recv() => request.expect("site question"),
+            }
+        };
+        // The turn ended with the question open; its timer, or Stop, then
+        // answers the held request.
+        drop(hold);
+        if ending == "timed out" {
+            swage_gateway::browser::SiteRequest::unanswered(request);
+        } else {
+            drop(request);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let next =
+            tokio::time::timeout(std::time::Duration::from_secs(8), turn.navigate(&form_url))
+                .await
+                .unwrap_or_else(|_| panic!("after a {ending} question the next navigation waited"))
+                .unwrap_or_else(|error| panic!("after a {ending} question: {error}"));
+        assert_eq!(next.url, form_url);
+        assert!(next.output.contains(told), "{ending}: {}", next.output);
+        let again = turn.snapshot().await.expect("read the page");
+        assert!(
+            !again.output.contains("localhost"),
+            "{ending}: the note is told once: {}",
+            again.output
+        );
+    }
+    assert_eq!(fixture.landed(), 0);
+    host.shutdown().await;
+}
+
+/// No screenshot is written while a registered secret `browser_type`
+/// entered is anywhere in the page: on the form, on the form restored by
+/// going back to it, on a page whose scripts undo any styling of the
+/// field, or handed to a frame, same-origin or cross-site. Plain typed text, and a page the secret has left, still capture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
+    const SECRET: &str = "REGISTERED-SECRET-123";
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config_with_screenshots(
+        &binary,
+        temp.path(),
+        fixture.host(),
+        BrowserScreenshotPolicy::default(),
+    ));
+    // Each path runs in a session of its own, since a page keeps the
+    // secrets typed on it for as long as it lives.
+    let click = async |turn: &BrowserTurn, output: &str, name: &str| {
+        let target =
+            extract_ref_for_name(output, name).unwrap_or_else(|| panic!("no {name} in {output}"));
+        let (after, _) = turn.click(&target).await.expect("click");
+        let shot = turn
+            .screenshot_after_action("browser_click")
+            .await
+            .expect("capture");
+        (after, shot)
+    };
+
+    for path in [
+        "/typed-field",
+        "/typed-area",
+        "/guarded-field",
+        "/framed-field",
+        "/same-origin-framed-field",
+        "/shadow-field",
+    ] {
+        let turn = host.turn(&format!("typed-secret{}", path.replace('/', "-")));
+        let page = turn
+            .navigate(&fixture.url(path))
+            .await
+            .expect("open the field");
+        let field = extract_ref_for_name(&page.output, "Account").expect("field ref");
+        let (typed, _) = turn
+            .type_text(&field, "plain words", true, false)
+            .await
+            .expect("type plain text");
+        let (typed, shot) = click(&turn, &typed.output, "More").await;
+        assert!(shot.is_some(), "{path}: plain typed text still captures");
+
+        let field = extract_ref_for_name(&typed.output, "Account").expect("field ref");
+        let (typed, _) = turn
+            .type_secret(&field, SECRET, true, false)
+            .await
+            .expect("type the secret");
+        let (on_form, shot) = click(&turn, &typed.output, "More").await;
+        assert!(
+            shot.is_none(),
+            "{path}: a capture showed the form holding the secret"
+        );
+
+        let (help, shot) = click(&turn, &on_form.output, "Help").await;
+        assert!(help.output.contains("Help page"), "{}", help.output);
+        assert!(shot.is_some(), "{path}: a page without the secret captures");
+        let (_, shot) = click(&turn, &help.output, "Back").await;
+        assert!(shot.is_none(), "{path}: a capture showed the restored form");
+    }
     host.shutdown().await;
 }
 
@@ -951,6 +1170,10 @@ async fn browser_survives_settings_save_and_grant_update() {
     .await
     .expect("the Site timer rejects the redirect without a reply");
     assert_eq!(status, "error", "{timed_out}");
+    assert!(
+        timed_out.to_string().contains("nobody answered"),
+        "a site question that runs out of time is told as unanswered: {timed_out}"
+    );
     let question = swage_storage::store::ApprovalStore::get_approval(
         &*state.storage,
         question_id.expect("site approval event"),
@@ -965,6 +1188,172 @@ async fn browser_survives_settings_save_and_grant_update() {
         "{deadline}"
     );
     assert_eq!(cross_site.landed(), 0);
+
+    state
+        .browser_host_for_tests()
+        .await
+        .unwrap()
+        .shutdown()
+        .await;
+}
+
+/// A site question whose timer interrupts the turn leaves the page where it
+/// was; the next turn's `browser_navigate` starts at once and is told that
+/// nobody answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_site_question_that_interrupts_its_turn_is_told_to_the_next_navigation() {
+    use swage_gateway::subscription::SubscriptionState;
+    use swage_protocol::client::websocket::ServerEvent;
+
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary gateway root");
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser.binary_path = Some(isolated_browser_binary(&binary, temp.path()));
+    config.runtime.tools.browser.screenshots = BrowserScreenshotPolicy::Off;
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(ChannelProvider::new("browser-channel-model", vec![])),
+        config,
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        temp.path().to_path_buf(),
+    );
+    let mut request: swage_protocol::client::settings::SaveSettingsRequest = serde_json::from_value(json!({
+        "default_provider": "local", "providers": {"local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"}},
+        "default_model": "local:test", "models": {"local:test": {"provider_id": "local", "model_id": "test", "aliases": [], "capabilities": {"effort": null}}}
+    })).expect("settings request");
+    swage_gateway::settings::save_settings(&state, request.clone())
+        .await
+        .expect("initial settings");
+    let mut tools = serde_json::to_value(&state.active_config().runtime.tools).unwrap();
+    tools.as_object_mut().unwrap().remove("require_approval");
+    tools["browser"]["allow_hosts"] = json!(["127.0.0.1"]);
+    request.runtime.tools = Some(serde_json::from_value(tools).unwrap());
+    request.runtime.hitl = Some(swage_config::HitlConfig {
+        site: Some(swage_config::model::QuestionTimerConfig {
+            timeout: Some(1),
+            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+        }),
+        ..Default::default()
+    });
+    swage_gateway::settings::save_settings(&state, request)
+        .await
+        .expect("site timer settings");
+    let router = build_router(state.clone());
+    let (status, conversation) = http(&router, "POST", "/api/conversations").await;
+    assert!(status.is_success(), "{conversation}");
+    let session_id: uuid::Uuid = conversation["id"].as_str().unwrap().parse().unwrap();
+
+    // One turn that calls `browser_navigate` on `url` and then replies; the
+    // navigation's recorded end, if it has one, and whether a site was asked.
+    async fn navigate(
+        state: &AppState,
+        session_id: uuid::Uuid,
+        url: String,
+    ) -> (Option<(String, Value)>, bool) {
+        let (tool_tx, tool_rx) = tokio::sync::mpsc::channel(2);
+        tool_tx
+            .try_send(StreamChunk::ToolUse {
+                call_id: uuid::Uuid::new_v4().to_string(),
+                name: "browser_navigate".into(),
+                arguments: json!({"url": url}),
+            })
+            .unwrap();
+        tool_tx
+            .try_send(StreamChunk::Done {
+                finish_reason: None,
+            })
+            .unwrap();
+        drop(tool_tx);
+        let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(2);
+        reply_tx
+            .try_send(StreamChunk::Delta {
+                content: "Done".into(),
+            })
+            .unwrap();
+        reply_tx
+            .try_send(StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            })
+            .unwrap();
+        drop(reply_tx);
+        *state.runtime_provider.write().unwrap() = Arc::new(ChannelProvider::new(
+            "browser-channel-model",
+            vec![tool_rx, reply_rx],
+        ));
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let _ = swage_gateway::turn::process_turn(
+            state,
+            session_id,
+            None,
+            "Open the requested page",
+            event_tx,
+            Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await;
+        let mut asked = false;
+        let mut ended = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                ServerEvent::ApprovalRequired {
+                    subject: swage_protocol::client::question::QuestionSubject::Site { .. },
+                    ..
+                } => asked = true,
+                ServerEvent::ToolEnd {
+                    tool,
+                    status,
+                    result,
+                    ..
+                } if tool == "browser_navigate" => ended = Some((status, result)),
+                _ => {}
+            }
+        }
+        (ended, asked)
+    }
+
+    let form_url = fixture.url("/form");
+    let (opened, _) = navigate(&state, session_id, form_url.clone()).await;
+    let (status, opened) = opened.expect("the form opens");
+    assert_eq!(status, "success", "{opened}");
+
+    let (interrupted, asked) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        navigate(&state, session_id, fixture.url("/away")),
+    )
+    .await
+    .expect("the Site timer interrupts the turn");
+    assert!(asked, "the redirect asks about its site");
+    assert!(
+        interrupted
+            .as_ref()
+            .is_none_or(|(status, _)| status != "success"),
+        "{interrupted:?}"
+    );
+
+    let started = std::time::Instant::now();
+    let (next, _) = navigate(&state, session_id, form_url).await;
+    let (status, next) = next.expect("the next navigation is recorded");
+    assert_eq!(status, "success", "{next}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "the next navigation waited {:?}",
+        started.elapsed()
+    );
+    assert!(
+        next["output"]
+            .as_str()
+            .unwrap()
+            .contains("nobody answered whether it might"),
+        "{next}"
+    );
+    assert_eq!(fixture.landed(), 0);
 
     state
         .browser_host_for_tests()
@@ -1347,7 +1736,8 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     let (tx1, rx1) = tokio::sync::mpsc::channel(8);
     let (tx2, rx2) = tokio::sync::mpsc::channel(8);
     let (tx3, rx3) = tokio::sync::mpsc::channel(8);
-    let provider = ChannelProvider::new("browser-channel-model", vec![rx1, rx2, rx3]);
+    let (tx4, rx4) = tokio::sync::mpsc::channel(8);
+    let provider = ChannelProvider::new("browser-channel-model", vec![rx1, rx2, rx3, rx4]);
     let (router, addr, browser_host) =
         start_browser_tool_server(temp.path(), provider, browser_config, Arc::clone(&storage))
             .await;
@@ -1422,17 +1812,37 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     .await;
     assert_no_secret("browser_type tool_end event", &type_end.to_string());
 
-    tx3.send(StreamChunk::Delta {
+    // The field still holds the secret, so the scroll writes no screenshot.
+    tx3.send(StreamChunk::ToolUse {
+        call_id: "browser-scroll-after-secret".into(),
+        name: "browser_scroll".into(),
+        arguments: json!({"direction": "down"}),
+    })
+    .await
+    .expect("send scroll chunk");
+    tx3.send(StreamChunk::Done {
+        finish_reason: None,
+    })
+    .await
+    .expect("finish scroll round");
+    drop(tx3);
+    let scroll_end = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "tool_end" && event["tool"] == "browser_scroll"
+    })
+    .await;
+    assert_eq!(scroll_end["status"], "success", "{scroll_end}");
+
+    tx4.send(StreamChunk::Delta {
         content: "Done".into(),
     })
     .await
     .expect("send final text");
-    tx3.send(StreamChunk::Done {
+    tx4.send(StreamChunk::Done {
         finish_reason: Some(FinishReason::Stop),
     })
     .await
     .expect("finish final round");
-    drop(tx3);
+    drop(tx4);
     let turn_complete = ws_recv_until(&mut ws_read, |event| event["type"] == "turn_complete").await;
     let turn_id = uuid::Uuid::parse_str(turn_complete["turn_id"].as_str().expect("turn id"))
         .expect("turn uuid");
@@ -1443,8 +1853,18 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         .expect("tool call rows");
     assert_eq!(
         calls.len(),
-        2,
-        "expected navigate and type calls: {calls:#?}"
+        3,
+        "expected navigate, type and scroll calls: {calls:#?}"
+    );
+    let scroll_call = calls
+        .iter()
+        .find(|call| call.tool == "browser_scroll")
+        .expect("browser_scroll call row");
+    let scroll_result = serde_json::from_str::<Value>(scroll_call.result.as_deref().unwrap())
+        .expect("scroll result JSON");
+    assert!(
+        scroll_result["screenshot"].is_null(),
+        "a screenshot was written while the page held the typed secret: {scroll_result}"
     );
     let type_call = calls
         .iter()
@@ -2025,6 +2445,17 @@ impl FixtureServer {
             .route("/prefilled", get(prefilled_form))
             .route("/prefilled-result", get(prefilled_result))
             .route("/long-login", get(long_login_page))
+            .route("/typed-field", get(typed_field_page))
+            .route("/guarded-field", get(guarded_field_page))
+            .route("/typed-area", get(typed_area_page))
+            .route("/framed-field", get(framed_field_page))
+            .route(
+                "/same-origin-framed-field",
+                get(same_origin_framed_field_page),
+            )
+            .route("/frame-sink", get(frame_sink_page))
+            .route("/shadow-field", get(shadow_field_page))
+            .route("/help", get(help_page))
             .route("/fallback-mask", get(fallback_mask_page))
             .route("/single-action", get(single_action_page))
             .route("/mutate", get(mutate_page))
@@ -2131,6 +2562,108 @@ async fn login_page() -> Html<&'static str> {
             <label>Password <input name="password" type="password" autocomplete="current-password"></label>
             <a href="/set-cookie">Sign in</a>
         </form>"#,
+    )
+}
+
+// A visible text field, a link away and a button that does nothing.
+async fn typed_field_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Typed field</title>
+        <label>Account <input name="account"></label>
+        <button type="button">More</button>
+        <a href="/help">Help</a>"#,
+    )
+}
+
+// A field whose button hands its value to a frame on another site, which
+// shows it, and clears the field.
+async fn framed_field_page(headers: HeaderMap) -> Html<String> {
+    let host = headers
+        .get("host")
+        .and_then(|host| host.to_str().ok())
+        .expect("host header")
+        .replace("127.0.0.1", "localhost");
+    framed_field(&format!("http://{host}/frame-sink"))
+}
+
+// The same, with the frame on the page's own origin.
+async fn same_origin_framed_field_page() -> Html<String> {
+    framed_field("/frame-sink")
+}
+
+fn framed_field(frame: &str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html>
+        <title>Framed field</title>
+        <label>Account <input name="account"></label>
+        <button type="button" onclick="const field = document.querySelector('input'); frames[0].postMessage(field.value, '*'); field.value = '';">More</button>
+        <a href="/help">Help</a>
+        <iframe title="Sink" src="{frame}"></iframe>"#
+    ))
+}
+
+// A field whose button moves its value into a closed shadow root, which
+// shows it, and clears the field.
+async fn shadow_field_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Shadow field</title>
+        <label>Account <input name="account"></label>
+        <button type="button" onclick="const field = document.querySelector('input'); shadowField.value = field.value; field.value = '';">More</button>
+        <a href="/help">Help</a>
+        <div id="host"></div>
+        <script>
+            const root = document.getElementById('host').attachShadow({ mode: 'closed' });
+            root.innerHTML = '<input style="width: 30ch">';
+            var shadowField = root.querySelector('input');
+        </script>"#,
+    )
+}
+
+async fn frame_sink_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <input id="sink" style="width: 30ch">
+        <script>addEventListener('message', event => { sink.value = event.data; });</script>"#,
+    )
+}
+
+// A text area in place of the field.
+async fn typed_area_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Typed area</title>
+        <label>Account <textarea name="account"></textarea></label>
+        <button type="button">More</button>
+        <a href="/help">Help</a>"#,
+    )
+}
+
+// The same field, under a script that strips any styling put on it.
+async fn guarded_field_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Guarded field</title>
+        <label>Account <input name="account"></label>
+        <button type="button">More</button>
+        <a href="/help">Help</a>
+        <script>
+            const field = document.querySelector('input');
+            new MutationObserver(() => {
+                if (field.getAttribute('style')) field.removeAttribute('style');
+            }).observe(field, { attributes: true, attributeFilter: ['style'] });
+        </script>"#,
+    )
+}
+
+// A page to leave a form for, with a way back to it.
+async fn help_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Help</title>
+        <p>Help page</p>
+        <button type="button" onclick="history.back()">Back</button>"#,
     )
 }
 

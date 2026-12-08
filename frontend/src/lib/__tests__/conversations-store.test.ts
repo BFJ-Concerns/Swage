@@ -948,6 +948,62 @@ describe("threads and branches", () => {
     expect(store.activeThreadId).toBe("branch-3");
   });
 
+  it.each(["before", "after"] as const)(
+    "keeps the request and reply once when they are recorded %s the branch snapshot",
+    async (timing) => {
+      const branch = makeBranch("branch-3");
+      const request = {
+        id: "branch-request", thread_id: "branch-3", turn_id: "turn-3", position: 1,
+        role: "user" as const, origin: "user" as const, content: "A fresh request",
+        timestamp: "2026-01-01T00:00:03Z", turn_state: "completed" as const, tool_calls: [],
+      };
+      const reply = {
+        id: "branch-reply", thread_id: "branch-3", turn_id: "turn-3", position: 2,
+        role: "assistant" as const, origin: "assistant" as const, content: "A fresh reply",
+        timestamp: "2026-01-01T00:00:04Z", turn_state: "completed" as const, tool_calls: [],
+      };
+      const response = Promise.withResolvers<Awaited<ReturnType<typeof api.getThread>>>();
+      vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
+      vi.mocked(api.getThread).mockReturnValueOnce(response.promise);
+      const onRecordRead = vi.fn();
+      const store = createConversationStore(onRecordRead);
+      await store.selectConversation("conv-1");
+      onRecordRead.mockClear();
+
+      const opening = store.openBranch!("conv-1", branch);
+      store.appendRecordedMessage!(request, "conv-1");
+      store.appendAssistantMessage(reply, "conv-1");
+      response.resolve({
+        id: "branch-3", session_id: "conv-1", agent_id: "gateway", state: "idle", branch,
+        messages: timing === "before" ? [request, reply] : [],
+      });
+      await opening;
+
+      expect(store.activeThreadId).toBe("branch-3");
+      expect(store.activeConversation?.messages.map((row) => row.content)).toEqual([
+        "A fresh request", "A fresh reply",
+      ]);
+      expect(onRecordRead.mock.calls.map(([, threadId]) => threadId)).toEqual(["branch-3"]);
+    },
+  );
+
+  it("does not install a late branch read after the person chooses the main thread", async () => {
+    const branch = makeBranch("branch-3");
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof api.getThread>>>();
+    vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
+    vi.mocked(api.getThread).mockReturnValueOnce(response.promise);
+    const store = createConversationStore();
+    await store.selectConversation("conv-1");
+
+    const opening = store.openBranch!("conv-1", branch);
+    await store.selectThread!(null);
+    response.resolve({ id: "branch-3", session_id: "conv-1", agent_id: "gateway", state: "idle", branch, messages: [] });
+    await opening;
+
+    expect(store.activeThreadId).toBeNull();
+    expect(store.activeConversation?.messages.map((row) => row.content)).toEqual(["first"]);
+  });
+
   it("a message appended while a branch is active belongs to that branch", async () => {
     vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
     vi.mocked(api.listBranches).mockResolvedValue([makeBranch("branch-1")]);

@@ -19,7 +19,9 @@ use swage_core::{
     TokenUsage, ToolCall, ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{provider_client_builder, request_destination, sse_stream_from_bytes};
+use crate::http::{
+    build_provider_client, provider_client_builder, request_destination, sse_stream_from_bytes,
+};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
     spawn_stream_forwarder, stream_ended_early,
@@ -504,8 +506,8 @@ impl GoogleProvider {
         let api_key = self.config.api_key.as_deref();
         let authenticated = api_key.is_some();
         // reqwest does not strip custom auth headers on cross-origin redirects.
-        let client = provider_client_builder(stream)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        let builder = provider_client_builder(stream).redirect(reqwest::redirect::Policy::custom(
+            move |attempt| {
                 if authenticated
                     && attempt
                         .previous()
@@ -515,11 +517,9 @@ impl GoogleProvider {
                     return attempt.stop();
                 }
                 reqwest::redirect::Policy::default().redirect(attempt)
-            }))
-            .build()
-            .map_err(|error| ProviderError::InvalidConfig {
-                message: error.to_string(),
-            })?;
+            },
+        ));
+        let client = build_provider_client(self.config.provider_id_or(ADAPTER), builder)?;
         let mut request = client.post(url).json(body);
         if let Some(key) = self.config.api_key.as_deref() {
             let mut value =
@@ -1186,9 +1186,7 @@ impl LlmProvider for GoogleProvider {
             let request = match request {
                 Ok(request) => request,
                 Err(error) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: error.to_string(),
-                    });
+                    let _ = tx.send(crate::http::client_build_failure(error));
                     return;
                 }
             };

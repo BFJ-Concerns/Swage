@@ -64,6 +64,25 @@ impl GatewayClient {
         }
     }
 
+    /// Constructs a client for the HTTP address published by the local gateway.
+    pub fn from_local_address(address: &str) -> Result<Self, ClientError> {
+        // Local lifecycle requests use HTTP, so they do not need system CA
+        // certificates. Any HTTPS connection with this client fails closed.
+        let client = reqwest::Client::builder()
+            .tls_certs_only([])
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|source| ClientError::ConnectionFailed {
+                address: address.to_owned(),
+                source,
+            })?;
+        Ok(Self {
+            client,
+            base_url: address.trim_end_matches('/').to_owned(),
+            token: None,
+        })
+    }
+
     /// Construct a client using its remembered token for this gateway origin.
     pub fn with_saved_pairing(address: &str, path: &std::path::Path) -> Result<Self, ClientError> {
         let token = crate::pairing::load(path, address)
@@ -186,7 +205,7 @@ impl GatewayClient {
             });
         }
 
-        Ok(Self::new(&meta.address))
+        Self::from_local_address(&meta.address)
     }
 
     /// Returns the base URL this client is configured against.

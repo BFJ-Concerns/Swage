@@ -117,8 +117,10 @@ pub(crate) async fn claim_person_turn(
 }
 
 /// The pending turn a person's message runs as, on the thread it names or
-/// the session's current one.
-async fn create_person_turn(
+/// the session's current one: attended, and carrying the submission's
+/// client id. A turn a person starts by other means — a reply control's
+/// fresh reply — is made here too, so it is recorded as theirs.
+pub(crate) async fn create_person_turn(
     state: &AppState,
     session_id: Uuid,
     target_thread_id: Option<Uuid>,

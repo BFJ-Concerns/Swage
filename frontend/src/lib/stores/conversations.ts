@@ -22,6 +22,10 @@ type RecordRefresh = {
   /** A terminal event needs a record that actually contains its ending. */
   accepts?: (record: ConversationDetail) => boolean;
   reportFailure?: boolean;
+  /** A branch switch reads its transcript and keeps the conversation's shared queue. */
+  refreshQueue?: boolean;
+  /** Only these waiting sends predate the read and can be reported missing. */
+  checkMissing?: ReadonlySet<string>;
   /** Local rows present when this ending was first observed, including on retries. */
   before?: MessageView[];
 };
@@ -159,7 +163,7 @@ function sortByRecency(list: ConversationSummary[]): ConversationSummary[] {
 const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "awaiting_approval", "delegating"]);
 
 export function createConversationStore(
-  onRecordRead?: (record: ConversationDetail, threadId: string | null) => void,
+  onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: ReadonlySet<string>) => void,
 ): ConversationStore & {
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
@@ -173,6 +177,7 @@ export function createConversationStore(
   const isLoadingStore = writable(false);
   const isSelectingStore = writable(false);
   let selectionRequest = 0;
+  let threadSelection = 0;
   const activeThreadIdStore = writable<string | null>(null);
   const branchesStore = writable<ConversationBranch[]>([]);
   const incompleteRecords = writable<ReadonlySet<string>>(new Set());
@@ -228,32 +233,23 @@ export function createConversationStore(
     onSelected?.(detail);
   }
 
-  // Show one thread's messages inside the active conversation. The root is
-  // re-read whole (its view is the conversation's); a branch replaces only
-  // the message list, so the conversation's identity and scope stay put.
-  async function showThread(threadId: string | null, shouldInstall = () => true): Promise<void> {
-    const activeConversation = get(activeConversationStore);
-    if (!activeConversation) return;
-    if (threadId === null) {
-      const root = await api.getConversation(activeConversation.id);
-      // The person may have moved to another conversation while the read
-      // was in flight; a snapshot of the one they left is not installed.
-      if (get(activeConversationStore)?.id !== activeConversation.id || !shouldInstall()) return;
-      rememberRoot(root);
-      activeConversationStore.set(root);
-      activeThreadIdStore.set(null);
-      markIncomplete(conversationViewKey(activeConversation.id, null), false);
-      onRecordRead?.(root, null);
-      return;
+  async function showThread(threadId: string | null): Promise<void> {
+    const active = get(activeConversationStore);
+    if (!active) return;
+    const conversation = selectionRequest;
+    const selection = ++threadSelection;
+    // Install the destination before reading it so live rows can arrive
+    // while its snapshot is in flight. The refresh merges those rows.
+    if (get(activeThreadIdStore) !== threadId) {
+      activeThreadIdStore.set(threadId);
+      activeConversationStore.set({ ...active, messages: [] });
     }
-    const thread = await api.getThread(threadId);
-    const current = get(activeConversationStore);
-    if (current?.id !== activeConversation.id || !shouldInstall()) return;
-    const detail = { ...current, messages: thread.messages };
-    activeConversationStore.set(detail);
-    activeThreadIdStore.set(threadId);
-    markIncomplete(conversationViewKey(activeConversation.id, threadId), false);
-    onRecordRead?.(detail, threadId);
+    await refreshConversationRecord(active.id, threadId, {
+      isCurrent: () => selectionRequest === conversation && threadSelection === selection &&
+        get(activeConversationStore)?.id === active.id,
+      reportFailure: true,
+      refreshQueue: false,
+    });
   }
 
   function listBranch(branch: ConversationBranch): void {
@@ -334,7 +330,10 @@ export function createConversationStore(
   async function refreshConversationRecord(
     id: string,
     threadId: string | null,
-    { isCurrent = () => true, accepts = () => true, reportFailure = false, before }: RecordRefresh = {},
+    {
+      isCurrent = () => true, accepts = () => true, reportFailure = false,
+      refreshQueue = true, before, checkMissing,
+    }: RecordRefresh = {},
   ): Promise<ConversationDetail | undefined> {
     const read = ++nextRecordRead;
     const initial = get(activeConversationStore);
@@ -342,17 +341,20 @@ export function createConversationStore(
     const heldBefore = new Set(initial?.id === id ? initial.queued?.map((input) => input.id) : []);
     let branchId = branchIdFor(id, threadId);
     const canInstall = (key: string) => isCurrent() && read > (installedTranscriptReads.get(key) ?? 0);
+    const knownConversation = !refreshQueue && branchId !== null && initial?.id === id ? initial : undefined;
 
-    let root: ConversationDetail;
     let record: ConversationDetail;
     try {
-      root = await api.getConversation(id);
+      const [root, thread] = await Promise.all([
+        knownConversation ?? api.getConversation(id),
+        branchId !== null && (knownConversation || rootThreads.has(id)) ? api.getThread(branchId) : undefined,
+      ]);
       rememberRoot(root);
       // The first read of a newly created conversation may be the one
       // that resolves a queued turn's explicit thread id to the root.
       branchId = branchIdFor(id, threadId);
-      if (!canInstall(conversationViewKey(id, branchId))) return;
-      record = branchId === null ? root : { ...root, messages: (await api.getThread(branchId)).messages };
+      if (!isCurrent()) return;
+      record = branchId === null ? root : { ...root, messages: (thread ?? await api.getThread(branchId)).messages };
     } catch (error) {
       if (!reportFailure) throw error;
       const key = conversationViewKey(id, branchId);
@@ -361,23 +363,24 @@ export function createConversationStore(
     }
 
     const key = conversationViewKey(id, branchId);
-    if (!canInstall(key)) return;
+    if (!isCurrent()) return;
     if (!accepts(record)) {
-      if (reportFailure) markIncomplete(key, true);
+      if (reportFailure && canInstall(key)) markIncomplete(key, true);
       return;
     }
 
+    // Waiting sends can use the record even when a newer read installed the view.
+    onRecordRead?.(record, branchId, checkMissing);
+    if (!canInstall(key)) return;
     installedTranscriptReads.set(key, read);
     markIncomplete(key, false);
-    if (branchId !== null) onRecordRead?.(root, null);
-    onRecordRead?.(record, branchId);
     const current = get(activeConversationStore);
     if (current?.id !== id) return record;
 
     // Each thread shares the session's queue. Do not let an older read on a
     // different thread overwrite it, or put a drained input back in it.
     let queued = current.queued;
-    if (read > (installedQueueReads.get(id) ?? 0)) {
+    if (!knownConversation && read > (installedQueueReads.get(id) ?? 0)) {
       const drained = drainedQueueIds.get(id);
       const held = (record.queued ?? []).filter((input) => !drained?.has(input.id));
       const ids = new Set(held.map((input) => input.id));
@@ -844,28 +847,26 @@ export function createConversationStore(
       const { id, root_thread_id } = activeConversation;
       const selectedThread = get(activeThreadIdStore);
       const request = selectionRequest;
+      const selected = threadSelection;
       const sameConversation = () =>
         request === selectionRequest && get(activeConversationStore)?.id === id;
-      const sameView = () => !signal?.aborted && sameConversation() && get(activeThreadIdStore) === selectedThread;
+      const sameView = () => !signal?.aborted && sameConversation() && threadSelection === selected;
       const parentThreadId = selectedThread ?? root_thread_id ?? (await api.getConversation(id)).root_thread_id;
       if (!sameView() || !parentThreadId) return null;
       const branch = await api.createBranch(id, parentThreadId, messageId, before);
       if (!sameConversation()) return null;
       listBranch(branch);
       if (!sameView()) return null;
-      await showThread(branch.child_thread_id, sameView);
-      return sameConversation() && get(activeThreadIdStore) === branch.child_thread_id
+      await showThread(branch.child_thread_id);
+      return !signal?.aborted && sameConversation() && get(activeThreadIdStore) === branch.child_thread_id
         ? branch.child_thread_id
         : null;
     },
 
     async openBranch(conversationId, branch) {
       if (get(activeConversationStore)?.id !== conversationId) return;
-      const request = selectionRequest;
-      const sameConversation = () =>
-        request === selectionRequest && get(activeConversationStore)?.id === conversationId;
       listBranch(branch);
-      await showThread(branch.child_thread_id, sameConversation);
+      await showThread(branch.child_thread_id);
     },
 
     async abandonActiveBranch() {

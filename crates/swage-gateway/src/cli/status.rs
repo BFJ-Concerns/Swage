@@ -53,7 +53,7 @@ pub async fn run() -> Result<(), ClientError> {
     }
 
     // PID is alive — run a live health check.
-    let client = GatewayClient::new(&meta.address);
+    let client = GatewayClient::from_local_address(&meta.address)?;
     match client.health().await {
         Ok(()) => {
             let uptime = format_uptime(Utc::now() - meta.started_at);

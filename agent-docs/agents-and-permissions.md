@@ -400,14 +400,28 @@ plugin and nested Python dispatchers:
   interception) — unsent until its host is configured or decided. While a
   browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
   held request is decided by that call as above and then goes on unchanged,
-  a POST with its body included, or fails. A site question cancelled by
-  stopping the turn aborts the held request: the page keeps the document
-  it had loaded, and the stop is reported with the browser's next
-  observation. With no call running, an
-  undecided host is refused and reported with the next observation. A
+  a POST with its body included, or fails. Every refused request fails as
+  aborted, so the page keeps the document it had loaded rather than
+  Chromium's error page; a `browser_navigate` waiting on it is ended by the
+  refusal (`SiteGate::refused`), and chromiumoxide's wait for that
+  navigation is released (`release_abandoned_navigation`). Each refusal
+  carries the call running when the page asked (`CallOnPage`): it fails
+  that call alone, and any other is told as a note with whatever the
+  browser returns next, an error included. The person's answer is awaited
+  in a task of its own, so a site question whose timer ends the turn still
+  tells the page it went unanswered; a question cancelled by stopping the
+  turn reads as cancelled. A `browser_navigate` that ends with its turn
+  leaves its navigation unfinished, and the page's next call releases it
+  first (`release_unfinished_navigation`), so it does not wait behind it.
+  With no call running, an undecided host is refused and reported with the
+  next observation. A
   decided host is kept for the page only while later calls run under the
-  same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset
-  switch forgets them (`forget_sites`), so a changed preset or attendance
+  same call policy (`hold_sites` compares `TurnCallPolicy`).
+  `browser_navigate` decides each site afresh, except the host the page
+  already shows, which stays decided while the page stays on it
+  (`SiteHold::keep`), so a page kept after a refused navigation is still
+  allowed its own site. A preset
+  switch forgets the decided hosts (`forget_sites`), so a changed preset or attendance
   decides each site again; configured hosts and remembered answers still
   open without asking. Each hop also meets the address checks. A remote device that runs the browser
   itself is not consulted.
@@ -906,6 +920,13 @@ with a timer of its asker's (a tool's `require_approval` entry, a hook's
 request) uses that one (`Agent::question_timer`). A question with no timer
 is stored and sent with no `timeout_at`, and its gate waits until it is
 answered or the turn is cancelled.
+
+A question its turn was stopped before it was answered is settled
+`Expired` with a reason saying who stopped it: the person's Stop
+(`turn::cancel_turn`) writes "stopped by the person" before it cancels the
+turn, and the gate keeps a reason already written, recording
+`TURN_STOPPED_REASON` only where nothing else did (a delegation's cancel,
+shutdown).
 
 Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:

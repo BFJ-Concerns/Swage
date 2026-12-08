@@ -401,14 +401,28 @@ plugin and nested Python dispatchers:
   interception) — unsent until its host is configured or decided. While a
   browser tool call runs (`with_site_decisions` in `tool/browser.rs`) the
   held request is decided by that call as above and then goes on unchanged,
-  a POST with its body included, or fails. A site question cancelled by
-  stopping the turn aborts the held request: the page keeps the document
-  it had loaded, and the stop is reported with the browser's next
-  observation. With no call running, an
-  undecided host is refused and reported with the next observation. A
+  a POST with its body included, or fails. Every refused request fails as
+  aborted, so the page keeps the document it had loaded rather than
+  Chromium's error page; a `browser_navigate` waiting on it is ended by the
+  refusal (`SiteGate::refused`), and chromiumoxide's wait for that
+  navigation is released (`release_abandoned_navigation`). Each refusal
+  carries the call running when the page asked (`CallOnPage`): it fails
+  that call alone, and any other is told as a note with whatever the
+  browser returns next, an error included. The person's answer is awaited
+  in a task of its own, so a site question whose timer ends the turn still
+  tells the page it went unanswered; a question cancelled by stopping the
+  turn reads as cancelled. A `browser_navigate` that ends with its turn
+  leaves its navigation unfinished, and the page's next call releases it
+  first (`release_unfinished_navigation`), so it does not wait behind it.
+  With no call running, an undecided host is refused and reported with the
+  next observation. A
   decided host is kept for the page only while later calls run under the
-  same call policy (`hold_sites` compares `TurnCallPolicy`), and a preset
-  switch forgets them (`forget_sites`), so a changed preset or attendance
+  same call policy (`hold_sites` compares `TurnCallPolicy`).
+  `browser_navigate` decides each site afresh, except the host the page
+  already shows, which stays decided while the page stays on it
+  (`SiteHold::keep`), so a page kept after a refused navigation is still
+  allowed its own site. A preset
+  switch forgets the decided hosts (`forget_sites`), so a changed preset or attendance
   decides each site again; configured hosts and remembered answers still
   open without asking. Each hop also meets the address checks. A remote device that runs the browser
   itself is not consulted.
@@ -907,6 +921,13 @@ with a timer of its asker's (a tool's `require_approval` entry, a hook's
 request) uses that one (`Agent::question_timer`). A question with no timer
 is stored and sent with no `timeout_at`, and its gate waits until it is
 answered or the turn is cancelled.
+
+A question its turn was stopped before it was answered is settled
+`Expired` with a reason saying who stopped it: the person's Stop
+(`turn::cancel_turn`) writes "stopped by the person" before it cancels the
+turn, and the gate keeps a reason already written, recording
+`TURN_STOPPED_REASON` only where nothing else did (a delegation's cancel,
+shutdown).
 
 Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
@@ -2960,7 +2981,17 @@ independently of attached workspace write permission:
 a non-truncated stream is reported inline and the artefact file is removed.
 `browser_click`, `browser_select`, and `browser_scroll` write a post-action
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. Every browser tool writes the full accessibility snapshot
+never captures. A registered secret `browser_type` entered (the executor
+reports the values it resolved, `GatewayToolContext::is_resolved_secret`)
+is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+capture is discarded when the browser's own DOM snapshot
+(`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
+in any string, before or after the capture. The snapshot covers in-process
+frames and shadow roots, open or closed; a frame rendered in another
+process (a cross-site `iframe`, `frame`, `object`, `embed` or
+`fencedframe` with no document in it) cannot be searched, so it discards
+the capture (`snapshot_may_hold`), as does a snapshot that cannot be
+taken. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
 returned snapshot was elided or cut; otherwise the result is inline with no
 artefact. `url_fetch` keeps every successfully fetched body
@@ -3083,7 +3114,7 @@ that plugin's own adapter and is refused.
 |---|---|---|
 | `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
 | `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
-| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
+| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
 
 A setting's type follows its `default` (`PluginSettingValue`: text,
 boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
@@ -3118,8 +3149,9 @@ the conversation store's `openBranch`. Audit events, all with the session:
 |---|---|---|
 | `plugin_reply_control_started` | before the handler runs | the handler does not run (500) |
 | `plugin_reply_control_call` | before each tool call | the call does not run; the handler gets the failure |
-| `plugin_reply_control_call_settled` | after each tool call | the call has run; the handler is told it failed (`HostUnavailableError`) |
-| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
+| `plugin_reply_control_call_handed_over` | when a call is handed to execution as other than it was raised (a hook's rewrite, normalised arguments), before its work starts, with `admitted_as`; `admitted_as: null` when it comes back to wait on a location question | logged; the call goes on |
+| `plugin_reply_control_call_settled` | after each tool call, with `admitted_as` where the call ran as other than raised | the call has run; the handler is told it failed (`HostUnavailableError`) |
+| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `fresh_reply_not_started` (the handler finished but the fresh reply it asked for was refused), `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
 
 A question timer running out under `interrupt`, or the gateway stopping,
 ends the action as `interrupted`.

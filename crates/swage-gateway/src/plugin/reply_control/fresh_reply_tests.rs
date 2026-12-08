@@ -247,6 +247,10 @@ async fn a_control_starts_a_fresh_reply_on_a_branch_and_hands_its_request_to_its
     .expect("the fresh reply finishes");
     assert_eq!(turn.thread_id, started.branch.child_thread_id);
     assert_eq!(turn.assistant_response.as_deref(), Some("answer"));
+    assert!(
+        turn.attribution.attended,
+        "the fresh reply is recorded as the person's own turn"
+    );
 
     // The branch holds the request sent again and its new reply, and not
     // the reply the control was used on.
@@ -358,7 +362,7 @@ async fn a_fresh_reply_is_not_started_while_the_conversation_is_answering() {
         "no branch is left behind"
     );
     let recorded = invocations(&conversation).await;
-    assert_eq!(recorded[0]["outcome"], "succeeded");
+    assert_eq!(recorded[0]["outcome"], "fresh_reply_not_started");
     assert!(
         recorded[0]["fresh_reply"]["not_started"]
             .as_str()

@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 use crate::{state::AppState, websocket::ServerEvent};
 
+use super::budget::{FailedCallSpend, journal_entry_uses_fallback_budget};
+
 impl AppState {
     pub(super) async fn create_workflow_journal_intent(
         &self,
@@ -73,6 +75,26 @@ impl AppState {
         Ok(entry)
     }
 
+    pub(super) async fn fail_workflow_worker(
+        &self,
+        id: Uuid,
+        error: &str,
+        request: Option<Value>,
+        liveness: Option<swage_workflow::WorkerLiveness>,
+        spend: FailedCallSpend,
+    ) -> Result<(), StorageError> {
+        let mut metadata = serde_json::json!({ "failed_call_spend": spend });
+        if let Some(liveness) = liveness {
+            metadata["liveness"] = serde_json::json!(liveness);
+        }
+        let entry = self
+            .storage
+            .fail_workflow_journal_entry_with_details(id, error, request, Some(metadata))
+            .await?;
+        self.broadcast_terminal_workflow_entry(&entry);
+        Ok(())
+    }
+
     fn broadcast_terminal_workflow_entry(&self, entry: &WorkflowJournalRecord) {
         if let Ok(wire) = journal_wire(entry.clone(), None) {
             let _ = self.broadcast.send(ServerEvent::WorkflowEntryCompleted {
@@ -107,22 +129,112 @@ pub(super) async fn settle_agent_call_refusal(
     state: &AppState,
     entry: &WorkflowJournalRecord,
     error: &str,
-) -> Result<(), String> {
+    budget: &swage_protocol::client::workflow::WorkflowBudget,
+) -> Result<FailedCallSpend, String> {
     let turns = agent_call_attempt_turns(entry)?;
     interrupt_outstanding_rounds(state.storage.as_ref(), turns.into_iter().flatten())
         .await
         .map_err(|problem| problem.to_string())?;
-    let entry = state
-        .storage
-        .fail_workflow_journal_entry_with_request(
+    let spend = failed_worker_spend(state.storage.as_ref(), entry, budget).await;
+    state
+        .fail_workflow_worker(
             entry.id,
             error,
             Some(refused_request(entry.request.clone())),
+            None,
+            spend,
         )
         .await
         .map_err(|problem| problem.to_string())?;
-    state.broadcast_terminal_workflow_entry(&entry);
-    Ok(())
+    Ok(spend)
+}
+
+/// The attempt record identifies the exact turns this call owns. A turn's
+/// counters are stored as usage arrives, including on turns that fail.
+pub(super) async fn failed_worker_spend(
+    storage: &dyn Storage,
+    entry: &WorkflowJournalRecord,
+    budget: &swage_protocol::client::workflow::WorkflowBudget,
+) -> FailedCallSpend {
+    if !journal_entry_uses_fallback_budget(entry, budget) {
+        return FailedCallSpend::default();
+    }
+    let mut spend = FailedCallSpend::default();
+    let turns = match agent_call_attempt_turns(entry) {
+        Ok(turns) => turns
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>(),
+        Err(error) => {
+            tracing::warn!(journal_entry_id = %entry.id, %error, "could not read worker attempts for token accounting");
+            return FailedCallSpend::from_usage(None);
+        }
+    };
+    for turn_id in turns {
+        match worker_turn_spend(storage, turn_id).await {
+            Ok(usage) => {
+                spend.tokens = spend.tokens.saturating_add(usage.tokens);
+                spend.incomplete |= usage.incomplete;
+            }
+            Err(error) => {
+                tracing::warn!(%turn_id, %error, "could not read worker turn spend");
+                spend.incomplete = true;
+            }
+        }
+    }
+    spend
+}
+
+async fn worker_turn_spend(
+    storage: &dyn Storage,
+    turn_id: Uuid,
+) -> Result<FailedCallSpend, StorageError> {
+    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+
+    let rounds = storage.list_provider_rounds_by_turn(turn_id).await?;
+    // Retry layers can hold usage back from a failed stream. Their snapshot
+    // retains that usage and distinguishes an attempt that sent nothing.
+    if let Some(snapshot) = storage.get_snapshot(turn_id).await? {
+        let mut snapshot: Value = serde_json::from_str(&snapshot)
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        if let Some(attempts) = snapshot.get_mut("provider_attempts") {
+            let attempts: Vec<ProviderAttemptRecord> = serde_json::from_value(attempts.take())
+                .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+            if !attempts.is_empty() {
+                let mut spend = FailedCallSpend {
+                    incomplete: rounds.iter().any(|round| {
+                        !attempts
+                            .iter()
+                            .any(|attempt| Some(attempt.round) == usize::try_from(round.round).ok())
+                    }),
+                    ..FailedCallSpend::default()
+                };
+                for attempt in attempts {
+                    if attempt.outcome == ProviderAttemptOutcome::NotSent {
+                        continue;
+                    }
+                    match attempt.usage {
+                        Some(usage) => {
+                            let tokens =
+                                u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
+                            spend.tokens = spend.tokens.saturating_add(tokens);
+                        }
+                        None => spend.incomplete = true,
+                    }
+                }
+                return Ok(spend);
+            }
+        }
+    }
+    let turn = storage.get_turn(turn_id).await?;
+    if let Some(turn) = turn
+        && let (Some(input), Some(output)) = (turn.input_tokens, turn.output_tokens)
+    {
+        return Ok(FailedCallSpend::from_usage(Some(
+            (input.max(0) as u64).saturating_add(output.max(0) as u64),
+        )));
+    }
+    Ok(FailedCallSpend::from_usage(rounds.is_empty().then_some(0)))
 }
 
 pub(super) async fn record_agent_call_refusal(

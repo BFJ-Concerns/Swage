@@ -434,7 +434,13 @@ async fn invoke_control(
         let (outcome_name, detail) = match (&interruption, &outcome) {
             (Some(reason), _) => ("interrupted", serde_json::json!({ "error": reason })),
             (None, Ok(result)) => (
-                "succeeded",
+                // The person is shown a failure when the reply the handler
+                // asked for could not start, and the record says the same.
+                if matches!(fresh_reply, Some(Err(_))) {
+                    "fresh_reply_not_started"
+                } else {
+                    "succeeded"
+                },
                 serde_json::json!({
                     "message": result.message,
                     "fresh_reply": result.fresh_reply.as_ref().map(|asked| {
@@ -479,17 +485,20 @@ async fn invoke_control(
                 entity_id: plugin.clone(),
                 event_kind: "plugin_reply_control_invoked".to_owned(),
                 summary: format!(
-                    "Reply control {} of plugin {} {outcome_name} on a reply",
-                    control, plugin
+                    "Reply control {} of plugin {} {} on a reply",
+                    control,
+                    plugin,
+                    outcome_account(outcome_name)
                 ),
                 metadata,
             })
             .await;
         if let Err(error) = recorded {
             return Err(ReplyControlError::Internal(format!(
-                "reply control '{}' {outcome_name} but recording it failed ({error}); \
+                "reply control '{}' {} but recording it failed ({error}); \
                  what it did stands without a record",
-                control
+                control,
+                outcome_account(outcome_name)
             )));
         }
         if let Some(reason) = interruption {
@@ -518,6 +527,15 @@ async fn invoke_control(
     })
     .await
     .map_err(|error| ReplyControlError::Internal(format!("the reply control stopped: {error}")))?
+}
+
+/// A control's recorded outcome as the audit summary and a failed record's
+/// error tell it.
+fn outcome_account(outcome_name: &str) -> &str {
+    match outcome_name {
+        "fresh_reply_not_started" => "finished without starting the fresh reply it asked for",
+        other => other,
+    }
 }
 
 /// Where the reply's session works: its topic, the configuration a turn of
@@ -722,9 +740,10 @@ impl ReplyControlHost {
     async fn dispatch_tool(
         &self,
         call_id: String,
+        admission: swage_tool::admission::Admission,
         name: &str,
         arguments: &Value,
-    ) -> Result<swage_tool::output::ToolOutput, HostCallFailure> {
+    ) -> Result<swage_tool::output::ToolOutput, action::DispatchFailure> {
         let refuse = |name: &str, message: String| HostCallFailure {
             name: name.to_owned(),
             message,
@@ -735,13 +754,14 @@ impl ReplyControlHost {
                 format!(
                     "'{name}' is a plugin's tool; a plugin's tools are the model's to call, not another plugin's"
                 ),
-            ));
+            ).into());
         }
         if !self.calls_tools {
             return Err(refuse(
                 "HostCapabilityError",
                 "this plugin was not granted 'tools'".to_owned(),
-            ));
+            )
+            .into());
         }
         let mut tools = self.session_tools.lock().await;
         if tools.is_none() {
@@ -757,7 +777,11 @@ impl ReplyControlHost {
             .dispatch_asking(
                 &self.state,
                 &tools.build.dispatcher,
-                tools.context.clone().with_call_id(call_id),
+                tools
+                    .context
+                    .clone()
+                    .with_call_id(call_id)
+                    .with_call_admission(admission),
                 name,
                 arguments.clone(),
                 None,
@@ -770,9 +794,13 @@ impl ReplyControlHost {
 impl PluginHost for ReplyControlHost {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
         self.action
-            .call(&self.state.storage, None, name, &arguments, |id| {
-                self.dispatch_tool(id, name, &arguments)
-            })
+            .call(
+                &self.state.storage,
+                None,
+                name,
+                &arguments,
+                |id, admission| self.dispatch_tool(id, admission, name, &arguments),
+            )
             .await
     }
 

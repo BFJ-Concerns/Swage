@@ -1261,15 +1261,20 @@ impl WorkflowStore for SqliteStorage {
         .await
     }
 
-    async fn fail_workflow_journal_entry_with_request(
+    async fn fail_workflow_journal_entry_with_details(
         &self,
         id: Uuid,
         error_message: &str,
         request: Option<serde_json::Value>,
+        terminal_metadata: Option<serde_json::Value>,
     ) -> Result<WorkflowJournalRecord, StorageError> {
         let request = request
             .as_ref()
             .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        let terminal_metadata = terminal_metadata
+            .map(|metadata| serde_json::to_string(&metadata))
             .transpose()
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         let error_message = error_message.to_string();
@@ -1288,8 +1293,10 @@ impl WorkflowStore for SqliteStorage {
             )?;
             tx.execute(
                 "UPDATE workflow_journal SET status='failed', error_message=?2, completed_order=?3, \
-                 completed_at=?4, request_json=COALESCE(?5, request_json) WHERE id=?1",
-                params![id.to_string(), error_message, order, now.to_rfc3339(), request],
+                 completed_at=?4, request_json=COALESCE(?5, request_json), \
+                 terminal_metadata_json=CASE WHEN ?6 IS NULL THEN terminal_metadata_json \
+                     ELSE json_patch(COALESCE(terminal_metadata_json, '{}'), ?6) END WHERE id=?1",
+                params![id.to_string(), error_message, order, now.to_rfc3339(), request, terminal_metadata],
             )?;
             tx.commit()?;
             conn.query_row(

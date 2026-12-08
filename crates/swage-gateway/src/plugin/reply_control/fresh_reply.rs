@@ -9,7 +9,7 @@ use swage_core::Role;
 use swage_protocol::client::conversation::CreateConversationBranchRequest;
 use swage_protocol::client::plugin::StartedReply;
 use swage_protocol::plugin::ReplyControlRequest;
-use swage_storage::{MessageOrigin, NewTurn, TurnState};
+use swage_storage::MessageOrigin;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -73,9 +73,10 @@ async fn request_answered(
 }
 
 /// Branch just before the request `reply` answered and start a turn there
-/// that sends it again, attended as the person's own send is. Refused while
-/// the conversation is answering or holds queued messages, as "Ask again"
-/// is.
+/// that sends it again, made and recorded as the person's own send is.
+/// Refused while the conversation is answering, as "Ask again" is, and also
+/// while it holds queued messages, which "Ask again" does not check: this
+/// refusal is the control's own.
 pub(super) async fn start(
     state: &AppState,
     session: &swage_storage::Session,
@@ -88,7 +89,10 @@ pub(super) async fn start(
         .await
         .map_err(|error| error.to_string())?
     {
-        return Err(busy());
+        return Err(
+            "messages are waiting to be answered in the conversation; try again when they have been"
+                .to_owned(),
+        );
     }
     let claim = state
         .turn_ownership
@@ -108,15 +112,7 @@ pub(super) async fn start(
         .await
         .map_err(|error| error.to_string())?;
     let thread_id = branch.child_thread_id;
-    let turn = state
-        .storage
-        .create_turn(NewTurn {
-            thread_id,
-            agent_id: session.agent_id.clone(),
-            state: TurnState::Pending,
-            user_input: Some(input.text.clone()),
-            parent_turn_id: None,
-        })
+    let turn = crate::turn::create_person_turn(state, session.id, Some(thread_id), &input)
         .await
         .map_err(|error| error.to_string())?;
     let turn_id = turn.id;

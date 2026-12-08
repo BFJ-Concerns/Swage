@@ -17,10 +17,11 @@ use swage_storage::{
     NewWorkflowRun, WorkflowCatalogueScope, WorkflowRunModels, WorkflowRunWorkerPlacement,
 };
 use swage_workflow::engine_version;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::budget::validate_budget;
-use super::engine_supervision::launch_existing_run;
+use super::engine_supervision::launch_existing_run_for_start;
 use super::internal;
 use super::resolution::{InlineWorkflowIdentity, resolve_workflow_by_id};
 use crate::turn_graph::steps::StepFailure;
@@ -106,6 +107,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     catalogue_topic_id: Option<Uuid>,
     inherited_model: Option<String>,
     graph_step: Option<&str>,
+    stop: Option<&CancellationToken>,
 ) -> Result<Value, StepFailure> {
     let host = |error: String| StepFailure::host(error);
     let graph_step = graph_step.map(str::to_owned);
@@ -155,12 +157,10 @@ pub(crate) async fn run_saved_workflow_for_slot(
         ),
         None => (workflow.topic_id, SessionRunBounds::default()),
     };
-    // The run is started on a task of its own, which hands back the guard
-    // that owns it. A step dropped while the run is still starting — its
-    // turn stopped between the run's record being written and its engine
-    // taking its cancellation — drops the handle, not the start: the start
-    // finishes, and the guard it returns is dropped with the output nobody
-    // reads, cancelling the launched run.
+    // Dropping the step stops preparation. Once the run write starts, the
+    // detached task owns it through launch and returns the guard for the run.
+    let stop = stop.map_or_else(CancellationToken::new, CancellationToken::child_token);
+    let stop_start_on_drop = stop.clone().drop_guard();
     let starting = tokio::spawn({
         let state = state.clone();
         async move {
@@ -187,9 +187,18 @@ pub(crate) async fn run_saved_workflow_for_slot(
                     graph_step,
                     ..Default::default()
                 }),
+                Some(stop),
             )
-            .await
-            .map_err(|error| host(error.to_string()))?;
+            .await;
+            #[cfg(test)]
+            if let Some(session_id) = session_id {
+                super::staged_pauses::workflow_pause_test_hook::pause(
+                    super::staged_pauses::PAUSE_AFTER_SLOT_START,
+                    session_id,
+                )
+                .await;
+            }
+            let run = run.map_err(|error| host(error.to_string()))?;
             // Until the run ends, the step owns it: a step that stops waiting —
             // timed out, or its turn stopped — cancels it, so it neither holds
             // a run slot nor delivers to no one later.
@@ -206,6 +215,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     let (run_id, mut owned) = starting
         .await
         .map_err(|error| host(format!("starting workflow '{name}' failed: {error}")))??;
+    let _ = stop_start_on_drop.disarm();
     let started = std::time::Instant::now();
     loop {
         let record = state
@@ -259,12 +269,7 @@ impl Drop for OwnedRun {
             return;
         };
         let state = self.state.clone();
-        let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {
-            source: "turn graph step ended".into(),
-            session_id: self.session_id,
-            actor: None,
-            requested_at: chrono::Utc::now(),
-        };
+        let cancellation = slot_run_cancellation(self.session_id);
         tokio::spawn(async move {
             if let Err(error) =
                 super::cancellation::cancel_workflow_run(&state, run_id, cancellation).await
@@ -272,6 +277,17 @@ impl Drop for OwnedRun {
                 tracing::warn!(%run_id, error = error.message(), "could not cancel an abandoned graph step's run");
             }
         });
+    }
+}
+
+pub(super) fn slot_run_cancellation(
+    session_id: Option<Uuid>,
+) -> swage_protocol::client::workflow::WorkflowRunCancellation {
+    swage_protocol::client::workflow::WorkflowRunCancellation {
+        source: "turn graph step ended".into(),
+        session_id,
+        actor: None,
+        requested_at: chrono::Utc::now(),
     }
 }
 
@@ -293,6 +309,7 @@ pub(super) async fn start_run(
     workflow_call_tools: Option<Vec<String>>,
     inherited_worker_placement: Option<WorkflowRunWorkerPlacement>,
     model_context: Option<WorkflowRunModels>,
+    slot_stop: Option<CancellationToken>,
 ) -> Result<WorkflowRun, ApiError> {
     validate_budget(&budget)?;
     check_workflow_arguments(argument_schema.as_ref(), &args).map_err(ApiError::validation)?;
@@ -303,14 +320,38 @@ pub(super) async fn start_run(
             "workflow run limit reached (maximum 4 active runs)".into(),
         ));
     }
-    let models = super::staffing::capture_models(
-        &state,
-        topic_id,
-        &source,
-        &args,
-        model_context.unwrap_or_default(),
-    )
-    .await?;
+    let capture = async {
+        #[cfg(test)]
+        if let Some(session_id) = dispatching_session_id {
+            super::staged_pauses::workflow_pause_test_hook::pause(
+                super::staged_pauses::PAUSE_DURING_SLOT_MODEL_CAPTURE,
+                session_id,
+            )
+            .await;
+        }
+        super::staffing::capture_models(
+            &state,
+            topic_id,
+            &source,
+            &args,
+            model_context.unwrap_or_default(),
+        )
+        .await
+    };
+    let models = match &slot_stop {
+        Some(stop) => tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(ApiError::conflict("the turn was stopped".into())),
+            result = capture => result?,
+        },
+        None => capture.await?,
+    };
+    if slot_stop
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return Err(ApiError::conflict("the turn was stopped".into()));
+    }
     let record = state
         .storage
         .create_workflow_run(NewWorkflowRun {
@@ -339,7 +380,7 @@ pub(super) async fn start_run(
         })
         .await
         .map_err(internal)?;
-    launch_existing_run(state, record, source, delivery_grant).await
+    launch_existing_run_for_start(state, record, source, delivery_grant, slot_stop).await
 }
 
 pub async fn start_inline_run(
@@ -377,6 +418,7 @@ pub async fn start_inline_run(
             None,
             None,
             None,
+            None,
         )
         .await?,
     ))
@@ -407,6 +449,7 @@ pub async fn start_saved_run(
             script.carrying_skill,
             vec![],
             vec![],
+            None,
             None,
             None,
             None,
