@@ -1241,7 +1241,7 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   and `judge` once each. It may include `succession` and `curator` once. A graph without
   `curator` runs no idle curation pass, as `memory.curator = false` does;
   a sweep already under way starts no further pass. All slots take built-in
-  fillers. Only `context_program` and `succession` take plugins, and only
+  fillers. Only `context_program`, `succession` and `curator` take plugins, and only
   `succession` takes a saved general-scope workflow. A plugin must serve
   the named slot.
 - A step may carry `position: "before"` or `"after"` around a slot's body,
@@ -1288,7 +1288,21 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     brief. A failed step fails the pass.
   - `curator`, after: receives `CuratorOutput`
     `{curator_session_id, turn_id, reply, entries_written}`, and only
-    `reply` may change. The curator's body is always built in.
+    `reply` may change.
+  - `curator`, body: revision 0 names the shipped `memory-curator`. A
+    plugin body receives `CuratorInput` and returns `CuratorOutput`; under
+    the `run_turn` grant it calls `swage.runTurn({message, instructions?})`
+    once, which runs the pass's turn in the curator session as the curator
+    definition (its tools and model fixed; `instructions` replace the
+    definition's for that turn, and only without them is the
+    `prompts.memory_curator` draw recorded) and answers `PluginTurnReply`
+    `{session_id, turn_id, reply, tool_calls[{name, arguments, succeeded}]}`.
+    The answer's session, turn and pages must match the turn's record. A
+    second call, or a turn whose path runs a hook or step of the same
+    plugin, is refused. A plugin that is not serving or ends before the
+    turn starts gives way to the built-in; after the turn starts, its
+    failure fails the pass. `memory_curated` records `curator`
+    `{filler, served, fallback}`.
 
   Each visit is recorded as a `turn_graph_step` audit event with the
   revision, `site`, step, implementation, outcome and the input the step

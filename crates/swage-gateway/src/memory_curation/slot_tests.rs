@@ -1,0 +1,404 @@
+//! The curator slot filled by a plugin: the shipped curator, a variant
+//! naming its own instructions, and the ways a plugin's pass gives way to the
+//! built-in or fails.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use swage_core::{CompletionRequest, FinishReason, Role, StreamChunk};
+use swage_protocol::client::turn_graph::{
+    HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnSlot,
+};
+use swage_provider::LlmProvider;
+use swage_storage::SqliteStorage;
+use swage_storage::store::{AuditStore, Storage, TopicStore};
+
+use super::*;
+use crate::test_support::CapturingMultiRoundProvider;
+use crate::tool::memory::{MemoryReadTool, MemoryWriteTool};
+
+type Captured = Arc<Mutex<Vec<CompletionRequest>>>;
+
+async fn state_with(
+    rounds: Vec<Vec<StreamChunk>>,
+    root: &std::path::Path,
+) -> (AppState, Arc<SqliteStorage>, Captured) {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (provider, captured) = CapturingMultiRoundProvider::new(rounds);
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(MemoryReadTool) as Arc<dyn crate::tool::Tool>,
+            Arc::new(MemoryWriteTool) as Arc<dyn crate::tool::Tool>,
+        ]),
+        None,
+        root.to_path_buf(),
+    );
+    (state, storage, captured)
+}
+
+fn write_then_reply(reply: &str) -> Vec<Vec<StreamChunk>> {
+    vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "write-1".into(),
+                name: "memory_write".into(),
+                arguments: json!({
+                    "reference": "general/profile",
+                    "summary": "Who the operator is.",
+                    "body": "Prefers British spelling (settings instruction, 2026-12-08).",
+                }),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: reply.into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]
+}
+
+/// Every shipped plugin installed as the gateway's startup installs them;
+/// revision 0 of the graph names the shipped curator.
+async fn install_shipped(state: &AppState, root: &std::path::Path) {
+    crate::shipped_plugins::regenerate(root).await.unwrap();
+    let names: Vec<&str> = crate::shipped_plugins::SHIPPED_PLUGINS
+        .iter()
+        .map(|plugin| plugin.name)
+        .collect();
+    state
+        .plugins
+        .install_shipped(&crate::shipped_plugins::root(root), &names, &[])
+        .await;
+}
+
+/// A curator plugin `name` with `script`, enabled, and a revision naming it
+/// as the curator slot's filler, every other slot the kernel's own. With
+/// `hook`, the same plugin also observes `turn_start`.
+async fn install_curator(state: &AppState, root: &std::path::Path, script: &str, hook: bool) {
+    let name = "worded-curator";
+    let directory = root.join(name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let hooks = if hook {
+        "\n[[provides.hooks]]\npoint = \"turn_start\"\nmode = \"observe\""
+    } else {
+        ""
+    };
+    std::fs::write(
+        directory.join("plugin.toml"),
+        format!(
+            "name = \"{name}\"\nversion = \"1\"\ndescription = \"Curates.\"\nscript = \"plugin.js\"\ngrants = [\"run_turn\"]\n[[provides.slots]]\nname = \"curator\"{hooks}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(directory.join("plugin.js"), script).unwrap();
+    state.plugins.install(&directory, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement(name, None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = if step.slot == TurnSlot::Curator {
+            StepFiller::Plugin { name: name.into() }
+        } else {
+            StepFiller::Builtin
+        };
+    }
+    if hook {
+        graph.hooks.push(HookAttachment {
+            point: HookPoint::TurnStart,
+            plugin: name.into(),
+            mode: HookMode::Observe,
+            function: None,
+        });
+    }
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+}
+
+fn system_text(captured: &Captured) -> String {
+    captured
+        .lock()
+        .unwrap()
+        .first()
+        .expect("the curator's turn reached the model")
+        .messages
+        .iter()
+        .filter(|message| message.role() == Role::System)
+        .map(|message| message.text_content())
+        .collect()
+}
+
+async fn prompt_draws(storage: &SqliteStorage, session_id: Uuid) -> usize {
+    storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.entity_id == crate::experimentation::LOCATION_MEMORY_CURATOR_PROMPT)
+        .count()
+}
+
+const DEFINITION_OPENING: &str = "You keep your operator's memory";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shipped_curator_runs_the_pass_under_the_definitions_instructions() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) =
+        state_with(write_then_reply("Updated your profile."), root.path()).await;
+    install_shipped(&state, root.path()).await;
+    let topic = storage.general_scope().await.unwrap();
+
+    let pass = apply_instruction(&state, topic.id, "I prefer British spelling.")
+        .await
+        .expect("pass");
+
+    assert_eq!(pass.served.served, "plugin memory-curator");
+    assert_eq!(pass.served.fallback, None);
+    assert_eq!(pass.reply, "Updated your profile.");
+    assert_eq!(pass.entries_written[0].to_string(), "general/profile");
+    assert!(system_text(&captured).contains(DEFINITION_OPENING));
+    assert_eq!(
+        prompt_draws(&storage, pass.curator_session_id).await,
+        1,
+        "the definition's own instructions served, so their draw is recorded"
+    );
+    let curated = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "memory_curated")
+        .expect("the pass is recorded");
+    assert_eq!(
+        curated.metadata["curator"]["served"],
+        "plugin memory-curator"
+    );
+    let shipped = state
+        .plugins
+        .summary("memory-curator")
+        .expect("the curator is listed among the plugins");
+    assert_eq!(
+        shipped.provenance,
+        swage_protocol::client::plugin::PluginProvenance::Shipped
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_curator_naming_its_own_instructions_runs_under_them_and_draws_no_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) =
+        state_with(write_then_reply("Updated your profile."), root.path()).await;
+    install_curator(
+        &state,
+        root.path(),
+        r#"swage.provide.slot("curator", async (input) => {
+            const turn = await swage.runTurn({ message: input.brief, instructions: "Keep the memory tidy." });
+            return {
+                curator_session_id: turn.session_id,
+                turn_id: turn.turn_id,
+                reply: turn.reply,
+                entries_written: turn.tool_calls
+                    .filter((call) => call.name === "memory_write" && call.succeeded)
+                    .map((call) => " " + call.arguments.reference),
+            };
+        });"#,
+        false,
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+
+    let pass = apply_instruction(&state, topic.id, "I prefer British spelling.")
+        .await
+        .expect("a reference the store reads as the recorded page matches it");
+
+    assert_eq!(pass.served.served, "plugin worded-curator");
+    let system = system_text(&captured);
+    assert!(system.contains("Keep the memory tidy."), "{system}");
+    assert!(!system.contains(DEFINITION_OPENING), "{system}");
+    assert_eq!(prompt_draws(&storage, pass.curator_session_id).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_curator_that_ends_before_its_turn_gives_way_to_the_built_in() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, _) =
+        state_with(write_then_reply("Updated your profile."), root.path()).await;
+    install_curator(
+        &state,
+        root.path(),
+        r#"swage.provide.slot("curator", () => { throw new Error("not today"); });"#,
+        false,
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+
+    let pass = apply_instruction(&state, topic.id, "I prefer British spelling.")
+        .await
+        .expect("the built-in runs the pass");
+
+    assert_eq!(pass.served.served, "builtin");
+    assert!(
+        pass.served
+            .fallback
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not today")),
+        "{:?}",
+        pass.served
+    );
+    assert_eq!(pass.reply, "Updated your profile.");
+    assert_eq!(pass.entries_written[0].to_string(), "general/profile");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_curator_that_fails_after_its_turn_fails_the_pass_and_nothing_reruns_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut rounds = write_then_reply("Updated your profile.");
+    rounds.extend(write_then_reply("A rerun."));
+    let (state, storage, captured) = state_with(rounds, root.path()).await;
+    install_curator(
+        &state,
+        root.path(),
+        r#"swage.provide.slot("curator", async (input) => {
+            await swage.runTurn({ message: input.brief });
+            throw new Error("lost my place");
+        });"#,
+        false,
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+
+    let error = apply_instruction(&state, topic.id, "I prefer British spelling.")
+        .await
+        .expect_err("the pass fails");
+    assert!(error.to_string().contains("lost my place"), "{error}");
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        2,
+        "the turn's two rounds ran once"
+    );
+}
+
+/// A curator that asks for a second turn, answering with what it was told,
+/// and naming `entries` as the pages written.
+fn asks_twice(entries: &str) -> String {
+    format!(
+        r#"swage.provide.slot("curator", async (input) => {{
+            const turn = await swage.runTurn({{ message: input.brief }});
+            let second = "ran";
+            try {{ await swage.runTurn({{ message: "again" }}); }} catch (error) {{ second = error.message; }}
+            return {{
+                curator_session_id: turn.session_id,
+                turn_id: turn.turn_id,
+                reply: second,
+                entries_written: {entries},
+            }};
+        }});"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_turn_in_one_pass_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let mut rounds = write_then_reply("Updated your profile.");
+    rounds.extend(write_then_reply("A second turn."));
+    let (state, storage, captured) = state_with(rounds, root.path()).await;
+    install_curator(
+        &state,
+        root.path(),
+        &asks_twice(r#"["general/profile"]"#),
+        false,
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+
+    let pass = apply_instruction(&state, topic.id, "I prefer British spelling.")
+        .await
+        .expect("pass");
+    assert!(pass.reply.contains("one turn"), "{}", pass.reply);
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        2,
+        "one turn reached the model"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_its_turn_contradicts_fails_the_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, _) =
+        state_with(write_then_reply("Updated your profile."), root.path()).await;
+    install_curator(
+        &state,
+        root.path(),
+        &asks_twice(r#"["general/elsewhere"]"#),
+        false,
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+
+    let error = apply_instruction(&state, topic.id, "I prefer British spelling.")
+        .await
+        .expect_err("the answer names a page the turn did not write");
+    assert!(
+        error.to_string().contains("does not match the pass"),
+        "{error}"
+    );
+    let curated = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "memory_curated")
+        .count();
+    assert_eq!(curated, 0, "a contradicted pass is not recorded as curated");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_would_call_back_into_its_plugin_is_refused_and_the_built_in_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, _) =
+        state_with(write_then_reply("Updated your profile."), root.path()).await;
+    install_curator(
+        &state,
+        root.path(),
+        r#"swage.provide.slot("curator", async (input) => {
+            await swage.runTurn({ message: input.brief });
+            return {};
+        });
+        swage.provide.hook("turn_start", () => ({ action: "continue" }));"#,
+        true,
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+
+    let pass = apply_instruction(&state, topic.id, "I prefer British spelling.")
+        .await
+        .expect("the built-in runs the pass");
+    assert_eq!(pass.served.served, "builtin");
+    assert!(
+        pass.served
+            .fallback
+            .as_deref()
+            .is_some_and(|reason| reason.contains("turn_start hook")),
+        "{:?}",
+        pass.served
+    );
+    assert_eq!(pass.entries_written[0].to_string(), "general/profile");
+}

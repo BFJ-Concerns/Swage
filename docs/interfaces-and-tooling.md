@@ -1313,7 +1313,8 @@ script or a process command. Install it by its path on the gateway host
 under **Settings → Plugins** or through `POST /api/plugins`. The manifest declares the
 tools the plugin provides, the host grants it needs (`tools`, to call the
 session's tools; `model`, to ask for a model completion with
-`swage.complete`; `context`, to compose a turn's context), the secrets it
+`swage.complete`; `context`, to compose a turn's context; `run_turn`, for a
+plugin that provides a slot, to run one agent turn with `swage.runTurn`), the secrets it
 holds and, optionally, the function it is a variant of. The host for slot
 and hook handlers refuses `swage.callTool` even with the `tools` grant. Each install is a new revision under the data root's `plugins/`
 directory; the revision serving now, every earlier one, and the install and
@@ -1390,11 +1391,13 @@ when that shipped version is already installed. Installing a new shipped
 version makes it active and preserves the existing enablement choice. A shipped plugin is governed,
 presented and invoked exactly as an installed one; its `provenance`
 (`shipped` rather than `installed`, on the plugin and on each revision) is
-the one thing that tells them apart in Settings → Plugins. Two ship now:
+the one thing that tells them apart in Settings → Plugins. Three ship now:
 `context-program`, which composes the turn's context on the shipped turn
-graph under its `context` grant, and `succession-summariser`, which fills
+graph under its `context` grant; `succession-summariser`, which fills
 the succession step: it sends the step's request to the model under its
-`model` grant and answers the model's summary.
+`model` grant and answers the model's summary; and `memory-curator`, which
+fills the curator slot: it has the host run the pass's turn over the brief
+under its `run_turn` grant and answers the pass that turn recorded.
 
 A package lists its shared functions in the top-level `variant_of` array.
 A location is `slot.<slot>`, `tools.<name>`, `providers.<name>`,
@@ -1675,8 +1678,8 @@ drawn per session through the experimentation location
 `turn_graph.<branch>`, so experimentation off for that location keeps the
 path single.
 
-Revision 0 uses the shipped `context-program` and `succession-summariser`
-plugins. The other slots use the gateway's built-in implementations.
+Revision 0 uses the shipped `context-program`, `succession-summariser`
+and `memory-curator` plugins. The other slots use the gateway's built-in implementations.
 The live path must use unique step IDs and include each required slot once.
 
 | Slot | Required | Permitted fillers |
@@ -1684,7 +1687,7 @@ The live path must use unique step IDs and include each required slot once.
 | `context_program` | Yes | Built-in or plugin |
 | `succession` | No | Built-in, plugin or saved workflow |
 | `model_call`, `tool_dispatch`, `judge` | Yes | Built-in |
-| `curator` | No | Built-in |
+| `curator` | No | Built-in or plugin |
 
 A named plugin must be serving and provide the slot. A named workflow must
 be saved in the general scope. Omitting `succession` removes that graph step.
@@ -1813,8 +1816,36 @@ workflow:
   next pass. An after step receives the pass as `CuratorOutput`
   (`{ curator_session_id, turn_id, reply, entries_written }`) and returns
   the reply. A step may change only `reply`. If an after step fails, the
-  curator's reply stands. The pass itself is always the curator
-  definition's own turn, because that definition alone writes memory.
+  curator's reply stands. Whatever fills the body, the pass is a turn of
+  the curator definition, because that definition alone writes memory.
+
+The curator slot's body receives the pass's brief as `CuratorInput`
+(`{ brief }`) and returns the pass as `CuratorOutput` (`{
+curator_session_id, turn_id, reply, entries_written }`). A plugin filling
+it, drawn through `slot.curator` like any slot's filler, runs the pass with
+`swage.runTurn({ message, instructions? })` under the `run_turn` grant: the
+host runs the pass's one turn in the curator session, as the curator
+definition, with `message` as what the curator is sent. The definition fixes
+the turn's tools and model; `instructions`, when given, replace the
+definition's instructions for that turn alone. With none given, the turn
+runs under the definition's own, the variant drawn at
+`prompts.memory_curator` and recorded; with its own, no draw is recorded.
+The call answers the turn as recorded, `PluginTurnReply` (`{ session_id,
+turn_id, reply, tool_calls }`, each call `{ name, arguments, succeeded }`),
+from which the body builds its `CuratorOutput`: `entries_written` is the
+`reference` of each `memory_write` that succeeded, in call order. The
+answer's session, turn and pages must match the host's record of the turn,
+or the pass fails. A pass is one turn: a second `swage.runTurn` in the same
+invocation is refused, and so is a turn that would call back into the
+plugin asking for it — one whose path runs a hook or step of the same
+plugin, since an isolate serves one call at a time. A plugin that is not
+serving, or that ends without running the turn, gives way to the built-in
+curator, which runs the turn over the brief itself; once the turn has
+started, a plugin that then fails fails the pass, and nothing runs the
+turn again. Each `memory_curated` audit event records under `curator`
+the revision's filler, what served (`builtin` or `plugin <name>`), and why
+the filler did not serve as chosen, when it did not. The shapes are in the
+`plugin-isolate` schema under `crates/swage-protocol/schema/`.
 
 A slot's filler completes on the serving turn's own provider and model,
 including a delegated agent's, when its `swage.complete` names no model.
