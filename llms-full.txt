@@ -1515,10 +1515,14 @@ fragment's message into view on load and outlines it.
 The operator history pane reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
 (`GET /api/operator/audit-events`). The audit API returns complete JSON
-metadata, including inline data URLs. The local store masks registered
-secrets before sharing base64 data URL payloads of at least 4 KiB by
-SHA-256 digest. An event keeps the positions and media types of its
-payload references. Deleting a session removes its events, and the
+metadata, including inline data URLs. Every Rust audit writer goes through
+`insert_audit_event` (`crates/swage-storage/src/sqlite/audit.rs`), which
+masks registered secrets and then shares base64 data URL payloads of at
+least 4 KiB by SHA-256 digest (`audit_payloads`), recording each
+reference's position and media type (`audit_payload_refs`) in the same
+transaction. The schema's state-change triggers insert into
+`audit_events` directly and stay inline; the column's masking trigger
+covers them. Deleting a session removes its events, and the
 store removes a payload when its last event reference is deleted.
 Archiving a session retains its events.
 

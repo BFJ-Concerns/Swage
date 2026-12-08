@@ -114,7 +114,7 @@ impl OrientationCardStore for SqliteStorage {
                 let link_id = if index == 0 { anchor_id } else { Uuid::new_v4() };
                 transaction.execute("INSERT INTO orientation_card_observations (id, card_id, topic_id, observation_id) VALUES (?1,?2,?3,?4)", params![link_id.to_string(), id.to_string(), card.topic_id.to_string(), observation_id.to_string()])?;
             }
-            transaction.execute("INSERT INTO audit_event_writes (id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at) VALUES (?1,?2,'orientation_card',?3,'created',?4,?5,?6)", params![Uuid::new_v4().to_string(), session_id.map(|id| id.to_string()), id.to_string(), format!("{} authored an orientation card", card.authored_by), serde_json::json!({"actor": card.authored_by, "observation_ids": observations}).to_string(), now.to_rfc3339()])?;
+            super::audit::insert_audit_event(&transaction, crate::NewAuditEvent { id: Uuid::new_v4().to_string(), session_id, entity_kind: "orientation_card".into(), entity_id: id.to_string(), event_kind: "created".into(), summary: format!("{} authored an orientation card", card.authored_by), metadata: serde_json::json!({"actor": card.authored_by, "observation_ids": observations}) })?;
             transaction.commit()?;
             Ok(OrientationCard { id, topic_id: card.topic_id, title: card.title, content: card.content, authored_by: card.authored_by, observation_ids: observations, created_at: now })
         }).await
@@ -208,7 +208,7 @@ impl SqliteStorage {
             let record = OrientationCardLifecycle { id: Uuid::new_v4(), card_id, kind: if replacement_card_id.is_some() { OrientationCardLifecycleKind::Superseded } else { OrientationCardLifecycleKind::Retired }, replacement_card_id, actor, created_at: Utc::now() };
             let action = match record.kind { OrientationCardLifecycleKind::Superseded => "superseded", OrientationCardLifecycleKind::Retired => "retired" };
             transaction.execute("INSERT INTO orientation_card_lifecycle (id,card_id,action,replacement_card_id,actor,created_at) VALUES (?1,?2,?3,?4,?5,?6)", params![record.id.to_string(), card_id.to_string(), action, replacement_card_id.map(|id| id.to_string()), record.actor, record.created_at.to_rfc3339()])?;
-            transaction.execute("INSERT INTO audit_event_writes (id,session_id,entity_kind,entity_id,event_kind,summary,metadata_json,created_at) VALUES (?1,?2,'orientation_card',?3,?4,?5,?6,?7)", params![Uuid::new_v4().to_string(), session_id.map(|id| id.to_string()), card_id.to_string(), action, format!("{} {action} an orientation card", record.actor), serde_json::json!({"actor": record.actor, "replacement_card_id": replacement_card_id}).to_string(), record.created_at.to_rfc3339()])?;
+            super::audit::insert_audit_event(&transaction, crate::NewAuditEvent { id: Uuid::new_v4().to_string(), session_id, entity_kind: "orientation_card".into(), entity_id: card_id.to_string(), event_kind: action.into(), summary: format!("{} {action} an orientation card", record.actor), metadata: serde_json::json!({"actor": record.actor, "replacement_card_id": replacement_card_id}) })?;
             transaction.commit()?;
             Ok(record)
         }).await

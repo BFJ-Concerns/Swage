@@ -210,23 +210,7 @@ impl SurfaceAnnotationStore for SqliteStorage {
                 "UPDATE surfaces SET updated_at = ?1 WHERE id = ?2",
                 params![&now_str, annotation.surface_id.to_string()],
             )?;
-            let metadata_json = serde_json::to_string(&audit_event.metadata)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            tx.execute(
-                "INSERT INTO audit_event_writes (
-                    id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    audit_event.id,
-                    audit_event.session_id.map(|id| id.to_string()),
-                    audit_event.entity_kind,
-                    audit_event.entity_id,
-                    audit_event.event_kind,
-                    audit_event.summary,
-                    metadata_json,
-                    now_str,
-                ],
-            )?;
+            super::audit::insert_audit_event(&tx, audit_event)?;
             tx.commit()?;
             Ok(true)
         })

@@ -124,11 +124,6 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory DB");
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         super::ensure_schema(&conn).expect("the schema builds on an empty connection");
-        super::super::audit_payloads::install(
-            &conn,
-            &swage_core::RegisteredSecretValues::default(),
-        )
-        .unwrap();
         conn
     }
 

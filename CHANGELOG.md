@@ -6,8 +6,9 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
-- The local audit store shares large inline base64 payloads across events,
-  preserves their contents in the audit API, and removes a payload when its
+- The local audit store keeps one copy of each large inline base64 payload
+  in the events Swage records as it works, such as each step of a turn,
+  returns the full metadata in the audit API, and removes a payload when its
   last event is deleted.
 
 - Plugins can choose a model by catalogue key or unique alias in

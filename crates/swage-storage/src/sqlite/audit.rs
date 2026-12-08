@@ -52,15 +52,17 @@ fn row_to_audit_event(
     })
 }
 
+/// Record an audit event: mask its metadata, keep each large inline payload
+/// once, and read the stored event back as every reader sees it. Call it
+/// inside a transaction, so the event and its payloads are written together.
 pub(super) fn insert_audit_event(
     conn: &rusqlite::Connection,
     event: NewAuditEvent,
 ) -> rusqlite::Result<AuditEvent> {
     let created_at = Utc::now();
-    let metadata_json = serde_json::to_string(&event.metadata)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let packed = super::audit_payloads::pack(conn, &event.metadata)?;
     conn.execute(
-        "INSERT INTO audit_event_writes (
+        "INSERT INTO audit_events (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
@@ -70,10 +72,11 @@ pub(super) fn insert_audit_event(
             event.entity_id,
             event.event_kind,
             event.summary,
-            metadata_json,
+            packed.metadata_json,
             created_at.to_rfc3339(),
         ],
     )?;
+    super::audit_payloads::store(conn, &event.id, &packed)?;
     conn.query_row(
         "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
          FROM audit_events WHERE id = ?1",
@@ -426,7 +429,7 @@ mod tests {
         storage
             .with_conn(|conn| {
                 conn.execute(
-                    "INSERT INTO audit_event_writes (id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at)
+                    "INSERT INTO audit_events (id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at)
                      VALUES ('trigger-stamped', NULL, 'turn', 't', 'state_transition', 'trigger', '{}',
                              strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 second'))",
                     [],

@@ -33,7 +33,7 @@ async fn counts(storage: &SqliteStorage) -> (i64, i64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn audit_payloads_round_trip_from_rust_and_trigger_events() {
+async fn audit_payloads_round_trip_and_trigger_events_stay_inline() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("audit.sqlite");
     let storage = SqliteStorage::open(&path).unwrap();
@@ -50,9 +50,14 @@ async fn audit_payloads_round_trip_from_rust_and_trigger_events() {
         "DATA:application/octet-stream;name=example;BASE64,{}",
         encoded.trim_end_matches('='),
     );
-    let embedded = format!("π ({other}) and {png}");
+    let embedded = format!("π ({other}) and `{png}`.");
+    // A URL inside a string of serialised JSON that escapes its slashes.
+    let escaped = format!(
+        "{{\"image\":\"data:image\\/png;base64,{}\"}}",
+        encoded.trim_end_matches('='),
+    );
     let metadata = json!({
-        "a/~": [png, null, embedded],
+        "a/~": [png, null, embedded, escaped],
         "lookalike": {"digest": "user-supplied", "byte_offset": 5, "media_type": "image/png"},
     });
     let written = storage
@@ -76,6 +81,20 @@ async fn audit_payloads_round_trip_from_rust_and_trigger_events() {
 
     let storage = SqliteStorage::open(&path).unwrap();
     assert_eq!(counts(&storage).await, (1, 4));
+    let delivery: String = storage
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT metadata_json FROM audit_events WHERE event_kind = 'delivery_recorded'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        delivery.contains(&other),
+        "trigger-written events stay inline"
+    );
     storage
         .with_conn(move |conn| {
             let (digest, base64, size): (String, String, i64) = conn.query_row(
@@ -146,17 +165,19 @@ async fn audit_payloads_round_trip_from_rust_and_trigger_events() {
 async fn audit_payloads_keep_small_and_malformed_values_inline_and_mask_before_hashing() {
     let storage = SqliteStorage::in_memory().unwrap();
     let small = STANDARD.encode(vec![42; MIN_PAYLOAD_BYTES - 1]);
-    let malformed = STANDARD.encode(vec![165; MIN_PAYLOAD_BYTES]) + "===";
+    // One base64 character past a whole group of four cannot decode.
+    let malformed = STANDARD.encode(vec![165; MIN_PAYLOAD_BYTES + 2]) + "A";
     let secret = "AAAABBBB";
     // A registered value appearing literally inside an otherwise valid base64 body.
     let encoded = secret.repeat(MIN_PAYLOAD_BYTES.div_ceil(6));
     storage
         .registered_secret_values()
         .replace(vec![secret.into()]);
+    let plain = STANDARD.encode(vec![7; MIN_PAYLOAD_BYTES]);
     let metadata = json!({
         "small": format!("data:text/plain;base64,{small}"),
         "bad": format!("data:image/png;base64,{malformed}"),
-        "unencoded": format!("data:text/plain,{encoded}"),
+        "unencoded": format!("data:text/plain;charset=utf-8,{plain}"),
         "masked": format!("data:image/png;base64,{encoded}"),
     });
     let created = storage
@@ -165,12 +186,7 @@ async fn audit_payloads_keep_small_and_malformed_values_inline_and_mask_before_h
         .unwrap();
     assert_eq!(created.metadata["small"], metadata["small"]);
     assert_eq!(created.metadata["bad"], metadata["bad"]);
-    assert!(
-        created.metadata["unencoded"]
-            .as_str()
-            .unwrap()
-            .starts_with("data:text/plain,")
-    );
+    assert_eq!(created.metadata["unencoded"], metadata["unencoded"]);
     let masked = created.metadata["masked"].as_str().unwrap();
     assert!(masked.contains("[REDACTED_SECRET]"));
     assert!(!masked.contains(secret));
@@ -202,19 +218,25 @@ async fn audit_payloads_survive_archive_and_are_pruned_at_the_last_event_deletio
         "data:;base64,{}",
         STANDARD.encode(vec![2; MIN_PAYLOAD_BYTES])
     );
-    storage
-        .create_audit_event(event(
-            "one",
-            Some(first.id),
-            json!([shared, shared, exclusive]),
-        ))
+    let several = json!([shared, exclusive, shared]);
+    let written = storage
+        .create_audit_event(event("one", Some(first.id), several.clone()))
         .await
         .unwrap();
+    assert_eq!(written.metadata, several);
     storage
         .create_audit_event(event("two", Some(second.id), json!(shared)))
         .await
         .unwrap();
     assert_eq!(counts(&storage).await, (2, 4));
+    assert_eq!(
+        storage
+            .list_audit_events_by_session(first.id)
+            .await
+            .unwrap()[0]
+            .metadata,
+        several
+    );
     assert_eq!(
         storage
             .archive_inactive_sessions(Utc::now() + Duration::days(1), &[])
@@ -240,13 +262,16 @@ async fn audit_payloads_survive_archive_and_are_pruned_at_the_last_event_deletio
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn audit_payloads_roll_back_when_a_reference_write_is_refused() {
+async fn audit_payloads_roll_back_when_the_event_cannot_be_read_back() {
     let storage = SqliteStorage::in_memory().unwrap();
+    // The writes succeed; reading the event back then fails on a reference
+    // whose position lies outside its string.
     storage
         .with_conn(|conn| {
             conn.execute_batch(
-                "CREATE TEMP TRIGGER refuse_payload_reference BEFORE INSERT ON audit_payload_refs
-         BEGIN SELECT RAISE(ABORT, 'reference refused'); END;",
+                "CREATE TEMP TRIGGER misplace_payload_reference AFTER INSERT ON audit_payload_refs
+                 BEGIN UPDATE audit_payload_refs SET byte_offset = 999999
+                     WHERE event_id = NEW.event_id; END;",
             )
         })
         .await
@@ -259,7 +284,10 @@ async fn audit_payloads_roll_back_when_a_reference_write_is_refused() {
         .create_audit_event(event("refused", None, json!(data)))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("reference refused"), "{error}");
+    assert!(
+        error.to_string().contains("invalid audit payload position"),
+        "{error}"
+    );
     assert!(storage.list_audit_events().await.unwrap().is_empty());
     assert_eq!(counts(&storage).await, (0, 0));
 }
@@ -276,16 +304,6 @@ async fn audit_payloads_refuse_to_return_incomplete_metadata() {
         .await
         .unwrap();
     storage
-        .with_conn(|conn| conn.execute("UPDATE audit_payload_refs SET byte_offset = 999999", []))
-        .await
-        .unwrap();
-    let error = storage.list_audit_events().await.unwrap_err();
-    assert!(
-        error.to_string().contains("invalid audit payload position"),
-        "{error}"
-    );
-
-    storage
         .with_conn(|conn| {
             conn.execute_batch(
                 "PRAGMA foreign_keys=OFF;
@@ -295,5 +313,29 @@ async fn audit_payloads_refuse_to_return_incomplete_metadata() {
         })
         .await
         .unwrap();
-    assert!(storage.list_audit_events().await.is_err());
+    let error = storage.list_audit_events().await.unwrap_err();
+    assert!(
+        !error.to_string().contains("invalid audit payload position"),
+        "{error}"
+    );
+}
+
+/// Taking a body out must not join the text around it into a registered
+/// value, which the column's masking would then rewrite under the offsets.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_payloads_stay_inline_when_packing_would_expose_a_registered_value() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    storage
+        .registered_secret_values()
+        .replace(vec![";base64,!end".into()]);
+    let metadata = json!(format!(
+        "data:;base64,{}!end",
+        STANDARD.encode(vec![1; MIN_PAYLOAD_BYTES])
+    ));
+    let created = storage
+        .create_audit_event(event("joined", None, metadata.clone()))
+        .await
+        .unwrap();
+    assert_eq!(created.metadata, metadata);
+    assert_eq!(counts(&storage).await, (0, 0));
 }

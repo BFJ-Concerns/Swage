@@ -109,8 +109,7 @@ impl SqliteStorage {
 
         ensure_schema(&conn)?;
         let secret_values = swage_core::RegisteredSecretValues::default();
-        audit_payloads::install(&conn, &secret_values)
-            .and_then(|()| record_masking::install(&conn, &secret_values))
+        record_masking::install(&conn, &secret_values)
             .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
 
         Ok(Self {
