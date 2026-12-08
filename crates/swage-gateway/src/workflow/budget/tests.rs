@@ -2486,12 +2486,23 @@ async fn snapshot_transition_completion_retries_before_latching_on_resume() {
         .iter()
         .find(|entry| entry.kind == "budget")
         .expect("snapshot intent");
-    assert_eq!(snapshot.status, "started");
+    assert_eq!(snapshot.status, "failed");
+    assert!(snapshot.termination.is_some());
 
+    // Recreate the crash window after the completion write failed and
+    // before run settlement closed the snapshot. The terminal budget audit
+    // can already have landed in that window.
     storage
-        .with_conn(|connection| connection.execute_batch("DROP TRIGGER reject_budget_completion;"))
+        .with_conn(|connection| {
+            connection.execute_batch("DROP TRIGGER reject_budget_completion;")?;
+            connection.execute(
+                "UPDATE workflow_journal SET status='started', termination_json=NULL,
+                 completed_at=NULL, completed_order=NULL, error_message=NULL WHERE id=?1",
+                [snapshot.id.to_string()],
+            )
+        })
         .await
-        .expect("remove failure trigger");
+        .expect("restore the interrupted snapshot intent");
     storage
         .update_workflow_run_state(started.id, "interrupted", None, None, None)
         .await

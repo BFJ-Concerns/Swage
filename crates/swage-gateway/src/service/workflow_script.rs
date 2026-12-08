@@ -162,7 +162,7 @@ pub async fn update_workflow_script(
                 .replace("{name}", &record.name),
         ));
     }
-    // Source headers are authoritative for both creation and updates.
+    // An update keeps the existing name. A source header can set its description.
     let source_meta = edit.source.as_deref().map(validate_source).transpose()?;
     let description = source_meta
         .as_ref()

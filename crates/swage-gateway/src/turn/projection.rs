@@ -13,10 +13,9 @@
 //! agent has settled.
 
 use super::{
-    AgentEvent, AppState, Arc, Mutex, ProviderFailureObserver, ProviderSnapshotCapturePath,
-    ServerEvent, SubscriptionState, Uuid, WorkflowProviderRoundOutcome,
-    apply_provider_snapshot_event, mpsc, open_provider_round_record, record_durability,
-    settle_provider_round_record,
+    AgentEvent, AppState, Arc, Mutex, ProviderSnapshotCapturePath, ServerEvent, SubscriptionState,
+    Uuid, WorkflowProviderRoundOutcome, WorkflowTurnObserver, apply_provider_snapshot_event, mpsc,
+    open_provider_round_record, record_durability, settle_provider_round_record,
 };
 use crate::lifecycle::ActivityTracker;
 use swage_config::PricingConfig;
@@ -42,7 +41,7 @@ pub(super) struct TurnProjection<'a> {
     /// The configured provider and endpoint serving the turn, named in the
     /// error a provider failure shows.
     pub(super) provider_route: Option<&'a str>,
-    pub(super) provider_failure_observer: Option<&'a ProviderFailureObserver>,
+    pub(super) workflow_observer: Option<&'a WorkflowTurnObserver>,
 }
 
 /// What the loop learned that the coordinator acts on after the agent
@@ -76,7 +75,7 @@ pub(super) async fn project_agent_events(
         pricing_config,
         model_name,
         provider_route,
-        provider_failure_observer,
+        workflow_observer,
     } = projection;
     let mut turn_id: Option<Uuid> = None;
     let mut record_integrity_lost: Option<String> = None;
@@ -562,9 +561,11 @@ pub(super) async fn project_agent_events(
                 } else {
                     message
                 };
-                if provider_failure && let Some(observer) = provider_failure_observer {
-                    *observer.lock().unwrap_or_else(|error| error.into_inner()) =
-                        Some(message.clone());
+                if provider_failure && let Some(observer) = workflow_observer {
+                    observer
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .provider_failure = Some(message.clone());
                 }
                 if let Some(reason) = record_failure_explanation(
                     state,

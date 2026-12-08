@@ -30,7 +30,7 @@ use crate::config::AgentConfig;
 use crate::context::{AgentToolContext, TurnExecutionContext};
 use crate::error::AgentError;
 use crate::event::{AgentEvent, ProviderRoundOutcome, SchemaValidationError};
-use crate::extraction::extract_json_values;
+use crate::extraction::{extract_json_values, mask_reply_secrets};
 use crate::message::{OutboundMessage, TurnRequest};
 use crate::model_call::{ModelReply, ReplyCalls};
 
@@ -2479,8 +2479,8 @@ impl Agent {
                     let errors: Vec<SchemaValidationError> = validator
                         .iter_errors(&extracted)
                         .map(|e| SchemaValidationError {
-                            path: e.instance_path().to_string(),
-                            message: e.to_string(),
+                            path: self.scan_output(&e.instance_path().to_string()),
+                            message: self.scan_schema_reply(&e.to_string()),
                         })
                         .collect();
                     if errors.is_empty() {
@@ -2507,9 +2507,14 @@ impl Agent {
                     .take()
                     .and_then(|notice| accumulated.strip_suffix(&notice))
                     .unwrap_or(&accumulated);
-                prior_attempts.push_str(attempt_text);
+                let safe_attempt = self.scan_schema_reply(attempt_text);
+                prior_attempts.push_str(&safe_attempt);
 
                 if attempt > max_retries {
+                    let exhausted = AgentError::OutputSchemaFailed {
+                        attempts: attempt,
+                        final_reply: safe_attempt,
+                    };
                     self.record_failed_reply(
                         &execution,
                         &prior_attempts,
@@ -2518,11 +2523,11 @@ impl Agent {
                             attempts: attempt,
                             errors: validation_errors,
                         },
-                        &AgentError::OutputSchemaFailed { attempts: attempt }.to_string(),
+                        &exhausted.to_string(),
                         &mut reply_events,
                     )
                     .await;
-                    return Err(AgentError::OutputSchemaFailed { attempts: attempt });
+                    return Err(exhausted);
                 }
 
                 // Step 4: retries remain — emit retry event and loop.
@@ -2600,7 +2605,7 @@ impl Agent {
                     .as_deref()
                     .and_then(|notice| accumulated.strip_suffix(notice))
                     .unwrap_or(&accumulated);
-                prior_attempts.push_str(attempt_text);
+                prior_attempts.push_str(&self.scan_schema_reply(attempt_text));
                 self.record_failed_reply(
                     &execution,
                     &prior_attempts,
@@ -2617,7 +2622,11 @@ impl Agent {
         };
 
         // 9. Leak detection — redact credentials from the assistant response.
-        let safe_content = self.scan_output(&response_content);
+        let safe_content = if self.config.output_schema.is_some() {
+            self.scan_schema_reply(&response_content)
+        } else {
+            self.scan_output(&response_content)
+        };
 
         // 10. Persist assistant message.
         self.storage
@@ -5046,6 +5055,11 @@ impl Agent {
             );
         }
         reply_events.finish(&safe_content, None);
+    }
+
+    fn scan_schema_reply(&self, text: &str) -> String {
+        let values = self.storage.registered_secret_values().current();
+        self.scan_output(&mask_reply_secrets(text, &values))
     }
 
     /// Mask registered secret values before scanning for credential patterns.

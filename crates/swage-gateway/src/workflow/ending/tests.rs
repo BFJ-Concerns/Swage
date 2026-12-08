@@ -626,6 +626,101 @@ async fn a_worker_the_run_cut_short_reads_cut_short_not_failed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failed_run_closes_started_entries_and_provider_rounds() {
+    use crate::workflow::test_support::dispatch_attempt;
+    use swage_protocol::client::workflow::{WorkflowAttemptCause, WorkflowProviderRoundOutcome};
+    use swage_storage::{
+        NewThread, NewTurn, ProviderRoundStore, SessionStore, ThreadStore, TurnState, TurnStore,
+    };
+
+    let storage = SqliteStorage::in_memory().unwrap();
+    let topic = storage.general_scope().await.unwrap();
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id,
+            state: TurnState::Pending,
+            user_input: Some("work in flight".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let intent = storage
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 1,
+            kind: "agent_call".into(),
+            args_hash: "fixture".into(),
+            request: serde_json::json!({"prompt": "work in flight"}),
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .unwrap();
+    dispatch_attempt(&storage, intent.id, WorkflowAttemptCause::First, turn.id).await;
+    storage
+        .open_provider_round(
+            turn.id,
+            1,
+            serde_json::to_value(WorkflowProviderRoundOutcome::Outstanding).unwrap(),
+        )
+        .await
+        .unwrap();
+    let ending = WorkflowRunEnding::Threw {
+        error: "script failed".into(),
+    };
+
+    let account = super::account_for_run_end(&storage, run.id, ending.clone())
+        .await
+        .unwrap();
+    assert!(account.workers.failed.is_empty());
+    assert_eq!(account.workers.cut_short.len(), 1);
+    let settled = storage
+        .list_workflow_journal(run.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(settled.completed_at.is_some());
+    let round = storage
+        .list_provider_rounds_by_turn(turn.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(round.completed_at.is_some());
+    assert_eq!(
+        serde_json::from_value::<WorkflowProviderRoundOutcome>(round.outcome).unwrap(),
+        WorkflowProviderRoundOutcome::Interrupted,
+    );
+    let again = super::account_for_run_end(&storage, run.id, ending)
+        .await
+        .unwrap();
+    assert_eq!(
+        again.workers.cut_short[0].termination,
+        account.workers.cut_short[0].termination
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_worker_cancelled_mid_round_reads_cut_short_not_failed() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");

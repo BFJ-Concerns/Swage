@@ -23,9 +23,7 @@ use super::journal::{
     is_agent_call_admission_refusal, journal_result_from_storage, recorded_dispatch_attempts,
 };
 
-/// The error written over every journal entry a cancellation caught in
-/// flight. Cancellation alone settles the journal: a run that ended any other
-/// way may still be replayed, and a replay reads its own unsettled intents.
+/// The error recorded for an entry still in flight when its run is cancelled.
 pub(super) const CANCELLED_JOURNAL_SETTLEMENT: &str = "WorkflowCancelledError: run cancelled";
 
 /// What cut a worker short, said in the account rather than written over the
@@ -228,8 +226,8 @@ pub(super) fn worker_account(
 /// cut short — a fact that stops being legible as soon as anything else
 /// touches the entry. An ending nobody was alive to observe — a gateway death
 /// — leaves its workers `unsettled` rather than dressed as cut short by a
-/// process that arrived long afterwards. Cancellation additionally settles the
-/// journal it caught in flight, as it always has.
+/// process that arrived long afterwards. An observed ending settles the
+/// entries and provider rounds it caught in flight.
 pub(super) async fn account_for_run_end(
     storage: &dyn Storage,
     run_id: Uuid,
@@ -255,17 +253,16 @@ pub(super) async fn account_for_run_end(
             return None;
         }
     };
-    if matches!(ending, WorkflowRunEnding::Cancelled) {
+    if let Some(cut_short) = cut_short {
         interrupt_cut_short_worker_rounds(storage, run_id, &journal).await;
         let termination =
-            serde_json::to_value(cut_short.expect("a cancellation cuts workers short"))
-                .expect("worker termination serialises to JSON");
+            serde_json::to_value(cut_short).expect("worker termination serialises to JSON");
         for entry in journal.iter().filter(|entry| entry.status == "started") {
             if let Err(error) = storage
                 .cut_short_workflow_journal_entry(
                     entry.id,
                     termination.clone(),
-                    CANCELLED_JOURNAL_SETTLEMENT,
+                    run_end_settlement_detail(&ending),
                 )
                 .await
             {
@@ -273,8 +270,9 @@ pub(super) async fn account_for_run_end(
                     %run_id,
                     journal_entry_id = %entry.id,
                     %error,
-                    "could not settle cancelled workflow journal entry"
+                    "could not settle cut-short workflow journal entry"
                 );
+                return None;
             }
         }
     }
@@ -329,6 +327,23 @@ pub(super) fn terminal_account_from_journal(
                 Some(WorkflowWorkerTermination::Unsettled),
             )?);
             continue;
+        }
+        if let Some(termination) = &entry.termination {
+            let termination = serde_json::from_value::<WorkflowWorkerTermination>(
+                termination.clone(),
+            )
+            .map_err(|error| {
+                format!(
+                    "invalid termination for journal entry {}: {error}",
+                    entry.id
+                )
+            })?;
+            if matches!(termination, WorkflowWorkerTermination::CutShort { .. }) {
+                workers
+                    .cut_short
+                    .push(worker_account(entry, &placements, Some(termination))?);
+                continue;
+            }
         }
         if entry.status == "started"
             && !matches!(ending, WorkflowRunEnding::InterruptedWithoutResume { .. })
