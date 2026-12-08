@@ -1582,7 +1582,7 @@ pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), Gatew
     if state
         .turn_ownership
         .session(session_id)
-        .stop()
+        .stop(async |turn_id| record_questions_stopped(state, turn_id).await)
         .await
         .is_some()
     {
@@ -1591,6 +1591,39 @@ pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), Gatew
         Err(GatewayError::WebSocketError(format!(
             "no active turn for session {session_id}"
         )))
+    }
+}
+
+/// Why a question was left unanswered when the person stopped its turn.
+pub(crate) const STOPPED_BY_PERSON: &str = "stopped by the person";
+
+/// Settle the questions `turn_id` is waiting on as stopped by the person,
+/// ahead of the turn's own settlement, which keeps a reason already written.
+/// A question that cannot be settled here is still settled by the turn.
+async fn record_questions_stopped(state: &AppState, turn_id: Uuid) {
+    use swage_protocol::client::question::QuestionOwner;
+    let pending = match state.storage.list_all_pending().await {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(%error, %turn_id, "could not list the stopped turn's questions");
+            return;
+        }
+    };
+    for approval in pending
+        .iter()
+        .filter(|approval| approval.owner == QuestionOwner::Turn(turn_id))
+    {
+        if let Err(error) = state
+            .storage
+            .update_approval_state(
+                approval.id,
+                swage_storage::ApprovalState::Expired,
+                Some(STOPPED_BY_PERSON),
+            )
+            .await
+        {
+            tracing::warn!(%error, approval_id = %approval.id, "could not record a stopped question");
+        }
     }
 }
 

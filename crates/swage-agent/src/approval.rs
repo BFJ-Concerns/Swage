@@ -81,6 +81,11 @@ pub(crate) enum ApprovalGateOutcome {
     Interrupted,
 }
 
+/// Why a question was left unanswered when its turn was stopped and nothing
+/// recorded who stopped it: an agent cancelling its delegation, or the
+/// gateway shutting down.
+pub const TURN_STOPPED_REASON: &str = "its turn was stopped before it was answered";
+
 /// Model-facing tool result for a call the person denied. The decision is
 /// stated in fixed words; the UI's reason string describes which control was
 /// used, not anything the person said, so it never reaches the model.

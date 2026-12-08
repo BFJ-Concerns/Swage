@@ -907,6 +907,13 @@ request) uses that one (`Agent::question_timer`). A question with no timer
 is stored and sent with no `timeout_at`, and its gate waits until it is
 answered or the turn is cancelled.
 
+A question its turn was stopped before it was answered is settled
+`Expired` with a reason saying who stopped it: the person's Stop
+(`turn::cancel_turn`) writes "stopped by the person" before it cancels the
+turn, and the gate keeps a reason already written, recording
+`TURN_STOPPED_REASON` only where nothing else did (a delegation's cancel,
+shutdown).
+
 Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
 

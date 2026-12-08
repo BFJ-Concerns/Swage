@@ -4633,12 +4633,14 @@ impl Agent {
         match gate_result {
             GateResult::Cancelled => {
                 // Cooperative cancellation — interrupt immediately regardless
-                // of timeout policy. The approval becomes stale.
+                // of timeout policy. The approval becomes stale. Whoever
+                // stopped the turn may already have recorded why (a person's
+                // Stop does); this reason is kept only where nobody did.
                 self.interrupt_approval_gate(
                     approval.id,
                     execution.turn_id,
                     execution.thread_id,
-                    "cancelled by inter-agent message",
+                    crate::approval::TURN_STOPPED_REASON,
                     true,
                 )
                 .await
