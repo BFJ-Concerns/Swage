@@ -2099,10 +2099,13 @@ mod tests {
         };
         use swage_storage::WorkflowStore;
 
-        for (position, action) in [
-            (StepPosition::Before, StepFailureAction::Stop),
-            (StepPosition::After, StepFailureAction::Report),
-            (StepPosition::After, StepFailureAction::Stop),
+        // The last case's step succeeds, so its choice is never applied.
+        for (position, action, fails) in [
+            (StepPosition::Before, StepFailureAction::Stop, true),
+            (StepPosition::Before, StepFailureAction::Report, true),
+            (StepPosition::After, StepFailureAction::Report, true),
+            (StepPosition::After, StepFailureAction::Stop, true),
+            (StepPosition::After, StepFailureAction::Stop, false),
         ] {
             let root = tempfile::tempdir().unwrap();
             let (state, storage) = state_with(vec![reply_only("Curator reply")], root.path()).await;
@@ -2112,7 +2115,12 @@ mod tests {
                     topic_id: topic.id,
                     name: "review_memory".into(),
                     description: String::new(),
-                    source: "throw new Error('The requested memory check failed.');".into(),
+                    source: if fails {
+                        "throw new Error('The requested memory check failed.');"
+                    } else {
+                        "return args;"
+                    }
+                    .into(),
                     delivery_grant: None,
                     captured_sources_grant: false,
                     authoring_session_id: None,
@@ -2156,8 +2164,12 @@ mod tests {
             )
             .unwrap();
             // A pass that completes is recorded through the instruction
-            // path, whose record keeps the choices; a stop fails the pass.
-            let (session_id, pass) = if action == StepFailureAction::Report {
+            // path, whose record keeps the choices whether or not they were
+            // applied; a failing step fails the pass before `report` can
+            // fall back to the brief it was handed, and `stop` always does.
+            let completes =
+                !fails || (action, position) == (StepFailureAction::Report, StepPosition::After);
+            let (session_id, pass) = if completes {
                 let pass = apply_instruction_with_plan(&state, topic.id, "Check memory", plan)
                     .await
                     .unwrap();
@@ -2170,7 +2182,7 @@ mod tests {
                     .expect("memory_curated event");
                 assert_eq!(
                     curated.metadata["on_step_failure"],
-                    json!({ "review_memory": "report" })
+                    json!({ "review_memory": action })
                 );
                 (pass.curator_session_id, Ok(pass))
             } else {
@@ -2187,10 +2199,22 @@ mod tests {
                 .unwrap()
                 .remove(0);
             let reason = "Error: The requested memory check failed.";
-            if action == StepFailureAction::Report {
+            if !fails {
                 assert_eq!(pass.unwrap().reply, "Curator reply");
-                assert_eq!(turn.step_failure_notices, [reason]);
+                assert!(turn.step_failure_notices.is_empty());
                 assert_eq!(turn.state, swage_storage::TurnState::Completed);
+                continue;
+            }
+            if action == StepFailureAction::Report {
+                assert_eq!(turn.step_failure_notices, [reason]);
+                if completes {
+                    assert_eq!(pass.unwrap().reply, "Curator reply");
+                    assert_eq!(turn.state, swage_storage::TurnState::Completed);
+                } else {
+                    assert!(pass.unwrap_err().to_string().ends_with(reason));
+                    assert_eq!(turn.state, swage_storage::TurnState::Failed);
+                    assert!(turn.assistant_response.is_none());
+                }
             } else {
                 assert_eq!(pass.unwrap_err().to_string(), reason);
                 assert_eq!(turn.failure_message.as_deref(), Some(reason));
