@@ -8,7 +8,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use super::PluginCallContext;
-use crate::client::plugin::{PluginSettingValue, ReplyControlResult};
+use crate::client::plugin::PluginSettingValue;
 use crate::provider::message::{ProviderMessage, Role};
 use crate::provider::{FinishReason, ToolCall, ToolResult};
 
@@ -36,6 +36,32 @@ pub struct ReplyControlInput {
     pub message_id: Uuid,
     pub content: String,
     pub text: Option<String>,
+}
+
+/// What a control's handler returns when its action finishes: plain-text
+/// feedback for the person, and whether to start a fresh reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct ReplyControlResult {
+    pub message: String,
+    /// Ask for a fresh reply to the request the reply answered, on a new
+    /// branch, as "Ask again" does. Absent leaves the conversation as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub fresh_reply: Option<FreshReply>,
+}
+
+/// A fresh reply a control's handler asks for. The reply's turn hands
+/// `data` to the plugin's own hooks, slots and steps, beside the control
+/// and what the person typed in its text field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FreshReply {
+    /// Any JSON value; absent is null.
+    #[serde(default)]
+    #[ts(type = "unknown")]
+    pub data: serde_json::Value,
 }
 
 /// The roles a message written as text takes: in a request to

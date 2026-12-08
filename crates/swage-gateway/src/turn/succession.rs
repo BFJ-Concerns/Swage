@@ -2595,6 +2595,7 @@ mod tests {
                 agent_id: "agent-a".into(),
                 call_id: None,
                 working_directory: "/work".into(),
+                reply_request: None,
             },
         );
         let provider = RecordingProvider::default();

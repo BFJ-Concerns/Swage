@@ -16,6 +16,7 @@
 //! control did is reconstructable from the local record.
 
 mod action;
+mod fresh_reply;
 pub(crate) use action::{ActionPythonHost, ReplyAction};
 
 use std::sync::Arc;
@@ -26,9 +27,10 @@ use swage_core::Role;
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost};
 use swage_protocol::client::plugin::{
     InvokeOfferedReplyControlRequest, InvokeReplyControlRequest, OfferedReplyControl,
-    ReplyControlOffers, ReplyControlResult,
+    ReplyControlOffers, ReplyControlOutcome,
 };
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
+use swage_protocol::plugin::ReplyControlRequest;
 use swage_protocol::plugin::isolate::ReplyControlInput;
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::ThreadStore;
@@ -182,7 +184,7 @@ pub async fn list_offered(
 pub async fn invoke(
     state: &AppState,
     call: ReplyControlCall<'_>,
-) -> Result<ReplyControlResult, ReplyControlError> {
+) -> Result<ReplyControlOutcome, ReplyControlError> {
     invoke_control(
         state,
         call.session_id,
@@ -203,7 +205,7 @@ pub async fn invoke_offered(
     message_id: Uuid,
     function: &str,
     request: InvokeOfferedReplyControlRequest,
-) -> Result<ReplyControlResult, ReplyControlError> {
+) -> Result<ReplyControlOutcome, ReplyControlError> {
     invoke_control(
         state,
         session_id,
@@ -223,7 +225,7 @@ async fn invoke_control(
     message_id: Uuid,
     admission: ControlAdmission<'_>,
     text: Option<String>,
-) -> Result<ReplyControlResult, ReplyControlError> {
+) -> Result<ReplyControlOutcome, ReplyControlError> {
     let internal = |error: swage_core::StorageError| ReplyControlError::Internal(error.to_string());
     let authority_stop = tokio_util::sync::CancellationToken::new();
     let authority = state
@@ -320,6 +322,7 @@ async fn invoke_control(
         agent_id: session.agent_id.clone(),
         call_id: Some(invocation_id.to_string()),
         working_directory: scope.agent_config.working_directory.display().to_string(),
+        reply_request: None,
     };
     let host = Arc::new(ReplyControlHost {
         calls_tools: target.calls_tools,
@@ -344,6 +347,7 @@ async fn invoke_control(
     let control = target.declaration.name.clone();
     let state = state.clone();
     let session_id = session.id;
+    let reply = message;
     // The action runs to its end and its account is written on a task of
     // its own: a person who leaves the page while the action waits on their
     // answer, or a dropped request, leaves the action and its record whole.
@@ -410,11 +414,45 @@ async fn invoke_control(
             .await;
         }
         let tool_calls = action.take_calls();
+        // A fresh reply starts only after a handler that finished whole.
+        let fresh_reply = match (&interruption, &outcome) {
+            (None, Ok(result)) => match &result.fresh_reply {
+                Some(asked) => {
+                    let request = ReplyControlRequest {
+                        plugin: plugin.clone(),
+                        control: control.clone(),
+                        reply: reply.id,
+                        text: text.clone(),
+                        data: asked.data.clone(),
+                    };
+                    Some(fresh_reply::start(&state, &session, &reply, request).await)
+                }
+                None => None,
+            },
+            _ => None,
+        };
         let (outcome_name, detail) = match (&interruption, &outcome) {
             (Some(reason), _) => ("interrupted", serde_json::json!({ "error": reason })),
             (None, Ok(result)) => (
                 "succeeded",
-                serde_json::json!({ "message": result.message }),
+                serde_json::json!({
+                    "message": result.message,
+                    "fresh_reply": result.fresh_reply.as_ref().map(|asked| {
+                        match &fresh_reply {
+                            Some(Ok(started)) => serde_json::json!({
+                                "data": asked.data,
+                                "thread_id": started.branch.child_thread_id,
+                                "turn_id": started.turn_id,
+                            }),
+                            _ => serde_json::json!({
+                                "data": asked.data,
+                                "not_started": fresh_reply
+                                    .as_ref()
+                                    .and_then(|started| started.as_ref().err()),
+                            }),
+                        }
+                    }),
+                }),
             ),
             (None, Err(error)) => ("failed", serde_json::json!({ "error": error.to_string() })),
         };
@@ -458,7 +496,20 @@ async fn invoke_control(
             return Err(ReplyControlError::Failed(reason.to_owned()));
         }
         match outcome {
-            Ok(result) => Ok(result),
+            Ok(result) => match fresh_reply {
+                None => Ok(ReplyControlOutcome {
+                    message: result.message,
+                    started_reply: None,
+                }),
+                Some(Ok(started)) => Ok(ReplyControlOutcome {
+                    message: result.message,
+                    started_reply: Some(started),
+                }),
+                Some(Err(reason)) => Err(ReplyControlError::Failed(format!(
+                    "{}\n\nThe fresh reply it asked for was not started: {reason}.",
+                    result.message
+                ))),
+            },
             Err(PluginError::Terminated(termination)) => Err(ReplyControlError::Failed(format!(
                 "{termination}; the plugin starts afresh on its next call"
             ))),
@@ -763,6 +814,8 @@ impl PluginHost for ReplyControlHost {
 
 #[cfg(test)]
 mod completion_tests;
+#[cfg(test)]
+mod fresh_reply_tests;
 #[cfg(test)]
 mod secret_tests;
 #[cfg(test)]
@@ -1504,7 +1557,7 @@ mod tests {
     async fn a_control_that_does_not_fit_is_refused_before_it_runs() {
         let fixture = fixture().await;
         let refused =
-            |result: Result<ReplyControlResult, ReplyControlError>| result.expect_err("refused");
+            |result: Result<ReplyControlOutcome, ReplyControlError>| result.expect_err("refused");
         assert!(matches!(
             refused(
                 invoke(

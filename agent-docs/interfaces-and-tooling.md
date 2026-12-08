@@ -1721,7 +1721,7 @@ that plugin's own adapter and is refused.
 |---|---|---|
 | `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
 | `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
-| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlResult` (`message`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
+| `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` handler failed or interrupted |
 
 A setting's type follows its `default` (`PluginSettingValue`: text,
 boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
@@ -1735,14 +1735,29 @@ registry, grants, deny list, sandbox and location checks; a call needing
 approval or reaching an ungranted location asks in the conversation as the
 action's question (`approval_required` names `reply_action` with
 `invocation_id` and `message_id`), answered through the ordinary decision
-routes and remembered scopes. Audit events, all with the session:
+routes and remembered scopes.
+
+A handler returns `ReplyControlResult` (`message`, optional `fresh_reply`
+with `data`). With `fresh_reply`, once the handler has finished,
+`plugin/reply_control/fresh_reply.rs` branches just before the person's
+request the reply answered (`before: true`, as "Ask again") and starts an
+attended turn there that sends it again, its text as submitted. The turn's
+`TurnInput.reply_request` (`ReplyControlRequest`: `plugin`, `control`,
+`reply`, `text`, `data`) becomes the turn's slot context, and
+`PluginCallContext::for_plugin` in `isolate_slot` hands it, as
+`context.replyRequest`, only to that plugin's hooks, slots and steps. It is
+refused, leaving no branch, while the session's turn slot is claimed or
+queued input stands, and for a reply whose turn has no person-authored
+request; the control then fails (`runtime_error`) with the handler's
+message and the reason. The web client opens `started_reply.branch` through
+the conversation store's `openBranch`. Audit events, all with the session:
 
 | Event | When | Write failure |
 |---|---|---|
 | `plugin_reply_control_started` | before the handler runs | the handler does not run (500) |
 | `plugin_reply_control_call` | before each tool call | the call does not run; the handler gets the failure |
 | `plugin_reply_control_call_settled` | after each tool call | the call has run; the handler is told it failed (`HostUnavailableError`) |
-| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted` and every call | the action's effects stand unrecorded; the request returns 500 |
+| `plugin_reply_control_invoked` | after the handler, with `outcome` `succeeded`, `failed` or `interrupted`, every call, and `fresh_reply` (`data` with `thread_id` and `turn_id`, or `not_started`) | the action's effects stand unrecorded; the request returns 500 |
 
 A question timer running out under `interrupt`, or the gateway stopping,
 ends the action as `interrupted`.

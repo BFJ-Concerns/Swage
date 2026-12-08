@@ -41,7 +41,7 @@ use super::{
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
         PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
-        ReplyControlOffers, ReplyControlResult, SetPluginSecretBinding,
+        ReplyControlOffers, ReplyControlOutcome, SetPluginSecretBinding,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -1091,7 +1091,7 @@ pub fn routes() -> Vec<Route> {
             request: schema::<InvokeOfferedReplyControlRequest>(),
             response: Response {
                 status: 200,
-                body: schema::<ReplyControlResult>(),
+                body: schema::<ReplyControlOutcome>(),
             },
         },
         Route {
@@ -1123,7 +1123,7 @@ pub fn routes() -> Vec<Route> {
             request: schema::<InvokeReplyControlRequest>(),
             response: Response {
                 status: 200,
-                body: schema::<ReplyControlResult>(),
+                body: schema::<ReplyControlOutcome>(),
             },
         },
         Route {

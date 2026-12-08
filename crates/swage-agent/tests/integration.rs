@@ -1311,7 +1311,6 @@ async fn output_schema_retry_reuses_streaming_runtime() {
         .config(config)
         .provider(provider.clone())
         .storage(storage)
-        .leak_detector(Arc::new(LeakDetector::default()))
         .build()
         .expect("agent");
 

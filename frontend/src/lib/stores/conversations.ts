@@ -137,6 +137,12 @@ export interface ConversationStore {
   selectThread?(threadId: string | null): Promise<void>;
   /** Branch at the anchor and return the child ID once it is in view. */
   branchFrom?(messageId: string, before?: boolean, signal?: AbortSignal): Promise<string | null>;
+  /**
+   * Show a branch of `conversationId` made elsewhere, such as by a reply
+   * control, and list it among its branches; nothing while another
+   * conversation is active.
+   */
+  openBranch?(conversationId: string, branch: ConversationBranch): Promise<void>;
   /** Set the active branch aside and return to the root thread. */
   abandonActiveBranch?(): Promise<void>;
 }
@@ -152,7 +158,9 @@ function sortByRecency(list: ConversationSummary[]): ConversationSummary[] {
 /** The states of a turn that has not yet ended. */
 const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "awaiting_approval", "delegating"]);
 
-export function createConversationStore(): ConversationStore & {
+export function createConversationStore(
+  onRecordRead?: (record: ConversationDetail, threadId: string | null) => void,
+): ConversationStore & {
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
 } {
@@ -216,6 +224,7 @@ export function createConversationStore(): ConversationStore & {
     activeThreadIdStore.set(null);
     branchesStore.set(branches);
     markIncomplete(conversationViewKey(id, null), false);
+    onRecordRead?.(detail, null);
     onSelected?.(detail);
   }
 
@@ -234,14 +243,25 @@ export function createConversationStore(): ConversationStore & {
       activeConversationStore.set(root);
       activeThreadIdStore.set(null);
       markIncomplete(conversationViewKey(activeConversation.id, null), false);
+      onRecordRead?.(root, null);
       return;
     }
     const thread = await api.getThread(threadId);
     const current = get(activeConversationStore);
     if (current?.id !== activeConversation.id || !shouldInstall()) return;
-    activeConversationStore.set({ ...current, messages: thread.messages });
+    const detail = { ...current, messages: thread.messages };
+    activeConversationStore.set(detail);
     activeThreadIdStore.set(threadId);
     markIncomplete(conversationViewKey(activeConversation.id, threadId), false);
+    onRecordRead?.(detail, threadId);
+  }
+
+  function listBranch(branch: ConversationBranch): void {
+    branchesStore.update((branches) =>
+      branches.some((listed) => listed.child_thread_id === branch.child_thread_id)
+        ? branches
+        : [...branches, branch],
+    );
   }
 
   function replaceActiveConversationIfCurrent(conversation: ConversationDetail): void {
@@ -323,9 +343,10 @@ export function createConversationStore(): ConversationStore & {
     let branchId = branchIdFor(id, threadId);
     const canInstall = (key: string) => isCurrent() && read > (installedTranscriptReads.get(key) ?? 0);
 
+    let root: ConversationDetail;
     let record: ConversationDetail;
     try {
-      const root = await api.getConversation(id);
+      root = await api.getConversation(id);
       rememberRoot(root);
       // The first read of a newly created conversation may be the one
       // that resolves a queued turn's explicit thread id to the root.
@@ -348,6 +369,8 @@ export function createConversationStore(): ConversationStore & {
 
     installedTranscriptReads.set(key, read);
     markIncomplete(key, false);
+    if (branchId !== null) onRecordRead?.(root, null);
+    onRecordRead?.(record, branchId);
     const current = get(activeConversationStore);
     if (current?.id !== id) return record;
 
@@ -828,12 +851,21 @@ export function createConversationStore(): ConversationStore & {
       if (!sameView() || !parentThreadId) return null;
       const branch = await api.createBranch(id, parentThreadId, messageId, before);
       if (!sameConversation()) return null;
-      branchesStore.update((branches) => [...branches, branch]);
+      listBranch(branch);
       if (!sameView()) return null;
       await showThread(branch.child_thread_id, sameView);
       return sameConversation() && get(activeThreadIdStore) === branch.child_thread_id
         ? branch.child_thread_id
         : null;
+    },
+
+    async openBranch(conversationId, branch) {
+      if (get(activeConversationStore)?.id !== conversationId) return;
+      const request = selectionRequest;
+      const sameConversation = () =>
+        request === selectionRequest && get(activeConversationStore)?.id === conversationId;
+      listBranch(branch);
+      await showThread(branch.child_thread_id, sameConversation);
     },
 
     async abandonActiveBranch() {

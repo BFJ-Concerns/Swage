@@ -755,6 +755,17 @@
         }
       ]
     },
+    "FreshReply": {
+      "additionalProperties": false,
+      "description": "A fresh reply a control's handler asks for. The reply's turn hands\n`data` to the plugin's own hooks, slots and steps, beside the control\nand what the person typed in its text field.",
+      "properties": {
+        "data": {
+          "default": null,
+          "description": "Any JSON value; absent is null."
+        }
+      },
+      "type": "object"
+    },
     "HookAttachment": {
       "description": "One position in the ordered hook chain at a point.",
       "properties": {
@@ -1092,6 +1103,17 @@
                 "string",
                 "null"
               ]
+            },
+            "replyRequest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReplyControlRequest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Present only on this plugin's hooks, slots and steps in a reply one of\nits own reply controls started."
             },
             "sessionId": {
               "type": "string"
@@ -1591,10 +1613,56 @@
       ],
       "type": "object"
     },
+    "ReplyControlRequest": {
+      "description": "What a plugin's reply control asked of the reply it started.",
+      "properties": {
+        "control": {
+          "description": "The control's name, as the plugin declares it.",
+          "type": "string"
+        },
+        "data": {
+          "description": "What the control's handler handed on with `fresh_reply`; null when it\nhanded nothing."
+        },
+        "plugin": {
+          "description": "The plugin whose control started the reply, which is always the\nplugin reading it.",
+          "type": "string"
+        },
+        "reply": {
+          "description": "The assistant reply the control was used on.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "text": {
+          "description": "What the person typed in the control's text field, if anything.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "plugin",
+        "control",
+        "reply",
+        "data"
+      ],
+      "type": "object"
+    },
     "ReplyControlResult": {
       "additionalProperties": false,
-      "description": "Plain-text feedback from the control's handler after its action finishes.",
+      "description": "What a control's handler returns when its action finishes: plain-text\nfeedback for the person, and whether to start a fresh reply.",
       "properties": {
+        "fresh_reply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FreshReply"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ask for a fresh reply to the request the reply answered, on a new\nbranch, as \"Ask again\" does. Absent leaves the conversation as it is."
+        },
         "message": {
           "type": "string"
         }

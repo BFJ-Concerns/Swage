@@ -56,6 +56,27 @@ describe("ReplyControls", () => {
     expect(document.querySelector('form[aria-label="Save to notes"]')).toBeNull();
   });
 
+  it("hands the branch of a fresh reply the control started to the view", async () => {
+    const branch = {
+      child_thread_id: "t2",
+      parent_thread_id: "t1",
+      branched_from_message_id: "m0",
+      state: "processing",
+      created_at: "2026-12-08T00:00:00Z",
+    };
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({ message: "Asking again.", started_reply: { branch, turn_id: "turn-2" } }),
+    );
+    const started = vi.fn();
+    component = mount(ReplyControls, {
+      target: document.body,
+      props: { conversationId: "c1", messageId: "m1", controls: [count], onReplyStarted: started },
+    });
+    Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "Count characters")!.click();
+    await vi.waitFor(() => expect(started).toHaveBeenCalledWith("c1", { branch, turn_id: "turn-2" }));
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Asking again.");
+  });
+
   it("runs a control without text at once and shows a failure as an alert", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       jsonResponse({ code: "runtime_error", message: "the plugin threw" }, 422),

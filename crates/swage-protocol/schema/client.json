@@ -6209,12 +6209,21 @@
       ],
       "type": "object"
     },
-    "ReplyControlResult": {
-      "additionalProperties": false,
-      "description": "Plain-text feedback from the control's handler after its action finishes.",
+    "ReplyControlOutcome": {
+      "description": "What a person's use of a reply control came to: the handler's feedback,\nand the reply it started where it asked for one.",
       "properties": {
         "message": {
           "type": "string"
+        },
+        "started_reply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StartedReply"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -9244,6 +9253,23 @@
       },
       "required": [
         "args"
+      ],
+      "type": "object"
+    },
+    "StartedReply": {
+      "description": "A fresh reply a reply control started: the branch it runs on and its turn.",
+      "properties": {
+        "branch": {
+          "$ref": "#/$defs/ConversationBranchResponse"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "branch",
+        "turn_id"
       ],
       "type": "object"
     },
@@ -14409,8 +14435,8 @@
     "reply_control_offers": {
       "$ref": "#/$defs/ReplyControlOffers"
     },
-    "reply_control_result": {
-      "$ref": "#/$defs/ReplyControlResult"
+    "reply_control_outcome": {
+      "$ref": "#/$defs/ReplyControlOutcome"
     },
     "restart_status": {
       "$ref": "#/$defs/RestartStatusResponse"
@@ -14686,7 +14712,7 @@
     "reply_control_offers",
     "invoke_offered_reply_control",
     "invoke_reply_control",
-    "reply_control_result",
+    "reply_control_outcome",
     "turn_graph",
     "propose_turn_graph_request",
     "turn_graph_diff",

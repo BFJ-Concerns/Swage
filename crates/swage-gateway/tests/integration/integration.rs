@@ -211,6 +211,20 @@ async fn ws_recv(stream: &mut WsStream) -> Value {
     }
 }
 
+/// Read the start and saved request for a socket send without a client ID.
+async fn ws_recv_uncorrelated_request(stream: &mut WsStream, content: &str) -> Value {
+    let started = ws_recv(stream).await;
+    assert_eq!(started["type"], "turn_started");
+    assert!(started.get("client_id").is_none());
+
+    let request = ws_recv(stream).await;
+    assert_eq!(request["type"], "request_recorded");
+    assert_eq!(request["message"]["content"], content);
+    assert_eq!(request["message"]["turn_id"], started["turn_id"]);
+    assert_eq!(request["message"]["thread_id"], started["thread_id"]);
+    request
+}
+
 /// Read events until one satisfies the predicate. Non-matching events are
 /// discarded (they may be interleaved tokens or other events).
 async fn ws_recv_until(stream: &mut WsStream, predicate: impl Fn(&Value) -> bool) -> Value {
@@ -1071,9 +1085,7 @@ async fn conversation_lifecycle_with_streaming() {
     .await;
 
     // 4. The saved request arrives before the provider stream.
-    let request = ws_recv(&mut ws_read).await;
-    assert_eq!(request["type"], "request_recorded");
-    assert_eq!(request["message"]["content"], "Hi there");
+    let request = ws_recv_uncorrelated_request(&mut ws_read, "Hi there").await;
 
     // Collect token events, then turn_complete.
     let mut tokens = Vec::new();
@@ -1326,9 +1338,7 @@ async fn stream_cancellation_preserves_partial_response() {
     .await
     .unwrap();
 
-    let request = ws_recv(&mut ws_read).await;
-    assert_eq!(request["type"], "request_recorded");
-    assert_eq!(request["message"]["content"], "Tell me a story");
+    ws_recv_uncorrelated_request(&mut ws_read, "Tell me a story").await;
     let event = ws_recv(&mut ws_read).await;
     assert_eq!(event["type"], "token");
     assert_eq!(event["content"], "Once");
@@ -1555,9 +1565,7 @@ async fn a_message_sent_during_an_active_turn_queues_and_runs_as_the_next_turn()
     })
     .await
     .unwrap();
-    let request = ws_recv(&mut ws_read).await;
-    assert_eq!(request["type"], "request_recorded");
-    assert_eq!(request["message"]["content"], "First");
+    ws_recv_uncorrelated_request(&mut ws_read, "First").await;
     let event = ws_recv(&mut ws_read).await;
     assert_eq!(event["type"], "token");
 

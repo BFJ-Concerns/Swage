@@ -1,9 +1,8 @@
 //! Process-level sandboxing for agent execution.
 //!
 //! Provides platform-abstracted isolation using bubblewrap and Landlock on Linux,
-//! with a fallback mode for unsupported platforms. Tool calls are dispatched and
-//! LLM requests are proxied through the host via IPC — provider credentials stay on
-//! the host. Every command started for an agent, sandboxed or not, is given
+//! with a fallback mode for unsupported platforms. The host dispatches tool
+//! calls over IPC. Every command started for an agent, sandboxed or not, is given
 //! the environment [`constructed_environment`] builds rather than the
 //! gateway's own, so no credential the gateway holds enters it.
 

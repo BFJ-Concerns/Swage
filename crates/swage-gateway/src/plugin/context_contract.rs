@@ -70,6 +70,7 @@ pub(crate) fn assemble(
                     agent_id: "contract".into(),
                     call_id: None,
                     working_directory: "/".into(),
+                    reply_request: None,
                 },
             );
             slot.context_program(elements, variables, tokeniser, name, config, named)

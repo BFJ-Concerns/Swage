@@ -120,6 +120,7 @@
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
   import ReplyControls from "./ReplyControls.svelte";
   import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
+  import type { StartedReply } from "../protocol/StartedReply";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";
 
   /**
@@ -215,7 +216,7 @@
     const element = scrollEl;
     const view = `${store?.activeConversation?.id ?? ""}/${store?.activeThreadId ?? ""}`;
     const lastInput = messages.findLast(isPersonsMessage)?.client_id;
-    const lastQueuedInput = queued.at(-1)?.client_id;
+    const lastQueuedInput = waiting.at(-1)?.client_id ?? queued.at(-1)?.client_id;
     const opened = view !== previousView;
     const sent = (lastInput && lastInput !== previousInput) ||
       (lastQueuedInput && lastQueuedInput !== previousQueuedInput);
@@ -278,6 +279,9 @@
   const stream = $derived(
     streamingStore?.streamFor?.(store?.activeConversation?.id ?? null),
   );
+  const waiting = $derived((stream?.waitingSends ?? []).filter(
+    (send) => send.thread_id === (store?.activeThreadId ?? null),
+  ));
   const streamInView = $derived(
     (stream?.threadId ?? store?.activeConversation?.root_thread_id ?? null) ===
       (threadInView ?? null),
@@ -482,6 +486,13 @@
     } finally {
       branching = false;
     }
+  }
+
+  // A reply control's fresh reply runs on a branch of its own, opened as
+  // "Ask again" opens its branch while the person is still in the
+  // conversation the control was used in.
+  async function openStartedReply(conversation: string, reply: StartedReply) {
+    await store?.openBranch?.(conversation, reply.branch);
   }
 
   // What Retry resends for a failed turn, shown on the message holding the
@@ -707,6 +718,7 @@
               turnId={message.turn_id}
               threadId={message.thread_id ?? threadInView ?? null}
               controls={replyControls}
+              onReplyStarted={openStartedReply}
             />
           {/key}
         {/if}
@@ -754,6 +766,16 @@
           {authorLabel({ role: "user", origin: held.origin })} · queued
         </span>
         <div class="message-content user-content queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
+      </div>
+    {/each}
+    <!-- Sent while the turn runs, not yet held or run by the gateway. -->
+    {#each waiting as send (send.client_id)}
+      <div class="message queued user" aria-label="Waiting message">
+        <span class="role-label user-label">You · {send.unconfirmed ? "not confirmed" : "waiting"}</span>
+        <div class="message-content user-content queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+        {#if send.unconfirmed}
+          <p class="waiting-note" role="status">{send.unconfirmed}</p>
+        {/if}
       </div>
     {/each}
 
@@ -1020,6 +1042,12 @@
   .message.queued .queued-content {
     opacity: 0.7;
     border-style: dashed;
+  }
+
+  .waiting-note {
+    margin: 4px 0 0;
+    font-size: var(--font-meta);
+    color: var(--ink-soft);
   }
 
   /* ---- Message content ---------------------------------------------------- */

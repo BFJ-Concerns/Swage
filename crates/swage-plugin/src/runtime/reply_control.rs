@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use swage_protocol::client::plugin::{PluginReplyControl, ReplyControlResult};
-pub use swage_protocol::plugin::isolate::ReplyControlInput;
+use swage_protocol::client::plugin::PluginReplyControl;
+pub use swage_protocol::plugin::isolate::{ReplyControlInput, ReplyControlResult};
 
 use super::{InvocationContext, InvocationKind, PluginError, PluginHost, PluginRuntime};
 
