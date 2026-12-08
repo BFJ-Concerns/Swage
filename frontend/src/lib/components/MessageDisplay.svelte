@@ -759,26 +759,6 @@
       </div>
     {/if}
 
-    <!-- ---- Messages held for the next turn ---- -->
-    {#each queued as held (held.id)}
-      <div class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
-        <span class="role-label" class:user-label={held.origin === "user"}>
-          {authorLabel({ role: "user", origin: held.origin })} · queued
-        </span>
-        <div class="message-content user-content queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
-      </div>
-    {/each}
-    <!-- Sent while the turn runs, not yet held or run by the gateway. -->
-    {#each waiting as send (send.client_id)}
-      <div class="message queued user" aria-label="Waiting message">
-        <span class="role-label user-label">You · {send.unconfirmed ? "not confirmed" : "waiting"}</span>
-        <div class="message-content user-content queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
-        {#if send.unconfirmed}
-          <p class="waiting-note" role="status">{send.unconfirmed}</p>
-        {/if}
-      </div>
-    {/each}
-
     <!-- ---- Live streaming content: grows as tokens arrive ---- -->
     {#if isGenerating || streamedContent}
       <div class="message assistant streaming" aria-label="Assistant message">
@@ -825,6 +805,26 @@
     {#if turnError && !recordedFailure}
       {@render failureNotice(turnError.message, undefined, null, liveInterruption)}
     {/if}
+
+    <!-- ---- Messages held for the next turn ---- -->
+    {#each queued as held (held.id)}
+      <div class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
+        <span class="role-label" class:user-label={held.origin === "user"}>
+          {authorLabel({ role: "user", origin: held.origin })} · queued
+        </span>
+        <div class="message-content user-content queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
+      </div>
+    {/each}
+    <!-- Sent while the turn runs, not yet held or run by the gateway. -->
+    {#each waiting as send (send.client_id)}
+      <div class="message queued user" aria-label="Waiting message">
+        <span class="role-label user-label">You · {send.unconfirmed ? "not confirmed" : "waiting"}</span>
+        <div class="message-content user-content queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+        {#if send.unconfirmed}
+          <p class="waiting-note" role="status">{send.unconfirmed}</p>
+        {/if}
+      </div>
+    {/each}
   {/if}
 </div>
 
