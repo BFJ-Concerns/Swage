@@ -1918,10 +1918,10 @@ impl Agent {
         let secrets = self.storage.registered_secret_values();
         let has_registered_secrets = !secrets.current().is_empty();
         // Whole-reply hooks and pattern scans can rewrite any earlier text.
-        // When masking structured output, wait for the accepted attempt.
+        // Schema-bound replies also wait for an accepted attempt.
         let reply_text = if self.hook_registry.is_some()
             || self.leak_detector.is_some()
-            || (self.config.output_schema.is_some() && has_registered_secrets)
+            || self.config.output_schema.is_some()
         {
             ReplyText::Held
         } else if has_registered_secrets {
@@ -3038,8 +3038,8 @@ impl Agent {
 enum ReplyText {
     Held,
     Plain,
-    // A leading object or array may need JSON-aware masking. Keep any
-    // leading whitespace until we know how the reply starts.
+    // Keep a possible JSON object or array until it can be masked as a
+    // document or identified as prose.
     Start(String),
     Masked(StreamMasking),
 }
@@ -3063,7 +3063,10 @@ impl ReplyEvents<'_> {
                 start.push_str(text);
                 match start.trim_start().as_bytes().first() {
                     None => {}
-                    Some(b'{' | b'[') => self.text = ReplyText::Held,
+                    Some(b'{' | b'[')
+                        if serde_json::from_str::<serde_json::Value>(start)
+                            .err()
+                            .is_none_or(|error| error.is_eof()) => {}
                     Some(_) => {
                         let mut masking = StreamMasking::default();
                         let safe = masking.push(start, &self.secrets.current());
@@ -3101,6 +3104,65 @@ impl ReplyEvents<'_> {
                 content: text.to_owned(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_event_tests {
+    use super::*;
+
+    #[test]
+    fn bracket_led_prose_streams_and_still_masks_split_secrets() {
+        for opening in ["[", "{"] {
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let secrets = RegisteredSecretValues::default();
+            secrets.replace(vec!["hidden-value".into()]);
+            let mut reply = ReplyEvents {
+                sender: &sender,
+                text: ReplyText::Start(String::new()),
+                secrets,
+            };
+            reply.push(opening);
+            assert!(events.try_recv().is_err());
+            reply.push("Plain prose] with hidden-");
+            let Ok(AgentEvent::Token { content: prefix }) = events.try_recv() else {
+                panic!("prose should stream before the reply finishes");
+            };
+            reply.push("value at the end");
+            reply.finish("", None);
+            let suffix: String = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    AgentEvent::Token { content } => Some(content),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                format!("{prefix}{suffix}"),
+                format!("{opening}Plain prose] with [REDACTED_SECRET] at the end"),
+            );
+        }
+    }
+
+    #[test]
+    fn possible_json_waits_for_document_masking() {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let secrets = RegisteredSecretValues::default();
+        secrets.replace(vec!["hidden".into()]);
+        let mut reply = ReplyEvents {
+            sender: &sender,
+            text: ReplyText::Start(String::new()),
+            secrets: secrets.clone(),
+        };
+        let mut text = r#"["hi\u0064den"]"#.to_owned();
+        reply.push(&text[..5]);
+        reply.push(&text[5..]);
+        assert!(events.try_recv().is_err());
+        assert!(secrets.mask(&mut text));
+        reply.finish(&text, None);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(AgentEvent::Token { content }) if content == r#"["[REDACTED_SECRET]"]"#
+        ));
     }
 }
 
