@@ -555,20 +555,28 @@ mod tests {
         assert_eq!(rows[0].target_key, "");
         assert_eq!(rows[1].target_key, "one");
 
+        save(Some(("model", "two")), 3, "two-again.md", "two-again")
+            .await
+            .unwrap();
         storage
             .prune_plugin_settings("model", vec!["two".into()])
             .await
             .unwrap();
         let rows = storage.list_plugin_settings().await.unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].target_key, "");
+        assert_eq!(rows[1].target_key, "two");
+        assert_eq!(rows[1].values["path"], "two-again.md");
         let discarded = storage
             .list_audit_events()
             .await
             .unwrap()
             .into_iter()
-            .find(|event| event.event_kind == "plugin_settings_override_discarded")
-            .unwrap();
+            .filter(|event| event.event_kind == "plugin_settings_override_discarded")
+            .collect::<Vec<_>>();
+        let [discarded] = discarded.as_slice() else {
+            panic!("expected one discard, got {discarded:?}");
+        };
         assert_eq!(discarded.entity_id, "notes/files/model/one");
         assert_eq!(discarded.metadata["values"]["path"], "one-again.md");
     }
