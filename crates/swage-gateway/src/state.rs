@@ -310,7 +310,10 @@ impl AppState {
         config_root: PathBuf,
     ) -> Self {
         let (broadcast, _) = broadcast::channel(16);
-        let workflow_capabilities = WorkflowCapabilities::for_config(&config);
+        // The adapter's ceiling: an upload is kept for whichever model a
+        // session uses, and each turn narrows it to that model's answer.
+        let workflow_capabilities =
+            WorkflowCapabilities::for_protocol(config.default_provider_protocol());
         let tool_dispatcher = Arc::new(tool_dispatcher);
         let codex_endpoint = config
             .providers

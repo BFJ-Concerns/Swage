@@ -1782,7 +1782,7 @@ impl Agent {
 
     async fn run_turn_streaming(
         &self,
-        request: TurnRequest,
+        mut request: TurnRequest,
         event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<OutboundMessage, AgentError> {
         let execution = request.execution;
@@ -1868,6 +1868,9 @@ impl Agent {
             self.config.approval_prompts_enabled,
         );
 
+        // The images the first request will carry are loaded before the
+        // context is measured, so their size counts towards its budget.
+        self.carry_recent_result_images(&mut request.assembled_context);
         let threshold_evaluation = crate::compaction::exceeds_threshold_with_model(
             &request.assembled_context,
             &self.config.compaction_threshold,
@@ -2000,14 +2003,6 @@ impl Agent {
             }
 
             round += 1;
-
-            // The most recent tool-result images travel as images; older
-            // ones are read as the text naming where each is saved.
-            swage_core::carry_recent_result_images(
-                &mut llm_request.messages,
-                self.config.recent_result_images as usize,
-                &mut swage_tool::result_images::load_result_image,
-            );
 
             let round_outcome = self
                 .consume_provider_stream(
@@ -2288,7 +2283,7 @@ impl Agent {
                     };
 
                     let duration_ms = start.elapsed().as_millis() as u64;
-                    let (result_content, result_images) =
+                    let (result_content, mut result_images) =
                         self.take_result_images(&dispatch_result.content);
                     let result_content = &result_content;
                     let mut is_error = dispatch_result.is_error;
@@ -2371,6 +2366,7 @@ impl Agent {
                         });
                         safe_result = reason;
                         is_error = true;
+                        result_images.clear();
                         end_result = Value::String(safe_result.clone());
                         end_status = "error".to_string();
                     }
@@ -2819,6 +2815,9 @@ impl Agent {
                 messages = steps.before(round, messages) => messages,
             };
         }
+        // The most recent tool-result images in what is sent travel as
+        // images; older ones are read as the text naming where each is saved.
+        self.carry_recent_result_images(&mut request.messages);
 
         let request_snapshot = self.provider.provider_request_snapshot(request, true);
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
@@ -4033,16 +4032,6 @@ impl Agent {
             .display_summary(&call.name, &call.arguments)
     }
 
-    /// Dispatch a single tool call through the dispatcher, handling the
-    /// config-driven approval gate when `RequiresApproval` is returned.
-    ///
-    /// `admission` is the raised call's own: every dispatch made here for
-    /// the call, the first and any that follows an approval, runs under a
-    /// context that reports into it.
-    ///
-    /// Returns the payload, status and approval feedback on normal completion
-    /// (including rejections), or `Err` when the turn must be interrupted
-    /// (timeout with interrupt policy, or storage errors).
     /// A tool's result with the images it names taken out for the model
     /// (`swage_tool::result_images`): the result as text, each image entry
     /// naming the absolute path its image is read from, and the images. A
@@ -4057,23 +4046,58 @@ impl Agent {
         {
             return (content.to_owned(), Vec::new());
         }
-        let reach = swage_tool::result_images::ImageReach {
-            working_directory: self.config.working_directory.clone(),
-            readable: self
-                .config
-                .allowed_paths
-                .iter()
-                .chain(&self.config.tool_output_directory)
-                .cloned()
-                .collect(),
-        };
-        let images = swage_tool::result_images::take_result_images(&mut result, &reach);
+        let images =
+            swage_tool::result_images::take_result_images(&mut result, &self.image_reach());
         (
             serde_json::to_string(&result).unwrap_or_else(|_| content.to_owned()),
             images,
         )
     }
 
+    /// Carry the most recent tool-result images in `messages` as images,
+    /// each read again through this turn's reach, and the rest as the text
+    /// naming where each is saved.
+    fn carry_recent_result_images(&self, messages: &mut [ChatMessage]) {
+        let reach = self.image_reach();
+        swage_core::carry_recent_result_images(
+            messages,
+            self.config.recent_result_images as usize,
+            &mut |image| reach.load(image),
+        );
+    }
+
+    /// Where this turn reads tool-result images from: its working
+    /// directory, its granted paths and its tool output, short of the
+    /// private places none of them opens.
+    fn image_reach(&self) -> swage_tool::result_images::ImageReach {
+        let tool_output = self
+            .config
+            .tool_output_directory
+            .as_ref()
+            .map(|directory| directory.join(swage_tool::context::TOOL_OUTPUT_ROOT));
+        swage_tool::result_images::ImageReach {
+            working_directory: self.config.working_directory.clone(),
+            readable: self
+                .config
+                .allowed_paths
+                .iter()
+                .cloned()
+                .chain(tool_output)
+                .collect(),
+            private: self.config.private_places.clone(),
+        }
+    }
+
+    /// Dispatch a single tool call through the dispatcher, handling the
+    /// config-driven approval gate when `RequiresApproval` is returned.
+    ///
+    /// `admission` is the raised call's own: every dispatch made here for
+    /// the call, the first and any that follows an approval, runs under a
+    /// context that reports into it.
+    ///
+    /// Returns the payload, status and approval feedback on normal completion
+    /// (including rejections), or `Err` when the turn must be interrupted
+    /// (timeout with interrupt policy, or storage errors).
     async fn dispatch_tool_call(
         &self,
         call: &ToolCall,

@@ -17,6 +17,10 @@ use crate::message::ChatMessage;
 /// filling its context.
 pub const AUTHORED_RECENT_RESULT_IMAGES: u32 = 3;
 
+/// What a model that reads no images is given in place of an image attached
+/// to a message.
+pub const IMAGE_NOT_SENT: &str = "[An image was attached here; this model is not sent images.]";
+
 /// The kind and size of an image, read from its own bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageKind {
@@ -195,6 +199,31 @@ impl ChatMessage {
             image.data = None;
         }
         self
+    }
+
+    /// Whether this message carries an image in its content, or a
+    /// tool-result image with its bytes.
+    pub fn carries_images(&self) -> bool {
+        self.content()
+            .iter()
+            .any(|part| matches!(part, ContentPart::ImageUrl { .. }))
+            || self.result_images().any(|image| image.data.is_some())
+    }
+
+    /// This message as a model that reads no images takes it: each image in
+    /// its content is replaced by a note that one was attached, and its
+    /// tool-result images are read as their text reference alone.
+    #[must_use]
+    pub fn without_images(self) -> Self {
+        let mut message = self.without_result_image_data();
+        for part in message.content_mut().iter_mut() {
+            if matches!(part, ContentPart::ImageUrl { .. }) {
+                *part = ContentPart::Text {
+                    text: IMAGE_NOT_SENT.to_owned(),
+                };
+            }
+        }
+        message
     }
 
     /// This message with `images` added to the result of tool call

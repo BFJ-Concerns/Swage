@@ -11,7 +11,7 @@ use swage_tool::context::ToolContext;
 use swage_tool::result_images::{inline_result_images, settle_inline_result_image};
 use tokio::io::AsyncWriteExt;
 
-use super::workspace::{create_tool_output_artifact, tool_output_artifact_path};
+use super::workspace::{create_pending_tool_output_artifact, tool_output_artifact_path};
 
 /// Save each inline image in `result` as `image-<n>.<ext>` among the call's
 /// tool output, and name it by its path in the result. An image that cannot
@@ -20,10 +20,15 @@ pub(crate) async fn save_inline_result_images(result: &mut Value, ctx: &dyn Tool
     for image in inline_result_images(result) {
         let path =
             tool_output_artifact_path(ctx, &format!("image-{}.{}", image.index, image.extension));
+        // The file stays only once it is whole: a write that fails, or is
+        // abandoned with the turn, removes it.
         let saved = async {
-            let mut file = create_tool_output_artifact(ctx, &path.absolute).await?;
+            let (mut file, pending) =
+                create_pending_tool_output_artifact(ctx, &path.absolute).await?;
             file.write_all(&image.bytes).await?;
-            file.flush().await
+            file.flush().await?;
+            pending.commit();
+            Ok::<(), std::io::Error>(())
         }
         .await
         .map(|()| path.reported)
@@ -70,6 +75,7 @@ mod tests {
             &ImageReach {
                 working_directory: dir.path().to_owned(),
                 readable: Vec::new(),
+                private: Vec::new(),
             },
         );
         assert_eq!(images.len(), 1);

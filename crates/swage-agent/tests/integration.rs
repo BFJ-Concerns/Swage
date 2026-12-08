@@ -2673,9 +2673,10 @@ async fn only_the_most_recent_tool_result_images_reach_the_model() {
     assert!(results.iter().any(|text| text.contains("shot-0.png")));
 }
 
-/// A model that reads no images is sent none: each result goes as its text.
+/// A turn that carries no tool-result images, as one on a model that reads
+/// none does, sends each result as its text.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_that_reads_no_images_is_sent_tool_results_as_text() {
+async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
     let (requests, _) = screenshot_turn(0).await;
     for request in &requests {
         assert!(carried(request).iter().all(|(_, carried)| !carried));

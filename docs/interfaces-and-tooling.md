@@ -1550,12 +1550,17 @@ an object whose `images` field lists them. Each entry is one of
 
 An image is PNG, JPEG, GIF or WebP, judged by its own bytes whatever its
 name or `media_type` says, and at most 5 MiB. A path is read only where the
-call's working directory, tool output or granted paths reach. Once the call
+call's working directory, tool output or granted paths reach, and never in
+a private place — the gateway's data root or the operator's stores of keys
+and credentials — unless a grant names that place itself. The file is
+opened without following a symbolic link anywhere on its path. Once the call
 returns, each entry names the absolute path its image is read from, with its
 `media_type`, and its `width` and `height` where the file's header gives
 them; an entry whose image cannot be taken says why under `not_attached`,
 and the call still stands.
 
+Images reach the model from tool calls the main agent loop makes; a
+turn-graph tool step or a plugin's slot call returns its result as text.
 The model reads the images with the tool's result only where it reads images
 (see [Models that read images](#models-that-read-images)). Elsewhere the
 result reaches it as text, still naming where each image is saved, and
@@ -1575,19 +1580,24 @@ sent none. `recent_result_images` under `[tools]` sets the count (`0` sends
 none). Where it is unset, a session draws the count at the
 `turn.recent_result_images` experiment location, whose authored variant is
 three; a configured count always wins over a draw. The count applies on
-every request of a turn and on later turns alike: a later turn's history
-names each earlier image by its path, and the files of the most recent are
-read again for the request.
+every request of a turn and on later turns alike, counted on the messages
+the request actually sends: a later turn's history names each earlier image
+by its path, and the files of the most recent are read again for the
+request, through the same reach the turn's own calls have. A file that
+reach no longer covers, or that is no longer an image, is read as its path
+alone.
 
-The context budget counts each image carried by its size: scaled to the
+The context budget counts each image carried by its size, the images a
+turn's first request carries included: scaled to the
 providers' limits (at most 1568 pixels on its longest edge and about 1.15
 megapixels), then one token per 750 pixels, about 1600 at most. An image of
 unknown size, and an attached image, counts as that most. An image read as
 its reference counts only as that text.
 
-The person's view of the conversation and the stored record keep every
-image: the call's record holds the result with each entry naming its file,
-and the file stays among the session's tool output. The entries are text,
+The stored record keeps every image by its path: the call's record holds
+the result with each entry naming its file, the file stays among the
+session's tool output, and the conversation view shows the result's text,
+paths included. The view does not show the images themselves. The entries are text,
 so registered secret masking applies to them as to the rest of the result;
 the image bytes themselves are not text and are not scanned.
 

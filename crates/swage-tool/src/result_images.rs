@@ -99,11 +99,16 @@ pub fn settle_inline_result_image(
 }
 
 /// Where a call's image files may be read from: its working directory, its
-/// tool output and the paths it was granted.
+/// tool output and the paths it was granted, short of the private places
+/// none of those roots opens.
 #[derive(Debug, Clone, Default)]
 pub struct ImageReach {
     pub working_directory: PathBuf,
     pub readable: Vec<PathBuf>,
+    /// Places read only through a root at or beneath them, never through a
+    /// broader one that contains them: the gateway's data root and the
+    /// operator's stores of keys and credentials.
+    pub private: Vec<PathBuf>,
 }
 
 impl ImageReach {
@@ -117,16 +122,48 @@ impl ImageReach {
         let resolved = joined
             .canonicalize()
             .map_err(|_| "no file is there to read")?;
-        let within = std::iter::once(&self.working_directory)
+        let private: Vec<PathBuf> = self
+            .private
+            .iter()
+            .map(|place| place.canonicalize().unwrap_or_else(|_| place.clone()))
+            .collect();
+        let mut within = false;
+        for root in std::iter::once(&self.working_directory)
             .chain(&self.readable)
             .filter_map(|root| root.canonicalize().ok())
-            .any(|root| resolved.starts_with(root));
-        if !within {
-            return Err(
-                "it lies outside the call's working directory, tool output and granted paths",
-            );
+            .filter(|root| resolved.starts_with(root))
+        {
+            within = true;
+            if !private
+                .iter()
+                .any(|place| resolved.starts_with(place) && !root.starts_with(place))
+            {
+                return Ok(resolved);
+            }
         }
-        Ok(resolved)
+        Err(if within {
+            "it lies in a private place the call was not granted"
+        } else {
+            "it lies outside the call's working directory, tool output and granted paths"
+        })
+    }
+
+    /// Give `image` its bytes from its file, where the file still lies in
+    /// this reach, is reached without a symbolic link and is still an image
+    /// of at most [`MOST_RESULT_IMAGE_BYTES`]. Answers whether it could.
+    pub fn load(&self, image: &mut ToolResultImage) -> bool {
+        let Ok(resolved) = self.resolve(&image.path) else {
+            return false;
+        };
+        let Ok(bytes) = read_image(&resolved, None) else {
+            return false;
+        };
+        let Some(kind) = sniff_image(&bytes) else {
+            return false;
+        };
+        image.media_type = kind.media_type.into();
+        image.data = Some(BASE64.encode(bytes));
+        true
     }
 }
 
@@ -179,7 +216,8 @@ pub fn take_result_images(result: &mut Value, reach: &ImageReach) -> Vec<ToolRes
 
 /// The images a stored result names, as [`take_result_images`] left it:
 /// each entry with an absolute path and a media type, not marked
-/// `not_attached`. Their bytes are read again when they are carried.
+/// `not_attached`. Their bytes are read again, through the reach of the
+/// turn that carries them ([`ImageReach::load`]).
 pub fn recorded_result_images(result: &Value) -> Vec<ToolResultImage> {
     let Some(entries) = result.get(RESULT_IMAGES_FIELD).and_then(Value::as_array) else {
         return Vec::new();
@@ -202,33 +240,12 @@ pub fn recorded_result_images(result: &Value) -> Vec<ToolResultImage> {
         .collect()
 }
 
-/// Give `image` its bytes from its file, where the file is still an image
-/// of at most [`MOST_RESULT_IMAGE_BYTES`] reached without a symbolic link.
-/// Answers whether it could.
-pub fn load_result_image(image: &mut ToolResultImage) -> bool {
-    let Ok(bytes) = read_image(Path::new(&image.path), None) else {
-        return false;
-    };
-    let Some(kind) = sniff_image(&bytes) else {
-        return false;
-    };
-    image.media_type = kind.media_type.into();
-    image.data = Some(BASE64.encode(bytes));
-    true
-}
-
-/// The bytes of the image file at `path`, or its first `limit` bytes. The
-/// file itself is opened without following a link, and is refused when it
-/// is not a regular file or is larger than an image may be.
+/// The bytes of the image file at `path`, or its first `limit` bytes. Every
+/// component of the path is opened without following a link, the file
+/// without waiting on a writer, and it is refused when it is not a regular
+/// file or is larger than an image may be.
 fn read_image(path: &Path, limit: Option<u64>) -> Result<Vec<u8>, &'static str> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path).map_err(|_| "it could not be opened")?;
+    let file = open_without_links(path).map_err(|_| "it could not be opened")?;
     let metadata = file.metadata().map_err(|_| "it could not be read")?;
     if !metadata.is_file() {
         return Err("it is not a file");
@@ -237,10 +254,69 @@ fn read_image(path: &Path, limit: Option<u64>) -> Result<Vec<u8>, &'static str> 
         return Err("it is larger than 5 MiB");
     }
     let mut bytes = Vec::new();
-    file.take(limit.unwrap_or(MOST_RESULT_IMAGE_BYTES))
+    file.take(limit.unwrap_or(MOST_RESULT_IMAGE_BYTES + 1))
         .read_to_end(&mut bytes)
         .map_err(|_| "it could not be read")?;
+    if bytes.len() as u64 > MOST_RESULT_IMAGE_BYTES {
+        return Err("it is larger than 5 MiB");
+    }
     Ok(bytes)
+}
+
+/// The file at the absolute `path`, opened from the root one component at a
+/// time, none of them followed where it is a link.
+#[cfg(unix)]
+fn open_without_links(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    fn open_at(
+        dir: &std::fs::File,
+        name: &std::ffi::OsStr,
+        flags: i32,
+    ) -> std::io::Result<std::fs::File> {
+        let name = CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
+        // SAFETY: the directory descriptor and NUL-terminated name remain valid
+        // throughout the call. A successful open returns a newly owned descriptor.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fd is a successful openat result, owned exclusively here.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(std::io::Error::other("the path is not absolute"));
+    }
+    let names = components
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name),
+            _ => Err(std::io::Error::other("the path is not plain")),
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let Some((file, directories)) = names.split_last() else {
+        return Err(std::io::Error::other("the path names no file"));
+    };
+    let mut dir = std::fs::File::open("/")?;
+    for name in directories {
+        dir = open_at(&dir, name, libc::O_DIRECTORY)?;
+    }
+    open_at(&dir, file, libc::O_NONBLOCK)
+}
+
+#[cfg(not(unix))]
+fn open_without_links(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 fn result_image_entries(result: &mut Value) -> impl Iterator<Item = &mut Map<String, Value>> {
@@ -289,6 +365,7 @@ mod tests {
         ImageReach {
             working_directory: root.to_owned(),
             readable: Vec::new(),
+            private: Vec::new(),
         }
     }
 
@@ -300,7 +377,8 @@ mod tests {
         std::fs::write(dir.path().join("shot.png"), png(640, 480)).unwrap();
         let mut result = json!({"url": "https://example.test", "images": [{"path": "shot.png"}]});
 
-        let mut images = take_result_images(&mut result, &reach(dir.path()));
+        let reach = reach(dir.path());
+        let mut images = take_result_images(&mut result, &reach);
         let absolute = dir
             .path()
             .canonicalize()
@@ -316,7 +394,7 @@ mod tests {
         assert_eq!(images[0].data, None);
         assert_eq!(recorded_result_images(&result), images);
 
-        assert!(load_result_image(&mut images[0]));
+        assert!(reach.load(&mut images[0]));
         assert_eq!(
             images[0]
                 .data
@@ -399,23 +477,100 @@ mod tests {
         );
     }
 
-    /// A link in place of the image file is not followed when its bytes are
-    /// read for the model.
+    /// A link in place of the image file, or in place of a directory on its
+    /// path, is not followed when its bytes are read for the model, even
+    /// where the image was taken before the link was swapped in.
     #[cfg(unix)]
     #[test]
-    fn a_link_swapped_in_for_an_image_is_not_loaded() {
+    fn a_link_swapped_in_on_an_image_path_is_not_loaded() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("real.png"), png(1, 1)).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("real.png"), dir.path().join("link.png"))
-            .unwrap();
-        let mut image = ToolResultImage {
-            path: dir.path().join("link.png").to_string_lossy().into_owned(),
-            media_type: "image/png".into(),
-            width: None,
-            height: None,
-            data: None,
-        };
-        assert!(!load_result_image(&mut image));
-        assert_eq!(image.data, None);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let reach = reach(dir.path());
+        std::fs::create_dir(dir.path().join("shots")).unwrap();
+        std::fs::write(dir.path().join("shots/shot.png"), png(1, 1)).unwrap();
+        std::fs::write(elsewhere.path().join("shot.png"), png(2, 2)).unwrap();
+        let mut result = json!({"images": [{"path": "shots/shot.png"}]});
+        let mut images = take_result_images(&mut result, &reach);
+        assert_eq!(images.len(), 1);
+
+        std::fs::rename(dir.path().join("shots"), dir.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("shots")).unwrap();
+        assert!(!reach.load(&mut images[0]));
+        assert_eq!(images[0].data, None);
+
+        std::fs::remove_file(dir.path().join("shots")).unwrap();
+        std::fs::create_dir(dir.path().join("shots")).unwrap();
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("shot.png"),
+            dir.path().join("shots/shot.png"),
+        )
+        .unwrap();
+        assert!(!reach.load(&mut images[0]));
+        assert_eq!(images[0].data, None);
+    }
+
+    /// A relative path that climbs out of the working directory, or follows
+    /// a link inside it to somewhere outside, is judged by where it ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_is_judged_by_where_it_leads() {
+        let parent = tempfile::tempdir().unwrap();
+        let workspace = parent.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(parent.path().join("shot.png"), png(1, 1)).unwrap();
+        std::os::unix::fs::symlink(parent.path(), workspace.join("up")).unwrap();
+        let mut result = json!({"images": [{"path": "../shot.png"}, {"path": "up/shot.png"}]});
+
+        assert!(take_result_images(&mut result, &reach(&workspace)).is_empty());
+        for entry in result["images"].as_array().unwrap() {
+            assert_eq!(
+                entry["not_attached"],
+                "it lies outside the call's working directory, tool output and granted paths"
+            );
+        }
+    }
+
+    /// An image in a private place is read only through a root at or
+    /// beneath that place, never through a workspace that contains it, at
+    /// the call and when the image is carried again.
+    #[test]
+    fn an_image_in_a_private_place_needs_its_own_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("data");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("shot.png"), png(1, 1)).unwrap();
+        let mut reach = reach(dir.path());
+        reach.private.push(private.clone());
+        let mut result = json!({"images": [{"path": "data/shot.png"}]});
+
+        assert!(take_result_images(&mut result, &reach).is_empty());
+        assert_eq!(
+            result["images"][0]["not_attached"],
+            "it lies in a private place the call was not granted"
+        );
+
+        let mut granted = reach.clone();
+        granted.readable.push(private.clone());
+        let mut result = json!({"images": [{"path": "data/shot.png"}]});
+        let mut images = take_result_images(&mut result, &granted);
+        assert_eq!(images.len(), 1);
+        assert!(!reach.load(&mut images[0]));
+        assert!(granted.load(&mut images[0]));
+    }
+
+    /// A named pipe in place of an image is refused without waiting for a
+    /// writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("shot.png");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: the NUL-terminated name is valid for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut result = json!({"images": [{"path": "shot.png"}]});
+
+        assert!(take_result_images(&mut result, &reach(dir.path())).is_empty());
+        assert_eq!(result["images"][0]["not_attached"], "it is not a file");
     }
 }

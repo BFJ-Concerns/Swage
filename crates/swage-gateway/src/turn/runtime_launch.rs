@@ -290,6 +290,7 @@ pub(super) async fn launch_turn_runtime(
         // the adapter sends it and the per-round request record shows it,
         // and the source is written into the turn's audit snapshot.
         let mut agent_config = agent_config;
+        agent_config.private_places = crate::tool::workspace::private_place_paths(state);
         if let Some(resolved) = output_limit_for_model(
             agent_config.max_tokens,
             config,

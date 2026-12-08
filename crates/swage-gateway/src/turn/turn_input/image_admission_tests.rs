@@ -198,45 +198,72 @@ async fn an_image_attachment_is_refused_before_persistence_when_the_provider_lac
 
 /// A text-only model behind an adapter that carries images refuses an image
 /// attachment at intake, naming the model, rather than failing the turn at
-/// the model call.
+/// the model call; a model that reads images behind the same adapter, chosen
+/// for the session, is not refused for the default's answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() {
     let storage = Arc::new(MockStorage::new());
     let mut config = vision_capable_config();
-    config
-        .models
-        .entries
-        .get_mut("gpt")
-        .expect("model")
-        .capabilities
-        .reads_images = Some(false);
+    let text_only = config.models.entries.get_mut("gpt").expect("model");
+    text_only.capabilities.reads_images = Some(false);
+    let mut vision = text_only.clone();
+    vision.capabilities.reads_images = None;
+    config.models.entries.insert("vision".into(), vision);
     let (state, session_id) =
         make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
-    assert!(!state.workflow_capabilities.vision());
+    // Uploads are kept for whichever model a session uses.
+    assert!(state.workflow_capabilities.vision());
 
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let error = process_turn(
-        &state,
-        session_id,
-        None,
+    let image = || {
         TurnInput::with_attachments(
             "What is in this picture?",
             vec![MessageAttachment::ImageUrl {
                 url: "data:image/png;base64,cG5nLWJ5dGVz".into(),
             }],
-        ),
-        tx,
+        )
+    };
+    let refused = |error: &GatewayError| matches!(error, GatewayError::ValidationError(message) if message == "the selected model does not read images");
+    let error = process_turn(
+        &state,
+        session_id,
+        None,
+        image(),
+        mpsc::unbounded_channel().0,
         Arc::new(Mutex::new(SubscriptionState::new(true))),
         None,
     )
     .await
     .expect_err("a model that reads no images refuses an image");
-    assert!(
-        matches!(&error, GatewayError::ValidationError(message) if message == "the selected model does not read images"),
-        "{error}"
-    );
-    let db = storage.db.lock().await;
-    assert!(db.messages.is_empty() && db.turns.is_empty());
+    assert!(refused(&error), "{error}");
+    {
+        let db = storage.db.lock().await;
+        assert!(db.messages.is_empty() && db.turns.is_empty());
+    }
+
+    let selected = tokio::time::timeout(
+        Duration::from_secs(10),
+        process_turn_with_existing_turn_and_focus_and_model(
+            &state,
+            session_id,
+            None,
+            image(),
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+            None,
+            None,
+            crate::turn::TurnAuthority::New(None),
+            TurnAttendance::Attended,
+            None,
+            Some("vision".into()),
+        ),
+    )
+    .await
+    .expect("the turn settles");
+    if let Err(error) = &selected {
+        assert!(!refused(error), "{error}");
+    }
+    assert!(!storage.db.lock().await.messages.is_empty());
 }
 
 fn google_vision_config() -> swage_config::ResolvedConfig {
