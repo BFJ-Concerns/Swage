@@ -62,6 +62,16 @@ pub(super) async fn launch_existing_run(
     source: String,
     delivery_grant: Option<Value>,
 ) -> Result<WorkflowRun, ApiError> {
+    launch_existing_run_for_start(state, record, source, delivery_grant, None).await
+}
+
+pub(super) async fn launch_existing_run_for_start(
+    state: AppState,
+    record: WorkflowRunRecord,
+    source: String,
+    delivery_grant: Option<Value>,
+    slot_stop: Option<CancellationToken>,
+) -> Result<WorkflowRun, ApiError> {
     let captured_sources_grant = captured_sources_grant_for_run(&state, &record).await?;
     let topic_id = record.topic_id;
     let started = run_wire(record.clone())?;
@@ -174,26 +184,56 @@ pub(super) async fn launch_existing_run(
         composition: record.parent_run_id.is_none(),
         captured_sources: captured_sources_grant,
     };
-    std::thread::Builder::new()
-        .name(format!("workflow-{}", record.id))
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("workflow runtime");
-            let result = runtime.block_on(
-                WorkflowEngine::new(EngineLimits::default()).execute_with_models(
-                    &source,
-                    &args_json,
-                    halt,
-                    Some(host),
-                    capabilities,
-                    &models,
-                ),
-            );
-            let _ = result_tx.send(result);
-        })
-        .map_err(internal)?;
+    #[cfg(test)]
+    if slot_stop.is_some()
+        && let Some(session_id) = record.dispatching_session_id
+    {
+        super::staged_pauses::workflow_pause_test_hook::pause(
+            super::staged_pauses::PAUSE_BEFORE_SLOT_ENGINE_START,
+            session_id,
+        )
+        .await;
+    }
+    if slot_stop
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        // Keep the cancellation future out of the shared launch frame. An
+        // operator can already have signalled the same run while it started.
+        if let Err(error) = Box::pin(super::cancellation::cancel_workflow_run(
+            &state,
+            record.id,
+            super::start::slot_run_cancellation(record.dispatching_session_id),
+        ))
+        .await
+            && !cancellation.is_cancelled()
+        {
+            return Err(error);
+        }
+        drop(host);
+        let _ = result_tx.send(Err(swage_workflow::WorkflowEngineError::Cancelled));
+    } else {
+        std::thread::Builder::new()
+            .name(format!("workflow-{}", record.id))
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("workflow runtime");
+                let result = runtime.block_on(
+                    WorkflowEngine::new(EngineLimits::default()).execute_with_models(
+                        &source,
+                        &args_json,
+                        halt,
+                        Some(host),
+                        capabilities,
+                        &models,
+                    ),
+                );
+                let _ = result_tx.send(result);
+            })
+            .map_err(internal)?;
+    }
     let storage = Arc::clone(&state.storage);
     let active = Arc::clone(&state.active_workflow_runs);
     let worktree_host = Arc::clone(&state.worktree_host);

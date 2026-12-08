@@ -200,3 +200,15 @@ pub(super) mod workflow_test_hook {
         }
     }
 }
+
+/// While the step's workflow is preparing its model bindings.
+pub(super) const PAUSE_DURING_SLOT_MODEL_CAPTURE: &str = "slot-model-capture";
+
+/// After a step's run exists, before its script can start.
+pub(super) const PAUSE_BEFORE_SLOT_ENGINE_START: &str = "slot-engine-start";
+
+/// After a step's detached starter has finished its work.
+pub(super) const PAUSE_AFTER_SLOT_START: &str = "slot-start-settled";
+
+/// After a worker has settled its turn, before inspecting its worktree.
+pub(super) const PAUSE_BEFORE_WORKER_WORKTREE_FINISH: &str = "worker-worktree-finish";

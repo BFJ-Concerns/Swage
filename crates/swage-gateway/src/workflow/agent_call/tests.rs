@@ -1270,9 +1270,9 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
     let topic = storage.general_scope().await.expect("topic");
     let provider = Arc::new(ScriptedRecordingProvider {
         outputs: std::sync::Mutex::new(std::collections::VecDeque::from([
-            scripted_text_output("not JSON"),
-            scripted_text_output("still not JSON"),
-            scripted_text_output(r#"{"answer":"fallback must not run"}"#),
+            scripted_text_output_with_usage("not JSON", 3, 1),
+            scripted_text_output_with_usage("still not JSON", 4, 2),
+            scripted_text_output_with_usage("next worker", 0, 0),
         ])),
         requests: std::sync::Mutex::new(Vec::new()),
     });
@@ -1289,14 +1289,10 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
         schema: {type: "object", required: ["answer"]}, maxAttempts: 2,
         identity: true, label: "schema leg", phase: "fan-in"
     });
-    const budget = await budgetSnapshot();
-    let refusal = null;
-    try {
-        await agent("must not pass the token gate", {model: "pinned"});
-    } catch (error) {
-        refusal = String(error);
-    }
-    return {...failed, budget, refusal};"#;
+    const spent = budget.spent();
+    const snapshot = await budgetSnapshot();
+    const next = await agent("continue below the token ceiling", {model: "pinned"});
+    return {...failed, spent, budget: snapshot, next};"#;
     let Json(started) = start_inline_run(
         State(state.clone()),
         Path(topic.id),
@@ -1304,7 +1300,7 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             source: source.into(),
             args: Value::Null,
             budget: Some(swage_protocol::client::workflow::WorkflowBudget {
-                max_total_tokens: Some(12),
+                max_total_tokens: Some(100),
                 ..Default::default()
             }),
         }),
@@ -1320,14 +1316,11 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
         .expect("present");
     assert_eq!(completed.state, "completed");
     let output = completed.final_output.as_ref().expect("workflow output");
-    assert_eq!(output["budget"]["usage_unavailable_calls"], 1);
-    assert_eq!(output["budget"]["remaining"], Value::Null);
-    assert!(
-        output["refusal"]
-            .as_str()
-            .is_some_and(|error| error.contains("BudgetUsageUnavailableError")),
-        "unknown spend must close the token gate: {output}"
-    );
+    assert_eq!(output["spent"], 10);
+    assert_eq!(output["budget"]["spent"], 10);
+    assert_eq!(output["budget"]["usage_unavailable_calls"], 0);
+    assert_eq!(output["budget"]["remaining"], 90);
+    assert_eq!(output["next"], "next worker");
     assert_eq!(
         completed
             .final_output
@@ -1380,26 +1373,28 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             .as_deref()
             .is_some_and(|error| error.starts_with("SchemaExhaustedError:"))
     );
-    assert_eq!(
-        journal
-            .iter()
-            .find(|entry| entry.kind == "terminal_budget")
-            .expect("terminal budget audit")
-            .result
-            .as_ref()
-            .expect("terminal budget reading")["usage_unavailable_calls"],
-        1
-    );
+    let terminal = journal
+        .iter()
+        .find(|entry| entry.kind == "terminal_budget")
+        .and_then(|entry| entry.result.as_ref())
+        .expect("terminal budget reading");
+    assert_eq!(terminal["spent"], 10);
+    assert_eq!(terminal["usage_unavailable_calls"], 0);
     let reconstructed = super::super::budget::terminal_budget_accounting_from_journal(
         &journal,
-        &swage_protocol::client::workflow::WorkflowBudget::default(),
+        &WorkflowBudget::default(),
     );
-    assert_eq!(reconstructed.usage_unavailable_calls, 1);
-    assert_eq!(
-        provider.requests.lock().expect("requests").len(),
-        2,
-        "schema exhaustion must not invoke the declared fallback"
-    );
+    assert_eq!(reconstructed.spent, 10);
+    assert_eq!(reconstructed.usage_unavailable_calls, 0);
+    {
+        let requests = provider.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.model.as_deref() == Some("pinned-wire"))
+        );
+    }
 
     storage
         .update_workflow_run_state(started.id, "interrupted", None, None, None)
@@ -1427,7 +1422,7 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             .iter()
             .filter(|entry| entry.kind == "agent_call" && entry.dispatch_attempts.is_some())
             .count(),
-        1
+        2
     );
     assert_eq!(
         replayed_journal
@@ -1436,7 +1431,7 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             .count(),
         1
     );
-    assert_eq!(provider.requests.lock().expect("requests").len(), 2);
+    assert_eq!(provider.requests.lock().expect("requests").len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2703,7 +2698,9 @@ async fn declared_fallback_retries_a_pre_output_failure_with_tools_configured() 
 #[tokio::test(flavor = "multi_thread")]
 async fn unbounded_workflow_allows_fallback_after_a_failed_dispatch() {
     let (state, storage, provider, topic_id) = fallback_test_state(vec![
-        scripted_text_output("not JSON"),
+        vec![swage_core::StreamChunk::Error {
+            message: "first worker failed without usage".into(),
+        }],
         vec![swage_core::StreamChunk::Error {
             message: "primary failed before output".into(),
         }],
@@ -2716,7 +2713,7 @@ async fn unbounded_workflow_allows_fallback_after_a_failed_dispatch() {
                 model: "pinned", schema: {type: "object"}, maxAttempts: 1
             });
         } catch (error) {
-            if (!String(error).includes("SchemaExhaustedError")) throw error;
+            if (error.name !== "AgentCallError") throw error;
         }
         const snapshot = await budgetSnapshot();
         const answer = await agent("answer", {model: "pinned", fallbackModel: "fallback"});
@@ -2747,6 +2744,92 @@ async fn unbounded_workflow_allows_fallback_after_a_failed_dispatch() {
     let requests = provider.requests.lock().expect("requests");
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[2].model.as_deref(), Some("fallback-wire"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capped_workflow_distinguishes_failed_setup_from_failed_provider_usage() {
+    for failed_in_setup in [true, false] {
+        let replies = if failed_in_setup {
+            vec![scripted_text_output_with_usage("second worker", 3, 2)]
+        } else {
+            vec![vec![swage_core::StreamChunk::Error {
+                message: "provider error without usage".into(),
+            }]]
+        };
+        let (state, storage, provider, topic_id) = fallback_test_state(replies).await;
+        if failed_in_setup {
+            state.fail_next_dispatcher_builds(1);
+        }
+        let api = WorkflowTestApi::start(state.clone()).await;
+        let started = api
+            .start_inline(
+                topic_id,
+                StartInlineWorkflowRunRequest {
+                    source: r#"
+                    let first = null;
+                    try { await agent("first worker", {model: "pinned"}); }
+                    catch (error) { first = error.message; }
+                    const snapshot = await budgetSnapshot();
+                    let second = null;
+                    try { second = await agent("second worker", {model: "pinned"}); }
+                    catch (error) { second = error.message; }
+                    return {first, snapshot, second};
+                "#
+                    .into(),
+                    args: Value::Null,
+                    budget: Some(WorkflowBudget {
+                        max_total_tokens: Some(100),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await;
+        let run = wait_for_run_state(&storage, started.id, "completed").await;
+        let output = run.final_output.unwrap();
+        let snapshot = &output["snapshot"];
+        assert_eq!(snapshot["spent"], 0);
+        if failed_in_setup {
+            assert!(
+                output["first"]
+                    .as_str()
+                    .unwrap()
+                    .contains("injected dispatcher build failure"),
+                "{output}"
+            );
+            assert_eq!(snapshot["usage_unavailable_calls"], 0);
+            assert_eq!(snapshot["remaining"], 100);
+            assert_eq!(output["second"], "second worker");
+        } else {
+            assert!(
+                output["first"]
+                    .as_str()
+                    .unwrap()
+                    .contains("provider error without usage"),
+                "{output}"
+            );
+            assert_eq!(snapshot["usage_unavailable_calls"], 1);
+            assert_eq!(snapshot["remaining"], Value::Null);
+            assert!(
+                output["second"]
+                    .as_str()
+                    .unwrap()
+                    .contains("BudgetUsageUnavailableError: token usage unavailable for 1 call(s)"),
+                "{output}"
+            );
+        }
+        let detail = api.detail(started.id).await;
+        let first = detail
+            .journal
+            .iter()
+            .find_map(|entry| entry.agent_call.as_ref())
+            .unwrap();
+        assert_eq!(first.dispatch.as_ref().unwrap().attempts.len(), 1);
+        assert_eq!(
+            first.provider_rounds.as_ref().unwrap().is_empty(),
+            failed_in_setup
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

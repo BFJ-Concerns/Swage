@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use swage_protocol::client::workflow::{WorkflowBudget, WorkflowCallUsage, WorkflowRouteBudget};
 use swage_storage::{NewWorkflowJournalIntent, WorkflowJournalRecord};
@@ -39,6 +40,14 @@ pub(super) struct TokenBudgetState {
 impl TokenBudgetState {
     pub(super) fn note_unavailable_usage(&mut self) {
         self.usage_unavailable_calls = self.usage_unavailable_calls.saturating_add(1);
+    }
+
+    pub(super) fn credit_working_spend(&mut self, spent: u64, replaying: bool) {
+        if let Some(limit) = self.closing_limit.as_mut() {
+            *limit = limit.saturating_add(spent);
+        } else if replaying {
+            self.replayed_working_credit = self.replayed_working_credit.saturating_add(spent);
+        }
     }
 }
 
@@ -104,14 +113,17 @@ impl RouteAdmission {
     pub(super) async fn admit(&self, route: &str) -> Result<(), WorkflowHostError> {
         let budget = route_budget(&self.budget, route);
         let mut accounting = self.accounting.lock().await;
-        let ledger = if self.budget.per_route.contains_key(route) {
+        let explicit_route = self.budget.per_route.contains_key(route);
+        let ledger = if explicit_route {
             accounting.ledger_mut(route)
         } else {
             &mut accounting.default
         };
-        if budget.max_total_tokens.is_some() && ledger.usage_unavailable_calls > 0 {
+        if (explicit_route || budget.max_total_tokens.is_some())
+            && ledger.usage_unavailable_calls > 0
+        {
             Err(WorkflowHostError::Message(format!(
-                "BudgetUsageUnavailableError: token usage unavailable for {} completed call(s)",
+                "BudgetUsageUnavailableError: token usage unavailable for {} call(s)",
                 ledger.usage_unavailable_calls
             )))
         } else if route_is_exhausted(ledger, &budget) {
@@ -297,16 +309,36 @@ pub(super) fn journal_entry_uses_fallback_budget(
     journal_entry_provider_route(entry).is_none_or(|route| !budget.per_route.contains_key(route))
 }
 
-/// Failed dispatches lack a settled usage result. A recorded attempt means
-/// the worker could have spent tokens, even if no turn was resolved.
-pub(super) fn fallback_call_may_have_spent(
-    entry: &WorkflowJournalRecord,
-    budget: &WorkflowBudget,
-) -> bool {
-    entry.kind == "agent_call"
-        && entry.dispatch_attempts.is_some()
-        && entry.termination.is_none()
-        && journal_entry_uses_fallback_budget(entry, budget)
+/// Known spend can coexist with unknown usage when more than one attempt ran.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub(super) struct FailedCallSpend {
+    pub(super) tokens: u64,
+    pub(super) incomplete: bool,
+}
+
+impl FailedCallSpend {
+    pub(super) fn from_usage(known: Option<u64>) -> Self {
+        Self {
+            tokens: known.unwrap_or(0),
+            incomplete: known.is_none(),
+        }
+    }
+
+    pub(super) fn record(self, ledger: &mut TokenBudgetState) {
+        ledger.spent = ledger.spent.saturating_add(self.tokens);
+        if self.incomplete {
+            ledger.note_unavailable_usage();
+        }
+    }
+}
+
+fn recorded_failed_call_spend(entry: &WorkflowJournalRecord) -> FailedCallSpend {
+    entry
+        .terminal_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("failed_call_spend"))
+        .and_then(|spend| serde_json::from_value(spend.clone()).ok())
+        .unwrap_or_default()
 }
 
 fn journal_entry_provider_route(entry: &WorkflowJournalRecord) -> Option<&str> {
@@ -318,29 +350,6 @@ fn journal_entry_provider_route(entry: &WorkflowJournalRecord) -> Option<&str> {
         .or_else(|| entry.request.get("provider_route").and_then(Value::as_str))
 }
 
-/// Reconstruct spend from the journal, and count the calls the journal
-/// cannot account for. The predicate selects the ledger being rebuilt.
-fn completed_agent_usage_before(
-    replay: &[WorkflowJournalRecord],
-    transition_seq: u64,
-    mut belongs_to_ledger: impl FnMut(&WorkflowJournalRecord) -> bool,
-) -> (u64, u32) {
-    replay
-        .iter()
-        .filter(|entry| {
-            entry.seq < transition_seq && entry.kind == "agent_call" && entry.status == "completed"
-        })
-        .filter(|entry| belongs_to_ledger(entry))
-        .filter_map(|entry| entry.result.as_ref())
-        .fold(
-            (0, 0),
-            |(spent, unavailable), result| match journal_result_known_usage(result) {
-                Some(total) => (spent.saturating_add(total), unavailable),
-                None => (spent, unavailable.saturating_add(1)),
-            },
-        )
-}
-
 fn journal_result_known_usage(result: &Value) -> Option<u64> {
     result
         .get("usage")
@@ -348,19 +357,36 @@ fn journal_result_known_usage(result: &Value) -> Option<u64> {
         .and_then(|usage| usage.known_total())
 }
 
-pub(super) fn completed_fallback_agent_usage_before(
+/// Rebuild the top-level balance at a journal position, including spend from
+/// calls that failed after asking a provider.
+pub(super) fn fallback_agent_usage_before(
     replay: &[WorkflowJournalRecord],
     transition_seq: u64,
     budget: &WorkflowBudget,
 ) -> (u64, u32) {
-    completed_agent_usage_before(replay, transition_seq, |entry| {
-        journal_entry_uses_fallback_budget(entry, budget)
-    })
+    let mut ledger = TokenBudgetState::default();
+    for entry in replay
+        .iter()
+        .filter(|entry| entry.seq < transition_seq && entry.kind == "agent_call")
+    {
+        match (entry.status.as_str(), entry.result.as_ref()) {
+            ("failed", _) => recorded_failed_call_spend(entry).record(&mut ledger),
+            ("completed", Some(result)) if journal_entry_uses_fallback_budget(entry, budget) => {
+                if let Some(spent) = journal_result_known_usage(result) {
+                    ledger.spent = ledger.spent.saturating_add(spent);
+                } else {
+                    ledger.note_unavailable_usage();
+                }
+            }
+            _ => {}
+        }
+    }
+    (ledger.spent, ledger.usage_unavailable_calls)
 }
 
 #[cfg(test)]
 fn fallback_spent_from_journal(journal: &[WorkflowJournalRecord], budget: &WorkflowBudget) -> u64 {
-    completed_fallback_agent_usage_before(journal, u64::MAX, budget).0
+    fallback_agent_usage_before(journal, u64::MAX, budget).0
 }
 
 fn routed_working_tokens_settled_after(
@@ -393,8 +419,8 @@ pub(super) fn terminal_budget_accounting_from_journal(
 ) -> RouteTokenBudgetState {
     let mut accounting = RouteTokenBudgetState::default();
     for entry in journal.iter().filter(|entry| entry.kind == "agent_call") {
-        if entry.status == "failed" && fallback_call_may_have_spent(entry, budget) {
-            accounting.default.note_unavailable_usage();
+        if entry.status == "failed" {
+            recorded_failed_call_spend(entry).record(&mut accounting.default);
         }
         if entry.status != "completed" {
             continue;
@@ -458,7 +484,7 @@ pub(super) fn terminal_budget_accounting_from_journal(
         .map(|entry| entry.seq)
         .min()
         .map(|transition_seq| {
-            completed_fallback_agent_usage_before(journal, transition_seq, budget)
+            fallback_agent_usage_before(journal, transition_seq, budget)
                 .0
                 .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
         });

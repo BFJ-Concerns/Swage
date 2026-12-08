@@ -398,6 +398,7 @@ impl StepRunner {
                     Some(self.topic_id),
                     self.model_key.clone(),
                     Some(&call.step.id),
+                    self.serving.stop.as_ref(),
                 ));
                 // Stopping the turn drops the wait, which cancels the run.
                 match &self.serving.stop {

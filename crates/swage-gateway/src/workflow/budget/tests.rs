@@ -38,6 +38,25 @@ use crate::workflow::test_support::{
     scripted_text_output_with_usage, terminal_account_of, wait_for_terminal,
 };
 
+#[tokio::test]
+async fn declared_model_fallback_keeps_explicit_route_unknown_usage_gate() {
+    let budget = WorkflowBudget {
+        per_route: [("explicit".into(), Default::default())].into(),
+        ..Default::default()
+    };
+    let mut accounting = super::RouteTokenBudgetState::default();
+    accounting.note_unavailable_usage();
+    accounting.ledger_mut("explicit").note_unavailable_usage();
+    let admission = super::RouteAdmission {
+        budget: Arc::new(budget),
+        accounting: Arc::new(Mutex::new(accounting)),
+    };
+
+    let explicit = admission.admit("explicit").await.unwrap_err();
+    assert!(explicit.to_string().contains("BudgetUsageUnavailableError"));
+    admission.admit("unconfigured").await.unwrap();
+}
+
 #[test]
 fn budget_reserve_requires_a_total_token_ceiling() {
     let error = validate_budget(&WorkflowBudget {
