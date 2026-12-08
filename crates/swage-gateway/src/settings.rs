@@ -949,8 +949,12 @@ pub(crate) async fn list_models(
                 .get("data")
                 .or_else(|| response.get("models"))
                 .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
+                .ok_or_else(|| {
+                    ApiError::internal(
+                        "the Codex App Server answered without a list of models".to_owned(),
+                    )
+                })?
+                .iter()
                 .filter_map(|model| {
                     let id = model.get("id")?.as_str()?.to_string();
                     Some(DiscoveredModel {
@@ -1425,7 +1429,11 @@ async fn discover_openai_compatible_models(
             error.without_url()
         ))
     })?;
-    Ok(model_listing::read_listing(&body))
+    model_listing::read_listing(&body).ok_or_else(|| {
+        ApiError::validation(format!(
+            "model discovery at {endpoint} answered without a list of models"
+        ))
+    })
 }
 
 /// The model listing for `provider`, at the address its turns' requests

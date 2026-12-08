@@ -28,15 +28,17 @@ const READERS: &[Reader] = &[
     read_openai_compatible,
 ];
 
-/// Every model an OpenAI-shaped listing names, with what it declares. An
-/// entry without a string `id` is skipped.
-pub(crate) fn read_listing(body: &Value) -> Vec<DiscoveredModel> {
-    body.get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(read_entry)
-        .collect()
+/// Every model an OpenAI-shaped listing names, with what it declares, or
+/// `None` where the body holds no `data` list and so cannot say which
+/// models are present. An entry without a string `id` is skipped.
+pub(crate) fn read_listing(body: &Value) -> Option<Vec<DiscoveredModel>> {
+    Some(
+        body.get("data")?
+            .as_array()?
+            .iter()
+            .filter_map(read_entry)
+            .collect(),
+    )
 }
 
 fn read_entry(entry: &Value) -> Option<DiscoveredModel> {
@@ -82,13 +84,14 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
         output_limit: tokens(entry.pointer("/top_provider/max_completion_tokens")),
         reads_images: modalities.map(|modalities| modalities.iter().any(|m| m == "image")),
         supports_tools: parameters.map(|parameters| parameters.iter().any(|p| p == "tools")),
+        // Reasoning can be switched off unless the listing says it is
+        // mandatory.
         effort: (!efforts.levels.is_empty()).then(|| EffortCapability::Levels {
             levels: efforts.levels,
-            can_disable: efforts.off
-                || reasoning
-                    .and_then(|reasoning| reasoning.get("mandatory"))
-                    .and_then(Value::as_bool)
-                    == Some(false),
+            can_disable: reasoning
+                .and_then(|reasoning| reasoning.get("mandatory"))
+                .and_then(Value::as_bool)
+                != Some(true),
         }),
         default_effort: reasoning.and_then(|reasoning| level(reasoning.get("default_effort"))),
         ..ListedCapabilities::default()
@@ -232,7 +235,7 @@ mod tests {
     use serde_json::json;
 
     fn only(body: Value) -> DiscoveredModel {
-        let mut models = read_listing(&body);
+        let mut models = read_listing(&body).expect("a listing");
         assert_eq!(models.len(), 1, "{models:?}");
         models.remove(0)
     }
@@ -260,7 +263,16 @@ mod tests {
         let vllm = only(json!({"data": [{"id": "v", "max_model_len": 32768}]}));
         assert_eq!(vllm.listed.context_window, Some(32768));
         assert_eq!(vllm.listed.name, None);
-        assert!(read_listing(&json!({"data": [{"name": "no id"}]})).is_empty());
+        let window = only(json!({"data": [{"id": "w", "context_window": 1024}]}));
+        assert_eq!(window.listed.context_window, Some(1024));
+        assert_eq!(
+            read_listing(&json!({"data": [{"name": "no id"}]})),
+            Some(Vec::new())
+        );
+        // A body with no list of models says nothing about which are
+        // present, unlike an empty list.
+        assert_eq!(read_listing(&json!({"error": "busy"})), None);
+        assert_eq!(read_listing(&json!({"data": {}})), None);
     }
 
     #[test]
@@ -405,6 +417,29 @@ mod tests {
             text_no_tools.listed.effort,
             Some(EffortCapability::Levels {
                 levels: vec![Effort::High],
+                can_disable: false,
+            })
+        );
+
+        // Reasoning can be switched off unless it is said to be mandatory,
+        // whether or not the efforts name `none`.
+        let unsaid = only(json!({"data": [{
+            "id": "u", "reasoning": {"supported_efforts": ["low", "high"]}
+        }]}));
+        assert_eq!(
+            unsaid.listed.effort,
+            Some(EffortCapability::Levels {
+                levels: vec![Effort::Low, Effort::High],
+                can_disable: true,
+            })
+        );
+        let mandatory = only(json!({"data": [{
+            "id": "m", "reasoning": {"mandatory": true, "supported_efforts": ["none", "low"]}
+        }]}));
+        assert_eq!(
+            mandatory.listed.effort,
+            Some(EffortCapability::Levels {
+                levels: vec![Effort::Low],
                 can_disable: false,
             })
         );
