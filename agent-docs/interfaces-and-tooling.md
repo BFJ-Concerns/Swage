@@ -133,8 +133,9 @@ The operator history pane reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
 (`GET /api/operator/audit-events`). The audit API returns complete JSON
 metadata, including inline data URLs. Every Rust audit writer goes through
-`insert_audit_event` (`crates/swage-storage/src/sqlite/audit.rs`), which
-masks registered secrets and then shares base64 data URL payloads of at
+`insert_audit_event_at` (`crates/swage-storage/src/sqlite/audit.rs`),
+directly with the time of the change it records or through
+`insert_audit_event`, which stamps the current time. The writer masks registered secrets and then shares base64 data URL payloads of at
 least 4 KiB by SHA-256 digest (`audit_payloads`), recording each
 reference's position and masked media type (`audit_payload_refs`) in the
 same transaction. It keeps an event inline instead when taking a body out
