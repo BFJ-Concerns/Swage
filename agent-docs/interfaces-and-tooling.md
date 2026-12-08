@@ -340,8 +340,10 @@ The copy resolved at startup from the default provider's protocol
 (`for_protocol`, the adapter's ceiling, never narrowed by one model's
 answer) and held in `AppState.workflow_capabilities` serves the
 capabilities route and material-attachment classification
-(`attachment.rs`), not image admission: an upload is kept for whichever
-model a session uses.
+(`attachment.rs`), not image admission. An image upload is therefore not
+refused because the default model reads no images, but it is refused
+where the default provider's protocol carries none (Codex, a plugin),
+whatever model a session selects.
 
 ### Models that read images
 
