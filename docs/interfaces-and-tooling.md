@@ -679,8 +679,11 @@ switch = { key = "enable_thinking", placement = "chat_template_kwargs" }
 `placement` is `body` or `chat_template_kwargs`. Configuration validation
 refuses effort fields on any other protocol, a field that would overwrite
 one the request already carries, and a switch-only control with no switch
-field. A turn's effort record names the fields its control went in under
-`parameters`.
+field. A turn's effort record names, under `parameters`, the fields the
+model names for its effort; which of them a request writes follows from the
+control the record gives (a switched-off model with a switch field is sent
+only the switch, for instance), and a level the model names no field for
+goes in `reasoning_effort`.
 
 ## Provider credentials
 

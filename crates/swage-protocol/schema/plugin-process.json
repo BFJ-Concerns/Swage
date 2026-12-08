@@ -1747,7 +1747,7 @@
               "type": "null"
             }
           ],
-          "description": "The fields the control was put in, where the model names its own;\nabsent, the adapter's own field carried it."
+          "description": "The fields the model names for its effort, where it names any; the\ncontrol decides which of them the request writes. Absent, the\nadapter's own field carried the control."
         },
         "requested": {
           "$ref": "#/$defs/Effort",

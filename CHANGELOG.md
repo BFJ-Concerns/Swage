@@ -28,7 +28,7 @@ All notable changes to Swage are documented in this file.
   separate field that switches its reasoning on or off
   (`capabilities.effort_parameters`). A model whose reasoning is only on or
   off takes the new `switch` effort control. A turn's effort record names
-  the fields its control went in.
+  the fields the model names for its effort.
 - Each model says whether it reads images: `reads_images` in a model's
   `capabilities`, set in Settings (the model row's **Reads images**, shown
   where its provider can carry images) or through the `model_provider` tool,

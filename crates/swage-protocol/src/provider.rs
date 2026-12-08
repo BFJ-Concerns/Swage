@@ -93,8 +93,9 @@ pub struct ResolvedEffort {
     pub clamped_to: Option<Effort>,
     /// A one-line account of any substitution, for the record.
     pub note: Option<String>,
-    /// The fields the control was put in, where the model names its own;
-    /// absent, the adapter's own field carried it.
+    /// The fields the model names for its effort, where it names any; the
+    /// control decides which of them the request writes. Absent, the
+    /// adapter's own field carried the control.
     // Boxed: seldom set, and this record rides inside every turn's futures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]

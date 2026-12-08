@@ -27,7 +27,8 @@ clamped_to?: Effort | null,
  */
 note?: string | null,
 /**
- * The fields the control was put in, where the model names its own;
- * absent, the adapter's own field carried it.
+ * The fields the model names for its effort, where it names any; the
+ * control decides which of them the request writes. Absent, the
+ * adapter's own field carried the control.
  */
 parameters?: EffortParameters | null, };
