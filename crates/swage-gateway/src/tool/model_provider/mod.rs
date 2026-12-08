@@ -447,10 +447,21 @@ mod tests {
             "low"
         );
 
+        // The provider that gained the default and the one that lost it.
         let changes = provider_changes(&state).await;
-        assert_eq!(changes.len(), 1);
-        let provider_change = &changes[0];
+        assert_eq!(changes.len(), 2);
+        let provider_change = changes
+            .iter()
+            .find(|change| change.entity_id == "other")
+            .unwrap();
         assert_eq!(provider_change.session_id, Some(session_id));
+        let lost = changes
+            .iter()
+            .find(|change| change.entity_id == "local")
+            .unwrap();
+        assert_eq!(lost.session_id, Some(session_id));
+        assert_eq!(lost.metadata["prior_state"]["default_model"], "local:fast");
+        assert_eq!(lost.metadata["new_state"]["default_model"], "other:fast");
         assert_eq!(state.active_config().providers.default, "other");
         let record = provider_change.metadata.to_string();
         for credential in ["fixture-password", "fixture-token"] {
@@ -605,10 +616,17 @@ mod tests {
             .await
             .unwrap();
 
+        // One record for the provider addressed; the provider that lost the
+        // default model has its own.
         let changes = provider_changes(&state).await;
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].metadata["action"], "update_model_settings");
-        let summary = &changes[0].summary;
+        let addressed: Vec<_> = changes
+            .iter()
+            .filter(|change| change.entity_id == "other")
+            .collect();
+        assert_eq!(addressed.len(), 1);
+        assert!(changes.iter().any(|change| change.entity_id == "local"));
+        assert_eq!(addressed[0].metadata["action"], "update_model_settings");
+        let summary = &addressed[0].summary;
         for named in [
             "Default effort of model other:fast set to low",
             "Earlier reasoning of model other:fast set to off",

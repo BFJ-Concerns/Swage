@@ -776,21 +776,27 @@ pub async fn change_settings(
         rotations: &rotations,
     };
     let mut changed = audit.record(state, entity).await?;
-    if matches!(entity, SettingsEntity::Document) {
-        let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
-            .into_iter()
-            .flat_map(|settings| {
-                settings
-                    .providers
-                    .keys()
-                    .chain(settings.models.values().map(|model| &model.provider_id))
-            })
-            .collect();
-        for id in providers {
-            changed |= audit
-                .record(state, SettingsEntity::ModelProvider(id))
-                .await?;
-        }
+    // Every other provider the edit changed has its own record too: a
+    // page save can touch any of them, and moving the default model from
+    // one provider to another changes the provider that lost it.
+    let addressed = match entity {
+        SettingsEntity::Document => None,
+        SettingsEntity::ModelProvider(id) => Some(id),
+    };
+    let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
+        .into_iter()
+        .flat_map(|settings| {
+            settings
+                .providers
+                .keys()
+                .chain(settings.models.values().map(|model| &model.provider_id))
+        })
+        .filter(|id| Some(id.as_str()) != addressed)
+        .collect();
+    for id in providers {
+        changed |= audit
+            .record(state, SettingsEntity::ModelProvider(id))
+            .await?;
     }
     if changed {
         let _ = state
