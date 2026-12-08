@@ -1851,6 +1851,7 @@
               "read",
               "write"
             ],
+            "description": "What the topic's sessions may do in the folder. Left out, they may\nread it and change its files; an empty list lets them read it alone.",
             "items": {
               "type": "string"
             },
