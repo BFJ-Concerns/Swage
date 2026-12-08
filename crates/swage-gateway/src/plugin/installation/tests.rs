@@ -224,7 +224,8 @@ async fn an_install_that_leaves_enablement_unchanged_places_nothing() {
 }
 
 /// A new revision installed with enablement unchanged serves wherever the
-/// plugin served before, and a topic's own opt-out still holds.
+/// plugin served before: the install's answer, a topic's own opt-in and a
+/// topic's own opt-out all hold.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upgrade_that_leaves_enablement_unchanged_keeps_every_answer() {
     let fixture = fixture().await;
@@ -238,12 +239,31 @@ async fn an_upgrade_that_leaves_enablement_unchanged_keeps_every_answer() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{opted_out}");
+    let opted_in = TopicStore::create(
+        fixture.storage.as_ref(),
+        NewTopic {
+            name: "Kitchen".into(),
+            slug: "kitchen".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let (status, enabled_in) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/enablement",
+            json!({"topic_id": opted_in, "enabled": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{enabled_in}");
 
     let (status, upgraded) = fixture.install(Some(json!({"scope": "unchanged"}))).await;
     assert_eq!(status, StatusCode::OK, "{upgraded}");
     assert_eq!(upgraded["revision"], 2);
     assert_eq!(upgraded["enabled_for_install"], true);
     assert_eq!(upgraded["disabled_topics"], json!([fixture.topic]));
+    assert_eq!(upgraded["enabled_topics"], json!([opted_in]));
     assert_eq!(upgraded["placements"], placed());
     assert!(fixture.serves_greeting(None).await);
     assert!(!fixture.serves_greeting(Some(fixture.topic)).await);
@@ -290,6 +310,53 @@ async fn each_declaration_answers_with_its_own_outcome() {
         let reason = placements[1]["outcome"]["reason"].as_str().unwrap();
         assert!(reason.contains("judge"), "{reason}");
     }
+}
+
+/// Two packages declaring the same step each answer with their own
+/// outcome: the earlier by name is placed, the later refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_package_answers_with_its_own_outcome_for_a_shared_step() {
+    let fixture = fixture().await;
+    let (status, greeter) = fixture.install(None).await;
+    assert_eq!(status, StatusCode::OK, "{greeter}");
+    let dir = fixture.root.path().join("rival");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        MANIFEST.replace("name = \"greeter\"", "name = \"rival\""),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("plugin.js"),
+        r#"swage.provide.slot("greeting", (value) => value);"#,
+    )
+    .unwrap();
+    let (status, rival) = fixture
+        .request(
+            "POST",
+            "/api/plugins",
+            json!({ "source_path": dir.display().to_string() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rival}");
+    assert_eq!(
+        rival["placements"][0]["outcome"]["status"], "refused",
+        "{rival}"
+    );
+
+    let (status, listed) = fixture.request("GET", "/api/plugins", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let outcome = |name: &str| {
+        listed["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|plugin| plugin["name"] == name)
+            .unwrap()["placements"][0]["outcome"]["status"]
+            .clone()
+    };
+    assert_eq!(outcome("greeter"), "placed");
+    assert_eq!(outcome("rival"), "refused");
 }
 
 #[tokio::test(flavor = "multi_thread")]
