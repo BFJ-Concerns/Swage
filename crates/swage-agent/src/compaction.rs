@@ -228,15 +228,16 @@ pub async fn compact_with_model(
 
 /// Return a safe byte upper bound for a text-only prompt.
 ///
-/// A BPE token occupies at least one byte. Image, tool and replayed
-/// reasoning payloads have provider-specific token costs outside this bound,
-/// so they deliberately bypass the fast path and are counted by the provider
-/// instead.
+/// A BPE token occupies at least one byte. Image, tool and reasoning
+/// payloads, replayed or supplied, have provider-specific token costs outside
+/// this bound, so they deliberately bypass the fast path and are counted by
+/// the provider instead.
 fn token_count_byte_upper_bound(messages: &[ChatMessage]) -> Option<u64> {
     messages.iter().try_fold(0_u64, |total, message| {
         if message.tool_calls().is_some()
             || message.tool_replay().is_some()
             || !message.reasoning().is_empty()
+            || message.supplied_reasoning().is_some()
         {
             return None;
         }
@@ -969,6 +970,20 @@ mod tests {
         );
         assert!(token_count_byte_upper_bound(&[reply]).is_some());
         assert_eq!(token_count_byte_upper_bound(&[with_reasoning]), None);
+    }
+
+    #[test]
+    fn supplied_reasoning_counts_towards_the_estimate_and_skips_the_byte_bound() {
+        let reply = text_msg(Role::Assistant, "Counted.");
+        let supplied = reply
+            .clone()
+            .with_supplied_reasoning(Some("x".repeat(4000)));
+        assert_eq!(
+            estimated_tokens(std::slice::from_ref(&supplied)),
+            estimated_tokens(std::slice::from_ref(&reply)) + 1000
+        );
+        assert!(token_count_byte_upper_bound(&[reply]).is_some());
+        assert_eq!(token_count_byte_upper_bound(&[supplied]), None);
     }
 
     #[tokio::test]

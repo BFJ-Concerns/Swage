@@ -545,3 +545,21 @@ fn sent_and_usage(reported: Mutex<Vec<CallObservation>>) -> (Option<Value>, Opti
     }
     (sent, usage)
 }
+
+/// A plugin's adapter is handed reasoning a step supplied only where the
+/// model accepts supplied reasoning; it decides how to send what it gets.
+#[test]
+fn the_adapter_is_handed_supplied_reasoning_only_where_the_model_accepts_it() {
+    use crate::test_support::{SUPPLIED, local_provider_config, supplied_reasoning_request};
+    let handed = |accepted| {
+        TranslatedProvider::with_accepted_reasoning(
+            &local_provider_config().with_supplied_reasoning(accepted),
+            supplied_reasoning_request(),
+        )
+        .messages[1]
+            .supplied_reasoning()
+            .map(str::to_owned)
+    };
+    assert_eq!(handed(true).as_deref(), Some(SUPPLIED));
+    assert_eq!(handed(false), None);
+}

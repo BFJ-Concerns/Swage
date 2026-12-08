@@ -25,6 +25,7 @@ use swage_core::{ChatMessage, CompletionRequest, UnusableSummary};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
 use swage_protocol::client::turn_graph::{HookAttachment, HookMode, HookPoint};
+use swage_protocol::plugin::isolate::SessionModel;
 use swage_provider::LlmProvider;
 use swage_provider::attribution::{
     COMPLETION_ATTRIBUTION, CompletionAttribution, current_attribution,
@@ -103,6 +104,10 @@ impl PluginHost for CompletionRecorder {
         self.inner.context(request).await
     }
 
+    async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+        self.inner.model().await
+    }
+
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
         self.inner.read_secret(name).await
     }
@@ -142,6 +147,10 @@ impl PluginHost for SecretReadWatch {
 
     async fn context(&self, request: Value) -> Result<Value, HostCallFailure> {
         self.inner.context(request).await
+    }
+
+    async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+        self.inner.model().await
     }
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
@@ -210,6 +219,8 @@ struct SlotHost {
     lifetime: InvocationLifetime,
     caller: CompletionCaller,
     provider: Option<Arc<dyn LlmProvider>>,
+    /// The model of the turn the slot serves, where it serves one.
+    session_model: Option<SessionModel>,
 }
 
 #[async_trait]
@@ -229,6 +240,13 @@ impl PluginHost for SlotHost {
             .clone()
             .unwrap_or_else(|| self.state.active_provider());
         completion::complete(&self.state, &self.lifetime, &self.caller, provider, request).await
+    }
+
+    async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+        self.session_model.clone().ok_or_else(|| HostCallFailure {
+            name: "HostCapabilityError".into(),
+            message: "this call serves no turn, so there is no session model to read".into(),
+        })
     }
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
@@ -266,6 +284,8 @@ struct TurnScope {
     topic_id: Option<Uuid>,
     turn_id: Option<Uuid>,
     default_model: Option<String>,
+    /// What `swage.model()` answers for the turn.
+    session_model: Option<SessionModel>,
     graph_revision: u32,
     stop: Option<tokio_util::sync::CancellationToken>,
 }
@@ -292,6 +312,8 @@ pub(crate) struct ServingTurn {
     pub graph_revision: u32,
     /// The provider-facing model a completion that names none is sent to.
     pub default_model: Option<String>,
+    /// The turn's catalogue model, as `swage.model()` answers it.
+    pub session_model: Option<SessionModel>,
     pub stop: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -383,6 +405,10 @@ impl PluginSlot {
                     .as_ref()
                     .and_then(|scope| scope.default_model.clone()),
             },
+            session_model: self
+                .turn_scope
+                .as_ref()
+                .and_then(|scope| scope.session_model.clone()),
         }))
     }
 
@@ -393,6 +419,7 @@ impl PluginSlot {
             topic_id: Some(turn.topic_id),
             turn_id: Some(turn.turn_id),
             default_model: turn.default_model.clone(),
+            session_model: turn.session_model.clone(),
             graph_revision: turn.graph_revision,
             stop: turn.stop.clone(),
         }));
@@ -1064,6 +1091,7 @@ pub(crate) async fn hooks_for_turn(
                 turn_id,
                 graph_revision: graph.revision,
                 default_model: (!default_model.is_empty()).then(|| default_model.to_owned()),
+                session_model: config.session_model(),
                 stop: stop.cloned(),
             }));
             hooks.attached.push((attachment.mode, slot));

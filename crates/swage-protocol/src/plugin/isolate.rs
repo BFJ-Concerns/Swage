@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::PluginCallContext;
 use crate::client::plugin::PluginSettingValue;
+use crate::provider::message::{ProviderMessage, Role};
 use crate::provider::{FinishReason, ToolCall, ToolResult};
 
 pub type PluginSettings = BTreeMap<String, BTreeMap<String, PluginSettingValue>>;
@@ -63,18 +64,30 @@ pub struct FreshReply {
     pub data: serde_json::Value,
 }
 
-/// The text messages accepted by `swage.complete`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, TS)]
+/// The roles a message written as text takes: in a request to
+/// `swage.complete`, and in what a step or a context program returns. A tool
+/// result is never written as text, since it answers a call by the call's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
-pub enum CompletionRole {
+pub enum TextRole {
     System,
     User,
     Assistant,
 }
 
+impl From<TextRole> for Role {
+    fn from(role: TextRole) -> Self {
+        match role {
+            TextRole::System => Self::System,
+            TextRole::User => Self::User,
+            TextRole::Assistant => Self::Assistant,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct PluginCompletionMessage {
-    pub role: CompletionRole,
+    pub role: TextRole,
     pub content: String,
 }
 
@@ -103,7 +116,16 @@ pub struct PluginCompletionReply {
     pub provider_stop_reason: Option<String>,
 }
 
-/// One message of a context a step hands on.
+/// One message of a context a step or a context program hands on.
+///
+/// An assistant message may carry `supplied_reasoning`, in either shape:
+/// reasoning the plugin wrote or another model call produced, which the
+/// model is sent as reasoning that led to the message, in its provider's own
+/// form, where it accepts supplied reasoning (`swage.model()` says whether
+/// it does). Where it does not, the reasoning is left out and the turn's
+/// record says why. A message that also carries the model's own `reasoning`
+/// cannot take supplied reasoning: clear `reasoning` to supply it in its
+/// place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     untagged,
@@ -114,14 +136,40 @@ pub enum StepMessage {
     /// handed back as it came or changed within that shape, such as a tool
     /// result with its text shortened. A message that carries a tool call
     /// or a tool result always takes this shape.
-    Whole(crate::provider::message::ProviderMessage),
+    Whole(ProviderMessage),
     /// Text the step wrote, under the role `system`, `user` or `assistant`.
     /// The host makes it a message of the conversation, and a later step
     /// receives it whole.
     Text {
-        role: crate::provider::message::Role,
+        role: TextRole,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        supplied_reasoning: Option<String>,
     },
+}
+
+/// What `swage.model()` answers: the model the session's turns are served
+/// by, and what is known of how it takes reasoning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SessionModel {
+    /// The catalogue entry, by the name Settings lists it under.
+    pub model: String,
+    /// Whether the model takes reasoning supplied on an assistant message
+    /// (`supplied_reasoning`), sent in its provider's own form.
+    pub accepts_supplied_reasoning: ModelAnswer,
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message, so that the model no longer sees it on later requests.
+    pub drops_earlier_reasoning: ModelAnswer,
+}
+
+/// One answer about a model, with why it is so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ModelAnswer {
+    pub answer: bool,
+    /// Why, in a sentence a plugin may show a person: the model's own
+    /// setting, or what the default for its provider's protocol rests on.
+    pub why: String,
 }
 
 /// The messages one round of a turn is about to send the model: what a step
@@ -206,6 +254,13 @@ pub struct PluginIsolateSurface {
     read_secret_reply: String,
     completion_request: PluginCompletionRequest,
     completion_reply: PluginCompletionReply,
+    /// Successful result of `swage.model()`.
+    session_model: SessionModel,
+    /// Passed to the context program, and to and from each step before it.
+    context_program_input: super::ContextProgramInput,
+    /// Returned by the context program, and passed to and returned by each
+    /// step after it.
+    context_program_output: super::ContextProgramOutput,
     /// Passed to and returned by each step before the model call.
     model_call_input: ModelRequest,
     /// Passed to and returned by each step after the model call.

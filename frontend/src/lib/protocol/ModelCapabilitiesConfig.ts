@@ -19,4 +19,16 @@ effort?: EffortCapability | null,
  * serves applies, and a model neither declares takes the adapter's
  * floor. A caller's own `max_tokens` is sent as it is either way.
  */
-output_limit?: number | null, };
+output_limit?: number | null,
+/**
+ * Whether the model takes reasoning a plugin's step supplies on an
+ * assistant message, sent in its provider's own form; absent, the
+ * default for the provider's protocol applies.
+ */
+accepts_supplied_reasoning?: boolean | null,
+/**
+ * Whether the provider drops reasoning from replies before the latest
+ * user message, so that the model no longer sees it; absent, the
+ * default for the provider's protocol applies.
+ */
+drops_earlier_reasoning?: boolean | null, };

@@ -270,6 +270,141 @@ pub fn resolve_provider_route<'a>(
     })
 }
 
+use swage_protocol::plugin::isolate::{ModelAnswer, SessionModel};
+
+impl ProviderRoute<'_> {
+    /// The route's model as `swage.model()` answers it: its catalogue name
+    /// and what is known of how it takes reasoning.
+    pub fn session_model(&self) -> SessionModel {
+        SessionModel {
+            model: self.model_key.to_owned(),
+            accepts_supplied_reasoning: self
+                .model
+                .accepts_supplied_reasoning(&self.endpoint.protocol),
+            drops_earlier_reasoning: self.model.drops_earlier_reasoning(&self.endpoint.protocol),
+        }
+    }
+}
+
+impl ModelEndpointConfig {
+    /// Whether this model takes reasoning a plugin's step supplies on an
+    /// assistant message when `protocol` serves it: the model's own
+    /// setting, or, where it sets none, the protocol's default.
+    pub fn accepts_supplied_reasoning(&self, protocol: &Protocol) -> ModelAnswer {
+        settled(
+            self.capabilities.accepts_supplied_reasoning,
+            protocol.accepts_supplied_reasoning(),
+        )
+    }
+
+    /// Whether this model's provider drops reasoning from replies before
+    /// the latest user message when `protocol` serves it: the model's own
+    /// setting, or, where it sets none, the protocol's default.
+    pub fn drops_earlier_reasoning(&self, protocol: &Protocol) -> ModelAnswer {
+        settled(
+            self.capabilities.drops_earlier_reasoning,
+            protocol.drops_earlier_reasoning(),
+        )
+    }
+}
+
+fn settled(setting: Option<bool>, (default, grounds): (bool, &str)) -> ModelAnswer {
+    match setting {
+        Some(answer) => ModelAnswer {
+            answer,
+            why: "This model's settings say so.".to_owned(),
+        },
+        None => ModelAnswer {
+            answer: default,
+            why: format!("The default for its provider's protocol: {grounds}."),
+        },
+    }
+}
+
+impl Protocol {
+    /// Whether a model this protocol serves takes supplied reasoning when
+    /// the model sets nothing, and what that rests on: only Chat Completions
+    /// takes reasoning written elsewhere, in the `reasoning_content` field
+    /// open reasoning models' servers read.
+    pub fn accepts_supplied_reasoning(&self) -> (bool, &'static str) {
+        match self {
+            Self::OpenAi => (
+                true,
+                "Chat Completions servers for reasoning models read an assistant \
+                 message's reasoning_content",
+            ),
+            Self::Anthropic => (
+                false,
+                "the Messages API takes a thinking block only with the signature of the \
+                 model that wrote it",
+            ),
+            Self::OpenAiResponses => (
+                false,
+                "the Responses API takes a reasoning item only as the encrypted content \
+                 its model returned",
+            ),
+            Self::Google => (
+                false,
+                "the Gemini API takes reasoning back only as the thought signatures its \
+                 model returned",
+            ),
+            Self::OpenRouter => (
+                false,
+                "OpenRouter passes reasoning on only in the form the routed model \
+                 returned it",
+            ),
+            Self::Codex => (
+                false,
+                "the Codex runtime keeps its own thread, which Swage does not write into",
+            ),
+            Self::Plugin => (
+                false,
+                "a plugin's adapter builds the request, and is not known to carry \
+                 supplied reasoning",
+            ),
+        }
+    }
+
+    /// Whether a provider this protocol speaks to drops reasoning from
+    /// replies before the latest user message when the model sets nothing,
+    /// and what that rests on. Where Swage cannot tell, it answers that the
+    /// reasoning is dropped.
+    pub fn drops_earlier_reasoning(&self) -> (bool, &'static str) {
+        match self {
+            Self::Anthropic => (
+                false,
+                "Claude models from Opus 4.5 on keep thinking from earlier turns in \
+                 context",
+            ),
+            Self::OpenAiResponses => (
+                true,
+                "OpenAI's reasoning models drop reasoning items from before the latest \
+                 user message",
+            ),
+            Self::OpenAi => (
+                true,
+                "the chat templates of open reasoning models drop reasoning from before \
+                 the latest user message",
+            ),
+            Self::Google => (
+                true,
+                "Gemini models do not carry their thoughts from earlier turns into \
+                 later ones",
+            ),
+            Self::OpenRouter => (
+                true,
+                "most routed reasoning models drop reasoning from before the latest \
+                 user message",
+            ),
+            Self::Codex | Self::Plugin => (
+                true,
+                "Swage cannot tell what this provider keeps, so it takes the reasoning \
+                 as dropped",
+            ),
+        }
+    }
+}
+
 /// Sandbox isolation settings.
 pub use swage_protocol::client::settings::{SandboxConfig, SandboxNetwork};
 
@@ -634,6 +769,14 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// The catalogue model a session under this configuration is served by,
+    /// as `swage.model()` answers it; `None` where it names no configured
+    /// model and provider.
+    pub fn session_model(&self) -> Option<SessionModel> {
+        resolve_provider_route(&self.models, &self.providers, None)
+            .map(|route| route.session_model())
+    }
+
     pub fn default_model_id(&self) -> &str {
         self.models
             .default_model()
@@ -728,6 +871,74 @@ mod tests {
                 ReasoningReplay::Off,
             );
         }
+    }
+
+    /// Unset, only a Chat Completions model takes supplied reasoning and
+    /// only an Anthropic model keeps earlier reasoning; a model's own
+    /// setting stands on any protocol, and each answer says which it is.
+    #[test]
+    fn reasoning_answers_default_by_protocol_and_a_setting_overrides_them() {
+        let unset = ModelEndpointConfig::default();
+        for (protocol, accepts, drops) in [
+            (Protocol::OpenAi, true, true),
+            (Protocol::OpenAiResponses, false, true),
+            (Protocol::Anthropic, false, false),
+            (Protocol::Google, false, true),
+            (Protocol::OpenRouter, false, true),
+            (Protocol::Codex, false, true),
+            (Protocol::Plugin, false, true),
+        ] {
+            let accepted = unset.accepts_supplied_reasoning(&protocol);
+            let dropped = unset.drops_earlier_reasoning(&protocol);
+            assert_eq!(accepted.answer, accepts, "{protocol:?}");
+            assert_eq!(dropped.answer, drops, "{protocol:?}");
+            assert!(
+                accepted
+                    .why
+                    .starts_with("The default for its provider's protocol: "),
+                "{protocol:?}: {}",
+                accepted.why
+            );
+        }
+
+        let set = ModelEndpointConfig {
+            capabilities: ModelCapabilitiesConfig {
+                accepts_supplied_reasoning: Some(true),
+                drops_earlier_reasoning: Some(false),
+                ..ModelCapabilitiesConfig::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        for protocol in [Protocol::Anthropic, Protocol::Plugin] {
+            let accepted = set.accepts_supplied_reasoning(&protocol);
+            assert!(accepted.answer, "{protocol:?}");
+            assert_eq!(accepted.why, "This model's settings say so.");
+            assert!(
+                !set.drops_earlier_reasoning(&protocol).answer,
+                "{protocol:?}"
+            );
+        }
+    }
+
+    /// A session's model is named by its catalogue key and answered from
+    /// its provider's protocol; a session whose model names no configured
+    /// provider has none to read.
+    #[test]
+    fn the_session_model_is_the_default_catalogue_entry_on_its_provider() {
+        let (models, providers) = route_catalogues();
+        let config = ResolvedConfig {
+            providers,
+            models,
+            ..ResolvedConfig::default()
+        };
+        let model = config.session_model().expect("a configured model");
+        assert_eq!(model.model, "house");
+        assert!(!model.accepts_supplied_reasoning.answer);
+        assert!(!model.drops_earlier_reasoning.answer);
+
+        let mut unrouted = config.clone();
+        unrouted.providers.entries.clear();
+        assert_eq!(unrouted.session_model(), None);
     }
 
     fn route_catalogues() -> (ModelCatalogConfig, ProviderCatalogConfig) {

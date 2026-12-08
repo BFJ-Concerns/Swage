@@ -502,6 +502,8 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
                 reasoning_replay: None,
                 effort: None,
                 output_limit: None,
+                accepts_supplied_reasoning: None,
+                drops_earlier_reasoning: None,
             },
         },
     );

@@ -49,4 +49,11 @@ tool_replay?: Array<ToolReplayPart> | null,
  * The reasoning that led to this assistant message, as its provider
  * returned it, to be sent back to the model that produced it.
  */
-reasoning?: Array<NativeReasoning>, };
+reasoning?: Array<NativeReasoning>,
+/**
+ * Reasoning a step before the model call supplied for this assistant
+ * message: text a plugin wrote, or that another model call produced.
+ * An adapter sends it in its provider's own form where the model
+ * accepts supplied reasoning, and leaves it out otherwise.
+ */
+supplied_reasoning?: string | null, };

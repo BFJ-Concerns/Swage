@@ -265,10 +265,26 @@ pub struct ModelCapabilitiesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub output_limit: Option<u32>,
+    /// Whether the model takes reasoning a plugin's step supplies on an
+    /// assistant message, sent in its provider's own form; absent, the
+    /// default for the provider's protocol applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub accepts_supplied_reasoning: Option<bool>,
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message, so that the model no longer sees it; absent, the
+    /// default for the provider's protocol applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub drops_earlier_reasoning: Option<bool>,
 }
 impl ModelCapabilitiesConfig {
     pub fn is_empty(&self) -> bool {
-        self.reasoning_replay.is_none() && self.effort.is_none() && self.output_limit.is_none()
+        self.reasoning_replay.is_none()
+            && self.effort.is_none()
+            && self.output_limit.is_none()
+            && self.accepts_supplied_reasoning.is_none()
+            && self.drops_earlier_reasoning.is_none()
     }
 }
 

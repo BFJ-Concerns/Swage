@@ -424,6 +424,52 @@ describe("observability channel subscription", () => {
 // ---------------------------------------------------------------------------
 
 describe("connection failure classification", () => {
+  it("opens a replacement after an off-screen opening send releases its failed client", async () => {
+    const onReconnect = vi.fn();
+    const store = createConnectionStore({
+      onReconnect,
+      wsClientFactory: () => createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" }),
+    });
+    store.onServerEvent((event, id) => {
+      if (event.type === "error" && event.code === "not_connected") store.setStreamActive?.(id, false);
+    });
+
+    store.connectTo("opening");
+    const opening = latestWs();
+    store.setStreamActive?.("opening", true);
+    store.sendMessage("opening", "First message", null, [], null, "opening-send");
+    store.connectTo("other");
+    latestWs().simulateOpen();
+    opening.simulateUnexpectedClose();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    expect(store.status).toBe("connected");
+
+    store.connectTo("opening");
+    expect(MockWebSocket.instances).toHaveLength(3);
+    expect(latestWs().url).toContain("/opening/ws");
+    latestWs().simulateOpen();
+    expect(store.status).toBe("connected");
+    expect(onReconnect).toHaveBeenCalledWith("opening", false);
+    store.disconnect();
+  });
+
+  it("keeps the live reply when an approval frame cannot be delivered", () => {
+    const streaming = createStreamingStore();
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    client.onEvent((event) => streaming.handleServerEvent(event, "conv-abc"));
+    streaming.handleServerEvent({
+      type: "turn_started", turn_id: "turn-1", thread_id: "root-1",
+    }, "conv-abc");
+    streaming.handleServerEvent({ type: "token", content: "Partial" }, "conv-abc");
+
+    client.send({ type: "approval_decision", approval_id: "approval-1", decision: "approved" });
+
+    expect(streaming.streamFor("conv-abc")).toMatchObject({
+      isStreaming: true, streamedContent: "Partial", turnError: null,
+    });
+  });
+
   it("fails an opening message when ownership is refused after upgrade", async () => {
     const { createStreamingStore } = await import("../stores/streaming");
     const streaming = createStreamingStore();
