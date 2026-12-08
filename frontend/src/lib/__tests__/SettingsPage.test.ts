@@ -24,10 +24,17 @@ import * as pluginsApi from "../api/plugins";
 import type { PluginSummary } from "../protocol/PluginSummary";
 import { makeSchedule } from "./fixtures/schedules";
 
+const reasoningDefaults = {
+  accepts_supplied_reasoning: { answer: false, grounds: "the protocol's grounds for supplied reasoning" },
+  drops_earlier_reasoning: { answer: true, grounds: "the protocol's grounds for earlier reasoning" },
+};
+
 vi.mock("../api/settings", () => ({
   describeProviderCapabilities: vi.fn(async (request: { protocol: string }) => ({
     sends_earlier_reasoning: request.protocol !== "plugin" && request.protocol !== "codex",
     effort_levels: {},
+    accepts_supplied_reasoning: { answer: request.protocol === "openai", grounds: "the protocol's grounds for supplied reasoning" },
+    drops_earlier_reasoning: { answer: request.protocol !== "anthropic", grounds: "the protocol's grounds for earlier reasoning" },
   })),
   fetchInstallSecuritySettings: vi.fn(),
   saveInstallSecuritySettings: vi.fn(),
@@ -408,6 +415,45 @@ describe("SettingsPage", () => {
     expect(cleared.capabilities?.reasoning_replay).toBeUndefined();
   });
 
+  it("shows whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and where each comes from", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].capabilities = { drops_earlier_reasoning: false };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const supplied = document.querySelector<HTMLSelectElement>('select[aria-label="Supplied reasoning for proxy:MixedCase-Model"]')!;
+    const earlier = document.querySelector<HTMLSelectElement>('select[aria-label="Reasoning before the last message for proxy:MixedCase-Model"]')!;
+    await vi.waitFor(() => expect(supplied.options[0].textContent).toBe("Protocol default (Accepted)"));
+    expect(supplied.value).toBe("");
+    expect(supplied.closest("label")!.title).toContain("the protocol's grounds for supplied reasoning");
+    expect(earlier.value).toBe("false");
+    expect(earlier.options[0].textContent).toBe("Protocol default (Dropped)");
+    expect(earlier.selectedOptions[0].textContent).toBe("Kept");
+
+    choose(supplied, "false");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities).toMatchObject({ accepts_supplied_reasoning: false, drops_earlier_reasoning: false });
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    choose(earlier, "");
+    await waitForSaveCall();
+    const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(cleared.capabilities?.drops_earlier_reasoning).toBeUndefined();
+    expect(cleared.capabilities?.accepts_supplied_reasoning).toBe(false);
+  });
+
+  it("keeps both reasoning answers through a save of an unrelated edit", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].capabilities = { accepts_supplied_reasoning: true, drops_earlier_reasoning: false };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    choose(document.querySelector<HTMLSelectElement>('select[aria-label="Earlier reasoning for proxy:MixedCase-Model"]')!, "off");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities).toMatchObject({ accepts_supplied_reasoning: true, drops_earlier_reasoning: false });
+  });
+
   it.each(["plugin", "codex"] as const)("omits Earlier reasoning for %s models", async (protocol) => {
     const settings = configuredProvider("stored");
     settings.providers.proxy.protocol = protocol;
@@ -423,6 +469,7 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     vi.mocked(settingsApi.saveSettings).mockImplementation(() => new Promise(() => {}));
     vi.mocked(settingsApi.describeProviderCapabilities).mockImplementation(async (request) => ({
+      ...reasoningDefaults,
       sends_earlier_reasoning: true,
       effort_levels: Object.fromEntries(Object.entries(request.models)
         .map(([key, model]) => [key, model.model_id === "added-model" ? ["low", "xhigh"] : []])),
@@ -451,7 +498,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).not.toBeNull();
-    vi.mocked(settingsApi.describeProviderCapabilities).mockResolvedValue({ sends_earlier_reasoning: false, effort_levels: {} });
+    vi.mocked(settingsApi.describeProviderCapabilities).mockResolvedValue({ ...reasoningDefaults, sends_earlier_reasoning: false, effort_levels: {} });
     flushSync(() => {
       const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
       input.value = "second-model";

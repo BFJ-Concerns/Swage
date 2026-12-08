@@ -151,7 +151,7 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p role="status">Model discovery resumes after the provider changes are saved.</p>{/if}
-      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortLevels={effortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={sendsEarlierReasoning} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
+      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortLevels={effortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
     </div>
   {/if}
 </section>

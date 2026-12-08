@@ -19,6 +19,8 @@ export const settingsLabels = {
   "judge.model": "Judge model",
   "memory.curator": "Memory curator",
   "memory.curator_idle_minutes": "Memory curation",
+  "models.*.capabilities.accepts_supplied_reasoning": "Supplied reasoning",
+  "models.*.capabilities.drops_earlier_reasoning": "Reasoning before the last message",
   "models.*.capabilities.reasoning_replay": "Earlier reasoning",
   "models.*.default_effort": "Default effort",
   "models.*.generation_preset": "Model compatibility",

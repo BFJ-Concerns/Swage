@@ -4898,6 +4898,22 @@
         ],
         "type": "object"
       },
+      "ProtocolDefault": {
+        "description": "The answer a provider's protocol gives a model that sets nothing of its\nown, and what that answer rests on.",
+        "properties": {
+          "answer": {
+            "type": "boolean"
+          },
+          "grounds": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer",
+          "grounds"
+        ],
+        "type": "object"
+      },
       "ProvidedHook": {
         "description": "A hook a plugin attaches: where, and what it may do there.",
         "properties": {
@@ -5090,6 +5106,14 @@
       "ProviderCapabilitiesResponse": {
         "description": "What a turn on the provider does with each model row.",
         "properties": {
+          "accepts_supplied_reasoning": {
+            "$ref": "#/components/schemas/ProtocolDefault",
+            "description": "Whether a model on the provider takes reasoning a plugin's step\nsupplies, where its row sets nothing."
+          },
+          "drops_earlier_reasoning": {
+            "$ref": "#/components/schemas/ProtocolDefault",
+            "description": "Whether the provider drops reasoning from replies before the latest\nuser message, where a row sets nothing."
+          },
           "effort_levels": {
             "additionalProperties": {
               "items": {
@@ -5107,7 +5131,9 @@
         },
         "required": [
           "sends_earlier_reasoning",
-          "effort_levels"
+          "effort_levels",
+          "accepts_supplied_reasoning",
+          "drops_earlier_reasoning"
         ],
         "type": "object"
       },

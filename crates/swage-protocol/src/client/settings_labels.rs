@@ -169,6 +169,14 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
         "models.*.capabilities.reasoning_replay",
         "Earlier reasoning",
     ),
+    (
+        "models.*.capabilities.accepts_supplied_reasoning",
+        "Supplied reasoning",
+    ),
+    (
+        "models.*.capabilities.drops_earlier_reasoning",
+        "Reasoning before the last message",
+    ),
     ("models.*.generation_preset", "Model compatibility"),
     ("generation_presets.*.max_tokens", "Max tokens"),
     ("generation_presets.*.temperature", "Temperature"),

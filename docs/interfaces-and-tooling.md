@@ -501,16 +501,13 @@ what such a plugin can do, and a plugin reads both with `swage.model()`:
 
 These are defaults for the protocol. A model whose endpoint behaves
 otherwise, such as an Anthropic-compatible server that takes unsigned
-thinking, sets either answer in `config.toml`:
-
-```toml
-[models.entries.local.capabilities]
-accepts_supplied_reasoning = true
-drops_earlier_reasoning = false
-```
-
-Restart the gateway after hand-editing `config.toml`. Settings keeps both
-values when it saves a model.
+thinking, sets either answer on its row in **Settings → Providers**:
+**Supplied reasoning** (Accepted or Not accepted) and **Reasoning before
+the last message** (Dropped or Kept). Each control's first choice,
+**Protocol default**, names the answer the protocol gives, and its tooltip
+says what that rests on; choosing it again clears the model's own answer.
+In `config.toml` the two are `accepts_supplied_reasoning` and
+`drops_earlier_reasoning` under `[models.entries.<model>.capabilities]`.
 
 ## Provider credentials
 

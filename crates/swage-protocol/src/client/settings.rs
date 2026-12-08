@@ -625,6 +625,20 @@ pub struct ProviderCapabilitiesResponse {
     /// The effort levels each row's model is served at as asked, lowest
     /// first; empty where the provider's requests carry no effort for it.
     pub effort_levels: BTreeMap<String, Vec<Effort>>,
+    /// Whether a model on the provider takes reasoning a plugin's step
+    /// supplies, where its row sets nothing.
+    pub accepts_supplied_reasoning: ProtocolDefault,
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message, where a row sets nothing.
+    pub drops_earlier_reasoning: ProtocolDefault,
+}
+
+/// The answer a provider's protocol gives a model that sets nothing of its
+/// own, and what that answer rests on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProtocolDefault {
+    pub answer: bool,
+    pub grounds: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]

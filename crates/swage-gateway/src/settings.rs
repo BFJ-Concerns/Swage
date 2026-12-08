@@ -16,9 +16,9 @@ use crate::state::AppState;
 mod anthropic_discovery;
 
 pub use swage_protocol::client::settings::{
-    DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProviderCapabilitiesRequest,
-    ProviderCapabilitiesResponse, ProviderSettings, RestartStatusResponse, SaveProviderSettings,
-    SaveSettingsRequest, SettingsResponse,
+    DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProtocolDefault,
+    ProviderCapabilitiesRequest, ProviderCapabilitiesResponse, ProviderSettings,
+    RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
 };
 
 fn try_wire_from_config<W: DeserializeOwned, C: Serialize>(value: C) -> Result<W, ApiError> {
@@ -976,9 +976,15 @@ pub fn describe_provider_capabilities(
             (key, levels)
         })
         .collect();
+    let protocol_default = |(answer, grounds): (bool, &str)| ProtocolDefault {
+        answer,
+        grounds: grounds.to_owned(),
+    };
     Ok(ProviderCapabilitiesResponse {
         sends_earlier_reasoning: protocol.supports_reasoning_replay(),
         effort_levels,
+        accepts_supplied_reasoning: protocol_default(protocol.accepts_supplied_reasoning()),
+        drops_earlier_reasoning: protocol_default(protocol.drops_earlier_reasoning()),
     })
 }
 
@@ -1556,6 +1562,26 @@ mod tests {
         // shape, and documents none of its own.
         assert!(plugin.effort_levels["declared"].contains(&Effort::Xhigh));
         assert!(plugin.effort_levels["undeclared"].is_empty());
+
+        // A row that sets neither reasoning answer takes its protocol's,
+        // and the page is told what each rests on.
+        let (accepts, accepts_grounds) =
+            swage_config::Protocol::Anthropic.accepts_supplied_reasoning();
+        assert_eq!(anthropic.accepts_supplied_reasoning.answer, accepts);
+        assert_eq!(
+            anthropic.accepts_supplied_reasoning.grounds,
+            accepts_grounds
+        );
+        let (drops, drops_grounds) = swage_config::Protocol::Plugin.drops_earlier_reasoning();
+        assert_eq!(plugin.drops_earlier_reasoning.answer, drops);
+        assert_eq!(plugin.drops_earlier_reasoning.grounds, drops_grounds);
+        let chat = describe_provider_capabilities(ProviderCapabilitiesRequest {
+            protocol: ProviderProtocol::OpenAi,
+            models: std::collections::BTreeMap::new(),
+        })
+        .unwrap();
+        assert!(chat.accepts_supplied_reasoning.answer);
+        assert!(!anthropic.accepts_supplied_reasoning.answer);
     }
 
     #[tokio::test]
@@ -2148,6 +2174,48 @@ mod tests {
             saved.providers["local"].display_name.as_deref(),
             Some("Local gateway")
         );
+    }
+
+    /// A model's two reasoning answers, in a capabilities block that holds
+    /// nothing else, are kept through a save that edits something else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_keeps_a_models_reasoning_answers_through_an_unrelated_edit() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut request = succession_settings_request(None);
+        request.models.get_mut("kept").unwrap().capabilities =
+            swage_protocol::client::settings::ModelCapabilitiesConfig {
+                accepts_supplied_reasoning: Some(true),
+                drops_earlier_reasoning: Some(false),
+                ..Default::default()
+            };
+        let initial = save_settings(&state, request).await.unwrap();
+
+        let mut edit = saved_document(&initial);
+        edit.providers.get_mut("local").unwrap().display_name = Some("Local gateway".into());
+        let saved = save_settings(&state, edit).await.unwrap();
+
+        let capabilities = &saved.models["kept"].capabilities;
+        assert_eq!(capabilities.accepts_supplied_reasoning, Some(true));
+        assert_eq!(capabilities.drops_earlier_reasoning, Some(false));
+        let reloaded = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .unwrap();
+        let kept = &reloaded.models.entries["kept"].capabilities;
+        assert_eq!(kept.accepts_supplied_reasoning, Some(true));
+        assert_eq!(kept.drops_earlier_reasoning, Some(false));
     }
 
     #[tokio::test(flavor = "multi_thread")]
