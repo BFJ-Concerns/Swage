@@ -29,7 +29,8 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::Error { .. }
-        | StreamChunk::ProviderAnomaly { .. } => false,
+        | StreamChunk::ProviderAnomaly { .. }
+        | StreamChunk::ProviderClientUnavailable { .. } => false,
     }
 }
 
@@ -57,7 +58,8 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::Usage(_)
         | StreamChunk::Done { .. }
         | StreamChunk::Error { .. }
-        | StreamChunk::ProviderAnomaly { .. } => false,
+        | StreamChunk::ProviderAnomaly { .. }
+        | StreamChunk::ProviderClientUnavailable { .. } => false,
     }
 }
 

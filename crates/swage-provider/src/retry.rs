@@ -135,10 +135,6 @@ impl RetryProvider {
     }
 }
 
-/// Classify only the envelopes written by `ProviderError`'s Display impl.
-/// Streaming adapters expose rendered errors here, so only the leading status
-/// token is authoritative. Provider body text must never supply a status or
-/// override the envelope.
 /// The output limit the inner provider fills in for the model a request
 /// names, when the request sets none of its own. A refused attempt of such a
 /// request after which this has changed taught the provider the model's
@@ -150,6 +146,10 @@ fn provider_output_limit(inner: &dyn LlmProvider, model: Option<&str>) -> Option
     inner.output_limit(model.unwrap_or_else(|| inner.model_id()))
 }
 
+/// Classify only the envelopes written by `ProviderError`'s Display impl.
+/// Streaming adapters expose rendered errors here, so only the leading status
+/// token is authoritative. Provider body text must never supply a status or
+/// override the envelope.
 fn is_permanent_stream_error(message: &str) -> bool {
     if message.starts_with("authentication failed for provider ") {
         return true;
@@ -238,8 +238,9 @@ impl LlmProvider for RetryProvider {
             let limit_before = provider_output_limit(self.inner.as_ref(), request.model.as_deref());
             match self.inner.complete_reporting(request.clone(), report).await {
                 Ok(response) => return Ok(response),
-                Err(_)
-                    if !resent_at_learned_limit
+                Err(error)
+                    if !matches!(error, ProviderError::ClientUnavailable { .. })
+                        && !resent_at_learned_limit
                         && request.max_tokens.is_none()
                         && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
                             != limit_before =>
@@ -280,8 +281,9 @@ impl LlmProvider for RetryProvider {
                 .await
             {
                 Ok(response) => return Ok(response),
-                Err(_)
-                    if !resent_at_learned_limit
+                Err(error)
+                    if !matches!(error, ProviderError::ClientUnavailable { .. })
+                        && !resent_at_learned_limit
                         && request.max_tokens.is_none()
                         && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
                             != limit_before =>
@@ -357,7 +359,7 @@ impl LlmProvider for RetryProvider {
                 let mut stream = inner.stream(request.clone());
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
-                let mut retryable_error = None;
+                let mut failure = None;
 
                 while let Some(chunk) = tokio::select! {
                     () = tx.closed() => return,
@@ -376,6 +378,9 @@ impl LlmProvider for RetryProvider {
                             {
                                 return;
                             }
+                        }
+                        StreamChunk::ProviderClientUnavailable { message } => {
+                            settle_attempt(&tx, &mut attempt_record, false, Some(message.clone()));
                         }
                         StreamChunk::Error { message }
                         | StreamChunk::ProviderAnomaly { message } => {
@@ -405,12 +410,14 @@ impl LlmProvider for RetryProvider {
                                 }
                             }
                         }
-                        StreamChunk::Error { message } if !output_started => {
-                            retryable_error = Some((message, false));
+                        StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }
+                            if !output_started =>
+                        {
+                            failure = Some(chunk);
                             break;
                         }
-                        StreamChunk::ProviderAnomaly { message } if !output_started => {
-                            retryable_error = Some((message, true));
+                        StreamChunk::ProviderClientUnavailable { .. } => {
+                            failure = Some(chunk);
                             break;
                         }
                         StreamChunk::ProviderAnomaly { message } => {
@@ -463,7 +470,7 @@ impl LlmProvider for RetryProvider {
                     }
                 }
 
-                let Some((message, is_anomaly)) = retryable_error else {
+                let Some(terminal) = failure else {
                     settle_attempt(&tx, &mut attempt_record, sends, None);
                     if let Some(retry_attempt) = active_retry.take()
                         && tx
@@ -485,7 +492,7 @@ impl LlmProvider for RetryProvider {
                     return;
                 };
 
-                if !is_anomaly
+                if matches!(terminal, StreamChunk::Error { .. })
                     && !resent_at_learned_limit
                     && request.max_tokens.is_none()
                     && provider_output_limit(inner.as_ref(), request.model.as_deref())
@@ -495,10 +502,12 @@ impl LlmProvider for RetryProvider {
                     continue;
                 }
 
-                if attempt >= config.max_retries
-                    || !sends
-                    || (!is_anomaly && is_permanent_stream_error(&message))
-                {
+                let permanent = match &terminal {
+                    StreamChunk::Error { message } => is_permanent_stream_error(message),
+                    StreamChunk::ProviderClientUnavailable { .. } => true,
+                    _ => false,
+                };
+                if attempt >= config.max_retries || !sends || permanent {
                     if let Some(retry_attempt) = active_retry.take()
                         && tx
                             .send(StreamChunk::ProviderRetrySettled {
@@ -511,11 +520,6 @@ impl LlmProvider for RetryProvider {
                     {
                         return;
                     }
-                    let terminal = if is_anomaly {
-                        StreamChunk::ProviderAnomaly { message }
-                    } else {
-                        StreamChunk::Error { message }
-                    };
                     if tx.send(terminal).is_err() {
                         return;
                     }
@@ -829,6 +833,48 @@ mod tests {
                 message: reason.to_owned()
             })
         );
+    }
+
+    #[tokio::test]
+    async fn unavailable_client_settles_once_as_not_sent_across_routes() {
+        let (primary, mut primary_chunks, _) = ControlledProvider::new();
+        let (fallback, _fallback_chunks, _) = ControlledProvider::new();
+        let message = ProviderError::ClientUnavailable {
+            provider: "primary".into(),
+            message: "no CA certificates".into(),
+        }
+        .to_string();
+        primary_chunks
+            .send(StreamChunk::ProviderClientUnavailable {
+                message: message.clone(),
+            })
+            .await
+            .unwrap();
+
+        let provider = crate::failover::FailoverProvider::with_defaults(vec![
+            Arc::new(RetryProvider::new(primary, zero_backoff())),
+            Arc::new(RetryProvider::new(fallback, zero_backoff())),
+        ]);
+        let chunks: Vec<_> = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.stream(completion_req()).collect(),
+        )
+        .await
+        .expect("a local client failure must terminate the stream");
+
+        let [
+            StreamChunk::ProviderAttempt(open),
+            StreamChunk::ProviderAttempt(settled),
+            StreamChunk::ProviderClientUnavailable { message: terminal },
+        ] = chunks.as_slice()
+        else {
+            panic!("expected a single attempt and the original error, got {chunks:?}");
+        };
+        assert_eq!(open.outcome, ProviderAttemptOutcome::Outstanding);
+        assert_eq!(open.id, settled.id);
+        assert_eq!(settled.outcome, ProviderAttemptOutcome::NotSent);
+        assert_eq!(settled.error.as_deref(), Some(message.as_str()));
+        assert_eq!(terminal, &message);
     }
 
     #[tokio::test]

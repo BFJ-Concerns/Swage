@@ -3,7 +3,7 @@ use futures::{Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
-use swage_core::{ProviderAttemptDestination, ProviderError};
+use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
 
 use crate::provider::spawn_stream_forwarder;
 
@@ -30,6 +30,16 @@ pub(crate) fn build_provider_client(
             provider: provider_id.to_owned(),
             message: error_chain(&error),
         })
+}
+
+pub(crate) fn client_build_failure(error: ProviderError) -> StreamChunk {
+    let message = error.to_string();
+    match error {
+        ProviderError::ClientUnavailable { .. } => {
+            StreamChunk::ProviderClientUnavailable { message }
+        }
+        _ => StreamChunk::Error { message },
+    }
 }
 
 /// `error` with each cause behind it, which is where reqwest keeps the

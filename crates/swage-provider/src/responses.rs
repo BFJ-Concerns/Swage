@@ -827,14 +827,12 @@ impl ResponsesProvider {
         body: &ResponsesRequest,
         report: &CallReport<'_>,
     ) -> Result<ResponsesResponse, ProviderError> {
+        let client = self.make_http_client(false)?;
         report(CallObservation::RequestSent {
             model: body.model.clone(),
             request: Self::request_document(body, false),
         });
-        let response: ResponsesResponse = self
-            .make_http_client(false)?
-            .post_json(RESPONSES_PATH, body)
-            .await?;
+        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, body).await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -978,9 +976,7 @@ impl LlmProvider for ResponsesProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: error.to_string(),
-                    });
+                    let _ = tx.send(crate::http::client_build_failure(error));
                     return;
                 }
             };

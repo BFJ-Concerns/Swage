@@ -1438,14 +1438,13 @@ impl AnthropicProvider {
         body: &MessagesRequest,
         report: &CallReport<'_>,
     ) -> Result<MessagesResponse, ProviderError> {
+        let client = self.make_http_client(false)?;
         report(CallObservation::RequestSent {
             model: body.model.clone(),
             request: Self::request_document(body, temperature, false),
         });
-        let result: Result<MessagesResponse, _> = self
-            .make_http_client(false)?
-            .post_json(ANTHROPIC_MESSAGES_PATH, body)
-            .await;
+        let result: Result<MessagesResponse, _> =
+            client.post_json(ANTHROPIC_MESSAGES_PATH, body).await;
         match &result {
             Ok(response) => {
                 if let Some(model) = &response.model {
@@ -1661,9 +1660,7 @@ impl LlmProvider for AnthropicProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: error.to_string(),
-                    });
+                    let _ = tx.send(crate::http::client_build_failure(error));
                     return;
                 }
             };
