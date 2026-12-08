@@ -481,7 +481,7 @@ impl
             model: model.model_id.clone(),
             base_url,
             provider_id: Some(model.provider_id.clone()),
-            reasoning_replay: model.capabilities.reasoning_replay,
+            reasoning_replay: model.declared_reasoning_replay(),
             accepts_supplied_reasoning: model.accepts_supplied_reasoning(&provider.protocol).answer,
             reads_images: model.reads_images(&provider.protocol).answer,
         })

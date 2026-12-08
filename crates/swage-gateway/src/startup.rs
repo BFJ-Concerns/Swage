@@ -1282,7 +1282,7 @@ impl EntryServing {
     ) -> Self {
         let accepts = model.accepts_supplied_reasoning(protocol);
         Self {
-            reasoning_replay: model.capabilities.reasoning_replay,
+            reasoning_replay: model.declared_reasoning_replay(),
             refused_reasoning: (!accepts.answer).then(|| {
                 crate::completion_record::RefusedReasoning {
                     model: key.to_owned(),
@@ -3195,10 +3195,10 @@ mod tests {
         assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
     }
 
-    /// Each model's provider is built with the model's own reasoning
-    /// setting: on OpenAI Responses an explicit reach asks for the reasoning
-    /// it sends back even of a model the gateway does not know to reason,
-    /// and `off` stops the ask even for one it does.
+    /// Each model's provider is built with the model's reasoning setting,
+    /// its own or else its listing's: on OpenAI Responses an explicit reach
+    /// asks for the reasoning it sends back even of a model the gateway does
+    /// not know to reason, and `off` stops the ask even for one it does.
     #[tokio::test(flavor = "multi_thread")]
     async fn each_models_provider_asks_for_reasoning_as_the_model_is_set() {
         let storage =
@@ -3234,6 +3234,16 @@ mod tests {
                         "known".to_string(),
                         set("gpt-6.2-sol", swage_config::ReasoningReplay::Off),
                     ),
+                    (
+                        "listed".to_string(),
+                        ModelEndpointConfig {
+                            listed: swage_config::ListedCapabilities {
+                                reasoning_replay: Some(swage_config::ReasoningReplay::ToolRounds),
+                                ..Default::default()
+                            },
+                            ..model("house", "listed-model")
+                        },
+                    ),
                 ]
                 .into_iter()
                 .collect(),
@@ -3263,6 +3273,10 @@ mod tests {
             include("gpt-6.2-sol").as_array().is_none_or(Vec::is_empty),
             "{}",
             include("gpt-6.2-sol")
+        );
+        assert_eq!(
+            include("listed-model"),
+            serde_json::json!(["reasoning.encrypted_content"])
         );
     }
 

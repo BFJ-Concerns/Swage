@@ -173,6 +173,15 @@ impl ModelEndpointConfig {
         self.reasoning_replay_in_force(protocol, drawn).value
     }
 
+    /// How far the model's earlier reasoning is sent back where the model
+    /// or its listing decides it: the model's own setting, else what its
+    /// provider's listing declares. `None` leaves it to the adapter.
+    pub fn declared_reasoning_replay(&self) -> Option<ReasoningReplay> {
+        self.capabilities
+            .reasoning_replay
+            .or(self.listed.reasoning_replay)
+    }
+
     /// [`Self::reasoning_replay`] with where it comes from. A drawn default
     /// is reported as the protocol's, since neither the model nor its
     /// listing decided it.
