@@ -760,6 +760,38 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
+        let protocol = config
+            .providers
+            .entries
+            .get(&model.provider_id)
+            .map(|provider| &provider.protocol);
+        if let Some(protocol) = protocol
+            && model.capabilities.reasoning_replay.is_some()
+            && !protocol.supports_reasoning_replay()
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.capabilities.reasoning_replay")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "model '{model_id}' sets how far earlier reasoning is sent back, but its provider cannot send reasoning back; remove the setting"
+                    ),
+                },
+            ));
+        }
+        if let (Some(protocol), Some(effort)) = (protocol, model.capabilities.effort.as_ref())
+            && !protocol.carries_effort(effort)
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.capabilities.effort")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "model '{model_id}' declares an effort control its provider's requests cannot carry; declare named levels for an Anthropic or OpenAI provider, a thinking budget for a Google one, or leave it unset"
+                    ),
+                },
+            ));
+        }
         if let Some(preset) = model.generation_preset.as_deref()
             && !config.generation.presets.contains_key(preset)
         {
@@ -2568,6 +2600,76 @@ message_ttl_secs = 86400
             }),
             "{problems:?}"
         );
+    }
+
+    fn problems_for_model_on(
+        protocol: crate::Protocol,
+        capabilities: crate::ModelCapabilitiesConfig,
+    ) -> Vec<String> {
+        let mut config = ResolvedConfig::default();
+        config.models.default = "m".into();
+        config.models.entries.insert(
+            "m".into(),
+            crate::ModelEndpointConfig {
+                provider_id: "p".into(),
+                model_id: "m".into(),
+                capabilities,
+                ..Default::default()
+            },
+        );
+        config.providers.entries.insert(
+            "p".into(),
+            crate::ProviderEndpointConfig {
+                protocol,
+                base_url: Some("https://plugin.example".into()),
+                adapter: Some("providers.example".into()),
+                ..Default::default()
+            },
+        );
+        validate_resolved_catalog_references(&config, Path::new("config.toml"))
+            .into_iter()
+            .filter_map(|problem| problem.field_path)
+            .collect()
+    }
+
+    #[test]
+    fn earlier_reasoning_is_refused_where_the_provider_cannot_send_it_back() {
+        let replay = || crate::ModelCapabilitiesConfig {
+            reasoning_replay: Some(crate::ReasoningReplay::ToolRounds),
+            ..Default::default()
+        };
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::Plugin, replay()),
+            ["models.entries.m.capabilities.reasoning_replay"]
+        );
+        assert!(problems_for_model_on(crate::Protocol::Anthropic, replay()).is_empty());
+    }
+
+    #[test]
+    fn an_effort_control_the_adapter_would_drop_is_refused() {
+        use swage_protocol::client::settings::{Effort, EffortCapability};
+        let budget = || crate::ModelCapabilitiesConfig {
+            effort: Some(EffortCapability::Budget {
+                min_tokens: 128,
+                max_tokens: 4096,
+                can_disable: true,
+            }),
+            ..Default::default()
+        };
+        let levels = || crate::ModelCapabilitiesConfig {
+            effort: Some(EffortCapability::Levels {
+                levels: vec![Effort::Low, Effort::High],
+                can_disable: false,
+            }),
+            ..Default::default()
+        };
+        let effort = ["models.entries.m.capabilities.effort"];
+        assert_eq!(problems_for_model_on(crate::Protocol::Anthropic, budget()), effort);
+        assert_eq!(problems_for_model_on(crate::Protocol::OpenAi, budget()), effort);
+        assert_eq!(problems_for_model_on(crate::Protocol::Google, levels()), effort);
+        assert!(problems_for_model_on(crate::Protocol::Anthropic, levels()).is_empty());
+        assert!(problems_for_model_on(crate::Protocol::Google, budget()).is_empty());
+        assert!(problems_for_model_on(crate::Protocol::Plugin, budget()).is_empty());
     }
 
     #[test]

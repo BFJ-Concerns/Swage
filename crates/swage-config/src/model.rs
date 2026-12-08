@@ -181,6 +181,27 @@ impl Protocol {
         }
     }
 
+    /// Whether this protocol's adapter puts the effort control `capability`
+    /// describes into a request. The Anthropic and OpenAI-family adapters
+    /// send a named level, Gemini a thinking budget, and Codex a named level
+    /// with no off switch; a plugin's adapter is handed the resolved control
+    /// whatever its shape. A capability the adapter would drop is one the
+    /// product cannot honour.
+    pub fn carries_effort(&self, capability: &swage_core::EffortCapability) -> bool {
+        use swage_core::EffortCapability;
+
+        match (self, capability) {
+            (_, EffortCapability::None) | (Self::Plugin, _) => true,
+            (
+                Self::OpenAi | Self::OpenAiResponses | Self::Anthropic | Self::OpenRouter,
+                EffortCapability::Levels { .. },
+            ) => true,
+            (Self::Google, EffortCapability::Budget { .. }) => true,
+            (Self::Codex, EffortCapability::Levels { can_disable, .. }) => !can_disable,
+            _ => false,
+        }
+    }
+
     pub fn default_reasoning_replay(&self) -> ReasoningReplay {
         if self.supports_reasoning_replay() {
             ReasoningReplay::EveryRequest
