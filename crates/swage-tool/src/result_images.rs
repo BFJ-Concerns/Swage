@@ -116,23 +116,28 @@ pub struct ImageReach {
 }
 
 impl ImageReach {
-    /// Each root as configured, beside the place it names with every link
-    /// in it resolved. The tool-output root is resolved through its base
-    /// directory alone, so a link put in its place reaches nothing.
+    /// Each root as an absolute configured spelling, beside the place it
+    /// names with every link in it resolved. The tool-output root is
+    /// resolved through its base directory alone, so a link put in its
+    /// place reaches nothing. A root that cannot be resolved, being missing
+    /// or unsearchable, keeps its configured spelling for both, so a file
+    /// named under it fails as unreadable rather than as ungranted.
     fn roots(&self) -> Vec<(PathBuf, PathBuf)> {
-        let tool_output = self.tool_output.as_ref().and_then(|base| {
-            let canonical = base.canonicalize().ok()?;
-            Some((
-                base.join(crate::context::TOOL_OUTPUT_ROOT),
+        let resolved = |root: &Path| {
+            let spelled = absolute_normal(root).unwrap_or_else(|| root.to_owned());
+            let canonical = root.canonicalize().unwrap_or_else(|_| spelled.clone());
+            (spelled, canonical)
+        };
+        let tool_output = self.tool_output.as_deref().map(|base| {
+            let (spelled, canonical) = resolved(base);
+            (
+                spelled.join(crate::context::TOOL_OUTPUT_ROOT),
                 canonical.join(crate::context::TOOL_OUTPUT_ROOT),
-            ))
+            )
         });
         std::iter::once(&self.working_directory)
             .chain(&self.readable)
-            .filter_map(|root| {
-                let canonical = root.canonicalize().ok()?;
-                Some((root.clone(), canonical))
-            })
+            .map(|root| resolved(root))
             .chain(tool_output)
             .collect()
     }
@@ -140,19 +145,31 @@ impl ImageReach {
     /// The path `path` names beneath the resolved root that holds it, with
     /// nothing below that root resolved: the file is then opened without
     /// following a link, so a link anywhere below the root is refused
-    /// rather than followed.
+    /// rather than followed. A path that goes up with `..` is refused,
+    /// since below a link `..` leads somewhere other than its spelling.
     fn resolve(&self, path: &str) -> Result<PathBuf, &'static str> {
         let path = Path::new(path);
+        if path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+        {
+            return Err("its path goes up a directory with `..`");
+        }
         let joined = if path.is_absolute() {
             path.to_owned()
         } else {
             self.working_directory.join(path)
         };
-        let named = lexically_normal(&joined).ok_or("no file is there to read")?;
+        let named = absolute_normal(&joined).ok_or("no file is there to read")?;
         let private: Vec<PathBuf> = self
             .private
             .iter()
-            .map(|place| place.canonicalize().unwrap_or_else(|_| place.clone()))
+            .flat_map(|place| {
+                [
+                    absolute_normal(place).unwrap_or_else(|| place.clone()),
+                    place.canonicalize().unwrap_or_else(|_| place.clone()),
+                ]
+            })
             .collect();
         let mut within = false;
         for (root, canonical) in self.roots() {
@@ -164,10 +181,11 @@ impl ImageReach {
             };
             within = true;
             let resolved = canonical.join(below);
-            if !private
-                .iter()
-                .any(|place| resolved.starts_with(place) && !canonical.starts_with(place))
-            {
+            let spelled = root.join(below);
+            if !private.iter().any(|place| {
+                (resolved.starts_with(place) || spelled.starts_with(place))
+                    && !(canonical.starts_with(place) || root.starts_with(place))
+            }) {
                 return Ok(resolved);
             }
         }
@@ -297,12 +315,13 @@ fn read_image(path: &Path, limit: Option<u64>) -> Result<Vec<u8>, &'static str> 
     Ok(bytes)
 }
 
-/// `path` with each `.` dropped and each `..` taking back the name before
-/// it, judged on the names alone; `None` where a `..` climbs above the root.
-fn lexically_normal(path: &Path) -> Option<PathBuf> {
+/// `path` made absolute against the process's directory, with each `.`
+/// dropped and each `..` taking back the name before it, judged on the
+/// names alone; `None` where a `..` climbs above the root.
+fn absolute_normal(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let mut normal = PathBuf::new();
-    for component in path.components() {
+    for component in std::path::absolute(path).ok()?.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -577,8 +596,8 @@ mod tests {
         assert_eq!(images[0].data, None);
     }
 
-    /// A relative path that climbs out of the working directory is judged by
-    /// where it ends, and one through a link inside it is not followed.
+    /// A path that goes up with `..` is refused, and one through a link
+    /// inside the working directory is not followed.
     #[cfg(unix)]
     #[test]
     fn a_relative_path_is_judged_by_where_it_leads() {
@@ -587,17 +606,90 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(parent.path().join("shot.png"), png(1, 1)).unwrap();
         std::os::unix::fs::symlink(parent.path(), workspace.join("up")).unwrap();
-        let mut result = json!({"images": [{"path": "../shot.png"}, {"path": "up/shot.png"}]});
+        std::fs::create_dir(workspace.join("shots")).unwrap();
+        std::fs::write(workspace.join("shot.png"), png(1, 1)).unwrap();
+        std::os::unix::fs::symlink(workspace.join("shots"), parent.path().join("linked")).unwrap();
+        std::os::unix::fs::symlink(parent.path().join("linked"), workspace.join("linked")).unwrap();
+        let mut result = json!({"images": [
+            {"path": "../shot.png"},
+            {"path": "up/shot.png"},
+            {"path": "linked/../shot.png"},
+        ]});
 
         assert!(take_result_images(&mut result, &reach(&workspace)).is_empty());
         assert_eq!(
             result["images"][0]["not_attached"],
-            "it lies outside the call's working directory, tool output and granted paths"
+            "its path goes up a directory with `..`"
         );
         assert_eq!(
             result["images"][1]["not_attached"],
             "it could not be opened"
         );
+        assert_eq!(
+            result["images"][2]["not_attached"],
+            "its path goes up a directory with `..`"
+        );
+    }
+
+    /// A working directory configured relative to the process is read
+    /// through, whatever its spelling climbs through on the way.
+    #[test]
+    fn a_relative_working_directory_reaches_its_images() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot.png"), png(1, 1)).unwrap();
+        let here = std::path::absolute(".").unwrap();
+        let mut relative = PathBuf::new();
+        for _ in here.components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(dir.path().strip_prefix("/").unwrap());
+        let mut result = json!({"images": [{"path": "shot.png"}]});
+
+        assert_eq!(
+            take_result_images(&mut result, &reach(&relative)).len(),
+            1,
+            "{result}"
+        );
+    }
+
+    /// A file under a granted location that is no longer there is reported
+    /// as missing, not as lying outside the call's grants.
+    #[test]
+    fn a_missing_granted_location_reports_the_missing_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        let granted = tempfile::tempdir().unwrap();
+        let gone = granted.path().join("gone");
+        let mut reach = reach(workspace.path());
+        reach.readable.push(gone.clone());
+        let mut result = json!({"images": [{"path": gone.join("shot.png").to_string_lossy()}]});
+
+        assert!(take_result_images(&mut result, &reach).is_empty());
+        assert_eq!(
+            result["images"][0]["not_attached"],
+            "no file is there to read"
+        );
+    }
+
+    /// A screenshot saved in tool output beneath a broad workspace is read
+    /// through the tool-output root, even when the private data root that
+    /// holds it is a link to somewhere else.
+    #[cfg(unix)]
+    #[test]
+    fn tool_output_in_a_linked_private_place_is_read_through_its_own_root() {
+        let home = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let data = home.path().join("swage-data");
+        std::os::unix::fs::symlink(store.path(), &data).unwrap();
+        let output = store.path().join(crate::context::TOOL_OUTPUT_ROOT);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("shot.png"), png(1, 1)).unwrap();
+        let mut reach = reach(home.path());
+        reach.private.push(data.clone());
+        reach.tool_output = Some(data.clone());
+        let named = data.join(crate::context::TOOL_OUTPUT_ROOT).join("shot.png");
+        let mut result = json!({"images": [{"path": named.to_string_lossy()}]});
+
+        assert_eq!(take_result_images(&mut result, &reach).len(), 1, "{result}");
     }
 
     /// The opener refuses a link at the file and at any directory on its
