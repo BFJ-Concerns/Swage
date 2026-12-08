@@ -300,7 +300,9 @@ describe("SettingsPage", () => {
     expect(select.selectedOptions[0].textContent).toBe("Maximum (unavailable)");
     choose(select, "xhigh");
     await waitForSaveCall();
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[model].default_effort).toBe("xhigh");
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(sent.models[model].default_effort).toBe("xhigh");
+    expect(sent).not.toHaveProperty("model_effort_levels");
   });
 
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {
