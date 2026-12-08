@@ -66,6 +66,12 @@ impl TiktokenTokeniser {
         self.counts_supplied_reasoning = accepts;
         self
     }
+
+    /// Whether the model this tokeniser counts for accepts supplied
+    /// reasoning, so that it counts.
+    pub fn counts_supplied_reasoning(&self) -> bool {
+        self.counts_supplied_reasoning
+    }
 }
 
 /// Returns true when the model name warrants the o200k_base encoding.

@@ -482,8 +482,9 @@ what such a plugin can do, and a plugin reads both with `swage.model()`:
   not produce. Where it does, each adapter sends the reasoning in its
   provider's own form; where it does not, the reasoning is left out and the
   turn's record says why. Supplied reasoning takes room in the turn's
-  context budget only where the model accepts it, so reasoning that will
-  be left out never costs the conversation earlier history.
+  context budget, and counts towards the compaction threshold, only where
+  the model accepts it, so reasoning that will be left out never costs the
+  conversation earlier history.
 
   Reasoning can be supplied wherever a plugin returns messages: a step
   around the model call, a step before or after the context program, or a

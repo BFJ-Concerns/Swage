@@ -1894,13 +1894,20 @@ async fn succession_shadows(
 /// The tokeniser a turn's context is assembled and budgeted with, for the
 /// model `config` serves the turn with. Reasoning a step supplies is sent
 /// only to a model that accepts it, so only there does it take room in the
-/// budget; a turn whose model is not in the catalogue counts it.
+/// budget.
 pub(crate) fn assembly_tokeniser(config: &swage_config::ResolvedConfig) -> TiktokenTokeniser {
-    TiktokenTokeniser::new(config.default_model_id()).for_supplied_reasoning(
-        config
-            .session_model()
-            .is_none_or(|model| model.accepts_supplied_reasoning.answer),
-    )
+    TiktokenTokeniser::new(config.default_model_id())
+        .for_supplied_reasoning(accepts_supplied_reasoning(config))
+}
+
+/// Whether the model `config` serves a turn with accepts reasoning a step
+/// supplies: the one answer every measure of the turn's context reads. A
+/// model not in the catalogue is taken to accept it, which errs towards
+/// compacting early rather than overflowing.
+pub(crate) fn accepts_supplied_reasoning(config: &swage_config::ResolvedConfig) -> bool {
+    config
+        .session_model()
+        .is_none_or(|model| model.accepts_supplied_reasoning.answer)
 }
 
 #[cfg(test)]

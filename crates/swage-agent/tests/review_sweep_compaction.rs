@@ -212,6 +212,7 @@ async fn non_text_and_tool_payloads_use_native_counting_while_exact_limit_and_er
             &threshold,
             &provider,
             None,
+            swage_agent::compaction::SuppliedReasoning::Sent,
             false,
         )
         .await
@@ -224,6 +225,7 @@ async fn non_text_and_tool_payloads_use_native_counting_while_exact_limit_and_er
             &threshold,
             &provider,
             None,
+            swage_agent::compaction::SuppliedReasoning::Sent,
             false,
         )
         .await
@@ -236,6 +238,7 @@ async fn non_text_and_tool_payloads_use_native_counting_while_exact_limit_and_er
             &threshold,
             &provider,
             None,
+            swage_agent::compaction::SuppliedReasoning::Sent,
             false,
         )
         .await
@@ -257,6 +260,7 @@ async fn non_text_and_tool_payloads_use_native_counting_while_exact_limit_and_er
         Uuid::new_v4(),
         None,
         None,
+        swage_agent::compaction::SuppliedReasoning::Sent,
         false,
         None,
     )

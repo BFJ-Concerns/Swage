@@ -1868,11 +1868,14 @@ impl Agent {
             self.config.approval_prompts_enabled,
         );
 
+        let supplied_reasoning =
+            crate::compaction::SuppliedReasoning::for_model(self.config.accepts_supplied_reasoning);
         let threshold_evaluation = crate::compaction::exceeds_threshold_with_model(
             &request.assembled_context,
             &self.config.compaction_threshold,
             self.provider.as_ref(),
             self.config.model_id.as_deref(),
+            supplied_reasoning,
             false,
         )
         .await;
@@ -1885,6 +1888,7 @@ impl Agent {
                 thread_id,
                 compaction_focus.as_deref(),
                 self.config.model_id.as_deref(),
+                supplied_reasoning,
                 threshold_evaluation.native_breach,
                 self.compaction_summariser.as_deref(),
             )

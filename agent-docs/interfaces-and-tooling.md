@@ -516,8 +516,12 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
   `ChatMessage::supplied_reasoning_token_estimate` only where the session
   model accepts supplied reasoning
   (`TiktokenTokeniser::for_supplied_reasoning`), so reasoning the request
-  will leave out drops no history. The agent's own compaction estimate
-  still counts it.
+  will leave out drops no history. The same answer
+  (`turn::accepts_supplied_reasoning`) reaches the agent runtime as
+  `AgentConfig::accepts_supplied_reasoning`, and its compaction and the
+  succession threshold check measure the messages as sent
+  (`compaction::SuppliedReasoning`): the byte bound, the provider's count and
+  the estimate alike.
 - `ResolvedConfig::session_model()` gives the `SessionModel` that
   `swage.model()` answers.
 
