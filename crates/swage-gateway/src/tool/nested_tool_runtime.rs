@@ -366,7 +366,8 @@ impl NestedToolRuntime {
     ///
     /// What the call is handed to execution as is written onto its record
     /// (`record_id`) at the handover, so a Stop that drops the call still
-    /// leaves its record saying what it ran as.
+    /// leaves its record saying what it ran as; while the call waits on a
+    /// location question, having done nothing, the record holds none.
     ///
     /// The dispatcher's hook sees the call once, on its first dispatch.
     /// Every question after that is about the call as the hook left it —
@@ -471,6 +472,17 @@ impl NestedToolRuntime {
                         action = (admitted.tool, admitted.arguments);
                     }
                     reviewed = true;
+                    // It came back from execution having done nothing, and
+                    // waits on the location: a Stop now settles a call that
+                    // did not run, so its record holds no handover until it
+                    // is handed over again.
+                    if let Err(error) = self
+                        .storage
+                        .record_tool_call_handover(record_id, None)
+                        .await
+                    {
+                        tracing::warn!(%error, %record_id, "could not withdraw a waiting call's handover");
+                    }
                     let root = self
                         .reach_location(
                             ctx,
@@ -1425,6 +1437,137 @@ mod tests {
             }),
             "the stopped call says what it ran as"
         );
+    }
+
+    /// A nested call a hook rewrote, stopped while its rewrite waits on a
+    /// location question, did nothing: its stopped turn settles it with no
+    /// invocation handed over, and the audit does not say it ran.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rewritten_nested_call_stopped_at_its_location_question_did_not_run() {
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_storage::store::AuditStore;
+        use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+
+        struct ReadElsewhere(PathBuf);
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolCallHook for ReadElsewhere {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: "file_read".into(),
+                    params: json!({ "path": self.0 }),
+                }
+            }
+        }
+
+        /// Never answers, and says when it is asked.
+        struct Unanswered(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl swage_tool::question::AskQuestion for Unanswered {
+            async fn ask(
+                &self,
+                _: swage_tool::question::ToolQuestion,
+            ) -> Result<
+                swage_protocol::client::question::AnswerScope,
+                swage_tool::question::QuestionError,
+            > {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (workspace, outside) = (root.join("ws"), root.join("outside"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("notes.txt"), "elsewhere").unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher = crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
+            &swage_config::ResolvedConfig::default(),
+            crate::tool::shell::ShellEnvironment::Constructed,
+        ))
+        .with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: PermissionPreset::Workspace,
+                sandbox_enabled: false,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: TurnAttendance::Attended,
+            sandboxed: false,
+        })
+        .with_execution_strategy(Arc::new(
+            crate::tool_executor::GatewayExecutionStrategy::new(
+                None,
+                ws_tx.clone(),
+                None,
+                Arc::new(crate::secret::SecretManager::new(
+                    Arc::clone(&storage) as Arc<dyn Storage>
+                )),
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                None,
+            ),
+        ))
+        .with_call_hook(Arc::new(ReadElsewhere(outside.join("notes.txt"))));
+        let mut context = parent_context(turn_id);
+        context.working_directory = workspace.clone();
+        context.allowed_paths = vec![workspace.clone()];
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let runtime = NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&context),
+        )
+        .with_questions(Some(Arc::new(Unanswered(Arc::clone(&asked)))));
+
+        let call = tokio::spawn(async move {
+            runtime
+                .dispatch_tool("file_list", json!({ "path": workspace }))
+                .await
+        });
+        asked.notified().await;
+        // Stop drops the running program, and the call with it.
+        call.abort();
+        let _ = call.await;
+        storage
+            .settle_started_tool_calls(
+                turn_id,
+                swage_storage::store::CANCELLED_TOOL_RESULT,
+                swage_storage::store::CANCELLED_TOOL_STATUS,
+            )
+            .await
+            .unwrap();
+
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(call.status.as_deref(), Some("cancelled"));
+        assert_eq!(
+            call.admitted_as, None,
+            "a call stopped while it waited on its location ran nothing"
+        );
+        let summaries: Vec<_> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "tool_call")
+            .map(|event| event.summary)
+            .collect();
+        assert_eq!(summaries, ["tool file_list cancelled"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

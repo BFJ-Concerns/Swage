@@ -255,13 +255,14 @@ impl ToolCallStore for SqliteStorage {
     async fn record_tool_call_handover(
         &self,
         id: Uuid,
-        admitted_as: swage_protocol::client::conversation::ToolInvocation,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError> {
         let id = id.to_string();
-        let mut admitted_tool = admitted_as.tool;
-        let mut admitted_arguments = admitted_as.arguments.to_string();
-        self.mask(&mut admitted_tool);
-        self.mask(&mut admitted_arguments);
+        let (mut admitted_tool, mut admitted_arguments) = admitted_as
+            .map(|call| (Some(call.tool), Some(call.arguments.to_string())))
+            .unwrap_or_default();
+        self.mask_option(&mut admitted_tool);
+        self.mask_option(&mut admitted_arguments);
         self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE tool_calls SET admitted_tool=?1, admitted_arguments=?2

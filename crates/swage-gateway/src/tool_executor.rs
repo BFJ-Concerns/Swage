@@ -183,7 +183,7 @@ impl GatewayToolContext {
         };
         if let Err(error) = self
             .storage
-            .record_tool_call_handover(raised.id, admitted)
+            .record_tool_call_handover(raised.id, Some(admitted))
             .await
         {
             tracing::warn!(%error, record_id = %raised.id, "could not record what a call was handed over as");
