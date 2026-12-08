@@ -2756,7 +2756,8 @@ mod tests {
             levels.sort();
             assert_eq!(&levels, expected, "{model}");
             for level in levels {
-                let (output_config, _) = anthropic_effort_controls(EffortControl::Level { level }, model);
+                let (output_config, _) =
+                    anthropic_effort_controls(EffortControl::Level { level }, model);
                 assert_eq!(
                     output_config.map(|config| config.effort),
                     Some(level.as_str()),
@@ -2773,7 +2774,10 @@ mod tests {
     /// sent without it; a model that takes adaptive thinking gets both.
     #[test]
     fn a_level_goes_without_adaptive_thinking_where_the_model_refuses_it() {
-        for (model, adaptive) in [("claude-opus-4-5-20251101", false), ("claude-opus-4-6", true)] {
+        for (model, adaptive) in [
+            ("claude-opus-4-5-20251101", false),
+            ("claude-opus-4-6", true),
+        ] {
             let provider = AnthropicProvider::new("key", model);
             let body = serde_json::to_value(provider.build_request_for_completion(
                 &effort_request(Some(resolved_for(model, Effort::Medium))),
