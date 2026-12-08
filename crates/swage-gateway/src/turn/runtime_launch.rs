@@ -29,19 +29,41 @@ pub(crate) fn effort_capability_for_model(
     catalogue_entry: &str,
     provider: Option<&dyn swage_provider::LlmProvider>,
 ) -> swage_core::EffortCapability {
-    use swage_config::Protocol;
-
     let entry = config.models.entries.get(catalogue_entry);
     let model = entry.map_or(catalogue_entry, |entry| &entry.model_id);
-    if let Some(declared) = entry.and_then(|entry| entry.capabilities.effort.clone()) {
-        return declared;
+    match entry.and_then(|entry| {
+        config
+            .providers
+            .entries
+            .get(&entry.provider_id)
+            .map(|endpoint| (endpoint, entry))
+    }) {
+        Some((endpoint, entry)) => served_effort_capability(
+            &endpoint.protocol,
+            model,
+            entry.capabilities.effort.clone(),
+        ),
+        None => entry
+            .and_then(|entry| entry.capabilities.effort.clone())
+            .or_else(|| provider.and_then(|provider| provider.effort_capability(model)))
+            .unwrap_or(swage_core::EffortCapability::None),
     }
-    match entry.and_then(|entry| config.providers.entries.get(&entry.provider_id)) {
-        Some(endpoint) if endpoint.protocol == Protocol::Codex => {
-            crate::codex::effort_capability(model)
-        }
-        Some(endpoint) => swage_provider::documented_effort_capability(&endpoint.protocol, model),
-        None => provider.and_then(|provider| provider.effort_capability(model)),
+}
+
+/// The effort control a request on `protocol` carries for `model`: the
+/// model's declared control where the protocol's adapter puts that shape in
+/// a request, else none; without a declaration, the control the adapter
+/// documents for the model.
+pub(crate) fn served_effort_capability(
+    protocol: &swage_config::Protocol,
+    model: &str,
+    declared: Option<swage_core::EffortCapability>,
+) -> swage_core::EffortCapability {
+    match declared {
+        Some(declared) if protocol.carries_effort(&declared) => Some(declared),
+        Some(_) => None,
+        None if *protocol == swage_config::Protocol::Codex => crate::codex::effort_capability(model),
+        None => swage_provider::documented_effort_capability(protocol, model),
     }
     .unwrap_or(swage_core::EffortCapability::None)
 }

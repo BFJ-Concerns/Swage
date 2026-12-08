@@ -49,6 +49,8 @@ import type { PluginSummary } from "./PluginSummary";
 import type { PostWorkflowRunEventRequest } from "./PostWorkflowRunEventRequest";
 import type { PostWorkflowRunEventResponse } from "./PostWorkflowRunEventResponse";
 import type { ProposeTurnGraphRequest } from "./ProposeTurnGraphRequest";
+import type { ProviderCapabilitiesRequest } from "./ProviderCapabilitiesRequest";
+import type { ProviderCapabilitiesResponse } from "./ProviderCapabilitiesResponse";
 import type { ProviderSignInState } from "./ProviderSignInState";
 import type { RecentSessionsResponse } from "./RecentSessionsResponse";
 import type { RelinkWorkspaceAttachmentRequest } from "./RelinkWorkspaceAttachmentRequest";
@@ -625,6 +627,11 @@ export async function discoverDraftProviderModels(id: string, body: SaveProvider
   if (q !== undefined) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ModelDiscoveryResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`, body);
+}
+
+/** Answer what a turn does with a provider's model rows, saved or draft. */
+export async function describeProviderCapabilities(body: ProviderCapabilitiesRequest): Promise<ProviderCapabilitiesResponse> {
+  return request<ProviderCapabilitiesResponse>("POST", `/api/settings/provider-capabilities`, body);
 }
 
 /** Read provider sign-in state. */

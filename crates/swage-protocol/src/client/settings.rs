@@ -578,6 +578,39 @@ pub struct ModelDiscoveryResponse {
     pub provider_id: String,
     pub models: Vec<DiscoveredModel>,
 }
+/// A provider's protocol and model rows as the Settings page holds them,
+/// saved or not, to be answered with what a turn on that provider does
+/// with each model.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCapabilitiesRequest {
+    pub protocol: ProviderProtocol,
+    /// Model rows keyed as in the catalogue.
+    pub models: BTreeMap<String, ModelCapabilitiesDraft>,
+}
+
+/// One model row: the model the provider serves, and the effort control the
+/// row declares, if it declares one.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct ModelCapabilitiesDraft {
+    pub model_id: String,
+    #[serde(default)]
+    pub effort: Option<EffortCapability>,
+}
+
+/// What a turn on the provider does with each model row.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProviderCapabilitiesResponse {
+    /// Whether the provider can be sent a model's earlier reasoning, and so
+    /// whether a row's earlier-reasoning setting can be honoured.
+    pub sends_earlier_reasoning: bool,
+    /// The effort levels each row's model is served at as asked, lowest
+    /// first; empty where the provider's requests carry no effort for it.
+    pub effort_levels: BTreeMap<String, Vec<Effort>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct RestartStatusResponse {

@@ -3818,6 +3818,30 @@
         },
         "type": "object"
       },
+      "ModelCapabilitiesDraft": {
+        "additionalProperties": false,
+        "description": "One model row: the model the provider serves, and the effort control the\nrow declares, if it declares one.",
+        "properties": {
+          "effort": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EffortCapability"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "model_id"
+        ],
+        "type": "object"
+      },
       "ModelCatalogueBaseline": {
         "additionalProperties": false,
         "description": "Providers, models, generation presets and defaults the Settings page\nread before editing.",
@@ -5025,6 +5049,51 @@
           "route_id",
           "started_at_ms",
           "outcome"
+        ],
+        "type": "object"
+      },
+      "ProviderCapabilitiesRequest": {
+        "additionalProperties": false,
+        "description": "A provider's protocol and model rows as the Settings page holds them,\nsaved or not, to be answered with what a turn on that provider does\nwith each model.",
+        "properties": {
+          "models": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelCapabilitiesDraft"
+            },
+            "description": "Model rows keyed as in the catalogue.",
+            "type": "object"
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/ProviderProtocol"
+          }
+        },
+        "required": [
+          "protocol",
+          "models"
+        ],
+        "type": "object"
+      },
+      "ProviderCapabilitiesResponse": {
+        "description": "What a turn on the provider does with each model row.",
+        "properties": {
+          "effort_levels": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/Effort"
+              },
+              "type": "array"
+            },
+            "description": "The effort levels each row's model is served at as asked, lowest\nfirst; empty where the provider's requests carry no effort for it.",
+            "type": "object"
+          },
+          "sends_earlier_reasoning": {
+            "description": "Whether the provider can be sent a model's earlier reasoning, and so\nwhether a row's earlier-reasoning setting can be honoured.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sends_earlier_reasoning",
+          "effort_levels"
         ],
         "type": "object"
       },
@@ -15630,6 +15699,38 @@
           }
         },
         "summary": "Save gateway settings."
+      }
+    },
+    "/api/settings/provider-capabilities": {
+      "post": {
+        "operationId": "describe_provider_capabilities",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderCapabilitiesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderCapabilitiesResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Answer what a turn does with a provider's model rows, saved or draft."
       }
     },
     "/api/settings/providers/{id}/models": {

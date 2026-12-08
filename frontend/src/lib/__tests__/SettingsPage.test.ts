@@ -25,6 +25,10 @@ import type { PluginSummary } from "../protocol/PluginSummary";
 import { makeSchedule } from "./fixtures/schedules";
 
 vi.mock("../api/settings", () => ({
+  describeProviderCapabilities: vi.fn(async (request: { protocol: string }) => ({
+    sends_earlier_reasoning: request.protocol !== "plugin" && request.protocol !== "codex",
+    effort_levels: {},
+  })),
   fetchInstallSecuritySettings: vi.fn(),
   saveInstallSecuritySettings: vi.fn(),
   discoverModels: vi.fn(),
@@ -392,6 +396,51 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(document.body.textContent).toContain("MixedCase-Model");
     expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).toBeNull();
+  });
+
+  it("shows a just-added model's effort levels before the page saves", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
+    vi.mocked(settingsApi.saveSettings).mockImplementation(() => new Promise(() => {}));
+    vi.mocked(settingsApi.describeProviderCapabilities).mockImplementation(async (request) => ({
+      sends_earlier_reasoning: true,
+      effort_levels: Object.fromEntries(Object.entries(request.models)
+        .map(([key, model]) => [key, model.model_id === "added-model" ? ["low", "xhigh"] : []])),
+    }));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
+      input.value = "added-model";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => buttonNamed("+Add model").click());
+    await vi.waitFor(() => {
+      const select = document.querySelector<HTMLSelectElement>('select[aria-label$="added-model"][aria-label^="Default effort"]');
+      expect(Array.from(select?.options ?? []).map(option => option.textContent)).toEqual(["No effort", "Low", "Extra high"]);
+    });
+    const asked = vi.mocked(settingsApi.describeProviderCapabilities).mock.calls.at(-1)![0];
+    expect(asked.protocol).toBe("openai");
+    expect(Object.values(asked.models).map(model => model.model_id).sort()).toEqual(["MixedCase-Model", "added-model"]);
+  });
+
+  it("drops a model's earlier-reasoning setting when the gateway answers that its provider cannot send it back", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds", effort: null };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).not.toBeNull();
+    vi.mocked(settingsApi.describeProviderCapabilities).mockResolvedValue({ sends_earlier_reasoning: false, effort_levels: {} });
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
+      input.value = "second-model";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => buttonNamed("+Add model").click());
+    await vi.waitFor(() => expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).toBeNull());
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities?.reasoning_replay ?? null).toBeNull();
   });
 
   it.each(["env", "file"] as const)("renders governed %s credentials without offering pasted rotation", async (backend) => {

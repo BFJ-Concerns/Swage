@@ -49,7 +49,8 @@ use super::{
     question::RememberedAnswerListResponse,
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
-        ModelDiscoveryResponse, RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest,
+        ModelDiscoveryResponse, ProviderCapabilitiesRequest, ProviderCapabilitiesResponse,
+        RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest,
         SettingsResponse,
     },
     surface::{
@@ -1900,6 +1901,21 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<ModelDiscoveryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "describe_provider_capabilities",
+            method: Method::Post,
+            path: "/api/settings/provider-capabilities",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Answer what a turn does with a provider's model rows, saved or draft.",
+            request_optional: false,
+
+            request: schema::<ProviderCapabilitiesRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ProviderCapabilitiesResponse>(),
             },
         },
         Route {

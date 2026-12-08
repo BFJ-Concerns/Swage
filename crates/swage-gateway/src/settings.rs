@@ -16,7 +16,8 @@ use crate::state::AppState;
 mod anthropic_discovery;
 
 pub use swage_protocol::client::settings::{
-    DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProviderSettings,
+    DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProviderCapabilitiesRequest,
+    ProviderCapabilitiesResponse, ProviderSettings,
     RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
 };
 
@@ -938,6 +939,30 @@ pub async fn discover_models(
     })
 }
 
+/// What a turn on a provider of `request.protocol` does with each model
+/// row: the effort levels it is served at as asked, and whether its earlier
+/// reasoning can be sent back. The Settings page asks this of rows it has
+/// not saved yet, and reads the same answers a turn does.
+pub fn describe_provider_capabilities(
+    request: ProviderCapabilitiesRequest,
+) -> Result<ProviderCapabilitiesResponse, ApiError> {
+    let protocol = configured_provider_protocol(&request.protocol)?;
+    let effort_levels = request
+        .models
+        .into_iter()
+        .map(|(key, model)| {
+            let levels =
+                crate::turn::served_effort_capability(&protocol, &model.model_id, model.effort)
+                    .levels_served_as_asked();
+            (key, levels)
+        })
+        .collect();
+    Ok(ProviderCapabilitiesResponse {
+        sends_earlier_reasoning: protocol.supports_reasoning_replay(),
+        effort_levels,
+    })
+}
+
 fn save_provider_into_endpoint_config(
     provider: SaveProviderSettings,
 ) -> Result<swage_config::ProviderEndpointConfig, ApiError> {
@@ -1495,6 +1520,52 @@ mod tests {
                 .unwrap()
                 .contains_key("model_effort_levels")
         );
+    }
+
+    #[test]
+    fn provider_capabilities_answer_draft_rows_as_a_turn_would_serve_them() {
+        use swage_core::{Effort, EffortCapability};
+        use swage_protocol::client::settings::{ModelCapabilitiesDraft, ProviderProtocol};
+
+        let row = |model_id: &str, effort: Option<EffortCapability>| ModelCapabilitiesDraft {
+            model_id: model_id.into(),
+            effort,
+        };
+        let budget = EffortCapability::Budget {
+            min_tokens: 128,
+            max_tokens: 4096,
+            can_disable: false,
+        };
+        let anthropic = describe_provider_capabilities(ProviderCapabilitiesRequest {
+            protocol: ProviderProtocol::Anthropic,
+            models: [
+                ("added".to_string(), row("claude-opus-5-5", None)),
+                ("budgeted".to_string(), row("claude-opus-5-5", Some(budget.clone()))),
+            ]
+            .into(),
+        })
+        .unwrap();
+        assert!(anthropic.sends_earlier_reasoning);
+        assert_eq!(
+            anthropic.effort_levels["added"],
+            [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max]
+        );
+        assert!(anthropic.effort_levels["budgeted"].is_empty());
+
+        let plugin = describe_provider_capabilities(ProviderCapabilitiesRequest {
+            protocol: ProviderProtocol::Plugin,
+            models: [
+                ("declared".to_string(), row("claude-opus-5-5", Some(budget))),
+                ("undeclared".to_string(), row("claude-opus-5-5", None)),
+            ]
+            .into(),
+        })
+        .unwrap();
+        assert!(!plugin.sends_earlier_reasoning);
+        // A plugin's adapter is handed the resolved control whatever its
+        // shape, and documents none of its own.
+        assert!(plugin.effort_levels["declared"].contains(&Effort::Xhigh));
+        assert!(plugin.effort_levels["undeclared"].is_empty());
     }
 
     #[tokio::test]
