@@ -140,6 +140,30 @@ impl PluginCallContext {
     }
 }
 
+/// Where a tool call comes from, as a plugin's tool process is told it. A
+/// process serves tools alone, never a reply's hooks, slots or steps, so it
+/// is never handed a reply control's request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct PluginProcessCallContext {
+    pub session_id: String,
+    pub agent_id: String,
+    pub call_id: Option<String>,
+    pub working_directory: String,
+}
+
+impl From<&PluginCallContext> for PluginProcessCallContext {
+    fn from(context: &PluginCallContext) -> Self {
+        Self {
+            session_id: context.session_id.clone(),
+            agent_id: context.agent_id.clone(),
+            call_id: context.call_id.clone(),
+            working_directory: context.working_directory.clone(),
+        }
+    }
+}
+
 /// What a plugin's reply control asked of the reply it started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -208,7 +232,7 @@ pub enum PluginProcessRequest {
         tool: String,
         #[ts(type = "unknown")]
         params: Value,
-        context: PluginCallContext,
+        context: PluginProcessCallContext,
     },
     /// The answer to a host call the process made, by the call's `id`.
     Reply { id: String, reply: PluginHostReply },

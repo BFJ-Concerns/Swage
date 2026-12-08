@@ -822,43 +822,6 @@
         }
       ]
     },
-    "PluginCallContext": {
-      "description": "Where a tool call comes from, as the plugin's handler sees it.",
-      "properties": {
-        "agentId": {
-          "type": "string"
-        },
-        "callId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "replyRequest": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ReplyControlRequest"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Present only on this plugin's hooks, slots and steps in a reply one of\nits own reply controls started."
-        },
-        "sessionId": {
-          "type": "string"
-        },
-        "workingDirectory": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "sessionId",
-        "agentId",
-        "workingDirectory"
-      ],
-      "type": "object"
-    },
     "PluginHostCallError": {
       "description": "A host call's refusal or failure, by name and message.",
       "properties": {
@@ -895,6 +858,32 @@
       },
       "required": [
         "ok"
+      ],
+      "type": "object"
+    },
+    "PluginProcessCallContext": {
+      "description": "Where a tool call comes from, as a plugin's tool process is told it. A\nprocess serves tools alone, never a reply's hooks, slots or steps, so it\nis never handed a reply control's request.",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "callId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "workingDirectory": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "agentId",
+        "workingDirectory"
       ],
       "type": "object"
     },
@@ -1001,7 +990,7 @@
           "description": "Run a tool the plugin provides; the process answers with a `result`\nor a `failure` carrying the same `id`.",
           "properties": {
             "context": {
-              "$ref": "#/$defs/PluginCallContext"
+              "$ref": "#/$defs/PluginProcessCallContext"
             },
             "id": {
               "type": "string"
@@ -1427,41 +1416,6 @@
           "type": "array"
         }
       },
-      "type": "object"
-    },
-    "ReplyControlRequest": {
-      "description": "What a plugin's reply control asked of the reply it started.",
-      "properties": {
-        "control": {
-          "description": "The control's name, as the plugin declares it.",
-          "type": "string"
-        },
-        "data": {
-          "description": "What the control's handler handed on with `fresh_reply`; null when it\nhanded nothing."
-        },
-        "plugin": {
-          "description": "The plugin whose control started the reply, which is always the\nplugin reading it.",
-          "type": "string"
-        },
-        "reply": {
-          "description": "The assistant reply the control was used on.",
-          "format": "uuid",
-          "type": "string"
-        },
-        "text": {
-          "description": "What the person typed in the control's text field, if anything.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "plugin",
-        "control",
-        "reply",
-        "data"
-      ],
       "type": "object"
     },
     "RequireApprovalEntry": {
