@@ -1923,11 +1923,13 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     );
 
     let audits = storage.list_audit_events().await.expect("audit rows");
-    assert!(
-        audits
-            .iter()
-            .any(|event| event.entity_kind == "browser" && event.event_kind == "browser_type"),
-        "expected browser_type audit event: {audits:#?}"
+    let type_audit = audits
+        .iter()
+        .find(|event| event.entity_kind == "browser" && event.event_kind == "browser_type")
+        .expect("browser_type audit event");
+    assert_eq!(
+        type_audit.metadata["title_after"],
+        format!("Echoed in title {}", swage_core::REDACTED_SECRET)
     );
     for audit in &audits {
         assert_no_secret(
@@ -1955,6 +1957,8 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         .await
         .expect("read spilled snapshot artifact");
     assert_no_secret("snapshot artifact", &artifact);
+    assert!(artifact.contains(&format!("Echoed in body {}", swage_core::REDACTED_SECRET)));
+    assert!(artifact.contains(&format!("Echoed in title {}", swage_core::REDACTED_SECRET)));
 
     browser_host.shutdown().await;
 }
@@ -2714,7 +2718,13 @@ async fn help_page() -> Html<&'static str> {
 // exercises the full-snapshot spill path.
 async fn long_login_page() -> Html<String> {
     Html(format!(
-        "{}<section><p>{}</p></section>",
+        r#"{}<p id="echo"></p><section><p>{}</p></section>
+        <script>
+          document.querySelector('[name=password]').addEventListener('input', event => {{
+            document.title = 'Echoed in title ' + event.target.value;
+            document.querySelector('#echo').textContent = 'Echoed in body ' + event.target.value;
+          }});
+        </script>"#,
         login_page().await.0,
         "Signing in keeps your account available for later visits. ".repeat(80)
     ))

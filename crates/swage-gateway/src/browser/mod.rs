@@ -32,6 +32,7 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::json;
 use swage_core::ToolError;
+use swage_core::secret_masking::mask_record_text;
 use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
@@ -953,6 +954,8 @@ impl BrowserTurn {
                 && !page.typed_secrets.iter().any(|kept| kept == value)
             {
                 page.typed_secrets.push(value.to_string());
+                page.typed_secrets
+                    .sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
             }
             let quoted_text = serde_json::to_string(text).expect("text serialises");
             if let Some(result) = self
@@ -1340,6 +1343,12 @@ impl BrowserTurn {
                 .collect();
         if !held_back.is_empty() {
             observation.output.insert_str(0, &held_back);
+        }
+        // A page can still echo a value after its registration has changed.
+        mask_record_text(&mut observation.title, &page.typed_secrets);
+        mask_record_text(&mut observation.output, &page.typed_secrets);
+        if let Some(full) = observation.full_snapshot.as_mut() {
+            mask_record_text(full, &page.typed_secrets);
         }
         Ok(observation)
     }
