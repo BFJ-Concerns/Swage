@@ -83,12 +83,10 @@ impl TranslatedProvider {
 
     /// `request` as the adapter is handed it: reasoning a step supplied
     /// stays on its message only where the model accepts supplied
-    /// reasoning, and the adapter decides how to send what stays.
-    fn with_accepted_reasoning(
-        config: &ProviderConfig,
-        mut request: CompletionRequest,
-    ) -> CompletionRequest {
-        let stripped = match config.with_accepted_reasoning(&request.messages) {
+    /// reasoning, tool-result images keep their bytes only where it reads
+    /// images, and the adapter decides how to send what stays.
+    fn for_model(config: &ProviderConfig, mut request: CompletionRequest) -> CompletionRequest {
+        let stripped = match config.messages_for_model(&request.messages) {
             std::borrow::Cow::Owned(messages) => Some(messages),
             std::borrow::Cow::Borrowed(_) => None,
         };
@@ -173,7 +171,7 @@ impl TranslatedProvider {
         request: CompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<ProviderReply, ProviderError> {
-        let request = Self::with_accepted_reasoning(&self.config, request);
+        let request = Self::for_model(&self.config, request);
         let round = Arc::clone(&self.translator).bind().await?;
         let label = self.translator.label();
         let url = join_route(&self.config.base_url, round.completion_path());
@@ -433,7 +431,7 @@ impl LlmProvider for TranslatedProvider {
         request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         let config = self.config.clone();
-        let request = Self::with_accepted_reasoning(&config, request);
+        let request = Self::for_model(&config, request);
         let translator = Arc::clone(&self.translator);
         let model = self.model_for(&request);
         let label = translator.label().to_owned();

@@ -552,7 +552,7 @@ fn sent_and_usage(reported: Mutex<Vec<CallObservation>>) -> (Option<Value>, Opti
 fn the_adapter_is_handed_supplied_reasoning_only_where_the_model_accepts_it() {
     use crate::test_support::{SUPPLIED, local_provider_config, supplied_reasoning_request};
     let handed = |accepted| {
-        TranslatedProvider::with_accepted_reasoning(
+        TranslatedProvider::for_model(
             &local_provider_config().with_supplied_reasoning(accepted),
             supplied_reasoning_request(),
         )

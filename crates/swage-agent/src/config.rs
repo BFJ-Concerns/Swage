@@ -102,6 +102,11 @@ pub struct AgentConfig {
     /// gateway serving another variant sets it here.
     #[serde(default)]
     pub delivered_material_frame: swage_core::DeliveredMaterialFrame,
+    /// How many of the most recent images tool results carry reach the
+    /// model as images on each request; the rest reach it as the text naming
+    /// where each is saved. Zero for a model that reads no images.
+    #[serde(default = "authored_recent_result_images")]
+    pub recent_result_images: u32,
 }
 
 const fn default_identical_failure_bound() -> u32 {
@@ -114,6 +119,10 @@ const fn approval_prompts_enabled_by_default() -> bool {
 
 const fn reasoning_replayed_on_every_request() -> ReasoningReplay {
     ReasoningReplay::EveryRequest
+}
+
+const fn authored_recent_result_images() -> u32 {
+    swage_core::AUTHORED_RECENT_RESULT_IMAGES
 }
 
 fn default_closing_account_request() -> String {
@@ -152,6 +161,7 @@ impl AgentConfig {
             question_timers: swage_config::HitlConfig::default(),
             closing_account_request: default_closing_account_request(),
             delivered_material_frame: swage_core::DeliveredMaterialFrame::authored(),
+            recent_result_images: authored_recent_result_images(),
         }
     }
 

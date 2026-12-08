@@ -902,6 +902,7 @@ mod tests {
                 call_id: "fetch".into(),
                 content: "Fetched page".into(),
                 is_error: false,
+                images: Vec::new(),
             }],
         );
         let history = build_delegated_history(&[tool_result], "Read the page");

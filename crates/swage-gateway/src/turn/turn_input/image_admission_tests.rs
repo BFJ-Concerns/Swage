@@ -196,6 +196,49 @@ async fn an_image_attachment_is_refused_before_persistence_when_the_provider_lac
     );
 }
 
+/// A text-only model behind an adapter that carries images refuses an image
+/// attachment at intake, naming the model, rather than failing the turn at
+/// the model call.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() {
+    let storage = Arc::new(MockStorage::new());
+    let mut config = vision_capable_config();
+    config
+        .models
+        .entries
+        .get_mut("gpt")
+        .expect("model")
+        .capabilities
+        .reads_images = Some(false);
+    let (state, session_id) =
+        make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
+    assert!(!state.workflow_capabilities.vision());
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let error = process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::with_attachments(
+            "What is in this picture?",
+            vec![MessageAttachment::ImageUrl {
+                url: "data:image/png;base64,cG5nLWJ5dGVz".into(),
+            }],
+        ),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect_err("a model that reads no images refuses an image");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(message) if message == "the selected model does not read images"),
+        "{error}"
+    );
+    let db = storage.db.lock().await;
+    assert!(db.messages.is_empty() && db.turns.is_empty());
+}
+
 fn google_vision_config() -> swage_config::ResolvedConfig {
     let mut config = swage_config::ResolvedConfig::default();
     config.providers.entries.insert(

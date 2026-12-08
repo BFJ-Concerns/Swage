@@ -1862,7 +1862,7 @@
       ]
     },
     "SessionModel": {
-      "description": "What `swage.model()` answers: the model the session's turns are served\nby, and what is known of how it takes reasoning.",
+      "description": "What `swage.model()` answers: the model the session's turns are served\nby, what is known of how it takes reasoning, and whether it reads images.",
       "properties": {
         "accepts_supplied_reasoning": {
           "$ref": "#/$defs/ModelAnswer",
@@ -1875,12 +1875,17 @@
         "model": {
           "description": "The catalogue entry, by the name Settings lists it under.",
           "type": "string"
+        },
+        "reads_images": {
+          "$ref": "#/$defs/ModelAnswer",
+          "description": "Whether the model reads images. One that reads none is never sent an\nimage: an image attachment is refused at intake, and a tool result's\nimages reach it only as the text naming where each is saved."
         }
       },
       "required": [
         "model",
         "accepts_supplied_reasoning",
-        "drops_earlier_reasoning"
+        "drops_earlier_reasoning",
+        "reads_images"
       ],
       "type": "object"
     },
@@ -2218,6 +2223,13 @@
             "content": {
               "type": "string"
             },
+            "images": {
+              "description": "Images the tool returned with its result. `content` names where\neach is saved, so a model that is not sent an image still reads\nthat reference.",
+              "items": {
+                "$ref": "#/$defs/ToolResultImage"
+              },
+              "type": "array"
+            },
             "is_error": {
               "type": "boolean"
             },
@@ -2254,6 +2266,48 @@
         "call_id",
         "content",
         "is_error"
+      ],
+      "type": "object"
+    },
+    "ToolResultImage": {
+      "description": "An image a tool returned with its result, saved as a file.\n\nThe image travels to the model only while `data` holds its bytes: a model\nthat reads images is sent the most recent ones in its provider's own form,\nand every other image is read as the text in the result naming `path`.",
+      "properties": {
+        "data": {
+          "description": "The image's bytes, base64-encoded, while it is carried to the model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_type": {
+          "description": "`image/png`, `image/jpeg`, `image/gif` or `image/webp`, read from the\nfile's own bytes.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where the image is saved, as the tool's result names it.",
+          "type": "string"
+        },
+        "width": {
+          "description": "The image's size in pixels, where its header gives it.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "media_type"
       ],
       "type": "object"
     },

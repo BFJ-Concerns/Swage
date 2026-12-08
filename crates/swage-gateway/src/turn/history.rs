@@ -404,6 +404,7 @@ fn compact_tool_replay_messages_with_retrieval(
         round_records.sort_by_key(|record| record.position);
         let mut tool_calls = Vec::new();
         let mut tool_results = Vec::new();
+        let mut result_images = Vec::new();
 
         for record in round_records {
             let model_result =
@@ -421,19 +422,41 @@ fn compact_tool_replay_messages_with_retrieval(
                 content: model_result,
                 is_error: record.status.as_deref() != Some("success"),
             });
+            // The images the result named travel by reference; the turn
+            // decides which are read again and sent (`carry_recent_result_images`).
+            let images = record_result_images(record);
+            if !images.is_empty() {
+                result_images.push((record.call_id.clone(), images));
+            }
         }
 
         if !tool_calls.is_empty() {
-            replay_messages.extend(build_tool_round_messages_with_reasoning(
+            let mut round_messages = build_tool_round_messages_with_reasoning(
                 &tool_calls,
                 &tool_results,
                 round_text.get(&round).map_or("", String::as_str),
                 replies.reasoning.get(&round).map_or(&[], Vec::as_slice),
-            ));
+            );
+            if let Some(results) = round_messages.last_mut() {
+                for (call_id, images) in result_images {
+                    *results = results.clone().with_result_images(&call_id, images);
+                }
+            }
+            replay_messages.extend(round_messages);
         }
     }
 
     Ok(replay_messages)
+}
+
+/// The images a stored call's result names, as its turn took them.
+fn record_result_images(record: &ToolCallRecord) -> Vec<swage_core::ToolResultImage> {
+    record
+        .result
+        .as_deref()
+        .and_then(|result| serde_json::from_str::<serde_json::Value>(result).ok())
+        .map(|result| swage_tool::result_images::recorded_result_images(&result))
+        .unwrap_or_default()
 }
 
 /// A stored replay as the model reads it: an elided envelope gains the note

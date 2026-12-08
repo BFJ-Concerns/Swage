@@ -274,6 +274,9 @@ pub struct ProviderConfig {
     /// Whether the model takes reasoning a step supplied on an assistant
     /// message; where it does not, the adapter leaves it out.
     accepts_supplied_reasoning: bool,
+    /// Whether the model reads images; where it does not, the images tool
+    /// results carry are left out and the results reach it as text alone.
+    reads_images: bool,
 }
 
 impl ProviderConfig {
@@ -290,6 +293,7 @@ impl ProviderConfig {
             provider_id: None,
             reasoning_replay: None,
             accepts_supplied_reasoning: false,
+            reads_images: false,
         }
     }
 
@@ -302,6 +306,7 @@ impl ProviderConfig {
             provider_id: None,
             reasoning_replay: None,
             accepts_supplied_reasoning: false,
+            reads_images: false,
         }
     }
 
@@ -331,24 +336,48 @@ impl ProviderConfig {
         self
     }
 
+    /// Set whether the model reads images, as the model's configuration
+    /// answers it.
+    #[must_use]
+    pub fn with_images_read(mut self, read: bool) -> Self {
+        self.reads_images = read;
+        self
+    }
+
     /// `messages` as a request to this model may carry them: reasoning a
     /// step supplied stays only where the model accepts supplied reasoning,
-    /// and each adapter sends what stays in its provider's own form.
-    pub(crate) fn with_accepted_reasoning<'m>(
+    /// tool-result images keep their bytes only where the model reads
+    /// images, and each adapter sends what stays in its provider's own form.
+    pub(crate) fn messages_for_model<'m>(
         &self,
         messages: &'m [ChatMessage],
     ) -> Cow<'m, [ChatMessage]> {
-        if self.accepts_supplied_reasoning
-            || messages
+        let drops_reasoning = !self.accepts_supplied_reasoning
+            && messages
                 .iter()
-                .all(|message| message.supplied_reasoning().is_none())
-        {
+                .any(|message| message.supplied_reasoning().is_some());
+        let drops_images = !self.reads_images
+            && messages
+                .iter()
+                .any(|message| message.result_images().any(|image| image.data.is_some()));
+        if !drops_reasoning && !drops_images {
             return Cow::Borrowed(messages);
         }
         Cow::Owned(
             messages
                 .iter()
-                .map(|message| message.clone().with_supplied_reasoning(None))
+                .map(|message| {
+                    let message = if drops_reasoning {
+                        message.clone().with_supplied_reasoning(None)
+                    } else {
+                        message.clone()
+                    };
+                    if drops_images {
+                        message.without_result_image_data()
+                    } else {
+                        message
+                    }
+                })
                 .collect(),
         )
     }
@@ -457,6 +486,7 @@ impl
             provider_id: Some(model.provider_id.clone()),
             reasoning_replay: model.capabilities.reasoning_replay,
             accepts_supplied_reasoning: model.accepts_supplied_reasoning(&provider.protocol).answer,
+            reads_images: model.reads_images(&provider.protocol).answer,
         })
     }
 }

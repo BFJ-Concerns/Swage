@@ -6,6 +6,21 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Each model says whether it reads images: `reads_images` in a model's
+  `capabilities`, set in Settings (the model row's **Reads images**, shown
+  where its provider can carry images) or through the `model_provider` tool,
+  defaults to what the provider's protocol can carry and cannot exceed it.
+  An image attachment for a model that reads none is refused at intake, and
+  `swage.model()` answers it as `reads_images`.
+- Any tool, built-in or a plugin's, can return images through an `images`
+  array in its JSON result, naming a saved file or carrying inline data the
+  gateway saves among the call's tool output. A model that reads images is
+  sent the most recent ones in its provider's own form (three by default;
+  `[tools] recent_result_images` sets the count, and an unset count is drawn
+  through the experimentation seam); older ones, and every one for a model
+  that reads none, reach it as the text naming where each is saved. The
+  context budget counts each image carried by its size. Browser action
+  tools return their after-action screenshot this way.
 - Plugins can choose a model by catalogue key or unique alias in
   `swage.complete`. Swage uses that entry's provider, credential and upstream
   model ID, and records the catalogue key and provider in the audit trail.

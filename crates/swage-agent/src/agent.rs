@@ -2001,6 +2001,14 @@ impl Agent {
 
             round += 1;
 
+            // The most recent tool-result images travel as images; older
+            // ones are read as the text naming where each is saved.
+            swage_core::carry_recent_result_images(
+                &mut llm_request.messages,
+                self.config.recent_result_images as usize,
+                &mut swage_tool::result_images::load_result_image,
+            );
+
             let round_outcome = self
                 .consume_provider_stream(
                     &mut llm_request,
@@ -2057,6 +2065,7 @@ impl Agent {
             }
 
             // --- Tool dispatch cycle ---
+            let mut round_result_images = Vec::new();
             let tool_dispatch_result: Result<Vec<ToolResult>, AgentError> = async {
                 let mut tool_results = Vec::with_capacity(round_tool_calls.len());
 
@@ -2279,7 +2288,9 @@ impl Agent {
                     };
 
                     let duration_ms = start.elapsed().as_millis() as u64;
-                    let result_content = &dispatch_result.content;
+                    let (result_content, result_images) =
+                        self.take_result_images(&dispatch_result.content);
+                    let result_content = &result_content;
                     let mut is_error = dispatch_result.is_error;
                     let status = &dispatch_result.status;
 
@@ -2394,6 +2405,9 @@ impl Agent {
                         }
                     }
 
+                    if !result_images.is_empty() {
+                        round_result_images.push((call.call_id.clone(), result_images));
+                    }
                     tool_results.push(ToolResult {
                         call_id: call.call_id.clone(),
                         content: safe_result,
@@ -2478,12 +2492,17 @@ impl Agent {
             } else {
                 round_native_reasoning.as_slice()
             };
-            let tool_messages = build_tool_round_messages_with_reasoning(
+            let mut tool_messages = build_tool_round_messages_with_reasoning(
                 &round_tool_calls,
                 &tool_results,
                 &round_text,
                 native_replay,
             );
+            if let Some(results) = tool_messages.last_mut() {
+                for (call_id, images) in round_result_images {
+                    *results = results.clone().with_result_images(&call_id, images);
+                }
+            }
             let mut updated_messages = llm_request.messages.clone();
             updated_messages.extend(tool_messages);
             llm_request = CompletionRequest {
@@ -4024,6 +4043,37 @@ impl Agent {
     /// Returns the payload, status and approval feedback on normal completion
     /// (including rejections), or `Err` when the turn must be interrupted
     /// (timeout with interrupt policy, or storage errors).
+    /// A tool's result with the images it names taken out for the model
+    /// (`swage_tool::result_images`): the result as text, each image entry
+    /// naming the absolute path its image is read from, and the images. A
+    /// result naming none is returned as it came.
+    fn take_result_images(&self, content: &str) -> (String, Vec<swage_core::ToolResultImage>) {
+        let Ok(mut result) = serde_json::from_str::<Value>(content) else {
+            return (content.to_owned(), Vec::new());
+        };
+        if result
+            .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
+            .is_none_or(|images| !images.is_array())
+        {
+            return (content.to_owned(), Vec::new());
+        }
+        let reach = swage_tool::result_images::ImageReach {
+            working_directory: self.config.working_directory.clone(),
+            readable: self
+                .config
+                .allowed_paths
+                .iter()
+                .chain(&self.config.tool_output_directory)
+                .cloned()
+                .collect(),
+        };
+        let images = swage_tool::result_images::take_result_images(&mut result, &reach);
+        (
+            serde_json::to_string(&result).unwrap_or_else(|_| content.to_owned()),
+            images,
+        )
+    }
+
     async fn dispatch_tool_call(
         &self,
         call: &ToolCall,

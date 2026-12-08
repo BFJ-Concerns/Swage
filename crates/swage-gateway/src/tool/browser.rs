@@ -69,9 +69,11 @@ impl Tool for BrowserNavigateTool {
          tools take. The result also gives the page's `url` and `title`. An outline too long \
          to return whole is cut, and `full_snapshot` then names a file holding all of it, \
          which `file_read` opens. The browser keeps its logins from one session to the next, \
-         so a site the operator has signed in to opens signed in. Only what an outline can \
-         say is seen: what an image shows, and anything drawn on a canvas, is not. For a \
-         page that needs no login, script or interaction, `url_fetch` is lighter."
+         so a site the operator has signed in to opens signed in. A snapshot says only what \
+         an outline can: what an image shows, and anything drawn on a canvas, is not in it. \
+         The tools that act on a page can also return a screenshot of it under `images`, \
+         naming the file it is saved in. For a page that needs no login, script or \
+         interaction, `url_fetch` is lighter."
     }
 
     fn parameters(&self) -> Value {
@@ -719,14 +721,19 @@ fn observation_json(
     screenshot: Option<String>,
     _kind: BrowserActionKind,
 ) -> Value {
-    json!({
+    let mut result = json!({
         "output": observation.output,
         "url": observation.url,
         "title": observation.title,
         "snapshot": observation.snapshot_seq,
         "full_snapshot": full_snapshot,
-        "screenshot": screenshot,
-    })
+    });
+    // The screenshot travels as the result's image, which a model that
+    // reads images is shown (`swage_tool::result_images`).
+    if let Some(path) = screenshot {
+        result[swage_tool::result_images::RESULT_IMAGES_FIELD] = json!([{ "path": path }]);
+    }
+    result
 }
 
 fn ref_schema() -> Value {

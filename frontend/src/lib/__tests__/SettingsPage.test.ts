@@ -24,9 +24,11 @@ import * as pluginsApi from "../api/plugins";
 import type { PluginSummary } from "../protocol/PluginSummary";
 import { makeSchedule } from "./fixtures/schedules";
 
-const reasoningDefaults = {
+const protocolDefaults = {
   accepts_supplied_reasoning: { answer: false, grounds: "the protocol's grounds for supplied reasoning" },
   drops_earlier_reasoning: { answer: true, grounds: "the protocol's grounds for earlier reasoning" },
+  carries_images: true,
+  reads_images: { answer: true, grounds: "the protocol's grounds for images" },
 };
 
 vi.mock("../api/settings", () => ({
@@ -35,6 +37,8 @@ vi.mock("../api/settings", () => ({
     effort_levels: {},
     accepts_supplied_reasoning: { answer: request.protocol === "openai", grounds: "the protocol's grounds for supplied reasoning" },
     drops_earlier_reasoning: { answer: request.protocol !== "anthropic", grounds: "the protocol's grounds for earlier reasoning" },
+    carries_images: request.protocol !== "plugin" && request.protocol !== "codex",
+    reads_images: { answer: request.protocol !== "plugin" && request.protocol !== "codex", grounds: "the protocol's grounds for images" },
   })),
   fetchInstallSecuritySettings: vi.fn(),
   saveInstallSecuritySettings: vi.fn(),
@@ -454,6 +458,37 @@ describe("SettingsPage", () => {
     expect(sent.capabilities).toMatchObject({ accepts_supplied_reasoning: true, drops_earlier_reasoning: false });
   });
 
+  it("shows whether a model reads images and saves a text-only answer or a return to the protocol default", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const reads = document.querySelector<HTMLSelectElement>('select[aria-label="Reads images for proxy:MixedCase-Model"]')!;
+    await vi.waitFor(() => expect(reads.options[0].textContent).toBe("Protocol default (Reads images)"));
+    expect(reads.value).toBe("");
+    expect(reads.closest("label")!.title).toContain("the protocol's grounds for images");
+
+    choose(reads, "false");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities).toMatchObject({ reads_images: false });
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    choose(reads, "");
+    await waitForSaveCall();
+    const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(cleared.capabilities?.reads_images).toBeUndefined();
+  });
+
+  it.each(["plugin", "codex"] as const)("omits Reads images for %s models, whose adapter carries none", async (protocol) => {
+    const settings = configuredProvider("stored");
+    settings.providers.proxy.protocol = protocol;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("MixedCase-Model");
+    await vi.waitFor(() => expect(document.querySelector('select[aria-label^="Supplied reasoning for"]')).not.toBeNull());
+    expect(document.querySelector('select[aria-label^="Reads images for"]')).toBeNull();
+  });
+
   it.each(["plugin", "codex"] as const)("omits Earlier reasoning for %s models", async (protocol) => {
     const settings = configuredProvider("stored");
     settings.providers.proxy.protocol = protocol;
@@ -469,7 +504,7 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     vi.mocked(settingsApi.saveSettings).mockImplementation(() => new Promise(() => {}));
     vi.mocked(settingsApi.describeProviderCapabilities).mockImplementation(async (request) => ({
-      ...reasoningDefaults,
+      ...protocolDefaults,
       sends_earlier_reasoning: true,
       effort_levels: Object.fromEntries(Object.entries(request.models)
         .map(([key, model]) => [key, model.model_id === "added-model" ? ["low", "xhigh"] : []])),
@@ -498,7 +533,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).not.toBeNull();
-    vi.mocked(settingsApi.describeProviderCapabilities).mockResolvedValue({ ...reasoningDefaults, sends_earlier_reasoning: false, effort_levels: {} });
+    vi.mocked(settingsApi.describeProviderCapabilities).mockResolvedValue({ ...protocolDefaults, sends_earlier_reasoning: false, effort_levels: {} });
     flushSync(() => {
       const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
       input.value = "second-model";

@@ -310,8 +310,7 @@ impl AppState {
         config_root: PathBuf,
     ) -> Self {
         let (broadcast, _) = broadcast::channel(16);
-        let workflow_capabilities =
-            WorkflowCapabilities::for_protocol(config.default_provider_protocol());
+        let workflow_capabilities = WorkflowCapabilities::for_config(&config);
         let tool_dispatcher = Arc::new(tool_dispatcher);
         let codex_endpoint = config
             .providers

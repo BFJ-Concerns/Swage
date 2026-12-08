@@ -250,7 +250,7 @@ async fn branching_past_a_replyless_interruption_keeps_its_successful_tool_repla
         .collect::<Vec<_>>();
     assert!(matches!(
         replay.as_slice(),
-        [ToolReplayPart::ToolCall { call_id, .. }, ToolReplayPart::ToolResult { call_id: result_id, content, is_error: false }]
+        [ToolReplayPart::ToolCall { call_id, .. }, ToolReplayPart::ToolResult { call_id: result_id, content, is_error: false, .. }]
             if call_id == "create-artefact" && result_id == call_id && content.contains("Wrote artefact.txt")
     ));
 }

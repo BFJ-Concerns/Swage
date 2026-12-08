@@ -206,7 +206,7 @@ pub enum StepMessage {
 }
 
 /// What `swage.model()` answers: the model the session's turns are served
-/// by, and what is known of how it takes reasoning.
+/// by, what is known of how it takes reasoning, and whether it reads images.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct SessionModel {
     /// The catalogue entry, by the name Settings lists it under.
@@ -217,6 +217,10 @@ pub struct SessionModel {
     /// Whether the provider drops reasoning from replies before the latest
     /// user message, so that the model no longer sees it on later requests.
     pub drops_earlier_reasoning: ModelAnswer,
+    /// Whether the model reads images. One that reads none is never sent an
+    /// image: an image attachment is refused at intake, and a tool result's
+    /// images reach it only as the text naming where each is saved.
+    pub reads_images: ModelAnswer,
 }
 
 /// One answer about a model, with why it is so.

@@ -562,6 +562,24 @@ async fn coordinate_turn(
             return Err(GatewayError::ConfigError(error.to_string()));
         }
     };
+    // The authored count is the first variant; a registered alternative
+    // names another for a configuration that sets none of its own.
+    let drawn_recent_result_images = match crate::experimentation::select_session_value(
+        state,
+        &config.experimentation,
+        crate::experimentation::LOCATION_RECENT_RESULT_IMAGES,
+        &[("authored", None)],
+        session_id,
+        Some(prepared_turn_id),
+    )
+    .await
+    {
+        Ok(drawn) => drawn,
+        Err(error) => {
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            return Err(GatewayError::ConfigError(error.to_string()));
+        }
+    };
     let delivered_material_frame = match crate::experimentation::select_delivered_material_frame(
         state,
         &config.experimentation,
@@ -1033,6 +1051,8 @@ async fn coordinate_turn(
         agent_config.reasoning_replay =
             configuration::turn_reasoning_replay(&config, model, drawn_reasoning_replay);
     }
+    agent_config.recent_result_images =
+        configuration::turn_recent_result_images(&config, drawn_recent_result_images);
     agent_config.delivered_material_frame = delivered_material_frame.clone();
     agent_config.tool_output_directory = Some(output_directory);
     if !task_defines_output_retries && let Some(max_retries) = max_output_retries_override {

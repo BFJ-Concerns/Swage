@@ -138,7 +138,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so the provider's default applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer so the protocol's default applies; refused for no protocol) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `reasoning_replay` in force and its `reasoning_replay_source` (`model` or `provider_default`), and its `accepts_supplied_reasoning` and `drops_earlier_reasoning` in force, each with a `<name>_source` (`model` or `protocol_default`). A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `provider_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so the provider's default applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer so the protocol's default applies; refused for no protocol), `reads_images` (the same, with `true` refused for a provider whose protocol cannot carry images) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `reasoning_replay` in force and its `reasoning_replay_source` (`model` or `provider_default`), and its `accepts_supplied_reasoning`, `drops_earlier_reasoning` and `reads_images` in force, each with a `<name>_source` (`model` or `protocol_default`). A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `provider_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
@@ -1676,8 +1676,11 @@ carrying a URL (https or `data:` inline).
 `check_attachment_support` (`turn/turn_input.rs`) runs before anything is
 persisted, against capabilities derived from the turn's selected model: the
 request's model, else the session's, applied through
-`effective_session_config`, then `WorkflowCapabilities::for_protocol` on that
-configuration's provider protocol. It makes two passes:
+`effective_session_config`, then `WorkflowCapabilities::for_config`: the
+claim `for_protocol` makes for that configuration's provider protocol,
+narrowed to no images where the session model's
+`reads_images` answer is false (see *Models that read images*). It makes
+two passes:
 
 1. **Scheme policy.** Every `image_url` must use a scheme listed in the
    `[attachments]` setting `accepted_schemes` (default `["https", "data"]`,
@@ -1687,7 +1690,7 @@ configuration's provider protocol. It makes two passes:
    scheme. This pass runs over all references before the provider is
    consulted, so a refused scheme is the refusal given.
 2. **Provider capability.** An `image_url` when `vision()` is `false` is
-   refused; one whose URL form the provider cannot resolve
+   refused (`the selected model does not read images`); one whose URL form the provider cannot resolve
    (`WorkflowCapabilities::accepts_image_reference`) is refused with a
    message advising a base64 `data:` URL instead.
 
@@ -1714,11 +1717,38 @@ accepts:
 | `Plugin` | No | — | No image mapping |
 
 Vision is claimed only where the adapter's message conversion maps
-`ContentPart::ImageUrl` to the wire body. Turn admission resolves the
+`ContentPart::ImageUrl` to the wire body (`Protocol::carries_images`). Turn admission resolves the
 capability per turn from the selected model's provider (see *Intake check*).
-The copy resolved at startup from the default provider's protocol and held
+The copy resolved at startup from the default model (`for_config`) and held
 in `AppState.workflow_capabilities` serves the capabilities route and
 material-attachment classification (`attachment.rs`), not image admission.
+
+### Models that read images
+
+`ModelCapabilitiesConfig.reads_images: Option<bool>`
+(`models.<id>.capabilities.reads_images`), resolved by
+`ModelEndpointConfig::reads_images(protocol)` (`swage-config/src/model.rs`)
+to a `ModelAnswer` like the supplied-reasoning answers: the model's own
+value, else `Protocol::reads_images` (true where `carries_images`). The
+protocol is the ceiling: over a protocol that cannot carry images
+(`codex`, `plugin`) the answer is false whatever is set, and
+`validation.rs` refuses `reads_images = true` there. Consumers:
+
+- `WorkflowCapabilities::for_config` — image attachments refused at intake.
+- `SessionModel.reads_images` — `swage.model()`.
+- `ProviderCapabilitiesResponse.carries_images` / `.reads_images` — the
+  Settings model row shows a **Reads images** choice only where the
+  protocol carries images.
+- `model_provider` — `list`/`update` report `reads_images` and
+  `reads_images_source`; `update` sets or clears it (action
+  `set_model_reads_images`) and refuses `true` for a provider that cannot
+  carry images.
+- `ProviderConfig::reads_images` (`with_images_read`, set from
+  `EntryServing` in `startup.rs`) — `messages_for_model` strips tool-result
+  image data before the adapter builds its body, so a failover target that
+  reads none is sent text even when the turn's model reads images.
+- `turn_recent_result_images` (`turn/configuration.rs`) — zero for a model
+  that reads none (see *Images in tool results*).
 
 ### Storage
 
@@ -2985,6 +3015,48 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `docs_read` | `docs_read.rs` — list or read the gateway's hosted documentation; see [Hosted documentation](#hosted-documentation) |
 
+### Images in tool results
+
+Contract (`swage-tool/src/result_images.rs`): a tool's JSON result object
+may carry `images`, an array of `{path}` or `{data, media_type}` entries.
+
+- `GatewayExecutionStrategy::execute` (`tool_executor.rs`) calls
+  `save_inline_result_images` (`tool/result_images.rs`) after every call,
+  built-in or plugin: each `{data}` entry is decoded, sniffed and written
+  through `create_tool_output_artifact` as `image-<n>.<ext>` in the call's
+  tool-output directory, and the entry becomes `{path}`.
+- The agent loop (`swage-agent/src/agent.rs`, `take_result_images`)
+  resolves each path against the call's working directory, allowed paths
+  and tool-output directory (`ImageReach`), canonicalises it, sniffs the
+  bytes (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB) and
+  rewrites the entry to `{path, media_type, width?, height?}`; a refused
+  entry gains `not_attached: <reason>`. The rewritten result is the stored
+  record and the `ToolEnd` content. Each accepted image becomes a
+  `ToolResultImage` on the round's `ToolReplayPart::ToolResult` (`images`,
+  `data: None`), attached by `ChatMessage::with_result_images`.
+- History rebuild (`turn/history.rs`, `record_result_images`) recovers the
+  same entries from each stored record's result.
+- Before every provider round, `carry_recent_result_images`
+  (`swage-core/src/model_images.rs`) loads the newest
+  `AgentConfig.recent_result_images` images (`load_result_image`:
+  `O_NOFOLLOW`, size cap, re-sniff) as base64 `data` and clears `data` on
+  the rest. The count is `turn_recent_result_images`: zero where the
+  session model reads none, else `[tools] recent_result_images`, else the
+  session's draw at `turn.recent_result_images`
+  (`LOCATION_RECENT_RESULT_IMAGES`, authored variant
+  `AUTHORED_RECENT_RESULT_IMAGES` = 3).
+- Adapters emit only images with `data`: Anthropic image blocks after a
+  text block in `tool_result.content`; Responses `FunctionOutput::Parts`
+  (`input_text` then `input_image`); Gemini `functionResponse.parts`
+  (`inlineData`); Chat Completions (`openai`, `openrouter`) a user message
+  after the round's tool messages (`tool_result_images_message`) with a text
+  part naming each call, then its `image_url` parts.
+- Budget: `ChatMessage::image_token_estimate` (`image_token_estimate`:
+  scaled to ≤ 1568 px long edge and ≈ 1.15 MP, `ceil(pixels / 750)`, 1600
+  when size is unknown) counts attachments and carried result images, in
+  `swage-context` `count_messages` and agent compaction's
+  `estimated_tokens`.
+
 ### Workspace tool output
 
 Local gateway sessions store tool artefacts in managed session scratch,
@@ -3017,7 +3089,8 @@ other text — and reports the artefact even when the body fits inline.
 
 The local tool result reports the artefact's full path. `file_read` can open text
 artefacts directly; it refuses binary content, so screenshots are not
-readable through `file_read`. The `<turn_id>/<call_id>` structure prevents
+readable through `file_read`; a browser action's screenshot is its result's
+`images` entry instead (see Images in tool results). The `<turn_id>/<call_id>` structure prevents
 repeated calls from overwriting each other.
 
 On first write, the gateway creates `.swage/tool-output/` in session scratch
@@ -3078,7 +3151,7 @@ field. A completion's reply reports the provider-facing model ID, and its
 `provider_id`.
 
 `swage.model()` needs no grant: `PluginHost::model` answers a
-`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
+`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images }`
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
 host), and in a reply control or plugin tool (the conversation's

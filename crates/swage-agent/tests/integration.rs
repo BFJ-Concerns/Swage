@@ -2529,3 +2529,156 @@ async fn native_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
         );
     }
 }
+
+/// Saves a screenshot each call and names it in its result's `images`.
+struct ScreenshotTool {
+    directory: std::path::PathBuf,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Tool for ScreenshotTool {
+    fn name(&self) -> &str {
+        "screenshot"
+    }
+
+    fn description(&self) -> &str {
+        "Saves a screenshot."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(1000_u32.to_be_bytes());
+        png.extend(750_u32.to_be_bytes());
+        png.extend([call as u8; 8]);
+        let name = format!("shot-{call}.png");
+        std::fs::write(self.directory.join(&name), png).expect("screenshot written");
+        Ok(json!({"page": call, "images": [{"path": name}]}))
+    }
+}
+
+async fn screenshot_turn(
+    recent_result_images: u32,
+) -> (Vec<CompletionRequest>, std::path::PathBuf) {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let directory = workspace.path().canonicalize().expect("workspace path");
+    let call = |id: &str| {
+        vec![
+            StreamChunk::ToolUse {
+                call_id: id.into(),
+                name: "screenshot".into(),
+                arguments: json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]
+    };
+    let provider = Arc::new(StreamingProvider::new(vec![
+        call("call-1"),
+        call("call-2"),
+        vec![
+            StreamChunk::Delta {
+                content: "Seen.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]));
+    let tool = Arc::new(ScreenshotTool {
+        directory: directory.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let mut config = AgentConfig::new("agent-a").with_workspace(&directory, vec![]);
+    config.recent_result_images = recent_result_images;
+    let agent = AgentBuilder::new()
+        .config(config)
+        .provider(provider.clone())
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([tool as Arc<dyn Tool>]))
+        .build()
+        .expect("agent");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let outbound = agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Look twice", None),
+            event_tx,
+        )
+        .await
+        .expect("turn completes");
+
+    // The stored record names each image by the absolute path it is read
+    // from, with its kind and size.
+    let calls = storage
+        .list_tool_calls_by_turn(outbound.turn_id)
+        .await
+        .expect("tool calls");
+    let stored: serde_json::Value =
+        serde_json::from_str(calls[0].result.as_deref().expect("result")).expect("JSON");
+    assert_eq!(
+        stored["images"],
+        json!([{
+            "path": directory.join("shot-0.png").to_string_lossy(),
+            "media_type": "image/png",
+            "width": 1000,
+            "height": 750,
+        }])
+    );
+    drop(workspace);
+    (provider.requests(), directory)
+}
+
+fn carried(request: &CompletionRequest) -> Vec<(String, bool)> {
+    request
+        .messages
+        .iter()
+        .flat_map(ChatMessage::result_images)
+        .map(|image| (image.path.clone(), image.data.is_some()))
+        .collect()
+}
+
+/// A tool's images reach the model with its result; on each later request
+/// only the most recent are carried as images, the older read as the text
+/// naming where each is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_most_recent_tool_result_images_reach_the_model() {
+    let (requests, directory) = screenshot_turn(1).await;
+    let shot = |n: u8| {
+        directory
+            .join(format!("shot-{n}.png"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(requests.len(), 3);
+    assert!(carried(&requests[0]).is_empty());
+    assert_eq!(carried(&requests[1]), [(shot(0), true)]);
+    assert_eq!(carried(&requests[2]), [(shot(0), false), (shot(1), true)]);
+    // The text of each result still names where its image is saved.
+    let results: Vec<String> = requests[2]
+        .messages
+        .iter()
+        .map(swage_core::render_message_for_model_context)
+        .collect();
+    assert!(results.iter().any(|text| text.contains("shot-0.png")));
+}
+
+/// A model that reads no images is sent none: each result goes as its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_reads_no_images_is_sent_tool_results_as_text() {
+    let (requests, _) = screenshot_turn(0).await;
+    for request in &requests {
+        assert!(carried(request).iter().all(|(_, carried)| !carried));
+    }
+    assert_eq!(carried(&requests[2]).len(), 2);
+}

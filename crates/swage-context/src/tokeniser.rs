@@ -84,8 +84,6 @@ impl Tokeniser for TiktokenTokeniser {
                 .encode_with_special_tokens(&msg.role().to_string())
                 .len();
 
-            // Image URL references carry no token cost here since the model bills
-            // image tokens separately via vision pricing.
             total += self
                 .bpe
                 .encode_with_special_tokens(&render_message_for_model_context(msg))
@@ -93,6 +91,10 @@ impl Tokeniser for TiktokenTokeniser {
 
             // Replayed reasoning is opaque, so it is estimated, not encoded.
             total += msg.reasoning_token_estimate();
+
+            // An image is billed by its size, not as text, so each one the
+            // message carries is estimated from its pixels.
+            total += msg.image_token_estimate();
 
             // An explicit name field occupies its own tokens plus one separator.
             if let Some(name) = msg.name() {
@@ -120,6 +122,41 @@ mod tests {
     }
 
     // ── count_text ────────────────────────────────────────────────────────────
+
+    /// A tool-result image carried to the model counts by its size; one read
+    /// only as its text reference adds nothing beyond that text.
+    #[test]
+    fn a_carried_tool_result_image_is_counted_by_its_size() {
+        let t = TiktokenTokeniser::new("gpt-4");
+        let image = |data: Option<&str>| swage_core::ToolResultImage {
+            path: "/out/shot.png".into(),
+            media_type: "image/png".into(),
+            width: Some(1000),
+            height: Some(750),
+            data: data.map(str::to_owned),
+        };
+        let result = |data| {
+            build_tool_round_messages(
+                &[ToolCall {
+                    call_id: "c1".into(),
+                    name: "browser_click".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                &[ToolResult {
+                    call_id: "c1".into(),
+                    content: "{\"images\":[{\"path\":\"/out/shot.png\"}]}".into(),
+                    is_error: false,
+                }],
+                "",
+            )
+            .pop()
+            .expect("results message")
+            .with_result_images("c1", vec![image(data)])
+        };
+        let referenced = t.count_messages(&[result(None)]);
+        let carried = t.count_messages(&[result(Some("aW1hZ2U="))]);
+        assert_eq!(carried - referenced, 1000);
+    }
 
     #[test]
     fn replayed_reasoning_is_counted_with_its_message() {

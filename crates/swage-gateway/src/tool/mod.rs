@@ -22,6 +22,7 @@ pub mod model_provider;
 pub mod nested_tool_runtime;
 pub mod plugin_settings;
 pub mod python_execute;
+pub(crate) mod result_images;
 pub mod run_event;
 pub mod schedule;
 pub mod security_settings;

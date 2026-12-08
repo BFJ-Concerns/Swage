@@ -91,6 +91,7 @@ fn render_tool_replay_part(part: &ToolReplayPart) -> String {
             call_id,
             content,
             is_error,
+            ..
         } => {
             let mut rendered = format!("[tool_result tool_use_id={call_id}");
             if *is_error {

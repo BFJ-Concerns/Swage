@@ -741,6 +741,7 @@ async fn later_turn_rebuilds_failed_tool_replay_as_error() {
                         call_id,
                         content,
                         is_error,
+                        ..
                     } if call_id == "call_fail" => Some((content, *is_error)),
                     _ => None,
                 })

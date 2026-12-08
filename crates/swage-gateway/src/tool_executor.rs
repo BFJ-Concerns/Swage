@@ -479,7 +479,24 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         Ok(())
     }
 
+    /// Run the call, then save among its tool output any image its result
+    /// holds in memory, so the result names each image by where it is saved
+    /// (`swage_tool::result_images`).
     async fn execute(
+        &self,
+        tool: &dyn Tool,
+        tool_name: &str,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Value, ToolError> {
+        let mut result = self.run_call(tool, tool_name, params, ctx).await?;
+        crate::tool::result_images::save_inline_result_images(&mut result, ctx).await;
+        Ok(result)
+    }
+}
+
+impl GatewayExecutionStrategy {
+    async fn run_call(
         &self,
         tool: &dyn Tool,
         tool_name: &str,
