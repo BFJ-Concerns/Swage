@@ -864,14 +864,11 @@ mod tests {
         crate::shutdown::recover_expired_approvals(storage.as_ref())
             .await
             .unwrap();
-        assert_eq!(
-            storage
-                .get_approval(persisted.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
-            ApprovalState::Pending
+        let recovered = storage.get_approval(persisted.id).await.unwrap().unwrap();
+        assert_eq!(recovered.state, ApprovalState::Pending);
+        assert!(
+            recovered.timeout_at.is_some(),
+            "the question keeps its persisted deadline"
         );
         // The deadline falls due while the gateway is down: the restored
         // timer settles it from the persisted deadline, with no client asking.
