@@ -188,7 +188,7 @@ pub(crate) async fn refresh_every_listing(state: &AppState) {
             tracing::warn!(
                 provider = %provider_id,
                 %error,
-                "the provider's model listing could not be followed; its models keep what was last listed"
+                "following the provider's model listing failed"
             );
         }
     }
@@ -352,11 +352,34 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].entity_id, "local");
         assert_eq!(changes[0].metadata["action"], "follow_model_listing");
+        // The record holds the provider's models before and after.
+        let mentions_listing =
+            |state: &Value| state.to_string().contains("65536");
+        assert!(!mentions_listing(&changes[0].metadata["prior_state"]));
+        assert!(mentions_listing(&changes[0].metadata["new_state"]));
 
         // The same listing again writes and records nothing.
         crate::settings::discover_models(&state, "local".into(), None, None)
             .await
             .unwrap();
+        assert_eq!(listing_changes(&state).await.len(), 1);
+
+        // A search follows the whole listing, so a model it filters out
+        // is not marked missing.
+        let searched =
+            crate::settings::discover_models(&state, "local".into(), Some("nothing".into()), None)
+                .await
+                .unwrap();
+        assert!(searched.models.is_empty());
+        assert!(!state.active_config().models.entries["local:vision"].missing_from_listing);
+        assert_eq!(listing_changes(&state).await.len(), 1);
+
+        // A listing that cannot be read leaves a listed model as it stands.
+        *listing.lock().unwrap() = None;
+        refresh_every_listing(&state).await;
+        let row = &state.active_config().models.entries["local:vision"];
+        assert!(!row.missing_from_listing);
+        assert_eq!(row.listed.context_window, Some(65536));
         assert_eq!(listing_changes(&state).await.len(), 1);
 
         // A listing that no longer names the model marks it and keeps it.
@@ -365,13 +388,16 @@ mod tests {
         let row = &state.active_config().models.entries["local:vision"];
         assert!(row.missing_from_listing);
         assert_eq!(row.listed.context_window, Some(65536));
-        assert_eq!(listing_changes(&state).await.len(), 2);
-
-        // A listing that cannot be read leaves everything as it stands.
-        *listing.lock().unwrap() = None;
-        refresh_every_listing(&state).await;
-        assert!(state.active_config().models.entries["local:vision"].missing_from_listing);
-        assert_eq!(listing_changes(&state).await.len(), 2);
+        let changes = listing_changes(&state).await;
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes.iter().any(|change| {
+                change.metadata["new_state"]
+                    .to_string()
+                    .contains("\"missing_from_listing\":true")
+            }),
+            "the record shows the model marked missing"
+        );
         server.abort();
     }
 
