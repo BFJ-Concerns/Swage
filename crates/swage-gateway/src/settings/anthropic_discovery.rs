@@ -6,8 +6,6 @@ use serde::Deserialize;
 use super::DiscoveredModel;
 use crate::error::ApiError;
 
-pub(super) const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-
 #[derive(Deserialize)]
 struct Page {
     data: Vec<Model>,
@@ -23,25 +21,17 @@ struct Model {
 }
 
 pub(super) async fn discover_models(
-    base_url: &str,
+    provider: &swage_config::ProviderEndpointConfig,
     api_key: Option<&str>,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
-    let mut url = reqwest::Url::parse(base_url.trim())
-        .map_err(|_| ApiError::validation("Invalid Anthropic Base URL".into()))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(ApiError::validation("Invalid Anthropic Base URL".into()));
-    }
-    let includes_version = url.path().trim_end_matches('/').ends_with("/v1");
-    {
-        let mut path = url
-            .path_segments_mut()
-            .map_err(|()| ApiError::validation("Invalid Anthropic Base URL".into()))?;
-        path.pop_if_empty();
-        if !includes_version {
-            path.push("v1");
-        }
-        path.push("models");
-    }
+    let url = super::listing_url(provider)?;
+    let endpoint = super::endpoint_origin(&url);
+    let discovery_error = |error: reqwest::Error| {
+        ApiError::validation(format!(
+            "model discovery at {endpoint} failed: {}",
+            error.without_url()
+        ))
+    };
 
     // A redirect can carry the custom credential header to another origin.
     let client = reqwest::Client::builder()
@@ -65,7 +55,7 @@ pub(super) async fn discover_models(
         let response = request.send().await.map_err(discovery_error)?;
         if !response.status().is_success() {
             return Err(ApiError::validation(format!(
-                "Anthropic model discovery returned HTTP {}",
+                "model discovery at {endpoint} returned HTTP {}",
                 response.status()
             )));
         }
@@ -86,11 +76,4 @@ pub(super) async fn discover_models(
                 })?,
         );
     }
-}
-
-fn discovery_error(error: reqwest::Error) -> ApiError {
-    ApiError::validation(format!(
-        "Anthropic model discovery failed: {}",
-        error.without_url()
-    ))
 }

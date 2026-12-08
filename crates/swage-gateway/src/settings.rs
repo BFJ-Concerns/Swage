@@ -821,19 +821,16 @@ pub async fn discover_models(
     let mut models = match provider.protocol {
         swage_config::Protocol::OpenRouter => discover_openrouter_models().await?,
         swage_config::Protocol::OpenAi | swage_config::Protocol::OpenAiResponses => {
-            if let Some(base_url) = provider.base_url.as_deref() {
-                let api_key = discovery_credential_for_endpoint(
-                    state,
-                    &provider_id,
-                    &provider,
-                    base_url,
-                    draft_api_key,
-                )
-                .await?;
-                discover_openai_compatible_models(base_url, api_key.as_deref()).await?
-            } else {
-                configured_models(&config.models, &provider_id)
-            }
+            let base_url = provider.request_base_url();
+            let api_key = discovery_credential_for_endpoint(
+                state,
+                &provider_id,
+                &provider,
+                base_url,
+                draft_api_key,
+            )
+            .await?;
+            discover_openai_compatible_models(&provider, api_key.as_deref()).await?
         }
         swage_config::Protocol::Plugin => {
             let adapter = provider
@@ -874,11 +871,7 @@ pub async fn discover_models(
             .map_err(|error| ApiError::validation(error.to_string()))?
         }
         swage_config::Protocol::Anthropic => {
-            let base_url = provider
-                .base_url
-                .as_deref()
-                .filter(|url| !url.trim().is_empty())
-                .unwrap_or(anthropic_discovery::DEFAULT_BASE_URL);
+            let base_url = provider.request_base_url();
             let api_key = discovery_credential_for_endpoint(
                 state,
                 &provider_id,
@@ -887,7 +880,7 @@ pub async fn discover_models(
                 draft_api_key,
             )
             .await?;
-            anthropic_discovery::discover_models(base_url, api_key.as_deref()).await?
+            anthropic_discovery::discover_models(&provider, api_key.as_deref()).await?
         }
         swage_config::Protocol::Google => configured_models(&config.models, &provider_id),
         swage_config::Protocol::Codex => {
@@ -1299,7 +1292,9 @@ async fn discovery_credential_for_endpoint(
 ) -> Result<Option<String>, ApiError> {
     let api_key = match draft_api_key {
         Some(key) => Some(key),
-        None => discovery_credential(state, provider).await,
+        None => crate::startup::provider_api_key(provider, &state.secret_manager)
+            .await
+            .map_err(|error| ApiError::validation(error.to_string()))?,
     };
     let verdict = swage_provider::PlaintextCredentialVerdict::judge(
         swage_provider::PlaintextExposure::of_request(base_url, api_key.is_some()),
@@ -1311,85 +1306,56 @@ async fn discovery_credential_for_endpoint(
     Ok(api_key)
 }
 
-/// Resolve the credential a discovery request should present, mirroring the
-/// runtime order: governed secret reference first, then the legacy
-/// environment-variable fallback. Discovery proceeds unauthenticated when
-/// neither resolves — the endpoint's own response reports whether it minds.
-async fn discovery_credential(
-    state: &AppState,
-    provider: &swage_config::ProviderEndpointConfig,
-) -> Option<String> {
-    if let Some(reference) = provider.api_key_secret_ref.as_deref() {
-        match state.secret_manager.resolve(reference).await {
-            Ok(resolved) => return Some(resolved.value),
-            Err(error) => {
-                tracing::warn!("model discovery could not resolve {reference}: {error}");
-            }
-        }
-    }
-    if let Some(api_key_env) = provider.api_key_env.as_deref()
-        && let Ok(value) = std::env::var(api_key_env)
-    {
-        return Some(value);
-    }
-    None
-}
-
 async fn discover_openai_compatible_models(
-    base_url: &str,
+    provider: &swage_config::ProviderEndpointConfig,
     api_key: Option<&str>,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
-    let client = reqwest::Client::new();
-    let mut last_error = None;
-
-    for url in openai_compatible_model_urls(base_url) {
-        let mut request = client.get(&url);
-        if let Some(api_key) = api_key {
-            request = request.bearer_auth(api_key);
-        }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                last_error = Some(format!("{url}: {error}"));
-                continue;
-            }
-        };
-
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            last_error = Some(format!("{url}: HTTP 404"));
-            continue;
-        }
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(ApiError::validation(format!(
-                "model discovery failed: {url} returned HTTP {status}: {body}"
-            )));
-        }
-
-        let body: serde_json::Value = response.json().await.map_err(|error| {
-            ApiError::validation(format!("model discovery response failed: {error}"))
-        })?;
-        return parse_openai_compatible_models(&body);
+    let url = listing_url(provider)?;
+    let endpoint = endpoint_origin(&url);
+    let mut request = reqwest::Client::new().get(url);
+    if let Some(api_key) = api_key {
+        request = request.bearer_auth(api_key);
     }
-
-    Err(ApiError::validation(format!(
-        "model discovery failed: {}",
-        last_error.unwrap_or_else(|| "no model endpoint candidates were available".to_string())
-    )))
+    let response = request.send().await.map_err(|error| {
+        ApiError::validation(format!(
+            "model discovery at {endpoint} failed: {}",
+            error.without_url()
+        ))
+    })?;
+    if !response.status().is_success() {
+        return Err(ApiError::validation(format!(
+            "model discovery at {endpoint} returned HTTP {}",
+            response.status()
+        )));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|error| {
+        ApiError::validation(format!(
+            "model discovery at {endpoint} answered with an unreadable listing: {}",
+            error.without_url()
+        ))
+    })?;
+    parse_openai_compatible_models(&body)
 }
 
-fn openai_compatible_model_urls(base_url: &str) -> Vec<String> {
-    let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Vec::new();
+/// The model listing for `provider`, at the address its turns' requests
+/// share (`swage_provider::model_listing_url`).
+pub(super) fn listing_url(
+    provider: &swage_config::ProviderEndpointConfig,
+) -> Result<reqwest::Url, ApiError> {
+    let invalid = || ApiError::validation("the provider's Base URL is not a valid address".into());
+    let url = swage_provider::model_listing_url(&provider.protocol, provider.request_base_url())
+        .ok_or_else(invalid)?;
+    let url = reqwest::Url::parse(url.trim()).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(invalid());
     }
+    Ok(url)
+}
 
-    let mut urls = vec![format!("{base}/models")];
-    if !base.ends_with("/v1") {
-        urls.push(format!("{base}/v1/models"));
-    }
-    urls
+/// An endpoint named by its origin alone, as a discovery error tells it:
+/// a key some providers take in the path or query stays out of the message.
+pub(super) fn endpoint_origin(url: &reqwest::Url) -> String {
+    url.origin().ascii_serialization()
 }
 
 fn parse_openai_compatible_models(
@@ -1531,12 +1497,7 @@ mod tests {
         use swage_config::{ModelEndpointConfig, Protocol, ProviderEndpointConfig};
 
         let mut config = swage_config::ResolvedConfig::default();
-        for (id, protocol) in [
-            ("google", Protocol::Google),
-            ("openai", Protocol::OpenAi),
-            ("responses", Protocol::OpenAiResponses),
-            ("empty", Protocol::Google),
-        ] {
+        for (id, protocol) in [("google", Protocol::Google), ("empty", Protocol::Google)] {
             config.providers.entries.insert(
                 id.into(),
                 ProviderEndpointConfig {
@@ -1573,7 +1534,7 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        for id in ["google", "openai", "responses"] {
+        for id in ["google"] {
             let all = discover_models(&state, id.into(), None, None)
                 .await
                 .unwrap();
@@ -1605,7 +1566,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let base_url = format!("http://{}/prefix/v1/", listener.local_addr().unwrap());
+        // A turn sends to `<base>/v1/messages`, so the listing is `<base>/v1/models`.
+        let base_url = format!("http://{}/prefix", listener.local_addr().unwrap());
         let endpoint = axum::Router::new().route(
             "/prefix/v1/models",
             axum::routing::get(
@@ -1663,7 +1625,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let endpoint = axum::Router::new().route(
             "/v1/models",
             axum::routing::get(|| async {
@@ -1704,6 +1666,46 @@ mod tests {
         assert_eq!(response.models[0].id, "live-model");
         assert_eq!(response.models[0].name, "Live Model");
         assert_eq!(response.models[0].context_window, Some(8192));
+        server.abort();
+    }
+
+    /// A failed listing names the endpoint by its origin, so a key carried
+    /// in the Base URL's path stays out of the message, and leaves the
+    /// endpoint's own reply out of it.
+    #[tokio::test]
+    async fn a_failed_discovery_names_the_endpoint_by_its_origin() {
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = axum::Router::new().fallback(|| async {
+            (axum::http::StatusCode::UNAUTHORIZED, "secret-echo in the reply")
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        for protocol in ["openai", "anthropic"] {
+            let draft = serde_json::from_value(json!({
+                "protocol": protocol, "base_url": format!("{origin}/key-in-path/v1")
+            }))
+            .unwrap();
+            let message = discover_models(&state, "draft".into(), None, Some(draft))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(&format!("model discovery at {origin} returned HTTP 401")), "{message}");
+            assert!(!message.contains("key-in-path"), "{message}");
+            assert!(!message.contains("secret-echo"), "{message}");
+        }
         server.abort();
     }
 
@@ -2846,21 +2848,6 @@ mod tests {
             "typo": true
         });
         assert!(serde_json::from_value::<wire::ContextTransferTargetConfig>(target).is_err());
-    }
-
-    #[test]
-    fn openai_compatible_model_urls_accept_v1_and_plain_roots() {
-        assert_eq!(
-            openai_compatible_model_urls("http://127.0.0.1:8080/v1"),
-            vec!["http://127.0.0.1:8080/v1/models"]
-        );
-        assert_eq!(
-            openai_compatible_model_urls("http://127.0.0.1:8080"),
-            vec![
-                "http://127.0.0.1:8080/models",
-                "http://127.0.0.1:8080/v1/models"
-            ]
-        );
     }
 
     #[test]

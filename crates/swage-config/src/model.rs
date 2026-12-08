@@ -168,6 +168,21 @@ impl ModelEndpointConfig {
     }
 }
 
+impl ProviderEndpointConfig {
+    /// The base a turn's adapter joins its request paths to: the configured
+    /// Base URL, else the protocol's own public endpoint. Empty for Codex and
+    /// plugin providers, which have no default.
+    pub fn request_base_url(&self) -> &str {
+        self.base_url.as_deref().unwrap_or(match self.protocol {
+            Protocol::OpenAi | Protocol::OpenAiResponses => "https://api.openai.com/v1",
+            Protocol::Anthropic => "https://api.anthropic.com",
+            Protocol::Google => "https://generativelanguage.googleapis.com",
+            Protocol::OpenRouter => "https://openrouter.ai/api/v1",
+            Protocol::Codex | Protocol::Plugin => "",
+        })
+    }
+}
+
 impl Protocol {
     /// Whether Swage can send this protocol's earlier reasoning back.
     pub fn supports_reasoning_replay(&self) -> bool {
