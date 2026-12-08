@@ -25,7 +25,7 @@ use super::agent_call::{
     resolve_agent_admission, validate_agent_call,
 };
 use super::budget::{
-    RouteAdmission, RouteTokenBudgetState, closing_partition_remaining,
+    LiveBudgetReading, RouteAdmission, RouteTokenBudgetState, closing_partition_remaining,
     completed_fallback_agent_usage_before, record_agent_budget_refusal, route_is_exhausted,
     route_was_winding_down_before, terminal_budget_reading, token_reservation_per_call,
     wind_down_reading,
@@ -85,7 +85,7 @@ pub(super) fn run_host_commands(
     budget: WorkflowBudget,
     replay: Vec<WorkflowJournalRecord>,
     agent_calls: Arc<AtomicU32>,
-    spent_tokens: Arc<AtomicU64>,
+    live_budget: Arc<StdMutex<LiveBudgetReading>>,
     failed_agent_calls: Arc<Mutex<std::collections::HashMap<String, FailedAgentCallRef>>>,
     park: CancellationToken,
     park_threshold_ms: u64,
@@ -93,11 +93,12 @@ pub(super) fn run_host_commands(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     let initial_budget = RouteTokenBudgetState {
         default: TokenBudgetState {
-            spent: spent_tokens.load(Ordering::SeqCst),
+            spent: live_budget.lock().expect("live budget reading").spent,
             ..Default::default()
         },
         ..Default::default()
     };
+    *live_budget.lock().expect("live budget reading") = initial_budget.live_reading(&budget);
     let token_budget = Arc::new(Mutex::new(initial_budget));
     run_host_commands_with_budget(
         state,
@@ -110,7 +111,7 @@ pub(super) fn run_host_commands(
         budget,
         replay,
         agent_calls,
-        spent_tokens,
+        live_budget,
         token_budget,
         failed_agent_calls,
         park,
@@ -134,7 +135,7 @@ pub(super) fn run_host_commands_with_budget(
     budget: WorkflowBudget,
     replay: Vec<WorkflowJournalRecord>,
     agent_calls: Arc<AtomicU32>,
-    spent_tokens: Arc<AtomicU64>,
+    live_budget: Arc<StdMutex<LiveBudgetReading>>,
     token_budget: Arc<Mutex<RouteTokenBudgetState>>,
     failed_agent_calls: Arc<Mutex<std::collections::HashMap<String, FailedAgentCallRef>>>,
     park: CancellationToken,
@@ -153,7 +154,7 @@ pub(super) fn run_host_commands_with_budget(
         budget,
         replay,
         agent_calls,
-        spent_tokens,
+        live_budget,
         token_budget,
         failed_agent_calls,
         park,
@@ -174,7 +175,7 @@ async fn run_host_commands_inner(
     budget: WorkflowBudget,
     replay: Vec<WorkflowJournalRecord>,
     agent_calls: Arc<AtomicU32>,
-    spent_tokens: Arc<AtomicU64>,
+    live_budget: Arc<StdMutex<LiveBudgetReading>>,
     token_budget: Arc<Mutex<RouteTokenBudgetState>>,
     failed_agent_calls: Arc<Mutex<std::collections::HashMap<String, FailedAgentCallRef>>>,
     park: CancellationToken,
@@ -214,6 +215,7 @@ async fn run_host_commands_inner(
     let semaphore = Arc::new(Semaphore::new(
         budget.max_concurrent_agent_calls.unwrap_or(4).max(1) as usize,
     ));
+    let budget = Arc::new(budget);
     let replay = Arc::new(replay);
     // Every spawned-reply kind — agent calls, child workflows, gate
     // evaluations — can be outstanding together, and the script observes
@@ -647,7 +649,7 @@ async fn run_host_commands_inner(
                     && let Some(route) = budget_route.as_deref()
                 {
                     let admission = RouteAdmission {
-                        budget: Arc::new(budget.clone()),
+                        budget: Arc::clone(&budget),
                         accounting: Arc::clone(&token_budget),
                     };
                     if let Err(error) = admission.admit(route).await {
@@ -1021,10 +1023,9 @@ async fn run_host_commands_inner(
                 let dispatch_bound_agent_ids = dispatch_bound_agent_ids.clone();
                 let dispatch_bound_task_definition_ids = dispatch_bound_task_definition_ids.clone();
                 let replay = Arc::clone(&replay);
-                let spent = Arc::clone(&spent_tokens);
+                let live_budget = Arc::clone(&live_budget);
+                let admission_budget = Arc::clone(&budget);
                 let token_budget = Arc::clone(&token_budget);
-                let configured_route_budgets = Arc::new(budget.per_route.clone());
-                let admission_budget = Arc::new(budget.clone());
                 let call_uses_closing_partition = winding_down;
                 let semaphore = Arc::clone(&semaphore);
                 let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
@@ -1229,7 +1230,7 @@ async fn run_host_commands_inner(
                         .as_ref()
                         .ok()
                         .and_then(|result| result.provider_route.as_ref())
-                        .filter(|route| configured_route_budgets.contains_key(*route))
+                        .filter(|route| admission_budget.per_route.contains_key(*route))
                         .cloned();
                     if let Some(route) = settled_route {
                         let ledger = accounting.ledger_mut(&route);
@@ -1255,7 +1256,6 @@ async fn run_host_commands_inner(
                                 accounting.usage_unavailable_calls.saturating_add(1);
                         }
                         accounting.spent = accounting.spent.saturating_add(actual);
-                        spent.store(accounting.spent, Ordering::SeqCst);
                         if !call_uses_closing_partition && actual > 0 {
                             if let Some(limit) = accounting.closing_limit.as_mut() {
                                 *limit = limit.saturating_add(actual);
@@ -1265,6 +1265,8 @@ async fn run_host_commands_inner(
                             }
                         }
                     }
+                    *live_budget.lock().expect("live budget reading") =
+                        accounting.live_reading(&admission_budget);
                     let settled = work.settle();
                     let _ = reply.send(result);
                     settled.hand_off(run_id).await;

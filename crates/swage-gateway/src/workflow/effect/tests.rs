@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use axum::extract::State;
 use swage_protocol::client::workflow::{StartWorkflowRunRequest, WorkflowBudget};
@@ -326,7 +326,7 @@ async fn replayed_failed_effect_returns_recorded_error_without_recovery() {
         },
         replay,
         Arc::new(AtomicU32::new(0)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::extract::State;
@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    TERMINAL_BUDGET_SEQUENCE, fallback_spent_from_journal, terminal_budget_accounting_from_journal,
-    terminal_budget_reading, validate_budget,
+    LiveBudgetReading, TERMINAL_BUDGET_SEQUENCE, fallback_spent_from_journal,
+    terminal_budget_accounting_from_journal, terminal_budget_reading, validate_budget,
 };
 
 use crate::error::{Json, Path};
@@ -228,7 +228,10 @@ impl WorkingBudgetScaffold {
             budget,
             replay,
             Arc::new(AtomicU32::new(agent_calls)),
-            Arc::new(AtomicU64::new(spent_tokens)),
+            Arc::new(StdMutex::new(LiveBudgetReading {
+                spent: spent_tokens,
+                ..Default::default()
+            })),
             Arc::new(Mutex::new(std::collections::HashMap::new())),
             CancellationToken::new(),
             PARK_TIMER_THRESHOLD_MS,
@@ -329,7 +332,7 @@ async fn token_reservation_refuses_a_concurrent_call_at_admission() {
         },
         vec![],
         Arc::new(AtomicU32::new(0)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -426,7 +429,7 @@ async fn token_reservation_settlement_releases_estimate_and_retains_actual_spend
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let spent = Arc::new(AtomicU64::new(0));
+    let spent = Arc::default();
     let (tx, rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(run_host_commands(
         state,
@@ -468,7 +471,7 @@ async fn token_reservation_settlement_releases_estimate_and_retains_actual_spend
         .expect("first reply")
         .expect("first call");
     assert_eq!(settled.usage.known_total(), Some(400_000));
-    assert_eq!(spent.load(Ordering::SeqCst), 400_000);
+    assert_eq!(spent.lock().unwrap().spent, 400_000);
 
     let pending_cancellation = CancellationToken::new();
     let (second_reply, second_receive) = oneshot::channel();
@@ -777,7 +780,7 @@ async fn replayed_started_calls_hold_token_reservations_until_settlement() {
         },
         replay,
         Arc::new(AtomicU32::new(2)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -918,7 +921,7 @@ async fn replay_latches_wind_down_only_after_a_started_working_call_settles() {
         },
         replay,
         Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -1111,7 +1114,10 @@ async fn assert_replayed_wind_down_transition(completed_transition: bool) {
         },
         replay,
         Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU64::new(2)),
+        Arc::new(StdMutex::new(LiveBudgetReading {
+            spent: 2,
+            ..Default::default()
+        })),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -1341,7 +1347,10 @@ async fn replayed_started_closing_call_keeps_its_reserved_partition() {
         },
         replay,
         Arc::new(AtomicU32::new(2)),
-        Arc::new(AtomicU64::new(2)),
+        Arc::new(StdMutex::new(LiveBudgetReading {
+            spent: 2,
+            ..Default::default()
+        })),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -2538,6 +2547,37 @@ async fn snapshot_transition_completion_retries_before_latching_on_resume() {
     assert_eq!(provider.requests.lock().expect("requests").len(), 2);
 }
 
+#[test]
+fn live_budget_remaining_preserves_independent_allowances() {
+    let mut budget: WorkflowBudget = serde_json::from_value(serde_json::json!({
+        "max_total_tokens": 4,
+        "per_route": {
+            "alpha-route": {"max_total_tokens": 2},
+            "beta-route": {"max_total_tokens": 3}
+        }
+    }))
+    .expect("route budget");
+    let mut accounting = super::RouteTokenBudgetState::default();
+    accounting.default.spent = 1;
+    let alpha = accounting.ledger_mut("alpha-route");
+    alpha.spent = 5;
+    let reading = accounting.live_reading(&budget);
+    assert_eq!(reading.spent, 6);
+    assert_eq!(
+        reading.remaining,
+        Some(6),
+        "alpha's overspend cannot consume the fallback or beta allowance"
+    );
+
+    budget.max_total_tokens = None;
+    assert_eq!(accounting.live_reading(&budget).remaining, None);
+    budget.max_total_tokens = Some(4);
+    accounting.ledger_mut("alpha-route").usage_unavailable_calls = 1;
+    let reading = accounting.live_reading(&budget);
+    assert_eq!(reading.spent, 6, "known spend is still reported");
+    assert_eq!(reading.remaining, None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn route_budgets_isolate_admission_and_journal_their_balances() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
@@ -2657,9 +2697,9 @@ async fn route_budgets_isolate_admission_and_journal_their_balances() {
     assert_eq!(output["beta"], "beta", "another route remains admissible");
     assert_eq!(output["exhausted"], "BudgetWindDownError");
     assert_eq!(output["fallbackSpent"], 1);
-    assert_eq!(output["fallbackRemaining"], 3);
-    assert_eq!(output["spentAfterRoutes"], 1);
-    assert_eq!(output["remainingAfterRoutes"], 3);
+    assert_eq!(output["fallbackRemaining"], 8);
+    assert_eq!(output["spentAfterRoutes"], 3);
+    assert_eq!(output["remainingAfterRoutes"], 6);
     assert_eq!(
         output["unknown"], "AgentCallError",
         "unknown model is not a budget refusal"
@@ -2721,6 +2761,29 @@ async fn route_budgets_isolate_admission_and_journal_their_balances() {
     assert_eq!(per_route["beta-route"].spent, 1);
     assert_eq!(per_route["beta-route"].remaining, Some(2));
     assert_eq!(per_route["beta-route"].closing_remaining, None);
+    assert_eq!(provider.requests.lock().expect("requests").len(), 3);
+
+    storage
+        .update_workflow_run_state(started.id, "interrupted", None, None, None)
+        .await
+        .expect("simulate restart");
+    let _ = resume_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("resume");
+    wait_for_terminal(&state, started.id).await;
+    let replayed = storage.get_workflow_run(started.id).await.unwrap().unwrap();
+    assert_eq!(replayed.state, "completed", "{:?}", replayed.error_message);
+    let output = replayed.final_output.expect("replayed output");
+    assert_eq!(
+        output["fallbackSpent"], 3,
+        "replay starts with settled usage"
+    );
+    assert_eq!(output["fallbackRemaining"], 6);
+    assert_eq!(
+        output["spentAfterRoutes"], 3,
+        "replayed calls do not charge twice"
+    );
+    assert_eq!(output["remainingAfterRoutes"], 6);
     assert_eq!(provider.requests.lock().expect("requests").len(), 3);
 }
 
@@ -2987,7 +3050,7 @@ async fn resumed_route_keeps_its_recorded_closing_limit() {
         budget,
         replay,
         Arc::new(AtomicU32::new(2)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         token_budget,
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
@@ -3201,7 +3264,7 @@ async fn replay_completes_a_started_route_wind_down_once() {
         budget,
         replay,
         Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(accounting)),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
@@ -3326,9 +3389,7 @@ async fn resumed_unconfigured_route_spend_uses_the_fallback_ledger() {
         !accounting.ledgers.contains_key("unconfigured-route"),
         "an unconfigured route is accounted by the fallback ledger"
     );
-    let spent_tokens = Arc::new(AtomicU64::new(fallback_spent_from_journal(
-        &replay, &budget,
-    )));
+    let spent_tokens = Arc::new(StdMutex::new(accounting.live_reading(&budget)));
     let config = route_test_config("unconfigured", "unconfigured-route");
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
@@ -3370,7 +3431,7 @@ async fn resumed_unconfigured_route_spend_uses_the_fallback_ledger() {
         .await
         .expect("replay reply")
         .expect("replayed result");
-    assert_eq!(spent_tokens.load(Ordering::SeqCst), 5);
+    assert_eq!(spent_tokens.lock().unwrap().spent, 5);
     let (reply, receive) = oneshot::channel();
     tx.send(HostCommand::Agent {
         request,
@@ -3555,7 +3616,7 @@ async fn assert_recovered_route(serving_route: &str, limit: u64, dispatch: bool)
         budget,
         replay,
         Arc::new(AtomicU32::new(2)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::clone(&accounting),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
@@ -3677,7 +3738,7 @@ async fn a_resumed_call_spends_the_route_that_serves_after_a_config_change() {
         budget,
         replay,
         Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -3765,7 +3826,7 @@ async fn a_resumed_fallback_call_spends_the_route_that_served_it() {
         budget,
         replay,
         Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -3854,7 +3915,7 @@ async fn a_configured_default_route_keeps_its_own_spend_across_replay() {
         budget,
         replay,
         Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(accounting)),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
@@ -3936,7 +3997,10 @@ async fn an_unknown_model_fails_as_its_own_error_on_a_spent_fallback_ledger() {
         budget.clone(),
         replay.clone(),
         Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU64::new(1)),
+        Arc::new(StdMutex::new(LiveBudgetReading {
+            spent: 1,
+            ..Default::default()
+        })),
         Arc::new(Mutex::new(terminal_budget_accounting_from_journal(
             &replay, &budget,
         ))),
@@ -4095,7 +4159,7 @@ async fn a_working_route_call_settling_after_wind_down_keeps_the_closing_allowan
         budget,
         vec![],
         Arc::new(AtomicU32::new(0)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,

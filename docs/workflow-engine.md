@@ -391,9 +391,11 @@ accumulated replay credit.
 per_route, usage_unavailable_calls}` — and is the only budget function safe
 for branching, because replay returns the recorded reading. The `per_route`
 map is empty when there are no explicit route budgets. The synchronous
-`budget.spent()` and `budget.remaining()` read live counters that reflect
-end-state values during replay, so branching on them would produce
-non-deterministic results.
+`budget.spent()` adds the reported spend of the fallback and all configured
+route ledgers. `budget.remaining()` adds the unused portion of each ledger's
+configured ceiling. It is undefined if any ledger has no ceiling or has
+unavailable usage. These reads reflect end-state values during replay, so
+branching on them can produce non-deterministic results.
 
 A completed wind-down journal entry identifies its ledger as
 `{"kind":"fallback"}` or `{"kind":"provider_route","provider_route":"…"}`.

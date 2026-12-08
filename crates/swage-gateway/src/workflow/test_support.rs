@@ -4,7 +4,7 @@
 //! `tests.rs`; it moves here when a second module's tests need it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use axum::extract::State;
 use serde_json::Value;
@@ -415,7 +415,7 @@ pub(super) fn queued_event_loop(
         },
         replay,
         Arc::new(AtomicU32::new(0)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,
@@ -986,7 +986,7 @@ pub(super) fn spawn_worker_call_host(
         WorkflowBudget::default(),
         vec![],
         Arc::new(AtomicU32::new(0)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,

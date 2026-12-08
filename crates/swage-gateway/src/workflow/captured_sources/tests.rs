@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::AtomicU32;
 
 use serde_json::Value;
 use swage_protocol::client::workflow::WorkflowBudget;
@@ -176,7 +176,7 @@ async fn captured_sources_query_journals_the_run_scoped_store_read() {
         WorkflowBudget::default(),
         replay,
         Arc::new(AtomicU32::new(0)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         CancellationToken::new(),
         PARK_TIMER_THRESHOLD_MS,

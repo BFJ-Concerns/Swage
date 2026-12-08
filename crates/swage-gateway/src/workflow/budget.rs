@@ -45,9 +45,41 @@ pub(super) struct RouteTokenBudgetState {
     pub(super) ledgers: std::collections::BTreeMap<String, TokenBudgetState>,
 }
 
+#[derive(Default)]
+pub(super) struct LiveBudgetReading {
+    pub(super) spent: u64,
+    pub(super) remaining: Option<u64>,
+}
+
 impl RouteTokenBudgetState {
     pub(super) fn ledger_mut(&mut self, route: &str) -> &mut TokenBudgetState {
         self.ledgers.entry(route.to_string()).or_default()
+    }
+
+    pub(super) fn live_reading(&self, budget: &WorkflowBudget) -> LiveBudgetReading {
+        let ledgers = std::iter::once((Some(&self.default), budget.max_total_tokens)).chain(
+            budget
+                .per_route
+                .iter()
+                .map(|(route, budget)| (self.ledgers.get(route), budget.max_total_tokens)),
+        );
+        let mut reading = LiveBudgetReading {
+            spent: 0,
+            remaining: Some(0),
+        };
+        for (ledger, limit) in ledgers {
+            let spent = ledger.map_or(0, |ledger| ledger.spent);
+            reading.spent = reading.spent.saturating_add(spent);
+            reading.remaining = match (reading.remaining, limit) {
+                (Some(remaining), Some(limit))
+                    if ledger.is_none_or(|ledger| ledger.usage_unavailable_calls == 0) =>
+                {
+                    Some(remaining.saturating_add(limit.saturating_sub(spent)))
+                }
+                _ => None,
+            };
+        }
+        reading
     }
 }
 

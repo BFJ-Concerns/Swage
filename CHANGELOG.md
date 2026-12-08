@@ -211,6 +211,7 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- Workflow budget readings include settled usage on every provider route.
 - Wind-down journal entries identify the ledger whose working allowance ran out.
 
 - A turn that ended without a reply can be opened in the turn inspector from its last message, so a turn that failed before the model answered can still be looked into.
