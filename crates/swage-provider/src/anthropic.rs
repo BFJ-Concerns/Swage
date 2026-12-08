@@ -2737,8 +2737,7 @@ mod tests {
             levels.sort();
             assert_eq!(&levels, expected, "{model}");
             for level in levels {
-                let (output_config, _) =
-                    anthropic_effort_controls(EffortControl::Level { level });
+                let (output_config, _) = anthropic_effort_controls(EffortControl::Level { level });
                 assert_eq!(
                     output_config.map(|config| config.effort),
                     Some(level.as_str()),

@@ -50,8 +50,7 @@ use super::{
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
         ModelDiscoveryResponse, ProviderCapabilitiesRequest, ProviderCapabilitiesResponse,
-        RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest,
-        SettingsResponse,
+        RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
     },
     surface::{
         CreateSurfaceAnnotationRequest, CreateSurfaceRequest, DeleteSurfaceAnnotationResponse,

@@ -2664,9 +2664,18 @@ message_ttl_secs = 86400
             ..Default::default()
         };
         let effort = ["models.entries.m.capabilities.effort"];
-        assert_eq!(problems_for_model_on(crate::Protocol::Anthropic, budget()), effort);
-        assert_eq!(problems_for_model_on(crate::Protocol::OpenAi, budget()), effort);
-        assert_eq!(problems_for_model_on(crate::Protocol::Google, levels()), effort);
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::Anthropic, budget()),
+            effort
+        );
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::OpenAi, budget()),
+            effort
+        );
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::Google, levels()),
+            effort
+        );
         assert!(problems_for_model_on(crate::Protocol::Anthropic, levels()).is_empty());
         assert!(problems_for_model_on(crate::Protocol::Google, budget()).is_empty());
         assert!(problems_for_model_on(crate::Protocol::Plugin, budget()).is_empty());

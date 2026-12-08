@@ -38,11 +38,9 @@ pub(crate) fn effort_capability_for_model(
             .get(&entry.provider_id)
             .map(|endpoint| (endpoint, entry))
     }) {
-        Some((endpoint, entry)) => served_effort_capability(
-            &endpoint.protocol,
-            model,
-            entry.capabilities.effort.clone(),
-        ),
+        Some((endpoint, entry)) => {
+            served_effort_capability(&endpoint.protocol, model, entry.capabilities.effort.clone())
+        }
         None => entry
             .and_then(|entry| entry.capabilities.effort.clone())
             .or_else(|| provider.and_then(|provider| provider.effort_capability(model)))
@@ -62,7 +60,9 @@ pub(crate) fn served_effort_capability(
     match declared {
         Some(declared) if protocol.carries_effort(&declared) => Some(declared),
         Some(_) => None,
-        None if *protocol == swage_config::Protocol::Codex => crate::codex::effort_capability(model),
+        None if *protocol == swage_config::Protocol::Codex => {
+            crate::codex::effort_capability(model)
+        }
         None => swage_provider::documented_effort_capability(protocol, model),
     }
     .unwrap_or(swage_core::EffortCapability::None)

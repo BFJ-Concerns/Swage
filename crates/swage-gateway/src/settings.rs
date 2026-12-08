@@ -17,8 +17,8 @@ mod anthropic_discovery;
 
 pub use swage_protocol::client::settings::{
     DiscoveredModel, ModelDiscoveryResponse, ModelSettings, ProviderCapabilitiesRequest,
-    ProviderCapabilitiesResponse, ProviderSettings,
-    RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
+    ProviderCapabilitiesResponse, ProviderSettings, RestartStatusResponse, SaveProviderSettings,
+    SaveSettingsRequest, SettingsResponse,
 };
 
 fn try_wire_from_config<W: DeserializeOwned, C: Serialize>(value: C) -> Result<W, ApiError> {
@@ -160,10 +160,7 @@ pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview
     ProviderOverview {
         display_name: provider.display_name.as_deref(),
         protocol: &provider.protocol,
-        base_url: provider
-            .base_url
-            .as_deref()
-            .and_then(told_base_url),
+        base_url: provider.base_url.as_deref().and_then(told_base_url),
         has_credential: provider.has_credential,
     }
 }
@@ -1555,7 +1552,10 @@ mod tests {
             protocol: ProviderProtocol::Anthropic,
             models: [
                 ("added".to_string(), row("claude-opus-5-5", None)),
-                ("budgeted".to_string(), row("claude-opus-5-5", Some(budget.clone()))),
+                (
+                    "budgeted".to_string(),
+                    row("claude-opus-5-5", Some(budget.clone())),
+                ),
             ]
             .into(),
         })
@@ -1563,7 +1563,13 @@ mod tests {
         assert!(anthropic.sends_earlier_reasoning);
         assert_eq!(
             anthropic.effort_levels["added"],
-            [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max]
+            [
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::Xhigh,
+                Effort::Max
+            ]
         );
         assert!(anthropic.effort_levels["budgeted"].is_empty());
 
@@ -1773,7 +1779,10 @@ mod tests {
             .unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let endpoint = axum::Router::new().fallback(|| async {
-            (axum::http::StatusCode::UNAUTHORIZED, "secret-echo in the reply")
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                "secret-echo in the reply",
+            )
         });
         let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
         let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -1794,7 +1803,10 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(message.contains(&format!("model discovery at {origin} returned HTTP 401")), "{message}");
+            assert!(
+                message.contains(&format!("model discovery at {origin} returned HTTP 401")),
+                "{message}"
+            );
             assert!(!message.contains("key-in-path"), "{message}");
             assert!(!message.contains("secret-echo"), "{message}");
         }
@@ -2336,8 +2348,16 @@ mod tests {
                 .unwrap()
                 .to_owned()
         };
-        assert!(key("prior_state").starts_with("Stored "), "{}", key("prior_state"));
-        assert!(key("new_state").starts_with("Replaced "), "{}", key("new_state"));
+        assert!(
+            key("prior_state").starts_with("Stored "),
+            "{}",
+            key("prior_state")
+        );
+        assert!(
+            key("new_state").starts_with("Replaced "),
+            "{}",
+            key("new_state")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
