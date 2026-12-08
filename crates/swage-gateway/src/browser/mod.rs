@@ -259,9 +259,8 @@ const UNTOLD_REFUSALS: usize = 4;
 
 impl SiteGate {
     /// Keep `stopped` to be told, once per host for each call. Past
-    /// `UNTOLD_REFUSALS` the newest is dropped, except that the running
-    /// call's first refusal takes the oldest's place: it is the one that
-    /// call fails with.
+    /// `UNTOLD_REFUSALS` the newest is dropped. The running call's own
+    /// first refusal has an extra slot so it cannot displace an earlier note.
     fn record_refusal(&mut self, stopped: StoppedNavigation) {
         if self
             .stopped
@@ -270,12 +269,12 @@ impl SiteGate {
         {
             return;
         }
-        if self.stopped.len() >= UNTOLD_REFUSALS {
-            let own = stopped.call.is_some() && stopped.call == self.running;
-            if !own || stopped.call.is_some_and(|call| self.has_refusal(call)) {
-                return;
-            }
-            self.stopped.remove(0);
+        if self.stopped.len() >= UNTOLD_REFUSALS
+            && !stopped
+                .call
+                .is_some_and(|call| self.running == Some(call) && !self.has_refusal(call))
+        {
+            return;
         }
         self.stopped.push(stopped);
     }
@@ -286,13 +285,9 @@ impl SiteGate {
             .any(|stopped| stopped.call == Some(call))
     }
 
-    /// The first refusal belonging to `call`, and every other one not yet
-    /// told; `None` where the call has none, leaving the others for its
-    /// observation.
-    fn take_refusal(
-        &mut self,
-        call: Option<u64>,
-    ) -> Option<(StoppedNavigation, Vec<StoppedNavigation>)> {
+    /// The first refusal belonging to `call`. Other calls' refusals
+    /// stay available for the next observation.
+    fn take_refusal(&mut self, call: Option<u64>) -> Option<StoppedNavigation> {
         let call = call?;
         let first = self
             .stopped
@@ -300,7 +295,7 @@ impl SiteGate {
             .position(|stopped| stopped.call == Some(call))?;
         let own = self.stopped.remove(first);
         self.stopped.retain(|stopped| stopped.call != Some(call));
-        Some((own, std::mem::take(&mut self.stopped)))
+        Some(own)
     }
 }
 
@@ -325,28 +320,25 @@ enum SiteRefusal {
 }
 
 impl StoppedNavigation {
-    /// The call's own refusal, after the notes of any earlier ones.
-    fn into_error(self, tool: &str, earlier: Vec<StoppedNavigation>) -> ToolError {
-        let notes: String = earlier.into_iter().map(StoppedNavigation::note).collect();
+    fn into_error(self, tool: &str) -> ToolError {
         ToolError::ExecutionFailed {
             name: tool.to_string(),
-            message: notes
-                + &match self.refusal {
-                    SiteRefusal::Rejected(reason) => {
-                        format!("{reason}; the page stayed where it was")
-                    }
-                    SiteRefusal::Cancelled => {
-                        format!("the navigation to {} was cancelled", self.host)
-                    }
-                    SiteRefusal::Unanswered => format!(
-                        "nobody answered whether the browser may open {}, so the page stayed where it was",
-                        self.host
-                    ),
-                    SiteRefusal::NoDecision => format!(
-                        "the page tried to go on to {}, which this session has not allowed, and stayed where it was",
-                        self.host
-                    ),
-                },
+            message: match self.refusal {
+                SiteRefusal::Rejected(reason) => {
+                    format!("{reason}; the page stayed where it was")
+                }
+                SiteRefusal::Cancelled => {
+                    format!("the navigation to {} was cancelled", self.host)
+                }
+                SiteRefusal::Unanswered => format!(
+                    "nobody answered whether the browser may open {}, so the page stayed where it was",
+                    self.host
+                ),
+                SiteRefusal::NoDecision => format!(
+                    "the page tried to go on to {}, which this session has not allowed, and stayed where it was",
+                    self.host
+                ),
+            },
         }
     }
 
@@ -401,6 +393,7 @@ impl Drop for CallOnPage {
         if gate.running == Some(self.call) {
             gate.running = None;
             gate.acting = false;
+            gate.stopped.truncate(UNTOLD_REFUSALS);
         }
     }
 }
@@ -735,10 +728,7 @@ impl BrowserTurn {
                     };
                     if let Some(stopped) = hop.decide(&url).await {
                         page.refs.clear();
-                        let earlier = std::mem::take(
-                            &mut page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped,
-                        );
-                        return Err(stopped.into_error(tool, earlier));
+                        return Err(stopped.into_error(tool).before_execution());
                     }
                     let _call = matches!(kind, BrowserActionKind::Action)
                         .then(|| CallOnPage::begin(&page.sites, true));
@@ -838,9 +828,9 @@ impl BrowserTurn {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take_refusal(Some(call.call));
-                if let Some((stopped, earlier)) = refused {
+                if let Some(stopped) = refused {
                     page.refs.clear();
-                    return Err(stopped.into_error("browser_navigate", earlier));
+                    return Err(stopped.into_error("browser_navigate").after_execution());
                 }
                 if !recovered {
                     went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
@@ -1329,9 +1319,9 @@ impl BrowserTurn {
             let running = gate.running;
             gate.take_refusal(running)
         };
-        if let Some((stopped, earlier)) = refused {
+        if let Some(stopped) = refused {
             page.refs.clear();
-            return Err(stopped.into_error(tool, earlier));
+            return Err(stopped.into_error(tool).after_execution());
         }
         self.observe_locked(page, BrowserActionKind::Action).await
     }
@@ -1342,20 +1332,16 @@ impl BrowserTurn {
         kind: BrowserActionKind,
     ) -> Result<BrowserObservation, ToolError> {
         page.snapshot_seq += 1;
+        let mut observation = self.observe_page(page, kind).await?;
         let held_back: String =
             std::mem::take(&mut page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped)
                 .into_iter()
                 .map(StoppedNavigation::note)
                 .collect();
-        let observation = self.observe_page(page, kind).await?;
-        Ok(if held_back.is_empty() || observation.output.is_empty() {
-            observation
-        } else {
-            BrowserObservation {
-                output: held_back + &observation.output,
-                ..observation
-            }
-        })
+        if !held_back.is_empty() {
+            observation.output.insert_str(0, &held_back);
+        }
+        Ok(observation)
     }
 
     async fn observe_page(
@@ -2884,24 +2870,19 @@ pub(crate) mod tests {
             gate.running = Some(7);
             gate.record_refusal(refused("own.example", Some(7)));
             assert!(gate.has_refusal(7), "the running call's refusal is kept");
-            assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS);
             gate.record_refusal(refused("second.example", Some(7)));
-            assert_eq!(
-                gate.stopped
-                    .iter()
-                    .filter(|kept| kept.call == Some(7))
-                    .count(),
-                1,
-                "one refusal is enough to fail the call"
-            );
+            assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS + 1);
+            assert_eq!(gate.take_refusal(Some(7)).unwrap().host, "own.example");
+            assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS);
+            assert_eq!(gate.stopped[0].host, "retry.example");
         }
 
         #[tokio::test]
         async fn a_refusal_is_told_to_its_own_call_and_noted_to_any_other() {
             let gate = Arc::new(std::sync::Mutex::new(SiteGate::default()));
-            let refused = |call| StoppedNavigation {
-                url: "http://elsewhere.example/".into(),
-                host: "elsewhere.example".into(),
+            let refused = |host: &str, call| StoppedNavigation {
+                url: format!("http://{host}/"),
+                host: host.into(),
                 refusal: SiteRefusal::Unanswered,
                 call,
             };
@@ -2917,7 +2898,9 @@ pub(crate) mod tests {
             });
             {
                 let mut locked = gate.lock().unwrap();
-                locked.stopped.push(refused(Some(earlier_call)));
+                locked
+                    .stopped
+                    .push(refused("earlier.example", Some(earlier_call)));
                 locked.refused.notify_waiters();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2927,7 +2910,9 @@ pub(crate) mod tests {
             );
             {
                 let mut locked = gate.lock().unwrap();
-                locked.stopped.push(refused(Some(current.call)));
+                locked
+                    .stopped
+                    .push(refused("current.example", Some(current.call)));
                 locked.refused.notify_waiters();
             }
             tokio::time::timeout(Duration::from_secs(1), waiting)
@@ -2935,23 +2920,24 @@ pub(crate) mod tests {
                 .expect("the call's own refusal ends its wait")
                 .unwrap();
 
-            let (own, earlier) = gate
+            let own = gate
                 .lock()
                 .unwrap()
                 .take_refusal(Some(current.call))
                 .expect("the call's own refusal");
             assert_eq!(own.call, Some(current.call));
-            assert_eq!(
-                earlier.len(),
-                1,
-                "the earlier refusal rides along as a note"
+            let error = swage_agent::agent::format_tool_error_for_model(
+                &own.into_error("browser_navigate").after_execution(),
             );
-            let error = own.into_error("browser_navigate", earlier).to_string();
             assert!(
-                error.contains("The page tried to go on to elsewhere.example, nobody answered"),
+                error.contains("nobody answered whether the browser may open current.example"),
                 "{error}"
             );
-            assert!(gate.lock().unwrap().stopped.is_empty());
+            assert!(!error.contains("earlier.example"), "{error}");
+            let locked = gate.lock().unwrap();
+            assert_eq!(locked.stopped.len(), 1);
+            assert_eq!(locked.stopped[0].call, Some(earlier_call));
+            drop(locked);
             drop(current);
             assert_eq!(gate.lock().unwrap().running, None);
         }

@@ -283,7 +283,17 @@ impl CrossSiteFixture {
                 "/later",
                 get(move || async move {
                     Html(format!(
-                        r#"<title>Later</title><main><p>Moving on soon.</p></main><script>setTimeout(() => {{ location.href = "http://localhost:{port}/landing"; }}, 1500);</script>"#
+                        r#"<title>Later</title><main><p>Moving on soon.</p></main>
+                        <script>setTimeout(() => {{
+                            Object.defineProperty(document, "title", {{
+                                configurable: true,
+                                get() {{
+                                    delete document.title;
+                                    throw new Error("the first title read fails");
+                                }}
+                            }});
+                            location.href = "http://localhost:{port}/landing";
+                        }}, 1500);</script>"#
                     ))
                 }),
             )
@@ -553,10 +563,43 @@ async fn a_site_refused_or_unanswered_leaves_the_page_as_it_was() {
         .expect("open the page that moves on");
     drop(hold);
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let (asker, _) = answer_sites(Err("this call was refused".into()));
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    let error = tokio::time::timeout(within, turn.navigate(&fixture.url("/away")))
+        .await
+        .expect("the redirect fails promptly")
+        .expect_err("the redirect is refused");
+    let model_error = swage_agent::agent::format_tool_error_for_model(&error);
+    assert!(
+        model_error.contains("this call was refused"),
+        "{model_error}"
+    );
+    assert!(
+        !model_error.contains("after the last action"),
+        "{model_error}"
+    );
+    drop(hold);
+
+    let unreadable = turn
+        .snapshot()
+        .await
+        .expect_err("the first title read fails");
+    assert!(unreadable.to_string().contains("title"), "{unreadable}");
     let page = turn.snapshot().await.expect("read the page");
     assert_eq!(page.url, later_url);
     assert!(page.output.contains("Moving on soon"), "{}", page.output);
-    assert!(page.output.contains("and stayed here"), "{}", page.output);
+    assert!(
+        page.output
+            .starts_with("The page tried to go on to localhost after the last action had finished"),
+        "{}",
+        page.output
+    );
+    let next = turn.snapshot().await.expect("read again");
+    assert!(
+        !next.output.contains("after the last action"),
+        "{}",
+        next.output
+    );
     assert_eq!(fixture.landed(), 0, "nothing reached the refused site");
     host.shutdown().await;
 }
