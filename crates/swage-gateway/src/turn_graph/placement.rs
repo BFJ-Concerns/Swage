@@ -102,6 +102,12 @@ impl TurnGraphService {
         })
     }
 
+    /// Every placement a serving package declares, with what became of it
+    /// against the active revision.
+    pub async fn placements(&self) -> Vec<DeclaredPlacement> {
+        self.composition().await.placements.clone()
+    }
+
     /// The composition as it stands, remade first when the active revision
     /// or the installed set moved since it was made.
     pub(super) async fn composition(&self) -> Arc<Composition> {

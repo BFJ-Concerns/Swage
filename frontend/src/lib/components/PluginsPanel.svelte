@@ -1,12 +1,15 @@
 <!--
-  Installed plugins: install a package, see what each plugin provides with
-  its grants, secrets, variant and revisions, enable it for the install or
-  for the topic selected in Settings, and edit the settings sections it
+  Installed plugins: install a package and enable it in the same act, see
+  what each plugin provides with its grants, secrets, variant and revisions
+  and where it places itself in the turn, enable it for the install or for
+  the topic selected in Settings, and edit the settings sections it
   declares.
 -->
 <script lang="ts">
   import { ApiError } from "../api/error";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
+  import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
+  import type { PluginPlacement } from "../protocol/PluginPlacement";
   import type { PluginSummary } from "../protocol/PluginSummary";
   import type { SetPluginSecretBinding } from "../protocol/SetPluginSecretBinding";
   import PluginSecretBindings from "./PluginSecretBindings.svelte";
@@ -22,6 +25,8 @@
   let loading = $state(false);
   let error = $state<string | null>(null);
   let sourcePath = $state("");
+  /** Where the install enables the package: the whole install unless the person picks otherwise. */
+  let enableIn = $state<"install" | "topic" | "unchanged">("install");
   let installing = $state(false);
   let changing = $state<string | null>(null);
   let bindingError = $state<{ plugin: string; message: string } | null>(null);
@@ -50,6 +55,17 @@
       });
   });
 
+  // The topic choice goes with the topic selected in Settings.
+  $effect(() => {
+    if (!topicId && enableIn === "topic") enableIn = "install";
+  });
+
+  function installEnablement(): PluginInstallEnablement {
+    if (enableIn === "topic" && topicId) return { scope: "topic", topic_id: topicId };
+    if (enableIn === "unchanged") return { scope: "unchanged" };
+    return { scope: "install" };
+  }
+
   function replace(updated: PluginSummary) {
     const index = plugins.findIndex((plugin) => plugin.name === updated.name);
     plugins = index === -1 ? [...plugins, updated] : plugins.map((plugin, i) => (i === index ? updated : plugin));
@@ -61,7 +77,7 @@
     installing = true;
     error = null;
     try {
-      const installed = await installPlugin(path);
+      const installed = await installPlugin(path, installEnablement());
       replace(installed);
       selectedName = installed.name;
       sourcePath = "";
@@ -123,6 +139,27 @@
     return plugin.enabled_for_install ? "enabled by the install" : "not enabled";
   }
 
+  function placementLabel(placement: PluginPlacement): string {
+    const where = placement.placement;
+    return where.kind === "step" ? `step ${where.id} ${where.position} ${where.slot}` : `hook at ${where.point} — ${where.mode}`;
+  }
+
+  /** What became of a declared placement against the turn graph that serves. */
+  function placementOutcome(placement: PluginPlacement): string {
+    switch (placement.outcome?.status) {
+      case undefined:
+        return "Inactive: the plugin is enabled nowhere";
+      case "placed":
+        return "Placed";
+      case "taken_by_revision":
+        return "The turn graph places it itself";
+      case "declined":
+        return "Declined by the turn graph";
+      case "refused":
+        return `Refused: ${placement.outcome.reason}`;
+    }
+  }
+
   /** How the plugin runs, and for a process plugin which sessions have one. */
   // The one thing that tells a shipped part from an installed plugin.
   function provenanceLabel(plugin: PluginSummary): string {
@@ -169,6 +206,14 @@
         autocomplete="off"
         spellcheck="false"
       />
+    </label>
+    <label class="field scope">
+      <span class="key">Enable it for</span>
+      <select bind:value={enableIn}>
+        <option value="install">The whole install</option>
+        {#if topicId}<option value="topic">This topic only</option>{/if}
+        <option value="unchanged">Leave enablement as it is</option>
+      </select>
     </label>
     <button type="submit" class="btn" disabled={installing || changing !== null || !sourcePath.trim()}>
       {installing ? "Installing…" : "Install"}
@@ -285,6 +330,23 @@
               </dd>
             </div>
             <div>
+              <dt>Places in the turn</dt>
+              <dd>
+                {#if selected.placements.length === 0}
+                  None
+                {:else}
+                  <ul class="plain" aria-label="Placements in the turn">
+                    {#each selected.placements as placement, index (index)}
+                      <li>
+                        <code>{placementLabel(placement)}</code>
+                        <span class="meta" class:warn={placement.outcome?.status === "refused"}>{placementOutcome(placement)}</span>
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+              </dd>
+            </div>
+            <div>
               <dt>Reply controls</dt>
               <dd>
                 {#if !selected.provides.reply_controls?.length}
@@ -345,6 +407,8 @@
   .install { display: flex; gap: 12px; align-items: flex-end; border: 2px solid var(--ink); padding: 14px; }
   .field { display: flex; flex-direction: column; gap: 6px; flex: 1; }
   .key, .meta, .active { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
+  .field.scope { flex: 0 0 auto; }
+  .field select { font: inherit; padding: 8px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); }
   .field input { font: inherit; padding: 8px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); }
   .btn { font-family: var(--font-mono); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; padding: 9px 14px; border: 2px solid var(--ink); background: var(--ink); color: var(--paper); cursor: pointer; }
   .btn:disabled { opacity: .5; cursor: default; }

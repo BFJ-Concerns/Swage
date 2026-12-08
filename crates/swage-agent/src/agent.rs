@@ -4100,7 +4100,6 @@ impl Agent {
                     timeout_secs.map(std::time::Duration::from_secs),
                     timeout_policy,
                 );
-                let prompt = format!("Approval required to execute tool: {gated_name}");
                 let gated_call = ToolCall {
                     name: gated_name.clone(),
                     arguments: gated_arguments.clone(),
@@ -4174,6 +4173,9 @@ impl Agent {
                     }
                 }
 
+                let prompt = dispatcher
+                    .approval_prompt(&gated_name, None, &gated_arguments, &ctx)
+                    .await;
                 match self
                     .handle_approval_gate(
                         execution,

@@ -1,0 +1,515 @@
+//! The plugin tool as an agent calls it: listing, installing (enabled in
+//! the same call, by default where the conversation is), enabling and
+//! disabling, each change held for the person's approval with what it
+//! would bring in, recorded against the calling session, and a package
+//! installed this way placing its steps with no further step.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use swage_core::ToolError;
+use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::turn_graph::PlacementSource;
+use swage_storage::store::{AuditStore, SessionStore, Storage, TopicStore};
+use swage_storage::{NewTopic, SqliteStorage};
+use swage_tool::context::MockToolContext;
+use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+use uuid::Uuid;
+
+use super::{NAME, PluginPackageTool};
+use crate::state::AppState;
+use crate::tool::{Tool, ToolDispatcher};
+use crate::tool_executor::GatewayToolContext;
+
+const MANIFEST: &str = r#"
+name = "greeter"
+version = "1.0.0"
+description = "Greets the person."
+script = "plugin.js"
+grants = ["tools"]
+[[provides.tools]]
+name = "greet"
+description = "Greet someone."
+parameters = { type = "object", properties = { name = { type = "string" } } }
+[[provides.slots]]
+name = "greeting"
+[[graph.steps]]
+id = "greeting"
+slot = "context_program"
+position = "after"
+"#;
+
+const SCRIPT: &str = r#"
+swage.provide.tool("greet", (args) => ({ text: `Hello, ${args.name}` }));
+swage.provide.slot("greeting", (value) => value);
+"#;
+
+struct Fixture {
+    root: tempfile::TempDir,
+    state: AppState,
+    storage: Arc<SqliteStorage>,
+    topic: Uuid,
+    /// A session in `topic`.
+    in_topic: Uuid,
+    /// A session in the general scope, outside any topic.
+    general: Uuid,
+}
+
+async fn fixture() -> Fixture {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let general_topic = storage.general_scope().await.unwrap();
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "Garden".into(),
+            slug: "garden".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let in_topic = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let general = storage
+        .create_session(swage_storage::fixtures::new_session(general_topic.id))
+        .await
+        .unwrap()
+        .id;
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+        swage_config::ResolvedConfig::default(),
+        ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    state.turn_graph.load().await.unwrap();
+    Fixture {
+        root,
+        state,
+        storage,
+        topic: topic.id,
+        in_topic,
+        general,
+    }
+}
+
+impl Fixture {
+    fn package(&self) -> PathBuf {
+        let dir = self.root.path().join("packages").join("greeter");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.toml"), MANIFEST).unwrap();
+        std::fs::write(dir.join("plugin.js"), SCRIPT).unwrap();
+        dir
+    }
+
+    /// A dispatcher holding the tool under a session that reviews every
+    /// call able to change something, with a person there to answer.
+    fn reviewed(&self) -> ToolDispatcher {
+        ToolDispatcher::allow_all([Arc::new(PluginPackageTool) as Arc<dyn Tool>]).with_call_policy(
+            TurnCallPolicy {
+                session: SessionPolicy {
+                    preset: PermissionPreset::Workspace,
+                    sandbox_enabled: true,
+                    skip_questions: false,
+                    allow_unanswered_unattended: false,
+                },
+                attendance: TurnAttendance::Attended,
+                sandboxed: false,
+            },
+        )
+    }
+
+    async fn call(&self, session: Uuid, params: Value) -> Result<Value, ToolError> {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let base = MockToolContext::new("gateway", session.to_string());
+        let ctx = GatewayToolContext::new(&base, tx, self.storage.clone())
+            .with_app_state(Some(self.state.clone()));
+        let dispatcher = self.reviewed();
+        let params = PluginPackageTool.normalise_call(params);
+        match dispatcher
+            .dispatch(NAME, params.clone(), &ctx, "gateway")
+            .await
+        {
+            Ok(output) => Ok(output.result),
+            // The person approves: the call runs as it was asked.
+            Err(ToolError::RequiresApproval { arguments, .. }) => dispatcher
+                .dispatch_approved(NAME, arguments, &ctx, "gateway")
+                .await
+                .map(|output| output.result),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The plugin events recorded against `session`, by kind, each kind
+    /// once: the order they were recorded in is not what is checked.
+    async fn plugin_events(&self, session: Uuid) -> std::collections::BTreeMap<String, Value> {
+        let events: Vec<_> = self
+            .storage
+            .list_audit_events_by_session(session)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.entity_kind == "plugin")
+            .map(|event| (event.event_kind, event.metadata))
+            .collect();
+        let count = events.len();
+        let by_kind: std::collections::BTreeMap<_, _> = events.into_iter().collect();
+        assert_eq!(by_kind.len(), count, "each kind is recorded once");
+        by_kind
+    }
+
+    async fn plugin_event_kinds(&self, session: Uuid) -> Vec<String> {
+        self.plugin_events(session).await.into_keys().collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_waits_for_approval_and_nothing_happens_without_it() {
+    let fixture = fixture().await;
+    let source = fixture.package();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let base = MockToolContext::new("gateway", fixture.in_topic.to_string());
+    let ctx = GatewayToolContext::new(&base, tx, fixture.storage.clone())
+        .with_app_state(Some(fixture.state.clone()));
+    let dispatcher = fixture.reviewed();
+
+    let install = json!({"action": "install", "source_path": source.display().to_string()});
+    let held = dispatcher
+        .dispatch(NAME, install.clone(), &ctx, "gateway")
+        .await;
+    assert!(
+        matches!(held, Err(ToolError::RequiresApproval { .. })),
+        "an install asks the person first: {held:?}"
+    );
+    assert!(
+        fixture
+            .state
+            .plugins
+            .list()
+            .await
+            .unwrap()
+            .plugins
+            .is_empty(),
+        "nothing is installed while the call waits"
+    );
+    assert!(fixture.plugin_events(fixture.in_topic).await.is_empty());
+
+    // The question carries what the install would bring in.
+    let prompt = dispatcher.approval_prompt(NAME, None, &install, &ctx).await;
+    assert!(prompt.starts_with("Approval required to execute tool: plugin_package\n\n"));
+    for expected in [
+        "Install plugin greeter 1.0.0",
+        "It is a new plugin.",
+        "Grants: tools",
+        "Tools: greet",
+        "Places in the turn: step greeting after context_program",
+        "Enables it for: the topic \"Garden\"",
+    ] {
+        assert!(
+            prompt.contains(expected),
+            "{expected:?} missing from {prompt}"
+        );
+    }
+
+    // Listing changes nothing and is not held.
+    let listed = dispatcher
+        .dispatch(NAME, json!({"action": "list"}), &ctx, "gateway")
+        .await
+        .expect("a list runs without a question");
+    assert_eq!(listed.result, json!({"plugins": []}));
+
+    // Enabling and disabling an installed plugin are held as well.
+    fixture.call(fixture.in_topic, install).await.unwrap();
+    for action in ["enable", "disable"] {
+        let held = dispatcher
+            .dispatch(
+                NAME,
+                json!({"action": action, "plugin": "greeter", "scope": "install"}),
+                &ctx,
+                "gateway",
+            )
+            .await;
+        assert!(
+            matches!(held, Err(ToolError::RequiresApproval { .. })),
+            "{action} asks the person first: {held:?}"
+        );
+    }
+    let enable_prompt = dispatcher
+        .approval_prompt(
+            NAME,
+            None,
+            &json!({"action": "enable", "plugin": "greeter", "scope": "install"}),
+            &ctx,
+        )
+        .await;
+    assert!(
+        enable_prompt.contains("Enable plugin greeter 1.0.0 (revision 1) for the whole install")
+    );
+    assert!(enable_prompt.contains("Places in the turn: step greeting after context_program"));
+    assert!(
+        !fixture.state.plugins.list().await.unwrap().plugins[0].enabled_for_install,
+        "a held enable changes nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_enables_where_the_conversation_is_and_places_its_steps_there() {
+    let fixture = fixture().await;
+    let source = fixture.package().display().to_string();
+
+    let installed = fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "install", "source_path": source}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        installed["changed"],
+        format!(
+            "Installed plugin greeter revision 1 and enabled it for topic {}.",
+            fixture.topic
+        )
+    );
+    let plugin = &installed["plugin"];
+    assert_eq!(plugin["enabled_for_install"], false);
+    assert_eq!(plugin["enabled_topics"], json!([fixture.topic]));
+    assert_eq!(plugin["tools"], json!(["greet"]));
+    assert_eq!(
+        plugin["placements"],
+        json!([{
+            "placement": {"kind": "step", "id": "greeting", "slot": "context_program", "position": "after"},
+            "outcome": {"status": "placed"}
+        }])
+    );
+
+    // Composed with no further step: the topic's turns run the step, and
+    // the general scope's, where the plugin is not enabled, do not.
+    let placed_by = |graph: &crate::turn_graph::ActiveGraph| {
+        graph
+            .graph
+            .steps
+            .iter()
+            .find(|step| step.id == "greeting")
+            .and_then(|step| step.placed_by.clone())
+    };
+    assert_eq!(
+        placed_by(&*fixture.state.turn_graph.served(Some(fixture.topic)).await),
+        Some(PlacementSource {
+            plugin: "greeter".into(),
+            revision: 1,
+        })
+    );
+    assert_eq!(
+        placed_by(&*fixture.state.turn_graph.served(None).await),
+        None
+    );
+
+    let events = fixture.plugin_events(fixture.in_topic).await;
+    assert_eq!(
+        events.keys().collect::<Vec<_>>(),
+        ["plugin_enabled", "plugin_installed"]
+    );
+    assert_eq!(events["plugin_installed"]["installed_from"], source);
+    assert_eq!(events["plugin_enabled"]["topic_id"], json!(fixture.topic));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outside_a_topic_install_enables_for_the_whole_install() {
+    let fixture = fixture().await;
+    let source = fixture.package().display().to_string();
+    let installed = fixture
+        .call(
+            fixture.general,
+            json!({"action": "install", "source_path": source}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        installed["changed"],
+        "Installed plugin greeter revision 1 and enabled it for the install."
+    );
+    assert_eq!(installed["plugin"]["enabled_for_install"], true);
+    let events = fixture.plugin_events(fixture.general).await;
+    assert!(events.contains_key("plugin_installed"));
+    assert_eq!(events["plugin_enabled"]["topic_id"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scope_none_installs_without_enabling_and_lists_the_placement_inactive() {
+    let fixture = fixture().await;
+    let source = fixture.package().display().to_string();
+    let installed = fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "install", "source_path": source, "scope": "none"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        installed["changed"],
+        "Installed plugin greeter revision 1; its enablement is unchanged."
+    );
+    let listed = fixture
+        .call(fixture.in_topic, json!({"action": "list"}))
+        .await
+        .unwrap();
+    let plugin = &listed["plugins"][0];
+    assert_eq!(plugin["enabled_for_install"], false);
+    assert_eq!(plugin["enabled_topics"], json!([]));
+    assert_eq!(
+        plugin["placements"][0]["outcome"],
+        json!({"status": "inactive"})
+    );
+    assert_eq!(
+        fixture.plugin_event_kinds(fixture.in_topic).await,
+        ["plugin_installed"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enable_and_disable_change_the_named_scope_and_are_recorded() {
+    let fixture = fixture().await;
+    let source = fixture.package().display().to_string();
+    fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "install", "source_path": source, "scope": "none"}),
+        )
+        .await
+        .unwrap();
+
+    let enabled = fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "enable", "plugin": "greeter", "scope": "install"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        enabled["changed"],
+        "Enabled plugin greeter for the install."
+    );
+    assert_eq!(enabled["plugin"]["enabled_for_install"], true);
+    assert_eq!(
+        enabled["plugin"]["placements"][0]["outcome"],
+        json!({"status": "placed"})
+    );
+
+    // Without a scope, disable applies to the conversation's topic, which
+    // then answers for itself over the install.
+    let disabled = fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "disable", "plugin": "greeter"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        disabled["changed"],
+        format!("Disabled plugin greeter for topic {}.", fixture.topic)
+    );
+    assert_eq!(disabled["plugin"]["enabled_for_install"], true);
+    assert_eq!(
+        disabled["plugin"]["disabled_topics"],
+        json!([fixture.topic])
+    );
+    assert!(
+        !fixture
+            .state
+            .turn_graph
+            .served(Some(fixture.topic))
+            .await
+            .graph
+            .steps
+            .iter()
+            .any(|step| step.id == "greeting"),
+        "a topic that disables the plugin runs none of its steps"
+    );
+
+    let events = fixture.plugin_events(fixture.in_topic).await;
+    assert_eq!(
+        events.keys().collect::<Vec<_>>(),
+        ["plugin_disabled", "plugin_enabled", "plugin_installed"]
+    );
+    assert_eq!(
+        events["plugin_enabled"],
+        json!({"topic_id": null, "enabled": true})
+    );
+    assert_eq!(
+        events["plugin_disabled"],
+        json!({"topic_id": fixture.topic, "enabled": false})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_say_what_to_change_and_change_nothing() {
+    let fixture = fixture().await;
+    let source = fixture.package().display().to_string();
+    // A refusal is told as one: the call did not run.
+    let refused = |result: Result<Value, ToolError>| match result {
+        Err(error @ (ToolError::BeforeExecution { .. } | ToolError::InvalidParameters { .. })) => {
+            error.to_string()
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // Only an install can leave enablement unchanged.
+    refused(
+        fixture
+            .call(
+                fixture.in_topic,
+                json!({"action": "enable", "plugin": "greeter", "scope": "none"}),
+            )
+            .await,
+    );
+
+    let message = refused(
+        fixture
+            .call(
+                fixture.in_topic,
+                json!({"action": "enable", "plugin": "greeter", "scope": "install"}),
+            )
+            .await,
+    );
+    assert!(message.contains("no plugin named 'greeter'"), "{message}");
+
+    let missing = Uuid::new_v4();
+    let message = refused(
+        fixture
+            .call(
+                fixture.in_topic,
+                json!({"action": "install", "source_path": source, "topic_id": missing}),
+            )
+            .await,
+    );
+    assert!(message.contains(&missing.to_string()), "{message}");
+    assert!(
+        fixture
+            .state
+            .plugins
+            .list()
+            .await
+            .unwrap()
+            .plugins
+            .is_empty(),
+        "a refused install leaves nothing installed"
+    );
+
+    let message = refused(
+        fixture
+            .call(
+                fixture.general,
+                json!({"action": "install", "source_path": source, "scope": "topic"}),
+            )
+            .await,
+    );
+    assert!(message.contains("no topic"), "{message}");
+    assert!(fixture.plugin_events(fixture.general).await.is_empty());
+}

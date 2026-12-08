@@ -147,6 +147,16 @@ sections installed plugins declare. A read-only session with this grant
 can list and read sections. Saving requires a session that allows changes.
 See [Reply controls and settings sections](interfaces-and-tooling.md#reply-controls-and-settings-sections).
 
+`plugin_package`, also outside the bundle, lists the installed plugins,
+installs a package from a path on the gateway host and enables or disables
+a plugin, by default where the conversation is. A plugin runs code in every
+turn where it is enabled, so in a session that reviews actions the person
+is asked before each install, enablement or disablement, with the plugin's
+grants, tools, hooks and placements in the question. Its changes are
+recorded as plugin events against the session rather than in configuration
+history. See
+[Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+
 An agent switches its session's preset from within one of that session's
 running turns. A call made outside a running session turn is refused with
 "A preset switch requires a running session turn."

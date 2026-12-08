@@ -17,7 +17,22 @@ All notable changes to Swage are documented in this file.
   cannot take is refused with the reason. `GET /api/turn-graph` and Settings
   → Turn graph list every placement with its outcome, placed steps and hooks
   carry `placed_by`, and each change is a `turn_graph_placements_changed`
-  audit event.
+  audit event. Installing a plugin enables it in the same act, so its
+  placements serve with no second step: `POST /api/plugins` takes `enable`
+  (the whole install by default, one topic, or `unchanged`), and Settings →
+  Plugins offers the same choice beside the install field. The install
+  response, `GET /api/plugins` and Settings → Plugins show each placement a
+  plugin declares with its outcome, refusals included with their reason.
+- Agents can install and enable plugins when asked: the `plugin_package`
+  tool lists the installed plugins with their enablement and placements,
+  installs a package from a path on the gateway host and enables it (by
+  default in the conversation's topic), and enables or disables a plugin for
+  the install or a topic. It shares the service the HTTP routes use, so each
+  change is the same audit event, attributed to the calling session. Each
+  change waits for the session's approval, and the approval question shows
+  what the plugin would bring in: its grants, tools, hooks and placements.
+  Any tool can now put such a note beneath its approval question
+  (`Tool::approval_note`).
 - Plugins can choose a model by catalogue key or unique alias in
   `swage.complete`. Swage uses that entry's provider, credential and upstream
   model ID, and records the catalogue key and provider in the audit trail.

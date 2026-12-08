@@ -1,0 +1,507 @@
+//! Granted tool through which an agent lists the installed plugins,
+//! installs a package and enables or disables a plugin, when the person
+//! asks it to.
+//!
+//! A conversational front on `crate::plugin::installation`, the service the
+//! settings surface installs and enables through: the same checks, the same
+//! audit records, attributed to the calling session. Every change is an
+//! action (`CallEffect::Act`), so it meets the session's call review, and
+//! the question the person is asked carries what the call would install or
+//! switch on — the package, its grants, its tools and hooks, and where it
+//! attaches in the turn (`Tool::approval_note`).
+
+mod definition;
+#[cfg(test)]
+mod tests;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use swage_core::ToolError;
+use swage_protocol::client::plugin::{PluginInstallEnablement, PluginServiceState, PluginSummary};
+use swage_protocol::client::turn_graph::GraphPlacement;
+use swage_tool::{
+    context::ToolContext, normalisation::without_ignored_arguments, session_policy::CallEffect,
+};
+use uuid::Uuid;
+
+use crate::plugin::{PluginServiceError, installation};
+use crate::state::AppState;
+
+pub struct PluginPackageTool;
+
+pub(crate) const NAME: &str = "plugin_package";
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    List,
+    Install {
+        source_path: String,
+        #[serde(flatten)]
+        scope: ScopeArguments,
+    },
+    Enable {
+        plugin: String,
+        #[serde(flatten)]
+        scope: ScopeArguments,
+    },
+    Disable {
+        plugin: String,
+        #[serde(flatten)]
+        scope: ScopeArguments,
+    },
+}
+
+#[derive(Deserialize)]
+struct ScopeArguments {
+    scope: Option<Scope>,
+    topic_id: Option<Uuid>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    Topic,
+    Install,
+    None,
+}
+
+/// The topic a resolved scope names; none for the whole install.
+fn topic_of(target: &PluginInstallEnablement) -> Option<Uuid> {
+    match target {
+        PluginInstallEnablement::Topic { topic_id } => Some(*topic_id),
+        PluginInstallEnablement::Install | PluginInstallEnablement::Unchanged => None,
+    }
+}
+
+#[async_trait]
+impl super::Tool for PluginPackageTool {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn description(&self) -> &str {
+        definition::DESCRIPTION
+    }
+
+    fn parameters(&self) -> Value {
+        definition::parameters()
+    }
+
+    fn normalise_call(&self, params: Value) -> Value {
+        without_ignored_arguments(params, "action", definition::IGNORED)
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    fn effect(&self, params: &Value) -> CallEffect {
+        if params["action"] == "list" {
+            CallEffect::Observe
+        } else {
+            CallEffect::Act
+        }
+    }
+
+    async fn approval_note(&self, params: &Value, context: &dyn ToolContext) -> Option<String> {
+        let request: Request = serde_json::from_value(params.clone()).ok()?;
+        let state = gateway_state(context).ok()?;
+        match request {
+            Request::List => None,
+            Request::Install { source_path, scope } => {
+                let target = resolve(state, context, scope, true).await.ok()?;
+                Some(install_note(state, &source_path, &target).await)
+            }
+            Request::Enable { plugin, scope } => {
+                let target = resolve(state, context, scope, false).await.ok()?;
+                Some(enablement_note(state, &plugin, &target, true).await)
+            }
+            Request::Disable { plugin, scope } => {
+                let target = resolve(state, context, scope, false).await.ok()?;
+                Some(enablement_note(state, &plugin, &target, false).await)
+            }
+        }
+    }
+
+    async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {
+        let request: Request =
+            serde_json::from_value(params).map_err(|error| invalid(error.to_string()))?;
+        let state = gateway_state(context)?;
+        let session_id = context.session_id().parse::<Uuid>().ok();
+        match request {
+            Request::List => {
+                let listed = installation::list(state).await.map_err(service_error)?;
+                Ok(json!({
+                    "plugins": listed.plugins.iter().map(plugin_view).collect::<Vec<_>>()
+                }))
+            }
+            Request::Install { source_path, scope } => {
+                let target = resolve(state, context, scope, true).await?;
+                let summary =
+                    installation::install(state, &source_path, target.clone(), session_id)
+                        .await
+                        .map_err(service_error)?;
+                let changed = match target {
+                    PluginInstallEnablement::Unchanged => format!(
+                        "Installed plugin {} revision {}; its enablement is unchanged.",
+                        summary.name, summary.revision
+                    ),
+                    target => format!(
+                        "Installed plugin {} revision {} and enabled it for {}.",
+                        summary.name,
+                        summary.revision,
+                        installation::scope_label(topic_of(&target))
+                    ),
+                };
+                Ok(json!({ "changed": changed, "plugin": plugin_view(&summary) }))
+            }
+            Request::Enable { plugin, scope } => {
+                switch(state, context, &plugin, scope, true, session_id).await
+            }
+            Request::Disable { plugin, scope } => {
+                switch(state, context, &plugin, scope, false, session_id).await
+            }
+        }
+    }
+}
+
+/// Enable or disable `plugin` where `scope` resolves to.
+async fn switch(
+    state: &AppState,
+    context: &dyn ToolContext,
+    plugin: &str,
+    scope: ScopeArguments,
+    enabled: bool,
+    session_id: Option<Uuid>,
+) -> Result<Value, ToolError> {
+    let topic_id = topic_of(&resolve(state, context, scope, false).await?);
+    let summary = installation::set_enablement(state, plugin, topic_id, enabled, session_id)
+        .await
+        .map_err(service_error)?;
+    let changed = format!(
+        "{} plugin {} for {}.",
+        if enabled { "Enabled" } else { "Disabled" },
+        summary.name,
+        installation::scope_label(topic_id)
+    );
+    Ok(json!({ "changed": changed, "plugin": plugin_view(&summary) }))
+}
+
+fn gateway_state(context: &dyn ToolContext) -> Result<&AppState, ToolError> {
+    super::require_gateway_state(
+        context,
+        NAME,
+        "Plugins can be managed only in a gateway session.",
+    )
+    .map_err(ToolError::before_execution)
+}
+
+/// The scope a call names, or the default: this conversation's topic, or
+/// the whole install for a conversation outside any topic.
+async fn resolve(
+    state: &AppState,
+    context: &dyn ToolContext,
+    arguments: ScopeArguments,
+    installing: bool,
+) -> Result<PluginInstallEnablement, ToolError> {
+    match (arguments.scope, arguments.topic_id) {
+        (Some(Scope::Install), None) => Ok(PluginInstallEnablement::Install),
+        (Some(Scope::None), None) if installing => Ok(PluginInstallEnablement::Unchanged),
+        (Some(Scope::None), _) if !installing => Err(invalid(
+            "Use scope none only with install; enable and disable take topic or install.".into(),
+        )),
+        (Some(Scope::Install | Scope::None), Some(_)) => {
+            Err(invalid("Use topic_id only with scope topic.".into()))
+        }
+        (Some(Scope::Topic) | None, Some(topic_id)) => {
+            Ok(PluginInstallEnablement::Topic { topic_id })
+        }
+        (scope, None) => {
+            let (topic_id, location, _) =
+                super::knowledge::session_topic(NAME, state, context).await?;
+            match (scope, location.is_general()) {
+                (None, true) => Ok(PluginInstallEnablement::Install),
+                (_, false) => Ok(PluginInstallEnablement::Topic { topic_id }),
+                (Some(_), true) => Err(invalid(
+                    "This conversation has no topic. Name one with topic_id, or use scope install."
+                        .into(),
+                )),
+            }
+        }
+    }
+}
+
+fn invalid(message: String) -> ToolError {
+    ToolError::InvalidParameters {
+        name: NAME.into(),
+        message,
+    }
+    .before_execution()
+}
+
+fn service_error(error: PluginServiceError) -> ToolError {
+    match error {
+        PluginServiceError::Refused(_)
+        | PluginServiceError::NotFound(_)
+        | PluginServiceError::TopicNotFound(_)
+        | PluginServiceError::Stale(_) => invalid(error.to_string()),
+        PluginServiceError::Unrecorded(_) | PluginServiceError::Incomplete(_) => {
+            ToolError::ExecutionFailed {
+                name: NAME.into(),
+                message: error.to_string(),
+            }
+            .after_execution()
+        }
+        PluginServiceError::Storage(_) => ToolError::ExecutionFailed {
+            name: NAME.into(),
+            message: format!(
+                "The plugin records could not be accessed ({error}). Check with list before repeating the call."
+            ),
+        },
+    }
+}
+
+/// A plugin as the agent reads it: what it is, where it serves, what it
+/// can do and where it attaches.
+fn plugin_view(plugin: &PluginSummary) -> Value {
+    json!({
+        "name": plugin.name,
+        "version": plugin.version,
+        "revision": plugin.revision,
+        "description": plugin.description,
+        "loads": match &plugin.service {
+            PluginServiceState::Failed { reason } => json!({ "ok": false, "reason": reason }),
+            _ => json!({ "ok": true }),
+        },
+        "enabled_for_install": plugin.enabled_for_install,
+        "enabled_topics": plugin.enabled_topics,
+        "disabled_topics": plugin.disabled_topics,
+        "grants": plugin.grants,
+        "tools": plugin.provides.tools.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
+        "steps": plugin.provides.slots,
+        "hooks": plugin.provides.hooks,
+        "settings_sections": plugin
+            .provides
+            .settings_sections
+            .iter()
+            .map(|section| &section.name)
+            .collect::<Vec<_>>(),
+        "placements": plugin.placements.iter().map(|placement| json!({
+            "placement": placement.placement,
+            "outcome": placement.outcome.as_ref().map_or_else(
+                || json!({ "status": "inactive" }),
+                |outcome| json!(outcome),
+            ),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// A wire enum's own spelling.
+fn spelling(value: impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn placement_line(placement: &GraphPlacement) -> String {
+    match placement {
+        GraphPlacement::Step { id, slot, position } => {
+            format!("step {id} {} {}", spelling(position), spelling(slot))
+        }
+        GraphPlacement::Hook { point, mode } => {
+            format!("hook at {} ({})", spelling(point), spelling(mode))
+        }
+    }
+}
+
+fn list_or_none(items: Vec<String>) -> String {
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
+async fn scope_line(state: &AppState, target: &PluginInstallEnablement) -> String {
+    match *target {
+        PluginInstallEnablement::Install => "the whole install".to_owned(),
+        PluginInstallEnablement::Unchanged => {
+            "nowhere new: its enablement stays as it is".to_owned()
+        }
+        PluginInstallEnablement::Topic { topic_id } => {
+            match state.topic_store.get(topic_id).await {
+                Ok(Some(topic)) => format!("the topic \"{}\" ({topic_id})", topic.name),
+                _ => format!("topic {topic_id}"),
+            }
+        }
+    }
+}
+
+/// What installing the package at `source_path` would bring in, read from
+/// the package as it is now.
+async fn install_note(
+    state: &AppState,
+    source_path: &str,
+    target: &PluginInstallEnablement,
+) -> String {
+    let path = std::path::Path::new(source_path.trim());
+    let package = match swage_plugin::read_package(path) {
+        Ok(package) => package,
+        Err(error) => {
+            return format!(
+                "The package at {} cannot be read ({error}); the install will be refused.",
+                path.display()
+            );
+        }
+    };
+    let manifest = &package.manifest;
+    let installed = state.plugins.list().await.ok().and_then(|listed| {
+        listed
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.name == manifest.name)
+    });
+    let mut lines = vec![format!(
+        "Install plugin {} {} from {}: {}",
+        manifest.name,
+        manifest.version,
+        path.display(),
+        manifest.description
+    )];
+    lines.push(match installed {
+        Some(plugin) => format!(
+            "It replaces the serving revision {} (version {}) of the installed plugin.",
+            plugin.revision, plugin.version
+        ),
+        None => "It is a new plugin.".to_owned(),
+    });
+    lines.push(format!("Runs as: {}", manifest.profile().as_str()));
+    lines.push(format!(
+        "Grants: {}",
+        list_or_none(
+            manifest
+                .grants
+                .iter()
+                .map(|grant| grant.as_str().to_owned())
+                .collect()
+        )
+    ));
+    lines.push(format!(
+        "Tools: {}",
+        list_or_none(
+            manifest
+                .provides
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect()
+        )
+    ));
+    lines.push(format!(
+        "Hooks: {}",
+        list_or_none(
+            manifest
+                .provides
+                .hooks
+                .iter()
+                .map(|hook| format!("{} ({})", hook.point, hook.mode))
+                .collect()
+        )
+    ));
+    lines.push(format!(
+        "Places in the turn: {}",
+        list_or_none(
+            manifest
+                .graph
+                .placements()
+                .iter()
+                .map(placement_line)
+                .collect()
+        )
+    ));
+    if !manifest.secrets.is_empty() {
+        lines.push(format!(
+            "Secrets it asks for: {}",
+            list_or_none(
+                manifest
+                    .secrets
+                    .iter()
+                    .map(|secret| secret.name.clone())
+                    .collect()
+            )
+        ));
+    }
+    lines.push(format!(
+        "Enables it for: {}",
+        scope_line(state, target).await
+    ));
+    lines.join("\n")
+}
+
+/// What enabling or disabling the installed plugin `name` would switch on
+/// or off.
+async fn enablement_note(
+    state: &AppState,
+    name: &str,
+    target: &PluginInstallEnablement,
+    enabled: bool,
+) -> String {
+    let scope = scope_line(state, target).await;
+    let Some(plugin) = installation::list(state).await.ok().and_then(|listed| {
+        listed
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.name == name)
+    }) else {
+        return format!("No plugin named {name} is installed; the call will be refused.");
+    };
+    if !enabled {
+        return format!(
+            "Disable plugin {} for {scope}: its tools, steps and hooks stop serving there.",
+            plugin.name
+        );
+    }
+    [
+        format!(
+            "Enable plugin {} {} (revision {}) for {scope}: {}",
+            plugin.name, plugin.version, plugin.revision, plugin.description
+        ),
+        format!("Grants: {}", list_or_none(plugin.grants.clone())),
+        format!(
+            "Tools: {}",
+            list_or_none(
+                plugin
+                    .provides
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect()
+            )
+        ),
+        format!(
+            "Hooks: {}",
+            list_or_none(
+                plugin
+                    .provides
+                    .hooks
+                    .iter()
+                    .map(|hook| format!("{} ({})", hook.point, hook.mode))
+                    .collect()
+            )
+        ),
+        format!(
+            "Places in the turn: {}",
+            list_or_none(
+                plugin
+                    .placements
+                    .iter()
+                    .map(|placement| placement_line(&placement.placement))
+                    .collect()
+            )
+        ),
+    ]
+    .join("\n")
+}

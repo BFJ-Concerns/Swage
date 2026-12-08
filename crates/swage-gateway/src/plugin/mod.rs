@@ -20,6 +20,7 @@ pub(crate) mod context_contract;
 pub(crate) mod curation;
 pub(crate) mod function;
 mod graph_placement;
+pub mod installation;
 pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
@@ -38,8 +39,8 @@ use swage_plugin::{
     ProcessSpec, Profile, install_dir, install_package, read_package,
 };
 use swage_protocol::client::plugin::{
-    PluginListResponse, PluginProvenance, PluginProvides, PluginReplyControl, PluginRevision,
-    PluginSecret, PluginServiceState, PluginSettingValue, PluginSettingsSection,
+    PluginListResponse, PluginPlacement, PluginProvenance, PluginProvides, PluginReplyControl,
+    PluginRevision, PluginSecret, PluginServiceState, PluginSettingValue, PluginSettingsSection,
     PluginSettingsSectionValues, PluginSummary, ProvidedHook, ProvidedTool,
 };
 use swage_protocol::plugin::PluginProcessStopReason;
@@ -74,6 +75,12 @@ pub enum PluginServiceError {
     /// serves.
     #[error("{0}")]
     Stale(String),
+    #[error("no topic with id {0} exists")]
+    TopicNotFound(Uuid),
+    /// Part of the request was applied and the rest failed; the message
+    /// says which part stands.
+    #[error("{0}")]
+    Incomplete(String),
 }
 
 fn undeclared_section(name: &str, section: &str) -> PluginServiceError {
@@ -229,6 +236,16 @@ impl InstalledPlugin {
                     })
                     .collect(),
             },
+            placements: self
+                .manifest
+                .graph
+                .placements()
+                .into_iter()
+                .map(|placement| PluginPlacement {
+                    placement,
+                    outcome: None,
+                })
+                .collect(),
             grants: self
                 .manifest
                 .grants

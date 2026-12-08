@@ -1,0 +1,135 @@
+//! Installing, enabling and listing plugins as one service: the settings
+//! surface (`/api/plugins`) and the `plugin_package` tool both call it, so
+//! a package installed and enabled either way meets the same checks, leaves
+//! the same audit records and is reported with the same placements.
+//!
+//! An install may enable the plugin in the same act, so a package is put to
+//! use without a second step. Every summary returned carries the turn-graph
+//! placements the package declares with what became of each, read from the
+//! composition the turn graph serves after the change.
+
+use std::path::Path;
+
+use swage_protocol::client::plugin::{PluginInstallEnablement, PluginListResponse, PluginSummary};
+use swage_protocol::client::turn_graph::DeclaredPlacement;
+use uuid::Uuid;
+
+use super::PluginServiceError;
+use crate::state::AppState;
+
+/// Every installed plugin, each with what became of its placements.
+pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceError> {
+    let mut response = state.plugins.list().await?;
+    let composed = state.turn_graph.placements().await;
+    for summary in &mut response.plugins {
+        attach_outcomes(summary, &composed);
+    }
+    Ok(response)
+}
+
+/// Install the package at `source_path` on this host as a new revision of
+/// its plugin, then enable it as `enable` says. `session_id` names the
+/// session the change is recorded against; none for the settings surface.
+///
+/// A topic that does not exist refuses the request before anything is
+/// installed. An install whose enabling then fails stands, and the error
+/// says so.
+pub async fn install(
+    state: &AppState,
+    source_path: &str,
+    enable: PluginInstallEnablement,
+    session_id: Option<Uuid>,
+) -> Result<PluginSummary, PluginServiceError> {
+    let source = Path::new(source_path.trim());
+    if source.as_os_str().is_empty() {
+        return Err(PluginServiceError::Refused(
+            "source_path must name the package directory".to_owned(),
+        ));
+    }
+    let scope = match enable {
+        PluginInstallEnablement::Install => Some(None),
+        PluginInstallEnablement::Topic { topic_id } => {
+            require_topic(state, topic_id).await?;
+            Some(Some(topic_id))
+        }
+        PluginInstallEnablement::Unchanged => None,
+    };
+    let reserved = super::built_in_tool_names(state);
+    let installed = state.plugins.install(source, &reserved, session_id).await?;
+    let summary = match scope {
+        None => installed,
+        Some(topic_id) => state
+            .plugins
+            .set_enablement(&installed.name, topic_id, true, session_id)
+            .await
+            .map_err(|error| {
+                PluginServiceError::Incomplete(format!(
+                    "plugin '{}' revision {} is installed, but enabling it for {} failed: {error}",
+                    installed.name,
+                    installed.revision,
+                    scope_label(topic_id)
+                ))
+            })?,
+    };
+    Ok(with_placements(state, summary).await)
+}
+
+/// Enable or disable the installed plugin `name` for the install
+/// (`topic_id` none) or one topic, recorded against `session_id`.
+pub async fn set_enablement(
+    state: &AppState,
+    name: &str,
+    topic_id: Option<Uuid>,
+    enabled: bool,
+    session_id: Option<Uuid>,
+) -> Result<PluginSummary, PluginServiceError> {
+    if let Some(topic_id) = topic_id {
+        require_topic(state, topic_id).await?;
+    }
+    let summary = state
+        .plugins
+        .set_enablement(name, topic_id, enabled, session_id)
+        .await?;
+    Ok(with_placements(state, summary).await)
+}
+
+/// `summary` with what became of each placement its package declares,
+/// against the composition the turn graph serves now.
+pub async fn with_placements(state: &AppState, mut summary: PluginSummary) -> PluginSummary {
+    attach_outcomes(&mut summary, &state.turn_graph.placements().await);
+    summary
+}
+
+/// How a scope reads in a message: the install, or one topic.
+pub fn scope_label(topic_id: Option<Uuid>) -> String {
+    topic_id.map_or_else(
+        || "the install".to_owned(),
+        |topic| format!("topic {topic}"),
+    )
+}
+
+async fn require_topic(state: &AppState, topic_id: Uuid) -> Result<(), PluginServiceError> {
+    match state.topic_store.get(topic_id).await? {
+        Some(_) => Ok(()),
+        None => Err(PluginServiceError::TopicNotFound(topic_id)),
+    }
+}
+
+/// Give each placement in `summary` the outcome the composition reached for
+/// it. The composition takes a package's placements in the order its
+/// manifest declares them, so the two lists pair in order; a placement the
+/// composition does not hold — its package serves nowhere — keeps none.
+fn attach_outcomes(summary: &mut PluginSummary, composed: &[DeclaredPlacement]) {
+    let mut composed = composed.iter().filter(|declared| {
+        declared.source.plugin == summary.name && declared.source.revision == summary.revision
+    });
+    for placement in &mut summary.placements {
+        placement.outcome = composed
+            .next()
+            .filter(|declared| declared.placement == placement.placement)
+            .map(|declared| declared.outcome.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests;

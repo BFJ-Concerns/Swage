@@ -3089,6 +3089,13 @@
       "InstallPluginRequest": {
         "description": "Install a plugin package from a directory on the gateway's host. A\npackage already installed under its name becomes a new revision.",
         "properties": {
+          "enable": {
+            "$ref": "#/components/schemas/PluginInstallEnablement",
+            "default": {
+              "scope": "install"
+            },
+            "description": "Where the install enables the plugin, in the same act. Absent: the\nwhole install."
+          },
           "source_path": {
             "description": "The package directory: the one holding `plugin.toml`.",
             "type": "string"
@@ -4577,6 +4584,55 @@
         ],
         "type": "object"
       },
+      "PluginInstallEnablement": {
+        "description": "Where an install enables the plugin it installs.",
+        "oneOf": [
+          {
+            "description": "The whole install: every topic that has not switched the plugin off.",
+            "properties": {
+              "scope": {
+                "const": "install",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "One topic.",
+            "properties": {
+              "scope": {
+                "const": "topic",
+                "type": "string"
+              },
+              "topic_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "topic_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Enablement stays as it is: a plugin installed for the first time is\nenabled nowhere, and a new revision serves wherever the plugin is\nenabled already.",
+            "properties": {
+              "scope": {
+                "const": "unchanged",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "PluginListResponse": {
         "properties": {
           "plugins": {
@@ -4588,6 +4644,29 @@
         },
         "required": [
           "plugins"
+        ],
+        "type": "object"
+      },
+      "PluginPlacement": {
+        "description": "A turn-graph placement a plugin's manifest declares (its `[graph]`\ntable), and what the gateway made of it.",
+        "properties": {
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlacementOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What became of it against the serving turn-graph revision. Absent\nwhile the plugin is enabled nowhere or does not load: the gateway\ncomposes only the placements of a plugin that serves somewhere."
+          },
+          "placement": {
+            "$ref": "#/components/schemas/GraphPlacement"
+          }
+        },
+        "required": [
+          "placement"
         ],
         "type": "object"
       },
@@ -4901,6 +4980,13 @@
           "name": {
             "type": "string"
           },
+          "placements": {
+            "description": "Where the serving revision's manifest attaches in the turn graph,\nin the order it declares them, each with what became of it.",
+            "items": {
+              "$ref": "#/components/schemas/PluginPlacement"
+            },
+            "type": "array"
+          },
           "profile": {
             "description": "How the plugin runs: `isolate` (a script in a V8 isolate the kernel\nbuilds) or `process` (a process the gateway brokers per session).",
             "type": "string"
@@ -4958,6 +5044,7 @@
           "version",
           "revision",
           "provides",
+          "placements",
           "grants",
           "secrets",
           "variant_of",
@@ -15345,7 +15432,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Install a plugin package from a directory on the gateway's host; an installed name takes a new revision."
+        "summary": "Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision."
       }
     },
     "/api/plugins/{name}/enablement": {

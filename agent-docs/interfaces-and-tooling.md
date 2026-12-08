@@ -1596,6 +1596,12 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 `session_permission_preset` and `plugin_settings`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
+### Plugins
+
+| Tool | Use |
+|---|---|
+| `plugin_package` | `tool/plugin_package/` — `list`; `install` with `source_path`; `enable` or `disable` with `plugin`; each change takes `scope` (`topic`, `install`, or `none` for an install that enables nothing) and `topic_id`, and with no `scope` applies to the session's topic, or the install for a session in the general scope. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+
 ### Session and memory
 
 | Tool | Use |
@@ -1672,13 +1678,31 @@ Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 `PluginTool` wrapper). A plugin is a package directory with a `plugin.toml`
 manifest and either a script or a `[process]`; the manifest declares the tools it provides, the host
 grants it needs, the secrets it holds and the function it is a variant of.
-Installing (`POST /api/plugins`, Settings → Plugins) copies the package under
+Installing (`POST /api/plugins`, Settings → Plugins, or the `plugin_package`
+tool, all through `plugin::installation`) copies the package under
 `<data root>/plugins/<name>/<revision>/`, records the revision and
-registers the tools beside the built-ins. A script plugin loads in a V8
-isolate during installation. A process plugin initialises a broker and
-starts its process on each session's first call. A scope that does not enable
-the plugin (`PUT /api/plugins/{name}/enablement`, per install or topic) has
-them withheld at the turn. The script's `swage.callTool` runs through the
+registers the tools beside the built-ins, then enables the plugin as the
+request's `enable` says (`PluginInstallEnablement`: `install`, the HTTP
+default; `topic` with `topic_id`; `unchanged`). A topic that does not exist
+refuses the request before the install; an enabling that fails after the
+install is `PluginServiceError::Incomplete`, the install standing. A script
+plugin loads in a V8 isolate during installation. A process plugin
+initialises a broker and starts its process on each session's first call. A
+scope that does not enable the plugin (`PUT /api/plugins/{name}/enablement`,
+per install or topic) has them withheld at the turn. Every `PluginSummary`
+the routes and the tool return carries `placements`: the manifest's
+`[graph]` declarations in order, each with the `PlacementOutcome` the turn
+graph's composition reached for it (`installation::with_placements` pairs
+them in order), or none while the plugin is enabled nowhere or does not
+load.
+
+`plugin_package` changes are `CallEffect::Act`, so the session's review
+holds them for approval; `Tool::approval_note` reads the package at
+`source_path` (or the installed plugin) and puts its name, version, grants,
+tools, hooks, placements, secrets and target scope beneath the approval
+question. `ToolDispatcher::approval_prompt` builds that question for the
+agent loop and the nested tool runtime alike, through the execution
+strategy, so a gateway tool's note reads `AppState`. The script's `swage.callTool` runs through the
 turn's own dispatcher as a nested call, so a plugin's effects meet the same
 permission, approval and audit gates as the model's. A package whose tool
 takes a built-in tool's name (`PROTECTED_NAMES`, or any tool the dispatcher

@@ -1305,6 +1305,13 @@ the conversational route and its grant.
 install's settings from a conversation; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
+**Plugins** — `plugin_package` lists the installed plugins with where each
+is enabled and where it places itself in the turn, installs a package from
+a path on the gateway host and enables it, and enables or disables an
+installed plugin. Each change is an action, so a session that reviews
+actions asks the person first, with what the plugin would bring in. See
+[Installing from a conversation](#installing-from-a-conversation).
+
 **Session and memory** — `session_values`, `tool_result_read`,
 `material_read` and `memory_read`. `memory_read` reads a memory entry by
 its reference, from the general memory or the session's topic. Only the
@@ -1367,7 +1374,9 @@ working directory at `.swage/tool-output/` and reports relative paths.
 
 A plugin is a package directory with a `plugin.toml` manifest and either a
 script or a process command. Install it by its path on the gateway host
-under **Settings → Plugins** or through `POST /api/plugins`. The manifest declares the
+under **Settings → Plugins**, through `POST /api/plugins`, or by asking an
+agent in a conversation to install it (see
+[Installing from a conversation](#installing-from-a-conversation)). The manifest declares the
 tools the plugin provides, the host grants it needs (`tools`, to call the
 session's tools; `model`, to ask for a model completion with
 `swage.complete`; `context`, to compose a turn's context; `run_turn`, for a
@@ -1436,12 +1445,75 @@ description = "Open a page in the session's browser."
 parameters = { type = "object", properties = { url = { type = "string" } }, required = ["url"] }
 ```
 
-A plugin is enabled for the whole install or for one topic (`PUT
-/api/plugins/{name}/enablement`); in a scope that does not enable it the
-plugin serves nothing — a session there does not see its tools, and a turn
-there runs none of its slots or hooks. A package whose tool takes the name
-of a built-in tool is refused when it is installed, and the refusal names
-the tool.
+A plugin is enabled for the whole install or for one topic; in a scope that
+does not enable it the plugin serves nothing — a session there does not see
+its tools, and a turn there runs none of its slots, hooks or placements. A
+topic's own answer overrides the install's for that topic. A package whose
+tool takes the name of a built-in tool is refused when it is installed, and
+the refusal names the tool.
+
+An install enables the plugin in the same act, so a package installed to be
+used needs no second step. `POST /api/plugins` takes `source_path` and
+`enable`, where the plugin is enabled once installed:
+
+| `enable` | Enables the plugin for |
+|---|---|
+| `{"scope": "install"}`, or omitted | The whole install |
+| `{"scope": "topic", "topic_id": "…"}` | That topic |
+| `{"scope": "unchanged"}` | Nowhere new: a plugin installed for the first time is enabled nowhere, and a new revision serves wherever the plugin is enabled already |
+
+The default is the scope the install is made from, since a person who
+installs a package means to use it there. Settings → Plugins and the HTTP
+route stand outside any topic, so they enable for the whole install; the
+install form offers the topic selected in Settings, or leaving enablement
+as it is, beside it.
+A request naming a topic that does not exist is refused before anything is
+installed. An install whose enabling fails stands; the error says the
+plugin is installed and that enabling it failed. The install and the
+enablement are each an audit event (`plugin_installed`, then
+`plugin_enabled`). `PUT /api/plugins/{name}/enablement` changes one scope's
+answer afterwards, and Settings → Plugins has a switch for the install and
+one for the selected topic.
+
+The install response, each enablement change and `GET /api/plugins` give
+each plugin's `placements`: every placement its manifest declares (see
+[Placements a plugin declares](#placements-a-plugin-declares)), each with
+the `outcome` it has against the serving turn graph — `placed`,
+`taken_by_revision`, `declined`, or `refused` with a `reason` — or no
+outcome while the plugin is enabled nowhere or does not load. Settings →
+Plugins shows them under *Places in the turn*, so what a package places is
+visible where it is installed.
+
+#### Installing from a conversation
+
+An agent installs and enables plugins through the `plugin_package` tool,
+when the person asks it to. It has four actions:
+
+| Action | Arguments | Does |
+|---|---|---|
+| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
+| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it |
+| `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
+
+`scope` is `topic`, `install`, or for `install` only `none`, which installs
+without enabling. `topic_id` names a topic other than the conversation's.
+With no `scope`, a change applies where the conversation is: its topic, or
+the whole install for a conversation outside any topic. Each change returns
+the plugin as `list` shows it, with a sentence saying what changed.
+
+The tool calls the service the HTTP routes call, so its installs meet the
+same checks and leave the same `plugin_installed`, `plugin_enabled` and
+`plugin_disabled` audit events, attributed to the calling session. `list`
+is an observation; `install`, `enable` and `disable` are actions, so in a
+session that reviews actions the person is asked before each one runs.
+The question names what the call would bring in, read from the package or
+the installed plugin at that moment: the plugin's name, version and
+description, whether it is new or replaces a serving revision, how it
+runs, its grants, tools and hooks, the steps and hooks it places in the
+turn, the secrets it asks for, and the scope it would be enabled for. A
+person who rejects the call leaves nothing changed. The tool is outside
+the `configuration` bundle, so an agent granted that bundle does not
+receive it.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at

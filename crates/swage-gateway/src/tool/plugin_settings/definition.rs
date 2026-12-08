@@ -7,7 +7,8 @@ pub(super) const DESCRIPTION: &str = "List, read or change the settings sections
      replaces the whole section for this installation and is recorded against \
      the calling session. If a save is refused because the revision changed, \
      read the section again and apply the intended edit to the new values. \
-     Keep credentials in the secret store.";
+     Keep credentials in the secret store. Installing, enabling and disabling plugins \
+     is plugin_package.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[
     IgnoredArguments {

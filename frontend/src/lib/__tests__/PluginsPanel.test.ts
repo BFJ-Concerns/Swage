@@ -13,6 +13,7 @@ function plugin(name: string, overrides: Partial<PluginSummary> = {}): PluginSum
     version: "1.0.0",
     revision: 1,
     provides: { tools: [{ name: `${name}_tool`, description: `Run ${name}.` }], slots: [], hooks: [] },
+    placements: [],
     grants: ["tools"],
     secrets: [],
     variant_of: [],
@@ -248,8 +249,63 @@ describe("PluginsPanel", () => {
 
     const post = fetchSpy.mock.calls.find(([, init]) => init?.method === "POST");
     expect(post?.[0]).toBe("/api/plugins");
-    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source_path: "/home/ben/plugins/fresh" });
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source_path: "/home/ben/plugins/fresh", enable: { scope: "install" } });
     expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2");
+  });
+
+  it("installs into the selected topic, or without enabling, when the person chooses", async () => {
+    const installed = plugin("fresh", { enabled_topics: ["topic-1"] });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "POST") return jsonResponse(installed);
+      return jsonResponse({ plugins: [] });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: "topic-1" } });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
+
+    const input = document.querySelector<HTMLInputElement>('input[type="text"]')!;
+    const scope = document.querySelector<HTMLSelectElement>("form select")!;
+    expect(scope.value).toBe("install");
+    const submit = document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    const installWith = async (choice: string) => {
+      input.value = "/plugins/fresh";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      scope.value = choice;
+      scope.dispatchEvent(new Event("change", { bubbles: true }));
+      await tick();
+      const before = fetchSpy.mock.calls.length;
+      flushSync(() => submit.click());
+      await vi.waitFor(() => expect(fetchSpy.mock.calls.length).toBeGreaterThan(before));
+      const post = fetchSpy.mock.calls.slice(before).find(([, init]) => init?.method === "POST");
+      await vi.waitFor(() => expect(input.value).toBe(""));
+      return JSON.parse(String(post?.[1]?.body));
+    };
+
+    expect(await installWith("topic")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "topic", topic_id: "topic-1" } });
+    expect(await installWith("unchanged")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "unchanged" } });
+  });
+
+  it("shows where a plugin places itself in the turn and what became of each placement", async () => {
+    const placing = plugin("placing", {
+      enabled_for_install: true,
+      placements: [
+        { placement: { kind: "step", id: "greeting", slot: "context_program", position: "after" }, outcome: { status: "placed" } },
+        { placement: { kind: "hook", point: "turn_end", mode: "observe" }, outcome: { status: "refused", reason: "the hook clashes" } },
+      ],
+    });
+    const idle = plugin("idle", {
+      placements: [{ placement: { kind: "step", id: "idle_step", slot: "context_program", position: "before" }, outcome: null }],
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [placing, idle] }));
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="placing details"]')).not.toBeNull());
+
+    const placements = document.querySelector('[aria-label="Placements in the turn"]')!.textContent!.replace(/\s+/g, " ");
+    expect(placements).toContain("step greeting after context_program Placed");
+    expect(placements).toContain("hook at turn_end — observe Refused: the hook clashes");
+
+    const idleButton = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("idle"))!;
+    flushSync(() => idleButton.click());
+    expect(document.querySelector('[aria-label="idle details"]')?.textContent).toContain("Inactive: the plugin is enabled nowhere");
   });
 
   it("edits a declared settings section and saves it whole against the revision shown", async () => {
