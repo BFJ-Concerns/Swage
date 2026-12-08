@@ -995,8 +995,9 @@ async fn forward_responses_stream(
     let mut saw_tool_call = false;
     let mut output = ModelOutputWitness::default();
     let mut witness = ResponsesStreamWitness::new(metadata);
-    // The account goes out once, ahead of the event that settles the reply,
-    // or ahead of the failure when the stream ends without one.
+    // The account goes out once, ahead of whatever settles the reply: its
+    // completion, a failure the provider reports, a payload that does not
+    // parse, a broken connection or an early end.
     let mut witness_sent = false;
 
     'events: while let Some(result) = sse_stream.next().await {
@@ -1013,30 +1014,28 @@ async fn forward_responses_stream(
             Ok(ev) => ev,
         };
         witness.observe(&event);
-        if !witness_sent && ResponsesStreamWitness::settles(&event) {
-            let _ = tx.send(witness.chunk());
-            witness_sent = true;
-        }
 
         if let Some(chunk) = ResponsesProvider::native_reasoning_chunk(&event, &origin) {
             let _ = tx.send(chunk);
         }
         for chunk in ResponsesProvider::parse_stream_event_chunks(&event, &mut saw_tool_call) {
+            let settles = matches!(chunk, StreamChunk::Done { .. } | StreamChunk::Error { .. });
+            if settles && !witness_sent {
+                let _ = tx.send(witness.chunk());
+                witness_sent = true;
+            }
             let Some(chunk) = output.observe(chunk) else {
                 let _ = tx.send(output.anomaly("Responses"));
                 return;
             };
-            let is_done = matches!(chunk, StreamChunk::Done { .. });
             let _ = tx.send(chunk);
-            if is_done {
+            if settles {
                 break 'events;
             }
         }
     }
-    if !output.completed {
-        if !witness_sent {
-            let _ = tx.send(witness.chunk());
-        }
+    if !output.completed && !witness_sent {
+        let _ = tx.send(witness.chunk());
         let _ = tx.send(output.anomaly("Responses"));
     }
 }
@@ -1044,12 +1043,20 @@ async fn forward_responses_stream(
 /// The provider's account of a Responses reply, without its content: the
 /// status and transport details, the usage the response reports, and for
 /// each kind of output item how many arrived and how many bytes of content
-/// they carried. A reasoning item counts its summary, its readable content
-/// and its encrypted content, so a reply's reasoning shows here whether or
-/// not any of it was readable.
+/// they carried. An item counts from the moment it opens and its bytes grow
+/// with each delta, so a reply cut short still shows what it had sent; a
+/// finished item's bytes are the whole item's content, so a reasoning item
+/// counts its summary, its readable content and its encrypted content, and
+/// a reply's reasoning shows here whether or not any of it was readable.
 struct ResponsesStreamWitness {
     witness: ProviderResponseWitness,
-    item_totals: BTreeMap<String, (u32, u64)>,
+    /// Each output item seen, by its place in the response's output.
+    items: BTreeMap<u64, ItemTally>,
+}
+
+struct ItemTally {
+    item_type: String,
+    bytes: u64,
 }
 
 impl ResponsesStreamWitness {
@@ -1060,17 +1067,26 @@ impl ResponsesStreamWitness {
                 request_id: metadata.request_id,
                 ..ProviderResponseWitness::default()
             },
-            item_totals: BTreeMap::new(),
+            items: BTreeMap::new(),
         }
     }
 
-    /// Whether `event` settles the reply: its completion, its failure, or
-    /// an error in place of either.
-    fn settles(event: &SseEvent) -> bool {
-        matches!(
-            event.event_type.as_deref(),
-            Some("response.completed" | "response.incomplete" | "response.failed" | "error")
-        )
+    /// The item at `payload`'s `output_index`, opened as `item_type` when
+    /// the stream has not named it yet. An event without an index is placed
+    /// after every item seen.
+    fn item(&mut self, payload: &Value, item_type: &str) -> &mut ItemTally {
+        let index = payload
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                self.items
+                    .last_key_value()
+                    .map_or(0, |(index, _)| index + 1)
+            });
+        self.items.entry(index).or_insert_with(|| ItemTally {
+            item_type: item_type.to_owned(),
+            bytes: 0,
+        })
     }
 
     fn observe(&mut self, event: &SseEvent) {
@@ -1081,19 +1097,28 @@ impl ResponsesStreamWitness {
         let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
             return;
         };
+        let item_type = |item: &Value| {
+            item.get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned()
+        };
         match kind {
+            "response.output_item.added" => {
+                if let Some(item) = payload.get("item") {
+                    let item_type = item_type(item);
+                    self.item(&payload, &item_type)
+                        .item_type
+                        .clone_from(&item_type);
+                }
+            }
             "response.output_item.done" => {
-                let Some(item) = payload.get("item") else {
-                    return;
-                };
-                let item_type = item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned();
-                let totals = self.item_totals.entry(item_type).or_default();
-                totals.0 += 1;
-                totals.1 += content_bytes(item);
+                if let Some(item) = payload.get("item") {
+                    let item_type = item_type(item);
+                    let tally = self.item(&payload, &item_type);
+                    tally.item_type = item_type;
+                    tally.bytes = content_bytes(item);
+                }
             }
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let Some(response) = payload.get("response") else {
@@ -1113,22 +1138,43 @@ impl ResponsesStreamWitness {
                     });
                 }
             }
+            delta if delta.rsplit('.').next() == Some("delta") => {
+                if let Some(text) = payload.get("delta").and_then(Value::as_str) {
+                    self.item(&payload, delta_item_type(delta)).bytes += text.len() as u64;
+                }
+            }
             _ => {}
         }
     }
 
     fn chunk(&self) -> StreamChunk {
+        let mut totals: BTreeMap<&str, (u32, u64)> = BTreeMap::new();
+        for tally in self.items.values() {
+            let total = totals.entry(&tally.item_type).or_default();
+            total.0 += 1;
+            total.1 += tally.bytes;
+        }
         let mut witness = self.witness.clone();
-        witness.content_blocks = self
-            .item_totals
-            .iter()
+        witness.content_blocks = totals
+            .into_iter()
             .map(|(block_type, (count, bytes))| ProviderContentBlockWitness {
-                block_type: block_type.clone(),
-                count: *count,
-                bytes: *bytes,
+                block_type: block_type.to_owned(),
+                count,
+                bytes,
             })
             .collect();
         StreamChunk::ProviderResponseWitness(witness)
+    }
+}
+
+/// The kind of output item a delta event streams into, for a delta whose
+/// item the stream did not open first.
+fn delta_item_type(event_type: &str) -> &'static str {
+    match event_type {
+        "response.output_text.delta" | "response.refusal.delta" => "message",
+        "response.function_call_arguments.delta" => "function_call",
+        kind if kind.starts_with("response.reasoning") => "reasoning",
+        _ => "unknown",
     }
 }
 
@@ -2018,10 +2064,23 @@ mod tests {
         chunks
     }
 
-    fn item_done(item: Value) -> SseEvent {
+    fn item_event(kind: &str, output_index: u64, item: Value) -> SseEvent {
         event(
-            "response.output_item.done",
-            &serde_json::json!({"type": "response.output_item.done", "item": item}).to_string(),
+            kind,
+            &serde_json::json!({"type": kind, "output_index": output_index, "item": item})
+                .to_string(),
+        )
+    }
+
+    fn item_done(output_index: u64, item: Value) -> SseEvent {
+        item_event("response.output_item.done", output_index, item)
+    }
+
+    fn delta(kind: &str, output_index: u64, text: &str) -> SseEvent {
+        event(
+            kind,
+            &serde_json::json!({"type": kind, "output_index": output_index, "delta": text})
+                .to_string(),
         )
     }
 
@@ -2047,21 +2106,21 @@ mod tests {
         let text = "The answer is four.";
         let arguments = r#"{"path":"notes.md"}"#;
         let chunks = forwarded(vec![
-            Ok(item_done(serde_json::json!({
+            Ok(item_done(0, serde_json::json!({
                 "type": "reasoning",
                 "id": "rs_1",
                 "summary": [{"type": "summary_text", "text": summary}],
                 "encrypted_content": encrypted,
             }))),
-            Ok(event("response.output_text.delta", &serde_json::json!({"delta": text}).to_string())),
-            Ok(item_done(serde_json::json!({
+            Ok(delta("response.output_text.delta", 1, text)),
+            Ok(item_done(1, serde_json::json!({
                 "type": "message",
                 "id": "msg_1",
                 "role": "assistant",
                 "status": "completed",
                 "content": [{"type": "output_text", "text": text, "annotations": []}],
             }))),
-            Ok(item_done(serde_json::json!({
+            Ok(item_done(2, serde_json::json!({
                 "type": "function_call",
                 "id": "fc_1",
                 "call_id": "call_1",
@@ -2141,12 +2200,15 @@ mod tests {
     /// its account, ahead of the failure.
     #[tokio::test]
     async fn a_stream_that_ends_early_still_leaves_its_account() {
-        let reasoning = item_done(serde_json::json!({
-            "type": "reasoning",
-            "id": "rs_1",
-            "summary": [],
-            "encrypted_content": "gAAAA",
-        }));
+        let reasoning = item_done(
+            0,
+            serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "encrypted_content": "gAAAA",
+            }),
+        );
         for ending in [
             None,
             Some(ProviderError::Network {
@@ -2167,6 +2229,93 @@ mod tests {
                 chunks[chunks.len() - 2],
                 StreamChunk::ProviderResponseWitness(_)
             ));
+        }
+    }
+
+    /// A reply cut off part-way through an item still shows the item and
+    /// the bytes it had streamed, for its text and for its reasoning alike.
+    #[tokio::test]
+    async fn an_interrupted_reply_counts_what_it_had_streamed() {
+        for (item_type, delta_kind, text) in [
+            ("message", "response.output_text.delta", "Partial reply"),
+            (
+                "reasoning",
+                "response.reasoning_summary_text.delta",
+                "Considering options",
+            ),
+            (
+                "function_call",
+                "response.function_call_arguments.delta",
+                r#"{"pa"#,
+            ),
+        ] {
+            let chunks = forwarded(vec![
+                Ok(item_event(
+                    "response.output_item.added",
+                    0,
+                    serde_json::json!({"type": item_type, "id": "item_1"}),
+                )),
+                Ok(delta(delta_kind, 0, text)),
+            ])
+            .await;
+            let witness = witness_of(&chunks);
+            assert_eq!(
+                witness.content_blocks,
+                vec![ProviderContentBlockWitness {
+                    block_type: item_type.to_owned(),
+                    count: 1,
+                    bytes: text.len() as u64,
+                }],
+                "{item_type}"
+            );
+            assert!(matches!(
+                chunks.last(),
+                Some(StreamChunk::ProviderAnomaly { .. })
+            ));
+        }
+    }
+
+    /// A payload that does not parse ends the reply with its account ahead
+    /// of the error, whichever event carried it.
+    #[tokio::test]
+    async fn a_payload_that_does_not_parse_still_leaves_its_account_first() {
+        let broken_call = item_done(
+            1,
+            serde_json::json!({
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "file_read",
+                "arguments": "{broken",
+            }),
+        );
+        let broken_delta = event("response.output_text.delta", "{not json");
+        for broken in [broken_call, broken_delta] {
+            let chunks = forwarded(vec![
+                Ok(delta("response.output_text.delta", 0, "Before")),
+                Ok(broken),
+                Ok(event(
+                    "response.completed",
+                    r#"{"response":{"status":"completed"}}"#,
+                )),
+            ])
+            .await;
+            let witness = witness_of(&chunks);
+            assert!(
+                witness
+                    .content_blocks
+                    .iter()
+                    .any(|block| block.block_type == "message" && block.bytes == 6)
+            );
+            let error = chunks
+                .iter()
+                .position(|chunk| matches!(chunk, StreamChunk::Error { .. }))
+                .expect("the parse failure is reported");
+            assert!(matches!(
+                chunks[error - 1],
+                StreamChunk::ProviderResponseWitness(_)
+            ));
+            assert_eq!(error, chunks.len() - 1, "the error settles the reply");
         }
     }
 }
