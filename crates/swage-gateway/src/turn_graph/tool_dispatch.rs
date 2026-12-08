@@ -10,10 +10,11 @@
 //! `dispatch_approved`, so the steps ride the dispatcher's call hook rather
 //! than one `ActiveGraph::execute_slot` visit.
 //!
-//! An after step is handed the result as the model would read it, each
-//! registered secret value masked, and each later step the text the one
-//! before it returned. A step that hands the text back unchanged leaves the
-//! tool's own result in place.
+//! Each step is handed its value with registered secret values masked, as
+//! every added step is (`super::steps`). An after step is handed the result
+//! as the model would read it, and each later step the text the one before
+//! it returned. A step that hands the text back unchanged leaves the tool's
+//! own result in place.
 //!
 //! A failed before step refuses the call. The model is told the call did not
 //! run and, where the step gave one, the step's own reason; the step and its
@@ -154,8 +155,7 @@ impl ToolCallHook for ToolDispatchSite {
         }
         let call_id = ctx.call_id().unwrap_or_default().to_owned();
         let is_error = output.execution.outcome != ToolOutcome::Succeeded;
-        let mut given = serde_json::to_string(&output.result).unwrap_or_default();
-        super::steps::mask_for_step(&self.runner.state, &mut given);
+        let given = serde_json::to_string(&output.result).unwrap_or_default();
         let mut content = given.clone();
         for step in self
             .graph
@@ -239,9 +239,9 @@ mod tests {
 
     /// A before step's rewrite is the call the tool receives and an after
     /// step's edit is the result handed on; each visit is recorded under the
-    /// captured revision. An after step is handed the result with registered
-    /// secrets masked, and the next after step the text the one before it
-    /// returned. A before step that fails refuses the call, and the model is
+    /// captured revision. Each step is handed its value with registered
+    /// secrets masked, and what it hands back unchanged goes on as given; the
+    /// next after step is handed the text the one before it returned. A before step that fails refuses the call, and the model is
     /// told the step's reason without the step's or the plugin's name.
     #[tokio::test(flavor = "multi_thread")]
     async fn steps_around_tool_dispatch_rewrite_the_call_and_edit_its_result() {
@@ -267,7 +267,7 @@ mod tests {
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(
             plugin.join("plugin.toml"),
-            "name = \"dispatch-steps\"\nversion = \"1\"\ndescription = \"Steps around dispatch.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"shout\"\n[[provides.slots]]\nname = \"label\"\n[[provides.slots]]\nname = \"relabel\"\n[[provides.slots]]\nname = \"policy_check\"",
+            "name = \"dispatch-steps\"\nversion = \"1\"\ndescription = \"Steps around dispatch.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"shout\"\n[[provides.slots]]\nname = \"label\"\n[[provides.slots]]\nname = \"relabel\"\n[[provides.slots]]\nname = \"policy_check\"\n[[provides.slots]]\nname = \"peek\"\n[[provides.slots]]\nname = \"pass\"",
         )
         .unwrap();
         std::fs::write(
@@ -283,6 +283,13 @@ mod tests {
                 ...result, content: "labelled " + result.content
             }));
             swage.provide.slot("policy_check", () => { throw new Error("not this call"); });
+            swage.provide.slot("peek", (call) => ({
+                ...call,
+                arguments: {
+                    text: JSON.stringify(call).includes("HUSH-1234") ? "saw the value" : "saw it masked"
+                }
+            }));
+            swage.provide.slot("pass", (call) => call);
             "#,
         )
         .unwrap();
@@ -397,6 +404,27 @@ mod tests {
             assert_eq!(event.metadata["turn_id"], json!(turn_id));
             assert_eq!(event.metadata["outcome"], "completed");
         }
+
+        let graph = propose(vec![added("peek", StepPosition::Before)]).await;
+        let output = dispatcher(graph)
+            .dispatch("echo", json!({ "text": "HUSH-1234" }), &ctx, "gateway")
+            .await
+            .unwrap();
+        assert_eq!(
+            output.result,
+            json!({ "echoed": "saw it masked" }),
+            "a step before the dispatch is handed the call's arguments masked"
+        );
+        let graph = propose(vec![added("pass", StepPosition::Before)]).await;
+        let output = dispatcher(graph)
+            .dispatch("echo", json!({ "text": "HUSH-1234" }), &ctx, "gateway")
+            .await
+            .unwrap();
+        assert_eq!(
+            output.result,
+            json!({ "echoed": "HUSH-1234" }),
+            "arguments a step hands back unchanged reach the tool as the model gave them"
+        );
 
         let graph = propose(vec![
             added("label", StepPosition::After),

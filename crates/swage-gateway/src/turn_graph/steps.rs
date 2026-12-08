@@ -8,8 +8,11 @@
 //! or another step, so a step that read one may not change which tool calls
 //! run, and the record of every visit masks registered secret values.
 //!
-//! A step is handed a site's value as the model would read it: a site whose
-//! value can carry a registered secret masks it first ([`mask_for_step`]).
+//! A step is handed a site's value with each registered secret value masked,
+//! as the person and the record see it, whatever the site ([`StepSecrets`]).
+//! What the step hands back unchanged is the site's own value: a part of its
+//! return equal to the masked part it was handed goes on unmasked, so masking
+//! changes nothing a step left alone.
 
 use std::sync::Arc;
 
@@ -144,10 +147,63 @@ impl std::fmt::Display for StepFailure {
     }
 }
 
-/// `text` with each registered secret value masked, as the turn masks a
-/// tool's result or a reply before the model or the record reads it.
-pub(crate) fn mask_for_step(state: &AppState, text: &mut String) {
-    state.storage.registered_secret_values().mask(text);
+/// A site's value as a step is handed it, each registered secret value
+/// masked, beside the value itself, to which [`Self::restore`] returns what
+/// the step left alone.
+pub(crate) struct StepSecrets {
+    original: Value,
+    masked: Value,
+}
+
+impl StepSecrets {
+    pub(crate) fn mask(state: &AppState, original: Value) -> Self {
+        let mut masked = original.clone();
+        let secrets = state.storage.registered_secret_values().current();
+        swage_core::secret_masking::mask_json_strings(&mut masked, &secrets);
+        Self { original, masked }
+    }
+
+    /// What the step is handed.
+    pub(crate) fn masked(&self) -> &Value {
+        &self.masked
+    }
+
+    /// `returned` with each part the step handed back as it was given put
+    /// back as the site's own.
+    pub(crate) fn restore(&self, returned: Value) -> Value {
+        restore_unchanged(returned, &self.masked, &self.original)
+    }
+}
+
+/// `returned` with each part equal to the same part of `masked` replaced by
+/// that part of `original`: an object's fields by name and an array's
+/// items by position, so a step that changes one field of a call's
+/// arguments leaves the others as the model gave them.
+fn restore_unchanged(returned: Value, masked: &Value, original: &Value) -> Value {
+    if &returned == masked {
+        return original.clone();
+    }
+    match (returned, masked, original) {
+        (Value::Object(returned), Value::Object(masked), Value::Object(original)) => returned
+            .into_iter()
+            .map(|(key, value)| {
+                let value = match (masked.get(&key), original.get(&key)) {
+                    (Some(masked), Some(original)) => restore_unchanged(value, masked, original),
+                    _ => value,
+                };
+                (key, value)
+            })
+            .collect(),
+        (Value::Array(returned), Value::Array(masked), Value::Array(original)) => returned
+            .into_iter()
+            .enumerate()
+            .map(|(at, value)| match (masked.get(at), original.get(at)) {
+                (Some(masked), Some(original)) => restore_unchanged(value, masked, original),
+                _ => value,
+            })
+            .collect(),
+        (returned, _, _) => returned,
+    }
 }
 
 /// Whether a step's `returned` value changes which tool calls run: the call
@@ -216,8 +272,9 @@ impl StepRunner {
         }
     }
 
-    /// Run `call`'s filler over `input`, decode what it returned and record
-    /// the visit. A failed filler, or a value `decode` refuses, is the
+    /// Run `call`'s filler over `input`, masked ([`StepSecrets`]), decode
+    /// what it returned with what it left alone restored, and record the
+    /// visit. A failed filler, or a value `decode` refuses, is the
     /// step's failure; what `decode` refuses with is told as the step's own
     /// word.
     pub(crate) async fn transform<T>(
@@ -228,7 +285,9 @@ impl StepRunner {
     ) -> Result<T, StepFailure> {
         let mut implementation = None;
         let mut fallback = None;
-        let given = input.clone();
+        let secrets = StepSecrets::mask(&self.state, input);
+        let given = secrets.masked().clone();
+        let input = given.clone();
         let value = match &call.step.filler {
             StepFiller::Plugin { name } => {
                 let draw = slot_variant(
@@ -297,7 +356,8 @@ impl StepRunner {
         let mut recorded = None;
         let result = value.and_then(|value| {
             recorded = Some(value.clone());
-            decode(value).map_err(|refusal| StepFailure::told(refusal.clone(), refusal))
+            decode(secrets.restore(value))
+                .map_err(|refusal| StepFailure::told(refusal.clone(), refusal))
         });
         let result = result.map_err(|failure| failure.for_step(&call.step.id));
         record_step(
@@ -324,6 +384,51 @@ impl StepRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a step hands back as it was given is the site's own; what it
+    /// changed is the step's: a call kept whole, one field of a call's
+    /// arguments, and an item added.
+    #[test]
+    fn what_a_step_left_alone_goes_on_as_the_site_gave_it() {
+        let original = json!({
+            "text": "the key is HUSH",
+            "tool_calls": [
+                { "call_id": "a", "arguments": { "key": "HUSH" } },
+                { "call_id": "b", "arguments": { "key": "HUSH", "path": "x" } }
+            ]
+        });
+        let masked = json!({
+            "text": "the key is [REDACTED_SECRET]",
+            "tool_calls": [
+                { "call_id": "a", "arguments": { "key": "[REDACTED_SECRET]" } },
+                { "call_id": "b", "arguments": { "key": "[REDACTED_SECRET]", "path": "x" } }
+            ]
+        });
+        assert_eq!(
+            restore_unchanged(masked.clone(), &masked, &original),
+            original
+        );
+
+        let returned = json!({
+            "text": "edited",
+            "tool_calls": [
+                { "call_id": "a", "arguments": { "key": "[REDACTED_SECRET]" } },
+                { "call_id": "b", "arguments": { "key": "[REDACTED_SECRET]", "path": "y" } },
+                { "call_id": "c", "arguments": { "path": "z" } }
+            ]
+        });
+        assert_eq!(
+            restore_unchanged(returned, &masked, &original),
+            json!({
+                "text": "edited",
+                "tool_calls": [
+                    { "call_id": "a", "arguments": { "key": "HUSH" } },
+                    { "call_id": "b", "arguments": { "key": "HUSH", "path": "y" } },
+                    { "call_id": "c", "arguments": { "path": "z" } }
+                ]
+            })
+        );
+    }
 
     /// Only a step that chooses a tool call is held to it: the call a step
     /// before a dispatch hands on and the calls a reply keeps. Text, results

@@ -343,7 +343,9 @@ impl SummaryExecutor<'_> {
         let visit = self.visit;
         let mut implementation = None;
         let mut fallback = None;
-        let given = input.clone();
+        let secrets = crate::turn_graph::steps::StepSecrets::mask(&visit.state, input);
+        let given = secrets.masked().clone();
+        let input = given.clone();
         let value = match &call.step.filler {
             StepFiller::Plugin { name } => {
                 let draw = slot_variant(
@@ -394,9 +396,12 @@ impl SummaryExecutor<'_> {
                 "there is no built-in succession transform".into(),
             )),
         };
-        let result = value.and_then(decode).map_err(|error| {
-            SuccessionError::Summariser(format!("step '{}': {error}", call.step.id))
-        });
+        let result = value
+            .map(|value| secrets.restore(value))
+            .and_then(decode)
+            .map_err(|error| {
+                SuccessionError::Summariser(format!("step '{}': {error}", call.step.id))
+            });
         self.visit
             .record_step(
                 call,
