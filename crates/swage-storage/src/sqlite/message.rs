@@ -992,4 +992,170 @@ mod tests {
             "{error}"
         );
     }
+
+    // --- conversation position ---
+
+    async fn turn_on(
+        storage: &SqliteStorage,
+        thread_id: Uuid,
+        state: crate::model::TurnState,
+    ) -> Uuid {
+        crate::store::TurnStore::create_turn(
+            storage,
+            crate::model::NewTurn {
+                thread_id,
+                agent_id: "test-agent".into(),
+                state,
+                user_input: None,
+                parent_turn_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn message_in(
+        storage: &SqliteStorage,
+        thread_id: Uuid,
+        turn_id: Option<Uuid>,
+        role: Role,
+        content: &str,
+        position: i32,
+    ) -> Uuid {
+        storage
+            .create_message(NewMessage {
+                turn_id,
+                ..new_msg(thread_id, role, content, position)
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn record_compaction(
+        storage: &SqliteStorage,
+        turn_id: Uuid,
+        element: &str,
+        removed: i64,
+    ) {
+        crate::store::ContextSnapshotStore::store_snapshot(
+            storage,
+            turn_id,
+            &serde_json::json!({
+                "compaction_applied": [{ "element": element, "messages_removed": removed }]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conversation_position_counts_stored_replies_and_compacted_turns_only() {
+        use crate::model::TurnState;
+        let (storage, _, thread_id) = make_thread().await;
+
+        // A failed turn's stored partial reply counts, and its runtime
+        // compaction alone marks the turn compacted.
+        let failed = turn_on(&storage, thread_id, TurnState::Failed).await;
+        message_in(&storage, thread_id, Some(failed), Role::User, "ask", 0).await;
+        message_in(
+            &storage,
+            thread_id,
+            Some(failed),
+            Role::Assistant,
+            "half a",
+            1,
+        )
+        .await;
+        record_compaction(&storage, failed, "agent_history", 1).await;
+
+        // An empty reply row holding a turn's tool effects counts; a
+        // compaction that removed nothing does not.
+        let tools = turn_on(&storage, thread_id, TurnState::Completed).await;
+        message_in(
+            &storage,
+            thread_id,
+            Some(tools),
+            Role::User,
+            "use a tool",
+            2,
+        )
+        .await;
+        message_in(&storage, thread_id, Some(tools), Role::Assistant, "", 3).await;
+        record_compaction(&storage, tools, "history", 0).await;
+
+        // Delivered material and transcript-only rows are not replies.
+        storage
+            .create_message(NewMessage {
+                delivered: true,
+                ..new_msg(thread_id, Role::Assistant, "delivered", 4)
+            })
+            .await
+            .unwrap();
+        let transcript_only = message_in(
+            &storage,
+            thread_id,
+            None,
+            Role::Assistant,
+            "kept for the record",
+            5,
+        )
+        .await;
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE messages SET transcript_only = 1 WHERE id = ?1",
+                    params![transcript_only.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let current = turn_on(&storage, thread_id, TurnState::Processing).await;
+        message_in(&storage, thread_id, Some(current), Role::User, "next", 6).await;
+        let position = storage
+            .conversation_position(thread_id, Some(current), None)
+            .await
+            .unwrap();
+        assert_eq!(position.prior_assistant_replies, 2);
+        assert_eq!(position.prior_compacted_turns, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_with_no_turn_counts_only_the_history_before_it() {
+        use crate::model::TurnState;
+        let (storage, _, thread_id) = make_thread().await;
+        let earlier = turn_on(&storage, thread_id, TurnState::Completed).await;
+        message_in(&storage, thread_id, Some(earlier), Role::User, "ask", 0).await;
+        message_in(
+            &storage,
+            thread_id,
+            Some(earlier),
+            Role::Assistant,
+            "first",
+            1,
+        )
+        .await;
+        message_in(&storage, thread_id, None, Role::Assistant, "a notice", 2).await;
+        let later = turn_on(&storage, thread_id, TurnState::Completed).await;
+        message_in(&storage, thread_id, Some(later), Role::User, "again", 3).await;
+        message_in(
+            &storage,
+            thread_id,
+            Some(later),
+            Role::Assistant,
+            "second",
+            4,
+        )
+        .await;
+
+        let position = storage
+            .conversation_position(thread_id, None, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(position.prior_assistant_replies, 1);
+    }
 }

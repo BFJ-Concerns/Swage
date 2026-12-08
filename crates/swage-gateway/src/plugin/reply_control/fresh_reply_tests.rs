@@ -543,7 +543,7 @@ async fn conversation_position_after_edit_tracks_only_the_retained_prefix() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn conversation_position_after_retry_excludes_the_reply_being_retried() {
+async fn conversation_position_after_ask_again_excludes_the_reply_it_replaces() {
     position_after_branching("A second request.").await;
 }
 
