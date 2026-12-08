@@ -28,10 +28,12 @@
   let revision = $state<number | null>(null);
   let storedValues = $state<Record<string, PluginSettingValue>>({});
   let overridden = $state<boolean | undefined>();
+  // Only the fields the person edited, shown over the values last read.
   let draft = $state<Record<string, PluginSettingValue> | null>(null);
-  const values = $derived(draft ?? storedValues);
+  const values = $derived(draft ? { ...storedValues, ...draft } : storedValues);
   let loading = $state(true);
   let saving = $state(false);
+  let loadError = $state<string | null>(null);
   let error = $state<string | null>(null);
   let saved = $state(false);
   let loadGeneration = 0;
@@ -41,8 +43,9 @@
 
   const fields = $derived(Object.entries(section.fields));
   // The panel hands a fresh summary after any change to the plugin, such as
-  // its enablement; the values are reloaded only when the plugin or section
-  // named changes, so edits in progress survive it.
+  // its enablement. Naming another plugin, section or catalogue key reloads
+  // the values and drops edits in progress; a change of `refresh` reads them
+  // again and keeps the edits.
   const pluginName = $derived(plugin);
   const sectionName = $derived(section.name);
 
@@ -52,6 +55,7 @@
     if (fresh) {
       loading = true;
       error = null;
+      loadError = null;
       saved = false;
       revision = null;
       draft = null;
@@ -59,13 +63,14 @@
     void getPluginSettingsSection(name, requested, key)
       .then((loaded) => {
         if (generation !== loadGeneration) return;
+        loadError = null;
         revision = loaded.revision;
         storedValues = { ...loaded.values };
         overridden = loaded.overridden ?? undefined;
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;
-        error = err instanceof Error ? err.message : "Failed to load the plugin's settings.";
+        loadError = err instanceof Error ? err.message : "Failed to load the plugin's settings.";
       })
       .finally(() => {
         if (generation === loadGeneration) loading = false;
@@ -83,7 +88,7 @@
   });
 
   function setValue(field: string, value: PluginSettingValue) {
-    draft = { ...values, [field]: value };
+    draft = { ...draft, [field]: value };
     edits += 1;
     saved = false;
   }
@@ -103,6 +108,8 @@
     error = null;
     saved = false;
     const submitted = edits;
+    // A read still in flight predates this save and must not replace its answer.
+    loadGeneration += 1;
     try {
       const stored = await savePluginSettingsSection(
         plugin, section.name, { revision, values: inherit ? null : values }, catalogueKey,
@@ -189,6 +196,9 @@
       {/if}
       {#if saved}<span class="meta" role="status">Saved for revision {revision}</span>{/if}
     </div>
+  {/if}
+  {#if loadError}
+    <p class="error" role="alert">{loadError}</p>
   {/if}
   {#if error}
     <p class="error" role="alert">{error}</p>

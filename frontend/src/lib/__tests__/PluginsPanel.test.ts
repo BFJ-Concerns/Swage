@@ -438,5 +438,53 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(form("quick-route").textContent).toContain("Uses default"));
     expect(mode("quick-route").value).toBe("changed-elsewhere");
   });
+  it("shows a refreshed default under a model's edits and saves it with them", async () => {
+    const tuned = plugin("tuned", { provides: { tools: [], settings_sections: [{
+      name: "editing", label: "Editing", varies_by: "model",
+      fields: { mode: { label: "Mode", default: "normal" }, width: { label: "Width", default: "narrow" } },
+    }] } });
+    const defaults = { mode: "normal", width: "narrow" };
+    let override: Record<string, string> = { mode: "thorough" };
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://gateway.test");
+      if (url.pathname === "/api/plugins") return jsonResponse({ plugins: [tuned] });
+      const key = url.searchParams.get("key");
+      if (init?.method === "PUT") {
+        const { values } = JSON.parse(String(init.body));
+        if (key === null) Object.assign(defaults, values);
+        else override = values;
+      }
+      return key === null
+        ? jsonResponse({ revision: 1, values: defaults })
+        : jsonResponse({ revision: 1, values: { ...defaults, ...override }, overridden: true });
+    });
+    component = mount(PluginsPanel, {
+      target: document.body,
+      props: { topicId: null, models: { "slow+route": { provider_id: "local", model_id: "m", aliases: [] } } },
+    });
+    const input = (label: string, field: string) => {
+      const labels = [...document.querySelectorAll<HTMLLabelElement>(`form[aria-label="${label}"] label`)];
+      return labels.find((each) => each.textContent?.includes(field))?.querySelector("input") ?? null;
+    };
+    const type = (label: string, field: string, value: string) => {
+      input(label, field)!.value = value;
+      input(label, field)!.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const submit = (label: string) =>
+      document.querySelector<HTMLButtonElement>(`form[aria-label="${label}"] button[type="submit"]`)!.click();
+
+    await vi.waitFor(() => expect(input("slow+route", "Width")?.value).toBe("narrow"));
+    expect(input("slow+route", "Mode")!.value).toBe("thorough");
+    type("slow+route", "Mode", "careful");
+    type("Default", "Width", "wide");
+    submit("Default");
+    await vi.waitFor(() => expect(input("slow+route", "Width")!.value).toBe("wide"));
+    expect(input("slow+route", "Mode")!.value).toBe("careful");
+
+    submit("slow+route");
+    await vi.waitFor(() => expect(override).toEqual({ mode: "careful", width: "wide" }));
+    expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
+      expect.objectContaining({ method: "PUT" }));
+  });
 
 });
