@@ -89,11 +89,11 @@ impl Tool for WorkflowSaveTool {
                 "action": {
                     "type": "string",
                     "enum": ["save", "update"],
-                    "description": "`save` stores the script under `name`, creating the workflow or adding a version to it. `update` changes the `source` or the `description` of a workflow this topic already keeps."
+                    "description": "`save` stores the whole script: it creates the workflow where the topic keeps none under the script's name, and otherwise adds a version to the one it keeps. `name` says which name that is when the script's `meta` header declares one. `update` changes the `source`, the `description` or both of the workflow the topic keeps under `name`: it leaves that workflow's name, and whatever the call does not give, as they are, and fails where the topic keeps no workflow of that name."
                 },
                 "name": {
                     "type": "string",
-                    "description": "The workflow's name in this topic, in letters, digits, hyphens and underscores. Where the script's own `meta` header declares a name, that name is used in place of this one."
+                    "description": "The workflow's name in this topic: ASCII letters, digits, hyphens and underscores, 64 characters at most. On `save`, the name to keep the script under, unless the script's own `meta` header declares a `name`, which is then used in place of this one. On `update`, the name of the workflow to change, as the topic keeps it; the workflow keeps that name, and a `name` in the replacement script's `meta` header does not rename it. To keep a script under another name, `save` it under that name, first changing or removing a `name` its header declares: a `save` whose header still declares the old name adds a version to that workflow, whatever name is given here. The copy is a separate workflow, and the original stays as it is."
                 },
                 "source": {
                     "type": "string",
@@ -101,7 +101,7 @@ impl Tool for WorkflowSaveTool {
                 },
                 "description": {
                     "type": "string",
-                    "description": "What the workflow does and when to start it, for whoever reads it in `workflow_list`."
+                    "description": "What the workflow does and when to start it, for whoever reads it in `workflow_list`. Where the `source` given in the same call opens with a `meta` header that declares a `description`, the header's is kept and this one is ignored, on `save` and on `update` alike. Otherwise, on `save` this is the description, and leaving it out keeps the workflow with none, even where it had one before; on `update` this replaces the description, and leaving it out leaves the description as it is."
                 }
             },
             "required": ["action", "name"],
