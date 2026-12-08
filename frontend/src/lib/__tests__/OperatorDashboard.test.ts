@@ -289,6 +289,14 @@ describe("OperatorDashboard", () => {
       expect(fleetRow("child-1").textContent).not.toContain("running");
       expect(fleetRow("child-1").querySelector("button")).toBeNull();
 
+      vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({
+        ...overview,
+        sessions: [{ ...overview.sessions[0], topic_name: "Fieldwork" }],
+      });
+      channel.signal({ type: "settings_changed" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fleetRow("child-1").textContent).toContain("Fieldwork");
+
       // A run ending, a run parking, a dropped burst and a reconnect each
       // re-read the fleet.
       vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({ ...overview, workflow_runs: [] });
@@ -301,12 +309,12 @@ describe("OperatorDashboard", () => {
       await vi.advanceTimersByTimeAsync(100);
       channel.reconnect();
       await vi.advanceTimersByTimeAsync(100);
-      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 5);
+      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 6);
 
       // Signals that say nothing about running work are ignored.
       channel.signal({ type: "library_updated", entry_id: "entry-1" });
       await vi.advanceTimersByTimeAsync(100);
-      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 5);
+      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 6);
 
       unmount(component);
       component = undefined;
