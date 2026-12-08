@@ -1260,7 +1260,7 @@ fn isolate_slot(
             state: Arc::new(state.clone()),
             provider: None,
         },
-        context: context.clone(),
+        context: context.for_plugin(plugin),
         terminations: Some(recorder),
         turn_scope: None,
     }
@@ -1277,6 +1277,7 @@ pub fn slot_context(
         agent_id: agent_id.to_owned(),
         call_id: None,
         working_directory: working_directory.display().to_string(),
+        reply_request: None,
     }
 }
 
@@ -1350,6 +1351,7 @@ mod tests {
             agent_id: "agent-a".into(),
             call_id: None,
             working_directory: "/work".into(),
+            reply_request: None,
         }
     }
 
