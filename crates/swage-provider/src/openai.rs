@@ -76,11 +76,11 @@ fn chat_effort_fields(
         EffortControl::Budget { .. } | EffortControl::Omitted => (None, None),
     };
     if let Some(level) = level {
-        let field = parameters.level.unwrap_or_else(|| RequestParameter {
-            key: "reasoning_effort".to_owned(),
-            placement: ParameterPlacement::Body,
-        });
-        put_request_field(&mut fields, &field, serde_json::Value::from(level));
+        put_request_field(
+            &mut fields,
+            &parameters.level_field(),
+            serde_json::Value::from(level),
+        );
     }
     if let (Some(field), Some(on)) = (&parameters.switch, switched_on) {
         put_request_field(&mut fields, field, serde_json::Value::Bool(on));

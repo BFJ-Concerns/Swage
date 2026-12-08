@@ -234,12 +234,26 @@ impl RequestParameter {
 }
 
 impl EffortParameters {
+    /// The field the level goes in: the one the model names, else Chat
+    /// Completions' own `reasoning_effort`.
+    pub fn level_field(&self) -> RequestParameter {
+        self.level.clone().unwrap_or_else(|| RequestParameter {
+            key: "reasoning_effort".to_owned(),
+            placement: ParameterPlacement::Body,
+        })
+    }
+
+    /// Each field must be one a request can carry, and the switch must not
+    /// be the field the level goes in, named or not, since writing one
+    /// would overwrite the other.
     pub fn validate(&self) -> Result<(), String> {
         for parameter in self.level.iter().chain(&self.switch) {
             parameter.validate()?;
         }
-        if let (Some(level), Some(switch)) = (&self.level, &self.switch)
-            && level == switch
+        if self
+            .switch
+            .as_ref()
+            .is_some_and(|switch| *switch == self.level_field())
         {
             return Err("the level and the switch need fields of their own".into());
         }
@@ -908,6 +922,46 @@ pub struct RestartStatusResponse {
 
 #[cfg(test)]
 mod tests {
+    /// A switch may not share the field the level goes in, whether the
+    /// model names that field or the level takes Chat Completions' own.
+    #[test]
+    fn a_switch_in_the_level_field_is_refused() {
+        use super::{EffortParameters, ParameterPlacement, RequestParameter};
+        let field = |key: &str, placement| RequestParameter {
+            key: key.to_owned(),
+            placement,
+        };
+        let refused = |parameters: EffortParameters| {
+            parameters
+                .validate()
+                .expect_err("the switch would overwrite the level")
+        };
+        refused(EffortParameters {
+            level: None,
+            switch: Some(field("reasoning_effort", ParameterPlacement::Body)),
+        });
+        refused(EffortParameters {
+            level: Some(field("strength", ParameterPlacement::ChatTemplateKwargs)),
+            switch: Some(field("strength", ParameterPlacement::ChatTemplateKwargs)),
+        });
+        assert!(
+            EffortParameters {
+                level: None,
+                switch: Some(field("reasoning_effort", ParameterPlacement::ChatTemplateKwargs)),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            EffortParameters {
+                level: Some(field("strength", ParameterPlacement::ChatTemplateKwargs)),
+                switch: Some(field("reasoning_effort", ParameterPlacement::Body)),
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
     #[test]
     fn delegation_depth_schema_requires_at_least_one() {
         let schema = serde_json::to_value(schemars::schema_for!(super::SessionsConfig)).unwrap();
