@@ -252,7 +252,34 @@ struct SiteGate {
     refused: Arc<tokio::sync::Notify>,
 }
 
+/// How many refused navigations a page keeps untold. A page that retries a
+/// refused navigation, or tries one site after another, would otherwise
+/// grow the list, and the next tool result with it, until a call drains it.
+const UNTOLD_REFUSALS: usize = 4;
+
 impl SiteGate {
+    /// Keep `stopped` to be told, once per host for each call. Past
+    /// `UNTOLD_REFUSALS` the newest is dropped, except that the running
+    /// call's first refusal takes the oldest's place: it is the one that
+    /// call fails with.
+    fn record_refusal(&mut self, stopped: StoppedNavigation) {
+        if self
+            .stopped
+            .iter()
+            .any(|kept| kept.call == stopped.call && kept.host == stopped.host)
+        {
+            return;
+        }
+        if self.stopped.len() >= UNTOLD_REFUSALS {
+            let own = stopped.call.is_some() && stopped.call == self.running;
+            if !own || stopped.call.is_some_and(|call| self.has_refusal(call)) {
+                return;
+            }
+            self.stopped.remove(0);
+        }
+        self.stopped.push(stopped);
+    }
+
     fn has_refusal(&self, call: u64) -> bool {
         self.stopped
             .iter()
@@ -1519,7 +1546,7 @@ async fn watch_sites(
                         {
                             stopped.call = call;
                             let mut gate = hop.gate.lock().unwrap_or_else(|e| e.into_inner());
-                            gate.stopped.push(stopped);
+                            gate.record_refusal(stopped);
                             gate.refused.notify_waiters();
                         }
                         page.execute(FailRequestParams::new(
@@ -2833,6 +2860,39 @@ pub(crate) mod tests {
             assert!(
                 idle.decide(PAGE).await.is_some(),
                 "a site decided under another policy is not kept"
+            );
+        }
+
+        #[test]
+        fn a_retried_refusal_is_kept_once_and_the_untold_ones_are_bounded() {
+            let mut gate = SiteGate::default();
+            let refused = |host: &str, call| StoppedNavigation {
+                url: format!("http://{host}/"),
+                host: host.into(),
+                refusal: SiteRefusal::NoDecision,
+                call,
+            };
+            for _ in 0..50 {
+                gate.record_refusal(refused("retry.example", None));
+            }
+            assert_eq!(gate.stopped.len(), 1, "a retried refusal is kept once");
+            for host in 0..50 {
+                gate.record_refusal(refused(&format!("site{host}.example"), None));
+            }
+            assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS);
+
+            gate.running = Some(7);
+            gate.record_refusal(refused("own.example", Some(7)));
+            assert!(gate.has_refusal(7), "the running call's refusal is kept");
+            assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS);
+            gate.record_refusal(refused("second.example", Some(7)));
+            assert_eq!(
+                gate.stopped
+                    .iter()
+                    .filter(|kept| kept.call == Some(7))
+                    .count(),
+                1,
+                "one refusal is enough to fail the call"
             );
         }
 
