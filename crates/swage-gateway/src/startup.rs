@@ -1185,6 +1185,40 @@ pub(crate) async fn catalogue_entry_provider(
     selected_model_provider(state, &entry_config).await
 }
 
+/// Build a completion adapter pinned to this catalogue route. Credential
+/// resolution must succeed before the adapter can send anything.
+pub(crate) async fn pinned_completion_provider(
+    state: &crate::state::AppState,
+    config: &swage_config::ResolvedConfig,
+    route: swage_config::ProviderRoute<'_>,
+) -> Result<Arc<dyn swage_provider::LlmProvider>, swage_core::ProviderError> {
+    use swage_core::ProviderError;
+
+    if route.endpoint.protocol == swage_config::Protocol::Codex {
+        return Err(ProviderError::InvalidConfig {
+            message: format!(
+                "model '{}' cannot serve completions: {CODEX_COMPLETION_UNSUPPORTED_REASON}",
+                route.model_key
+            ),
+        });
+    }
+    let provider_config =
+        resolve_provider_config(route.endpoint, route.model, &state.secret_manager).await?;
+    let provider = recorded_completion_adapter(
+        route,
+        provider_config,
+        &state.secret_manager,
+        &state.storage,
+        Some((state, false)),
+        config,
+    )
+    .await;
+    Ok(build_provider_chain(
+        vec![provider],
+        swage_provider::retry::RetryConfig::default(),
+    ))
+}
+
 fn runtime_serves_selected_route(
     runtime_config: &swage_config::ResolvedConfig,
     config: &swage_config::ResolvedConfig,
@@ -1392,32 +1426,22 @@ async fn create_provider_with_retry(
                 )
             }
         };
-        let serving = EntryServing::of(&model_id, model_endpoint, &provider_endpoint.protocol);
-        providers.push((
-            match crate::provider_credential_exposure::judge(
-                storage.as_ref(),
-                &model_endpoint.provider_id,
-                provider_config
-                    .plaintext_credential_verdict(provider_endpoint.plaintext_credentials),
+        providers.push(
+            recorded_completion_adapter(
+                swage_config::ProviderRoute {
+                    model_key: &model_id,
+                    provider_id: &model_endpoint.provider_id,
+                    endpoint: provider_endpoint,
+                    model: model_endpoint,
+                },
+                provider_config,
+                secret_manager,
+                storage,
+                plugin_host,
+                config,
             )
-            .await
-            {
-                Ok(()) => concrete_provider(
-                    provider_endpoint,
-                    provider_config
-                        .with_provider_id(&model_endpoint.provider_id)
-                        .with_reasoning_replay(serving.reasoning_replay)
-                        .with_supplied_reasoning(serving.refused_reasoning.is_none()),
-                    plugin_host,
-                    config,
-                ),
-                Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::for_model(
-                    reason,
-                    &model_endpoint.model_id,
-                )),
-            },
-            serving.refused_reasoning,
-        ));
+            .await,
+        );
     }
 
     if providers.is_empty() {
@@ -1426,22 +1450,54 @@ async fn create_provider_with_retry(
         ));
     }
 
-    // Each model's provider records its own attempts, inside retry and
-    // failover, so a completion is recorded under the model that served it.
-    let providers = providers
-        .into_iter()
-        .map(|(provider, refused_reasoning)| {
-            Box::new(
-                crate::completion_record::RecordingProvider::new(
-                    Arc::from(provider),
-                    Arc::clone(storage),
-                    secret_manager.clone(),
-                )
-                .refusing_supplied_reasoning(refused_reasoning),
-            ) as Box<dyn swage_provider::LlmProvider>
-        })
-        .collect();
     build_provider_chain(providers, retry)
+}
+
+async fn recorded_completion_adapter(
+    route: swage_config::ProviderRoute<'_>,
+    provider_config: swage_provider::ProviderConfig,
+    secret_manager: &crate::secret::SecretManager,
+    storage: &Arc<dyn swage_storage::store::Storage>,
+    plugin_host: Option<(&crate::state::AppState, bool)>,
+    config: &swage_config::ResolvedConfig,
+) -> Box<dyn swage_provider::LlmProvider> {
+    let swage_config::ProviderRoute {
+        model_key,
+        provider_id,
+        endpoint,
+        model,
+    } = route;
+    let serving = EntryServing::of(model_key, model, &endpoint.protocol);
+    let provider = match crate::provider_credential_exposure::judge(
+        storage.as_ref(),
+        provider_id,
+        provider_config.plaintext_credential_verdict(endpoint.plaintext_credentials),
+    )
+    .await
+    {
+        Ok(()) => concrete_provider(
+            endpoint,
+            provider_config
+                .with_provider_id(provider_id)
+                .with_reasoning_replay(serving.reasoning_replay)
+                .with_supplied_reasoning(serving.refused_reasoning.is_none()),
+            plugin_host,
+            config,
+        ),
+        Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::for_model(
+            reason,
+            &model.model_id,
+        )),
+    };
+    // Record each adapter's attempts inside retry and failover.
+    Box::new(
+        crate::completion_record::RecordingProvider::new(
+            Arc::from(provider),
+            Arc::clone(storage),
+            secret_manager.clone(),
+        )
+        .refusing_supplied_reasoning(serving.refused_reasoning),
+    )
 }
 
 fn ordered_runtime_model_ids(config: &swage_config::ResolvedConfig) -> Vec<String> {

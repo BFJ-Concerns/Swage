@@ -1367,8 +1367,7 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   through `swage.readSecret`, as a slot body does, with each delivery
   recorded; an ungranted secret is refused. After reading a secret, a
   step before `tool_dispatch` must return the call unchanged, and a step
-  after `model_call` must keep the reply's `tool_calls`. A slot filler's `swage.complete` with no model goes to the
-  serving turn's model, a delegated agent's included. Workers of a
+  after `model_call` must keep the reply's `tool_calls`. Workers of a
   workflow run that a session starts, and of the workflows it composes,
   run under that session's permission preset. Stopping the turn cancels a
   step's workflow run. That run records the step (`graph_step`), and its
@@ -1685,9 +1684,19 @@ whose grant is absent is not defined:
 Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
 when the plugin has the `tools` grant.
 
+`swage.complete` takes a catalogue key or unique alias in `model`. The
+gateway uses the named entry's provider, credential and upstream model ID.
+An unknown or ambiguous name is refused before any request is sent.
+Codex App Server entries have no completion adapter.
+Omitting `model` uses the model and provider serving the conversation.
+The succession slot receives the catalogue key in its request's `model`
+field. A completion's reply reports the provider-facing model ID, and its
+`plugin_completion` audit event records the resolved `model_key` and
+`provider_id`.
+
 `swage.model()` needs no grant: `PluginHost::model` answers a
 `SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
-in a slot, step or hook serving a turn (`ServingTurn::session_model`),
+in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
 host), and in a reply control or plugin tool (the conversation's
 `ResolvedConfig::session_model()`; a tool called with no conversation

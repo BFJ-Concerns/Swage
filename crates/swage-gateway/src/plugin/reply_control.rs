@@ -331,7 +331,6 @@ async fn invoke_control(
             name: target.declaration.name.clone(),
             turn_id: None,
             parent_call_id: None,
-            default_model: None,
         },
         state: state.clone(),
         session: session.clone(),
@@ -806,11 +805,12 @@ impl PluginHost for ReplyControlHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        super::completion::complete_for_conversation(
+        super::completion::complete(
             &self.state,
-            &self.scope.config,
+            Arc::new(self.scope.config.clone()),
             &self.action.lifetime,
             &self.completion_caller,
+            None,
             request,
         )
         .await

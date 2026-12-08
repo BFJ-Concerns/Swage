@@ -327,9 +327,7 @@ impl StepRunner {
                 turn_id: turn.turn_id,
                 topic_id: turn.topic_id,
                 graph_revision: turn.graph_revision,
-                default_model: Some(turn.config.default_model_id().to_owned())
-                    .filter(|model| !model.is_empty()),
-                session_model: turn.config.session_model(),
+                config: Arc::new(turn.config.clone()),
                 stop: turn.stop.cloned(),
             },
             model_key: Some(turn.config.models.default.clone()).filter(|key| !key.is_empty()),

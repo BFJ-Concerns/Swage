@@ -1072,6 +1072,7 @@
           "type": "array"
         },
         "model": {
+          "description": "Catalogue key or unique alias. Omit to use the conversation's model.",
           "type": [
             "string",
             "null"

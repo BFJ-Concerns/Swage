@@ -1953,8 +1953,6 @@ the revision's filler, what served (`builtin` or `plugin <name>`), and why
 the filler did not serve as chosen, when it did not. The shapes are in the
 `plugin-isolate` schema under `crates/swage-protocol/schema/`.
 
-A slot's filler completes on the serving turn's own provider and model,
-including a delegated agent's, when its `swage.complete` names no model.
 A saved workflow's workers, in a step or in any run a conversation starts,
 and in every workflow such a run composes, run under that conversation's
 permission preset. A workflow serving a step is cancelled when its turn is
@@ -1981,19 +1979,29 @@ catalogue name and each answer as `{ answer, why }`, `why` a sentence the
 plugin may show a person. A provider adapter serves no one conversation,
 so there it is refused with `HostCapabilityError`.
 
-A plugin filling a slot runs in its isolate with the `model` grant's
-`swage.complete({ messages, model?, max_tokens?, temperature? })` answered
-by the gateway's active provider — `{ content, model, input_tokens,
-output_tokens, cost, finish_reason, provider_stop_reason? }`,
-`finish_reason` being `length` when the reply was cut at its output limit,
-`refusal` or `content_filter` when the provider refused or filtered it, and
-`provider_stop_reason` the provider's own words on why it stopped, when it
-gave any — and recorded as the plugin's completion;
-the succession slot receives the summariser's request as those same fields,
-its completions are the compaction record's summary calls, with each one's
-request and reply, and a summary written from a completion cut at its limit,
-refused or filtered fails the pass with that reason and the provider's words,
-the turn falling back as it does when the kernel's summary is cut. The context-program
+With the `model` grant, a slot body, step, hook, reply control or tool can
+call `swage.complete({ messages, model?, max_tokens?, temperature? })`.
+Omit `model` to use the conversation's model and provider, including a
+delegated agent's. To choose another route, pass a model catalogue key or
+a unique alias. Swage sends the entry's upstream model ID using its
+provider's endpoint and credential. An unrecognised or ambiguous name is
+refused with a reason before any request is sent. Codex App Server entries
+serve turns and cannot serve `swage.complete`. The `plugin_completion` audit
+event records the resolved `model_key` and `provider_id`.
+
+The reply contains `{ content, model, input_tokens, output_tokens, cost,
+finish_reason, provider_stop_reason? }`. The reply's `model` is the
+provider-facing model ID. `finish_reason` is `length` for a reply cut at
+its output limit, or `refusal` or `content_filter` when the provider
+refused or filtered it. `provider_stop_reason` carries the provider's own
+words when supplied.
+
+The succession slot receives the summariser's request as the same input
+fields, with the catalogue key in `model`. Its completions become the
+compaction record's summary calls, each with its request and reply. A
+completion that is cut, refused or filtered fails the pass with the
+reason and the provider's words. The turn falls back as it does when the
+kernel's summary is cut. The context-program
 slot receives the turn's elements with their messages in the
 conversation's own shape and answers with messages handed back as given
 or composed afresh as `{ role, content }` text; a message in neither

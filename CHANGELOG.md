@@ -6,6 +6,9 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Plugins can choose a model by catalogue key or unique alias in
+  `swage.complete`. Swage uses that entry's provider, credential and upstream
+  model ID, and records the catalogue key and provider in the audit trail.
 - The turn pipeline is a versioned graph: a declaration of the turn's steps and
   what fills each — the kernel's own, an installed plugin's slot, or a saved
   workflow — with hooks a plugin attaches at the inbound message, a tool call,

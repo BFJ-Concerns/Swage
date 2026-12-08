@@ -216,6 +216,7 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
 /// plugin's grant, and no session tools — a slot runs before they exist.
 struct SlotHost {
     state: Arc<AppState>,
+    config: Arc<swage_config::ResolvedConfig>,
     lifetime: InvocationLifetime,
     caller: CompletionCaller,
     provider: Option<Arc<dyn LlmProvider>>,
@@ -235,11 +236,15 @@ impl PluginHost for SlotHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        let provider = self
-            .provider
-            .clone()
-            .unwrap_or_else(|| self.state.active_provider());
-        completion::complete(&self.state, &self.lifetime, &self.caller, provider, request).await
+        completion::complete(
+            &self.state,
+            Arc::clone(&self.config),
+            &self.lifetime,
+            &self.caller,
+            self.provider.clone(),
+            request,
+        )
+        .await
     }
 
     async fn model(&self) -> Result<SessionModel, HostCallFailure> {
@@ -283,9 +288,7 @@ struct TurnScope {
     location: Option<String>,
     topic_id: Option<Uuid>,
     turn_id: Option<Uuid>,
-    default_model: Option<String>,
-    /// What `swage.model()` answers for the turn.
-    session_model: Option<SessionModel>,
+    config: Arc<swage_config::ResolvedConfig>,
     graph_revision: u32,
     stop: Option<tokio_util::sync::CancellationToken>,
 }
@@ -310,10 +313,7 @@ pub(crate) struct ServingTurn {
     pub turn_id: Uuid,
     pub topic_id: Uuid,
     pub graph_revision: u32,
-    /// The provider-facing model a completion that names none is sent to.
-    pub default_model: Option<String>,
-    /// The turn's catalogue model, as `swage.model()` answers it.
-    pub session_model: Option<SessionModel>,
+    pub config: Arc<swage_config::ResolvedConfig>,
     pub stop: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -394,6 +394,11 @@ impl PluginSlot {
             .map_err(|error| PluginError::Script(error.message))?;
         Ok(Arc::new(SlotHost {
             state: state.clone(),
+            config: self
+                .turn_scope
+                .as_ref()
+                .map(|scope| Arc::clone(&scope.config))
+                .unwrap_or_else(|| Arc::new(state.active_config())),
             lifetime,
             provider: provider.clone(),
             caller: CompletionCaller {
@@ -401,15 +406,11 @@ impl PluginSlot {
                 name: name.to_owned(),
                 turn_id,
                 parent_call_id: None,
-                default_model: self
-                    .turn_scope
-                    .as_ref()
-                    .and_then(|scope| scope.default_model.clone()),
             },
             session_model: self
                 .turn_scope
                 .as_ref()
-                .and_then(|scope| scope.session_model.clone()),
+                .and_then(|scope| scope.config.session_model()),
         }))
     }
 
@@ -419,8 +420,7 @@ impl PluginSlot {
             location: None,
             topic_id: Some(turn.topic_id),
             turn_id: Some(turn.turn_id),
-            default_model: turn.default_model.clone(),
-            session_model: turn.session_model.clone(),
+            config: Arc::clone(&turn.config),
             graph_revision: turn.graph_revision,
             stop: turn.stop.clone(),
         }));
@@ -442,18 +442,20 @@ impl PluginSlot {
         }
     }
 
-    /// The succession slot: the summariser's request — the completion the
-    /// provider would get, as `{ messages, model, max_tokens, temperature }`
-    /// — goes to the plugin, which answers `{ summary }`. Each completion
+    /// The succession slot takes the summary request as
+    /// `{ messages, model, max_tokens, temperature }`, with the catalogue
+    /// key in `model`, and answers `{ summary }`. Each completion
     /// the plugin asks for is appended to `calls` with its request and the
     /// text that came back, and a summary written while one was cut at its
     /// output limit, refused or filtered fails the pass with that reason.
     pub async fn summarise(
         &self,
         completion: CompletionRequest,
+        model_key: Option<&str>,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
-        let input = succession::summary_request_record(&completion);
+        let mut input = succession::summary_request_record(&completion);
+        input["model"] = json!(model_key);
         let output = self
             .invoke_summary_step(
                 "succession",
@@ -1161,7 +1163,7 @@ pub(crate) async fn hooks_for_turn(
         provider,
         stop,
     } = *turn;
-    let default_model = config.default_model_id();
+    let config = Arc::new(config.clone());
     let mut hooks = TurnHooks::default();
     let session_id = context.session_id.parse().ok();
     let attribution = session_id.map(|session_id| CompletionAttribution {
@@ -1202,8 +1204,7 @@ pub(crate) async fn hooks_for_turn(
                 topic_id,
                 turn_id,
                 graph_revision: graph.revision,
-                default_model: (!default_model.is_empty()).then(|| default_model.to_owned()),
-                session_model: config.session_model(),
+                config: Arc::clone(&config),
                 stop: stop.cloned(),
             }));
             hooks.attached.push((attachment.mode, slot));
@@ -1634,12 +1635,12 @@ mod tests {
         };
         let mut calls = Vec::new();
         let summary = slot
-            .summarise(completion.clone(), &mut calls)
+            .summarise(completion.clone(), Some("catalogue-model"), &mut calls)
             .await
             .expect("summarises");
         assert_eq!(summary, "Summary: the gist (2 messages)");
         let asked = host.completions.lock().unwrap().clone();
-        assert_eq!(asked[0]["model"], "m");
+        assert_eq!(asked[0]["model"], "catalogue-model");
         assert_eq!(asked[0]["messages"][1]["content"], "one");
         assert_eq!(
             calls,
@@ -1672,7 +1673,7 @@ mod tests {
         );
         let mut calls = Vec::new();
         let error = slot
-            .summarise(completion.clone(), &mut calls)
+            .summarise(completion.clone(), Some("catalogue-model"), &mut calls)
             .await
             .expect_err("cut");
         assert!(
@@ -1717,7 +1718,7 @@ mod tests {
             );
             let mut calls = Vec::new();
             let error = slot
-                .summarise(completion.clone(), &mut calls)
+                .summarise(completion.clone(), Some("catalogue-model"), &mut calls)
                 .await
                 .expect_err("a withheld summary fails the pass");
             assert_eq!(error.to_string(), expected.to_string());
@@ -1764,13 +1765,13 @@ mod tests {
             tool_definitions: Vec::new(),
         };
         let summary = slot
-            .summarise(completion.clone(), &mut Vec::new())
+            .summarise(completion.clone(), Some("catalogue-model"), &mut Vec::new())
             .await
             .expect("summarises");
         assert_eq!(summary, "the gist");
         let asked = host.completions.lock().unwrap().clone();
         assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0]["model"], "m");
+        assert_eq!(asked[0]["model"], "catalogue-model");
         assert_eq!(asked[0]["messages"][0]["content"], "Summarise.");
         assert_eq!(
             asked[0]["max_tokens"], 1024,
@@ -1809,13 +1810,18 @@ mod tests {
             COMPLETION_ATTRIBUTION
                 .scope(
                     attribution,
-                    failing_slot.summarise(completion.clone(), &mut calls),
+                    failing_slot.summarise(completion.clone(), Some("catalogue-model"), &mut calls),
                 )
                 .await
                 .expect_err("the completion yielded no summary");
             assert_eq!(*host.attribution.lock().unwrap(), Some(attribution));
             assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].model, "m");
+            let model = if failure == "the provider rejected the request" {
+                "catalogue-model"
+            } else {
+                "m"
+            };
+            assert_eq!(calls[0].model, model);
             assert_eq!(calls[0].failure_reason.as_deref(), Some(failure.as_str()));
         }
     }
