@@ -117,27 +117,35 @@ pub struct ImageReach {
 
 impl ImageReach {
     /// Each root as an absolute configured spelling, beside the place it
-    /// names with every link in it resolved. The tool-output root is
-    /// resolved through its base directory alone, so a link put in its
-    /// place reaches nothing. A root that cannot be resolved, being missing
-    /// or unsearchable, keeps its configured spelling for both, so a file
-    /// named under it fails as unreadable rather than as ungranted.
+    /// names with every link in it resolved. A root that goes up with `..`
+    /// is spelled only as the place it resolves to, since below a link `..`
+    /// leads somewhere other than its spelling. A root that cannot be
+    /// resolved, being missing or unsearchable, keeps its configured
+    /// spelling for both where that spelling has no `..` in it, and is
+    /// dropped otherwise, as is a root with no absolute spelling, such as
+    /// an empty one. The tool-output root is resolved through its base
+    /// directory alone, so a link put in its place reaches nothing.
     fn roots(&self) -> Vec<(PathBuf, PathBuf)> {
-        let resolved = |root: &Path| {
-            let spelled = absolute_normal(root).unwrap_or_else(|| root.to_owned());
-            let canonical = root.canonicalize().unwrap_or_else(|_| spelled.clone());
-            (spelled, canonical)
+        let resolved = |root: &Path| match root.canonicalize() {
+            Ok(canonical) if goes_up(root) => Some((canonical.clone(), canonical)),
+            Ok(canonical) => Some((
+                absolute_normal(root).unwrap_or_else(|| canonical.clone()),
+                canonical,
+            )),
+            Err(_) if goes_up(root) => None,
+            Err(_) => absolute_normal(root).map(|spelled| (spelled.clone(), spelled)),
         };
-        let tool_output = self.tool_output.as_deref().map(|base| {
-            let (spelled, canonical) = resolved(base);
-            (
-                spelled.join(crate::context::TOOL_OUTPUT_ROOT),
-                canonical.join(crate::context::TOOL_OUTPUT_ROOT),
-            )
-        });
+        let tool_output = self.tool_output.as_deref().and_then(resolved).map(
+            |(spelled, canonical)| {
+                (
+                    spelled.join(crate::context::TOOL_OUTPUT_ROOT),
+                    canonical.join(crate::context::TOOL_OUTPUT_ROOT),
+                )
+            },
+        );
         std::iter::once(&self.working_directory)
             .chain(&self.readable)
-            .map(|root| resolved(root))
+            .filter_map(|root| resolved(root))
             .chain(tool_output)
             .collect()
     }
@@ -149,16 +157,16 @@ impl ImageReach {
     /// since below a link `..` leads somewhere other than its spelling.
     fn resolve(&self, path: &str) -> Result<PathBuf, &'static str> {
         let path = Path::new(path);
-        if path
-            .components()
-            .any(|component| component == std::path::Component::ParentDir)
-        {
+        if goes_up(path) {
             return Err("its path goes up a directory with `..`");
         }
         let joined = if path.is_absolute() {
             path.to_owned()
         } else {
-            self.working_directory.join(path)
+            self.working_directory
+                .canonicalize()
+                .unwrap_or_else(|_| self.working_directory.clone())
+                .join(path)
         };
         let named = absolute_normal(&joined).ok_or("no file is there to read")?;
         let private: Vec<PathBuf> = self
@@ -183,8 +191,8 @@ impl ImageReach {
             let resolved = canonical.join(below);
             let spelled = root.join(below);
             if !private.iter().any(|place| {
-                (resolved.starts_with(place) || spelled.starts_with(place))
-                    && !(canonical.starts_with(place) || root.starts_with(place))
+                (resolved.starts_with(place) && !canonical.starts_with(place))
+                    || (spelled.starts_with(place) && !root.starts_with(place))
             }) {
                 return Ok(resolved);
             }
@@ -313,6 +321,12 @@ fn read_image(path: &Path, limit: Option<u64>) -> Result<Vec<u8>, &'static str> 
         return Err("it is larger than 5 MiB");
     }
     Ok(bytes)
+}
+
+/// Whether `path` goes up a directory with `..`.
+fn goes_up(path: &Path) -> bool {
+    path.components()
+        .any(|component| component == std::path::Component::ParentDir)
 }
 
 /// `path` made absolute against the process's directory, with each `.`
@@ -689,7 +703,86 @@ mod tests {
         let named = data.join(crate::context::TOOL_OUTPUT_ROOT).join("shot.png");
         let mut result = json!({"images": [{"path": named.to_string_lossy()}]});
 
-        assert_eq!(take_result_images(&mut result, &reach).len(), 1, "{result}");
+        let mut images = take_result_images(&mut result, &reach);
+        assert_eq!(images.len(), 1, "{result}");
+        assert!(reach.load(&mut images[0]), "{}", images[0].path);
+    }
+
+    /// A root with no absolute spelling, or one that goes up with `..` and
+    /// cannot be resolved, reaches nothing: neither stands in for the place
+    /// its names would lead to.
+    #[test]
+    fn a_root_that_cannot_be_placed_reaches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("images");
+        std::fs::create_dir(&images).unwrap();
+        std::fs::write(images.join("shot.png"), png(1, 1)).unwrap();
+        let named = images.join("shot.png").to_string_lossy().into_owned();
+        let empty = reach(Path::new(""));
+        let mut through_missing = reach(&dir.path().join("elsewhere"));
+        through_missing
+            .readable
+            .push(dir.path().join("missing/../images"));
+
+        for reach in [empty, through_missing] {
+            let mut result = json!({"images": [{"path": named}]});
+            assert!(take_result_images(&mut result, &reach).is_empty(), "{reach:?}");
+            assert_eq!(
+                result["images"][0]["not_attached"],
+                "it lies outside the call's working directory, tool output and granted paths"
+            );
+        }
+    }
+
+    /// A root spelled through a link and `..` is the place it resolves to:
+    /// an absolute path naming the place its spelling flattens to is not
+    /// read through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_spelled_up_through_a_link_is_the_place_it_resolves_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        std::fs::create_dir_all(other.join("sub")).unwrap();
+        std::fs::create_dir_all(other.join("work")).unwrap();
+        std::os::unix::fs::symlink(other.join("sub"), base.join("link")).unwrap();
+        std::fs::write(other.join("work/shot.png"), png(1, 1)).unwrap();
+        let reach = reach(&base.join("link/../work"));
+        let flattened = base.join("work/shot.png").to_string_lossy().into_owned();
+        let mut result = json!({"images": [{"path": flattened}, {"path": "shot.png"}]});
+
+        let images = take_result_images(&mut result, &reach);
+        assert_eq!(images.len(), 1, "{result}");
+        assert!(result["images"][0]["not_attached"].is_string(), "{result}");
+        assert_eq!(
+            Path::new(&images[0].path),
+            other.join("work/shot.png").canonicalize().unwrap()
+        );
+    }
+
+    /// A granted root beneath a private place opens only what lies beneath
+    /// where it now resolves: replaced by a link to somewhere above the
+    /// private place, it opens nothing else in that place.
+    #[cfg(unix)]
+    #[test]
+    fn a_grant_relinked_above_a_private_place_opens_nothing_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("secret.png"), png(1, 1)).unwrap();
+        std::os::unix::fs::symlink(dir.path(), private.join("attached")).unwrap();
+        let mut reach = reach(&dir.path().join("elsewhere"));
+        reach.readable.push(private.join("attached"));
+        reach.private.push(private.clone());
+        let named = private.join("secret.png").to_string_lossy().into_owned();
+        let mut result = json!({"images": [{"path": named}]});
+
+        assert!(take_result_images(&mut result, &reach).is_empty(), "{result}");
+        assert_eq!(
+            result["images"][0]["not_attached"],
+            "it lies in a private place the call was not granted"
+        );
     }
 
     /// The opener refuses a link at the file and at any directory on its
