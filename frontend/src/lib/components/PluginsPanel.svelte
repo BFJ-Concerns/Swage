@@ -87,15 +87,17 @@
    */
   async function reload(updated?: PluginSummary) {
     const generation = ++loadGeneration;
-    loading = false;
-    refreshError = null;
     try {
       const loaded = await listPlugins();
-      if (generation === loadGeneration) show(loaded);
+      if (generation !== loadGeneration) return;
+      show(loaded);
+      refreshError = null;
     } catch {
       if (generation !== loadGeneration) return;
       refreshError = "The plugin list could not be read again after the change, so other plugins may show out-of-date outcomes. Reopen Plugins to read it again.";
       if (updated) replace(updated);
+    } finally {
+      if (generation === loadGeneration) loading = false;
     }
   }
 
@@ -146,7 +148,8 @@
       bindingError = { plugin: plugin.name, message: err instanceof Error ? err.message : "Failed to change the secret grant." };
       if (err instanceof ApiError && err.status === 409) {
         try {
-          plugins = await listPlugins();
+          show(await listPlugins());
+          refreshError = null;
         } catch {
           bindingError = { plugin: plugin.name, message: "The revision changed and could not be reloaded. Reopen Plugins to try again." };
         }

@@ -338,13 +338,15 @@ describe("PluginsPanel", () => {
       });
     const rival = plugin("rival", { placements: [{ placement: step, outcome: null }] });
     const enabledRival = plugin("rival", { enabled_for_install: true, placements: [{ placement: step, outcome: { status: "placed" } }] });
+    // The list read after the change is newer than the change's own answer.
+    const listedRival = { ...enabledRival, revision: 2 };
     let enabled = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       if (String(input) === "/api/plugins/rival/enablement" && init?.method === "PUT") {
         enabled = true;
         return jsonResponse(enabledRival);
       }
-      return jsonResponse({ plugins: enabled ? [holder("refused"), enabledRival] : [holder("placed"), rival] });
+      return jsonResponse({ plugins: enabled ? [holder("refused"), listedRival] : [holder("placed"), rival] });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await vi.waitFor(() => expect(document.querySelector('[aria-label="holder details"]')).not.toBeNull());
@@ -354,7 +356,8 @@ describe("PluginsPanel", () => {
     select("rival");
     document.querySelector<HTMLInputElement>('[aria-label="rival details"] input[type="checkbox"]')!.click();
     await vi.waitFor(() => expect(enabled).toBe(true));
-    await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')?.textContent).toContain("Placed"));
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')?.textContent).toContain("revision 2"));
+    expect(document.querySelector('[aria-label="rival details"]')?.textContent).toContain("Placed");
     select("holder");
     expect(document.querySelector('[aria-label="holder details"]')?.textContent).toContain("Refused: the step clashes");
   });
@@ -367,7 +370,8 @@ describe("PluginsPanel", () => {
     let listed = [holder({ status: "placed" })];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
       if (init?.method === "POST") {
-        listed = [holder({ status: "refused", reason: "the step clashes" }), rival];
+        // The list read after the install is newer than the install's own answer.
+        listed = [holder({ status: "refused", reason: "the step clashes" }), { ...rival, revision: 2 }];
         return jsonResponse(rival);
       }
       return jsonResponse({ plugins: listed });
@@ -380,7 +384,7 @@ describe("PluginsPanel", () => {
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
     flushSync(() => document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
-    await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')?.textContent).toContain("revision 2"));
     flushSync(() => Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("holder"))!.click());
     expect(document.querySelector('[aria-label="holder details"]')?.textContent).toContain("Refused: the step clashes");
   });
@@ -412,7 +416,7 @@ describe("PluginsPanel", () => {
 
   it("says the list is out of date when it cannot be read again after a change", async () => {
     const echo = plugin("echo");
-    const enabled = plugin("echo", { enabled_for_install: true });
+    const enabled = plugin("echo", { enabled_for_install: true, revision: 2 });
     let changed = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
       if (init?.method === "PUT") {
@@ -429,7 +433,8 @@ describe("PluginsPanel", () => {
     toggle.checked = true;
     toggle.dispatchEvent(new Event("change", { bubbles: true }));
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("out-of-date outcomes"));
-    expect(document.querySelector<HTMLInputElement>('[aria-label="echo details"] input[type="checkbox"]')?.checked).toBe(true);
+    // Only the change's own answer carries revision 2.
+    expect(document.querySelector('[aria-label="echo details"]')?.textContent).toContain("revision 2");
   });
 
   it("keeps the list read after an install over a first load that answers late", async () => {
@@ -440,7 +445,7 @@ describe("PluginsPanel", () => {
       if (init?.method === "POST") return Promise.resolve(jsonResponse(installed));
       calls += 1;
       if (calls === 1) return new Promise((resolve) => { answerFirstLoad = resolve; });
-      return Promise.resolve(jsonResponse({ plugins: [installed] }));
+      return Promise.resolve(jsonResponse({ plugins: [{ ...installed, revision: 2 }] }));
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await tick();
@@ -451,10 +456,11 @@ describe("PluginsPanel", () => {
     await tick();
     flushSync(() => document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2"));
     answerFirstLoad?.(jsonResponse({ plugins: [] }));
     await tick();
     await tick();
-    expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2");
   });
 
   it("edits a declared settings section and saves it whole against the revision shown", async () => {
