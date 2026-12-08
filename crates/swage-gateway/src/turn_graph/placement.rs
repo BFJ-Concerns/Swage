@@ -21,11 +21,12 @@
 //!   placed before it; a placed hook runs after the hooks already at its
 //!   point. An owner who wants another order places the step or attaches
 //!   the hook in a revision, which takes it over.
-//! - **The revision's choices win.** A revision that places a step with the
-//!   declared ID and the package as its filler, or attaches the package at
-//!   the declared point, takes the placement over: the revision's placement
-//!   serves and the declaration adds nothing. A step ID the revision gives
-//!   to anything else refuses the declaration. A revision that lists the
+//! - **The revision's choices win.** A revision whose live steps place a
+//!   step with the declared ID and the package as its filler, or that
+//!   attaches the package at the declared point, takes the placement over:
+//!   the revision's placement serves and the declaration adds nothing. A
+//!   step ID the revision gives to anything else, or that a shadow branch
+//!   holds whatever its filler, refuses the declaration. A revision that lists the
 //!   package under `declined_placements` takes none of its placements.
 //! - **Validation.** Each placement is held to the rules a revision is: the
 //!   composition with it added must validate, and a placement that does not

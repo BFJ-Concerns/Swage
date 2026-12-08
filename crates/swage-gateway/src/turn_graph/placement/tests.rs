@@ -641,13 +641,18 @@ async fn the_revisions_own_choices_win() {
 }
 
 /// A step ID the revision gives only to a shadow branch is refused, not
-/// reported as taken over: a shadow's output never serves.
+/// reported as taken over, even where the shadow step names the declaring
+/// package as its filler: a shadow's output never serves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shadow_branch_step_takes_no_placement_over() {
     let fixture = fixture().await;
-    fixture
-        .step_package("call-guard", "guard_calls", "tool_dispatch", "before")
-        .await;
+    let guard = fixture.package(
+        "call-guard",
+        "1",
+        "[[provides.slots]]\nname = \"guard_calls\"\n[[provides.slots]]\nname = \"succession\"\n[[graph.steps]]\nid = \"guard_calls\"\nslot = \"tool_dispatch\"\nposition = \"before\"\n",
+        "swage.provide.slot(\"guard_calls\", (v) => v); swage.provide.slot(\"succession\", (v) => v);",
+    );
+    fixture.install(&guard, None).await;
     let mut graph = builtin_graph();
     graph.branches.push(TurnBranch {
         id: "trial".into(),
@@ -656,7 +661,9 @@ async fn a_shadow_branch_step_takes_no_placement_over() {
             id: "guard_calls".into(),
             slot: TurnSlot::Succession,
             position: StepPosition::Body,
-            filler: StepFiller::Builtin,
+            filler: StepFiller::Plugin {
+                name: "call-guard".into(),
+            },
             placed_by: None,
         }],
     });

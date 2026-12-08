@@ -11,8 +11,9 @@ All notable changes to Swage are documented in this file.
   and hooks (`point`, `mode`). Wherever the plugin is enabled, each turn
   serves the active revision with those placements composed in, so no
   revision needs writing for it, and plugins compose in name order after the
-  revision's own steps. A revision keeps control: placing the step or
-  attaching the hook itself takes the placement over, and
+  revision's own steps. A revision keeps control: placing the step among its live steps or
+  attaching the hook itself takes the placement over, a step ID one of its
+  shadow branches holds refuses it, and
   `declined_placements` declines a plugin's placements. A placement the graph
   cannot take is refused with the reason. `GET /api/turn-graph` and Settings
   → Turn graph list every placement with its outcome, placed steps and hooks
