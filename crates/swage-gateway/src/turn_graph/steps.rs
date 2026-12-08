@@ -78,6 +78,11 @@ impl StepFailurePlan {
         Ok(Some(Self { graph, actions }))
     }
 
+    /// The action the caller chose for each step it named.
+    pub(crate) fn actions(&self) -> &BTreeMap<String, StepFailureAction> {
+        &self.actions
+    }
+
     pub(crate) fn into_policy(self) -> Arc<StepFailurePolicy> {
         Arc::new(StepFailurePolicy {
             actions: self.actions,

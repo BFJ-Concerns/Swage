@@ -1025,6 +1025,7 @@ async fn record_pass(
     pass: &CurationPass,
     trigger: CurationTrigger,
     stretch: Option<&ReadStretch>,
+    on_step_failure: Option<&crate::turn_graph::steps::StepFailurePlan>,
 ) -> Result<(), GatewayError> {
     let entity_id = attended_session_id
         .map(|id| id.to_string())
@@ -1055,6 +1056,7 @@ async fn record_pass(
                 "thread_id": stretch.map(|stretch| stretch.thread_id),
                 "from_position": stretch.map(|stretch| stretch.from),
                 "to_position": stretch.map(|stretch| stretch.to),
+                "on_step_failure": on_step_failure.map(|plan| plan.actions()),
             }),
         })
         .await?;
@@ -1165,6 +1167,7 @@ async fn curate_thread(
         &pass,
         CurationTrigger::Idle,
         Some(&stretch),
+        None,
     )
     .await?;
 
@@ -1214,10 +1217,18 @@ pub(crate) async fn apply_instruction_with_plan(
         state,
         curator_session_id,
         instruction_brief(instruction),
-        plan,
+        plan.clone(),
     )
     .await?;
-    record_pass(state, None, &pass, CurationTrigger::Instruction, None).await?;
+    record_pass(
+        state,
+        None,
+        &pass,
+        CurationTrigger::Instruction,
+        None,
+        plan.as_ref(),
+    )
+    .await?;
     Ok(pass)
 }
 
@@ -2144,10 +2155,31 @@ mod tests {
                 [("review_memory".into(), action)].into(),
             )
             .unwrap();
-            let session_id = create_curator_session(&state, topic.id, None)
-                .await
-                .unwrap();
-            let pass = run_curator_turn(&state, session_id, "Check memory".into(), plan).await;
+            // A pass that completes is recorded through the instruction
+            // path, whose record keeps the choices; a stop fails the pass.
+            let (session_id, pass) = if action == StepFailureAction::Report {
+                let pass = apply_instruction_with_plan(&state, topic.id, "Check memory", plan)
+                    .await
+                    .unwrap();
+                let curated = storage
+                    .list_audit_events()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|event| event.event_kind == "memory_curated")
+                    .expect("memory_curated event");
+                assert_eq!(
+                    curated.metadata["on_step_failure"],
+                    json!({ "review_memory": "report" })
+                );
+                (pass.curator_session_id, Ok(pass))
+            } else {
+                let session_id = create_curator_session(&state, topic.id, None)
+                    .await
+                    .unwrap();
+                let pass = run_curator_turn(&state, session_id, "Check memory".into(), plan).await;
+                (session_id, pass)
+            };
             let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
             let turn = storage
                 .list_turns_by_thread(thread.id)
