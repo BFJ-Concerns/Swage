@@ -25,7 +25,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      default for both, so both are listed for every model and an `update` can set either on \
      any. Each model also carries `reads_images`, whether it reads images, with \
      `reads_images_source` beside it in the same two values. A provider whose `protocol` \
-     is `codex` or `plugin` cannot carry images, so every model on one reads none. `list` \
+     is `codex` or `plugin` cannot carry images, so every model on one reads none, with \
+     `protocol_default` as its source. `list` \
      also names, as `default_model`, the installation's default model: the one \
      a session uses unless the person or its agent definition picks another. A topic whose \
      own configuration names a model overrides this default for its sessions; this tool \

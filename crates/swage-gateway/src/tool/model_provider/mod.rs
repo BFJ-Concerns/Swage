@@ -149,18 +149,13 @@ impl ReasoningAnswersInForce {
             Some(answer) => (answer, AnswerSource::Model),
             None => (default, AnswerSource::ProtocolDefault),
         };
-        // Over an adapter that cannot carry images a model reads none,
-        // whatever its own setting says (`ModelEndpointConfig::reads_images`).
+        // Over an adapter that cannot carry images the protocol decides: a
+        // model reads none, whatever its own setting says
+        // (`ModelEndpointConfig::reads_images`).
         let (reads_images, reads_images_source) = if protocol.carries_images() {
             settled(model.capabilities.reads_images, protocol.reads_images())
         } else {
-            (
-                false,
-                match model.capabilities.reads_images {
-                    Some(_) => AnswerSource::Model,
-                    None => AnswerSource::ProtocolDefault,
-                },
-            )
+            (false, AnswerSource::ProtocolDefault)
         };
         let (accepts_supplied_reasoning, accepts_supplied_reasoning_source) = settled(
             model.capabilities.accepts_supplied_reasoning,
