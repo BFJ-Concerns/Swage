@@ -356,12 +356,30 @@ mod tests {
             assert!(asks(check(workspace, &all, &INSTALL, true)));
             assert!(asks(check(workspace, &all, &INSTALL, false)));
         }
-        assert!(!asks(check(
-            policy(PermissionPreset::Workspace, true),
+        assert_eq!(
+            check(
+                policy(PermissionPreset::Workspace, true),
+                &all,
+                &INSTALL,
+                true
+            )
+            .unwrap(),
+            PermissionCheckResult::Allowed,
+            "a session that skips questions admits without asking"
+        );
+        let unattended = policy(PermissionPreset::Workspace, false).check_call(
             &all,
             &INSTALL,
-            true
-        )));
+            &Value::Null,
+            TurnAttendance::Unattended,
+            true,
+            |_| false,
+        );
+        assert_eq!(
+            unattended.unwrap(),
+            PermissionCheckResult::Allowed,
+            "an unattended turn admits without asking"
+        );
     }
 
     #[test]
