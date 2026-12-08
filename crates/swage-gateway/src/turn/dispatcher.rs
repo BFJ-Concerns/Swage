@@ -2104,7 +2104,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     // A delegated child resolves its hooks when its own session and turn
     // exist, using the same graph revision as its context program.
     let request = if request.call_hook.is_none() && session_id.is_some() {
-        let graph = state.turn_graph.active();
+        let graph = state.turn_graph.served(topic_id).await;
         let provider =
             crate::startup::conversation_completion_provider(state, request.config).await;
         let hooks = crate::plugin::slot::hooks_for_turn(

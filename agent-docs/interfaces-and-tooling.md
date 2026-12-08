@@ -1362,8 +1362,8 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     `{filler, served, fallback}`.
 
   Each visit is recorded as a `turn_graph_step` audit event with the
-  revision, `site`, step, implementation, outcome and the input the step
-  received. A plugin step reads a secret its serving revision is granted
+  revision, `site`, step (with `placed_by` for a plugin's placement),
+  implementation, outcome and the input the step received. A plugin step reads a secret its serving revision is granted
   through `swage.readSecret`, as a slot body does, with each delivery
   recorded; an ungranted secret is refused. After reading a secret, a
   step before `tool_dispatch` must return the call unchanged, and a step
@@ -1397,17 +1397,40 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
+- A plugin places itself through its manifest's `[graph]` table
+  (`swage_plugin::manifest::GraphDeclaration`): `[[graph.steps]]`
+  `{id, slot, position}`, `position` `before` or `after` and `id` one of its
+  `provides.slots`; `[[graph.hooks]]` `{point, mode}`, at a point it
+  provides a hook whose declared mode allows `mode`. Never a body. The
+  revision stays the owner's; `TurnGraphService::served(topic_id)` (in
+  `turn_graph/placement.rs`) is what a turn runs: the active revision with
+  every serving plugin's placements composed in, less those whose plugin
+  revision does not serve in that topic. The composition is remade when the
+  active revision or `PluginService::generation()` moves. Plugins compose in
+  name order, placements in manifest order; a placed step follows the
+  revision's own steps on its side, a placed hook the hooks at its point.
+  A revision step with the declared ID and that plugin as filler, or a
+  revision hook attaching that plugin at the point, takes the placement
+  over (`taken_by_revision`); a step ID the revision uses otherwise refuses
+  it; `declined_placements` (plugin names) declines a plugin's placements.
+  Each placement is validated as the graph with it added, holding only
+  placed steps and hooks to what is installed; a failure refuses that one
+  placement with the reason. Placed elements carry `placed_by`
+  `{plugin, revision}`; a proposed revision carrying `placed_by` is
+  refused. Each change is one `turn_graph_placements_changed` audit event
+  (`placements`, `changed`, `withdrawn`), seeded from the last one at
+  load so a restart that changes nothing records nothing.
 
 See the [client schema](../crates/swage-protocol/schema/client.json)
 (`$defs.ProposeTurnGraphRequest`).
 
 | Request | Response and behaviour |
 |---|---|
-| `GET /api/turn-graph` | `TurnGraphResponse` with the active revision number and all recorded revisions. |
+| `GET /api/turn-graph` | `TurnGraphResponse` with the active revision number, all recorded revisions, `placements` (each `DeclaredPlacement`: `source`, `placement`, `outcome`, `since`) and `composed`, the active revision with the placements added. |
 | `POST /api/turn-graph/revisions` | Send `ProposeTurnGraphRequest` (`{graph}`). The gateway validates and records the candidate. A valid candidate becomes active. An invalid candidate returns a `TurnGraphRevision` with `activation: "failed"` and `failure`. |
 | `GET /api/turn-graph/revisions/{revision}` | Read one `TurnGraphRevision`. |
 | `POST /api/turn-graph/revisions/{revision}/activate` | Revalidate and activate a recorded revision. If validation fails, return a new failed revision and keep the active revision. |
-| `GET /api/turn-graph/diff/{from}/{to}` | Return a `TurnGraphDiff` of steps, hook attachments and branches. |
+| `GET /api/turn-graph/diff/{from}/{to}` | Return a `TurnGraphDiff` of steps, hook attachments, branches and declined placements. |
 
 Revision numbers are unsigned 32-bit integers. A malformed revision number
 returns 422 and an unknown revision returns 404. Wire types are defined in
@@ -1665,8 +1688,9 @@ registers as built in) is refused at install, the refusal naming the tool.
 
 `plugin.toml` (`swage_plugin::PluginManifest`, unknown fields refused):
 `name` (`[a-z0-9-]+`), `version`, `description`, exactly one of `script` or
-`[process]`, `grants`, `secrets`, `variant_of`, `[limits]` and
-`[provides]`. `[limits]`: `heap_mib` (default 64, at least 4) and
+`[process]`, `grants`, `secrets`, `variant_of`, `[limits]`, `[provides]`
+and `[graph]` (the steps and hooks it places in the turn graph; see the
+turn graph's placement rules). `[limits]`: `heap_mib` (default 64, at least 4) and
 `continuous_execution_secs` (default 5); an isolate crossing one is
 terminated, recorded as `plugin_terminated`, and restarts on its next call.
 `[process]`: `command` (relative to the package), `args`, `idle_secs`

@@ -2,9 +2,12 @@
   The turn graph: the revision that serves, every revision recorded with
   how it ended, what each changed from the one before, and the step list
   of the selected one; an earlier good revision can be made to serve again.
+  Above them, the steps and hooks installed plugins place themselves, and
+  what became of each against the serving revision.
 -->
 <script lang="ts">
   import { activateTurnGraphRevision, diffTurnGraph, getTurnGraph } from "../api/turnGraph";
+  import type { DeclaredPlacement } from "../protocol/DeclaredPlacement";
   import type { HookAttachment } from "../protocol/HookAttachment";
   import type { StepFiller } from "../protocol/StepFiller";
   import type { TurnGraphDiff } from "../protocol/TurnGraphDiff";
@@ -12,6 +15,7 @@
 
   let active = $state<number | null>(null);
   let revisions = $state<TurnGraphRevision[]>([]);
+  let placements = $state<DeclaredPlacement[]>([]);
   let selected = $state<number | null>(null);
   let diffs = $state<Record<number, TurnGraphDiff>>({});
   let loading = $state(false);
@@ -30,6 +34,7 @@
       if (generation !== loadGeneration) return;
       active = response.active;
       revisions = response.revisions;
+      placements = response.placements;
       if (selected === null || !revisions.some((revision) => revision.revision === selected)) {
         selected = response.active;
       }
@@ -91,7 +96,27 @@
     if (diff.hooks_reordered) parts.push("hooks reordered");
     for (const branch of diff.branches_added) parts.push(`branch ${branch.id} from ${branch.from}`);
     if (diff.branches_removed.length) parts.push(`${diff.branches_removed.length} branch${diff.branches_removed.length === 1 ? "" : "es"} removed`);
+    for (const name of diff.placements_declined) parts.push(`declines ${name}'s placements`);
+    for (const name of diff.placements_readmitted) parts.push(`takes ${name}'s placements again`);
     return parts.length ? parts.join("; ") : "no change";
+  }
+
+  function placementLabel(placement: DeclaredPlacement): string {
+    const where = placement.placement;
+    return where.kind === "step" ? `step ${where.id} ${where.position} ${where.slot}` : `hook at ${where.point} — ${where.mode}`;
+  }
+
+  function outcomeLabel(placement: DeclaredPlacement): string {
+    switch (placement.outcome.status) {
+      case "placed":
+        return "Placed";
+      case "taken_by_revision":
+        return "The revision places it itself";
+      case "declined":
+        return "Declined by the revision";
+      case "refused":
+        return `Refused: ${placement.outcome.reason}`;
+    }
   }
 
   function activationLabel(revision: TurnGraphRevision): string {
@@ -113,6 +138,22 @@
   {#if loading && revisions.length === 0}
     <p class="loading">Loading the turn graph…</p>
   {:else}
+    <section class="placements" aria-label="Placed by plugins">
+      <h2>Placed by plugins</h2>
+      {#if placements.length === 0}
+        <p class="description">No installed plugin places a step or hook of its own.</p>
+      {:else}
+        <p class="description">Each serves beside revision {active}, in a turn wherever its plugin is enabled.</p>
+        <ul class="plain">
+          {#each placements as placement, index (index)}
+            <li>
+              <code>{placement.source.plugin}</code> revision {placement.source.revision}: {placementLabel(placement)}
+              <span class="meta" class:warn={placement.outcome.status === "refused"}>{outcomeLabel(placement)} · since {placement.since}</span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
     <div class="catalogue">
       <div class="catalogue-list" role="list" aria-label="Turn graph revisions">
         {#each revisions as revision (revision.revision)}
@@ -175,6 +216,12 @@
                 {/if}
               </dd>
             </div>
+            {#if (selectedRevision.graph.declined_placements ?? []).length > 0}
+              <div>
+                <dt>Declines placements from</dt>
+                <dd>{(selectedRevision.graph.declined_placements ?? []).join(", ")}</dd>
+              </div>
+            {/if}
             <div>
               <dt>Branches</dt>
               <dd>
@@ -218,6 +265,10 @@
   dt { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
   dd, code { margin: 0; overflow-wrap: anywhere; }
   .plain { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+  .placements { border: 2px solid var(--ink); padding: 18px; display: flex; flex-direction: column; gap: 10px; }
+  .placements h2 { margin: 0; font-family: var(--font-display); font-weight: 400; text-transform: uppercase; }
+  .placements p { margin: 0; }
+  .placements li { display: flex; flex-direction: column; gap: 2px; }
   .loading, .error { margin: 0; padding: 16px; border: 2px solid var(--ink); }
   .error { background: var(--ink); color: var(--paper); border-color: var(--accent); }
   @media (max-width: 760px) { .catalogue { grid-template-columns: 1fr; } }

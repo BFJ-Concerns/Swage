@@ -6,6 +6,18 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- A plugin's `plugin.toml` can declare where it attaches in the turn graph: a
+  `[graph]` table lists added steps (`id`, `slot`, `position` before or after)
+  and hooks (`point`, `mode`). Wherever the plugin is enabled, each turn
+  serves the active revision with those placements composed in, so no
+  revision needs writing for it, and plugins compose in name order after the
+  revision's own steps. A revision keeps control: placing the step or
+  attaching the hook itself takes the placement over, and
+  `declined_placements` declines a plugin's placements. A placement the graph
+  cannot take is refused with the reason. `GET /api/turn-graph` and Settings
+  → Turn graph list every placement with its outcome, placed steps and hooks
+  carry `placed_by`, and each change is a `turn_graph_placements_changed`
+  audit event.
 - Plugins can choose a model by catalogue key or unique alias in
   `swage.complete`. Swage uses that entry's provider, credential and upstream
   model ID, and records the catalogue key and provider in the audit trail.

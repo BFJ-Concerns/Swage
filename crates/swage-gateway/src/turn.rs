@@ -249,13 +249,15 @@ pub(super) async fn process_turn_with_composition_and_focus(
     result
 }
 
-/// The graph revision a turn serves under: the active one, less the step a
-/// workflow worker's run serves when the turn is that worker's.
+/// The graph a turn in `topic_id` serves under: the active revision with
+/// the placements of the packages serving there, less the step a workflow
+/// worker's run serves when the turn is that worker's.
 async fn served_graph(
     state: &AppState,
+    topic_id: Uuid,
     workflow_run_id: Option<Uuid>,
 ) -> Result<Arc<crate::turn_graph::ActiveGraph>, GatewayError> {
-    let active = state.turn_graph.active();
+    let active = state.turn_graph.served(Some(topic_id)).await;
     let Some(run_id) = workflow_run_id else {
         return Ok(active);
     };
@@ -627,7 +629,7 @@ async fn coordinate_turn(
     // resolved here against what serves this scope; an attachment skipped
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
-    let active_graph = served_graph(state, workflow_run_id).await?;
+    let active_graph = served_graph(state, topic_id, workflow_run_id).await?;
     let slot_context = swage_plugin::InvocationContext {
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)

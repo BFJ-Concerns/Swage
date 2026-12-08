@@ -12,6 +12,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use swage_isolate::IsolateLimits;
 use swage_protocol::client::plugin::{PluginReplyControl, PluginSettingsSection};
+use swage_protocol::client::turn_graph::{
+    GraphPlacement, HookMode, HookPoint, StepPosition, TurnSlot,
+};
 
 /// The manifest's file name at a package's root.
 pub const MANIFEST_FILE: &str = "plugin.toml";
@@ -144,6 +147,58 @@ impl Provides {
     }
 }
 
+/// An added step the package places around a slot. Its `id` is the graph
+/// step ID and the name the script registers with
+/// `swage.provide.slot(id, handler)`, so the package also provides a slot of
+/// that name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphStepDeclaration {
+    pub id: String,
+    /// The kernel site the step is reached at.
+    pub slot: TurnSlot,
+    /// `before` or `after` the slot's body.
+    pub position: StepPosition,
+}
+
+/// A hook the package attaches at a point, at most in the mode its
+/// `[[provides.hooks]]` entry for that point declares.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphHookDeclaration {
+    pub point: HookPoint,
+    pub mode: HookMode,
+}
+
+/// Where the package attaches in the turn graph. The gateway composes these
+/// into the active revision wherever the package serves, so a package that
+/// declares them needs no hand-written revision to run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GraphDeclaration {
+    pub steps: Vec<GraphStepDeclaration>,
+    pub hooks: Vec<GraphHookDeclaration>,
+}
+
+impl GraphDeclaration {
+    /// The declarations as placements, steps first, each in declaration
+    /// order.
+    pub fn placements(&self) -> Vec<GraphPlacement> {
+        self.steps
+            .iter()
+            .map(|step| GraphPlacement::Step {
+                id: step.id.clone(),
+                slot: step.slot,
+                position: step.position,
+            })
+            .chain(self.hooks.iter().map(|hook| GraphPlacement::Hook {
+                point: hook.point,
+                mode: hook.mode,
+            }))
+            .collect()
+    }
+}
+
 /// The isolate's ceilings as the manifest states them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -252,6 +307,9 @@ pub struct PluginManifest {
     pub limits: IsolateLimitsDeclaration,
     #[serde(default)]
     pub provides: Provides,
+    /// Where the package attaches in the turn graph.
+    #[serde(default)]
+    pub graph: GraphDeclaration,
 }
 
 impl PluginManifest {
@@ -479,6 +537,7 @@ impl PluginManifest {
                 )));
             }
         }
+        self.validate_graph()?;
         if self.limits.heap_mib == 0 || self.limits.continuous_execution_secs == 0 {
             return Err(ManifestError::Invalid(
                 "limits.heap_mib and limits.continuous_execution_secs must be positive".into(),
@@ -518,6 +577,67 @@ impl PluginManifest {
                 return Err(ManifestError::Invalid(format!(
                     "tool '{}' parameters must be a JSON Schema object",
                     tool.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PluginManifest {
+    /// Each `[graph]` placement names something the package provides: a
+    /// step's ID is a slot it registers, and a hook's point one it provides
+    /// a hook at, in a mode its declaration covers. A slot's body is the turn
+    /// graph's own choice, so a package places steps only either side of it.
+    fn validate_graph(&self) -> Result<(), ManifestError> {
+        let mut seen_steps = std::collections::HashSet::new();
+        for step in &self.graph.steps {
+            if !self
+                .provides
+                .slots
+                .iter()
+                .any(|declared| declared.name == step.id)
+            {
+                return Err(ManifestError::Invalid(format!(
+                    "graph step '{}' requires the plugin to provide the slot '{}'",
+                    step.id, step.id
+                )));
+            }
+            if step.position == StepPosition::Body {
+                return Err(ManifestError::Invalid(format!(
+                    "graph step '{}' must sit before or after its slot; which filler serves a slot's body is the turn graph's choice",
+                    step.id
+                )));
+            }
+            if !seen_steps.insert(step.id.as_str()) {
+                return Err(ManifestError::Invalid(format!(
+                    "graph step '{}' is declared twice",
+                    step.id
+                )));
+            }
+        }
+        let mut seen_points = std::collections::HashSet::new();
+        for hook in &self.graph.hooks {
+            let point = hook.point.as_str();
+            let Some(declared) = self
+                .provides
+                .hooks
+                .iter()
+                .find(|declared| declared.point == point)
+            else {
+                return Err(ManifestError::Invalid(format!(
+                    "graph hook at '{point}' requires the plugin to provide a hook there"
+                )));
+            };
+            if !hook.mode.accepts_declaration(&declared.mode) {
+                return Err(ManifestError::Invalid(format!(
+                    "graph hook at '{point}' asks for a mode its provided hook, declared '{}', does not allow",
+                    declared.mode
+                )));
+            }
+            if !seen_points.insert(point) {
+                return Err(ManifestError::Invalid(format!(
+                    "graph hook at '{point}' is declared twice"
                 )));
             }
         }
@@ -634,6 +754,101 @@ mod tests {
         ))
         .expect("a variant providing its slot parses");
         assert!(with.shares_location("slot.succession"));
+    }
+
+    const STEP_AND_HOOK: &str = r#"
+        name = "call-guard"
+        version = "1"
+        description = "Guards tool calls."
+        script = "plugin.js"
+
+        [[provides.slots]]
+        name = "guard_calls"
+
+        [[provides.hooks]]
+        point = "tool_call"
+        mode = "rewrite"
+
+        [[graph.steps]]
+        id = "guard_calls"
+        slot = "tool_dispatch"
+        position = "before"
+
+        [[graph.hooks]]
+        point = "tool_call"
+        mode = "observe"
+    "#;
+
+    #[test]
+    fn a_graph_table_declares_the_steps_and_hooks_a_package_places() {
+        let manifest = PluginManifest::parse(STEP_AND_HOOK).expect("parses");
+        assert_eq!(
+            manifest.graph.placements(),
+            vec![
+                GraphPlacement::Step {
+                    id: "guard_calls".into(),
+                    slot: TurnSlot::ToolDispatch,
+                    position: StepPosition::Before,
+                },
+                GraphPlacement::Hook {
+                    point: HookPoint::ToolCall,
+                    mode: HookMode::Observe,
+                },
+            ]
+        );
+        let quiet = PluginManifest::parse(ECHO).expect("parses");
+        assert!(quiet.graph.placements().is_empty());
+    }
+
+    #[test]
+    fn a_graph_placement_names_only_what_the_package_provides() {
+        let cases = [
+            (
+                r#"id = "guard_calls"
+        slot"#,
+                r#"id = "other_step"
+        slot"#,
+                "requires the plugin to provide the slot 'other_step'",
+            ),
+            (
+                r#"position = "before""#,
+                r#"position = "body""#,
+                "the turn graph's choice",
+            ),
+            (
+                r#"point = "tool_call"
+        mode = "observe""#,
+                r#"point = "message_inbound"
+        mode = "observe""#,
+                "provide a hook there",
+            ),
+            (
+                r#"point = "tool_call"
+        mode = "observe""#,
+                r#"point = "tool_call"
+        mode = "veto""#,
+                "declared 'rewrite', does not allow",
+            ),
+        ];
+        for (from, to, expected) in cases {
+            let changed = STEP_AND_HOOK.replace(from, to);
+            assert_ne!(changed, STEP_AND_HOOK, "{from}");
+            let error = PluginManifest::parse(&changed).expect_err(expected);
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let twice = PluginManifest::parse(&format!(
+            "{STEP_AND_HOOK}\n[[graph.steps]]\nid = \"guard_calls\"\nslot = \"model_call\"\nposition = \"after\"\n"
+        ))
+        .expect_err("refused");
+        assert!(twice.to_string().contains("declared twice"), "{twice}");
+        let unknown = PluginManifest::parse(
+            &STEP_AND_HOOK.replace(r#"slot = "tool_dispatch""#, r#"slot = "elsewhere""#),
+        )
+        .expect_err("refused");
+        assert!(
+            matches!(&unknown, ManifestError::Parse(message) if message.contains("elsewhere")),
+            "{unknown}"
+        );
     }
 
     #[test]

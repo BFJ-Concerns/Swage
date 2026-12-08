@@ -258,7 +258,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     .map_err(|_| AgentError::InvalidConfig("invalid gateway turn admission".into()))
             })
             .transpose()?;
-        let active_graph = self.state.turn_graph.active();
+        let active_graph = self.state.turn_graph.served(Some(session.topic_id)).await;
         let slot_context = crate::plugin::slot::slot_context(
             Some(session.id),
             &self.agent_id,

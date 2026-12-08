@@ -244,6 +244,7 @@ async fn a_step_after_context_assembly_edits_what_the_model_call_receives() {
             filler: StepFiller::Plugin {
                 name: "context-steps".into(),
             },
+            placed_by: None,
         },
     );
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -369,6 +370,7 @@ async fn a_step_before_context_assembly_edits_the_elements_the_program_composes(
             filler: StepFiller::Plugin {
                 name: "element-steps".into(),
             },
+            placed_by: None,
         },
     );
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -591,6 +593,7 @@ async fn a_step_before_the_model_call_reads_a_granted_secret() {
             filler: StepFiller::Plugin {
                 name: "secret-steps".into(),
             },
+            placed_by: None,
         },
     );
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -714,6 +717,7 @@ async fn a_step_after_the_model_call_edits_the_reply_the_turn_keeps() {
             filler: StepFiller::Plugin {
                 name: "reply-steps".into(),
             },
+            placed_by: None,
         },
     );
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -840,6 +844,7 @@ async fn a_step_after_the_model_call_is_handed_the_reply_masked() {
             filler: StepFiller::Plugin {
                 name: "reply-steps".into(),
             },
+            placed_by: None,
         },
     );
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -972,6 +977,7 @@ async fn a_step_before_the_model_call_is_handed_the_rounds_messages_masked() {
             filler: StepFiller::Plugin {
                 name: "request-steps".into(),
             },
+            placed_by: None,
         },
     );
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -1098,6 +1104,7 @@ async fn a_step_before_the_model_call_edits_what_each_round_sends() {
             filler: StepFiller::Plugin {
                 name: "request-steps".into(),
             },
+            placed_by: None,
         },
     );
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -1311,6 +1318,7 @@ async fn supplied_reasoning_is_sent_or_recorded_as_left_out_from_every_step_site
                         slot,
                         position,
                         filler,
+                        placed_by: None,
                     },
                 ),
             }

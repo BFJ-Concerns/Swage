@@ -124,6 +124,7 @@ async fn conversation() -> Conversation {
                 slot: TurnSlot::ModelCall,
                 position: StepPosition::Before,
                 filler: StepFiller::Plugin { name: name.into() },
+                placed_by: None,
             },
         );
     }

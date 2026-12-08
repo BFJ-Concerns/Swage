@@ -1372,7 +1372,9 @@ tools the plugin provides, the host grants it needs (`tools`, to call the
 session's tools; `model`, to ask for a model completion with
 `swage.complete`; `context`, to compose a turn's context; `run_turn`, for a
 plugin that provides a slot, to run one agent turn with `swage.runTurn`), the secrets it
-holds and, optionally, the function it is a variant of. The host for slot
+holds, optionally the function it is a variant of, and optionally where it
+attaches in the turn graph (see
+[Placements a plugin declares](#placements-a-plugin-declares)). The host for slot
 and hook handlers refuses `swage.callTool` even with the `tools` grant. Each install is a new revision under the data root's `plugins/`
 directory; the revision serving now, every earlier one, and the install and
 enablement events are in the audit trail.
@@ -1817,12 +1819,14 @@ plugin, the point and what was wrong.
   filler rules. Its step ID must be unique across the graph. A succession
   body with before or after steps cannot have a shadow.
 
-**Settings → Turn graph** shows the active revision and revision history.
+**Settings → Turn graph** shows the active revision and revision history,
+and above them the steps and hooks installed plugins place themselves, with
+what became of each.
 The API offers these operations:
 
 | Request | Operation |
 |---|---|
-| `GET /api/turn-graph` | List the active revision and revision history. |
+| `GET /api/turn-graph` | List the active revision, the revision history, the placements serving plugins declare (`placements`) and the graph they compose with the active revision (`composed`). |
 | `GET /api/turn-graph/revisions/{n}` | Read one revision. |
 | `POST /api/turn-graph/revisions` | Propose a revision. A valid revision becomes active. A failed proposal is recorded with its reason. |
 | `GET /api/turn-graph/diff/{from}/{to}` | Compare revisions, including step and hook order. |
@@ -1967,7 +1971,9 @@ that has read a secret cannot change which tool calls run: before
 `model_call` it must keep the reply's calls. The value it returns is
 masked like any plugin result. The `turn_graph_step` audit events
 identify the captured graph revision, turn, site, step, implementation,
-outcome, the input the step received and its result for every site.
+outcome, the input the step received and its result for every site. A
+step a plugin placed carries `placed_by`, the plugin and revision that
+declared it.
 Ordinary and delegated turns use these steps; succession steps run only
 when the turn's history is eligible.
 
@@ -2055,3 +2061,80 @@ swage.provide.slot("succession", async (input) => {
 swage.provide.hook("tool_call", (event) =>
   event.name === "shell" ? { action: "veto", reason: "no shells here" } : { action: "continue" });
 ```
+
+#### Placements a plugin declares
+
+A plugin's manifest can say where the plugin attaches in the turn graph, so
+it runs once installed and enabled, with no revision written for it. The
+`[graph]` table lists added steps, each with its step ID, slot and
+position, and hooks, each with its point and mode:
+
+```toml
+[[provides.slots]]
+name = "guard_calls"
+
+[[provides.hooks]]
+point = "tool_call"
+mode = "rewrite"
+
+[[graph.steps]]
+id = "guard_calls"
+slot = "tool_dispatch"
+position = "before"
+
+[[graph.hooks]]
+point = "tool_call"
+mode = "observe"
+```
+
+A step's `id` is both its graph step ID and the name the script registers
+with `swage.provide.slot`, so the plugin must also provide a slot of that
+name. Its `position` is `before` or `after`. A hook needs a
+`[[provides.hooks]]` entry at its point whose declared mode allows the mode
+asked for. A manifest that breaks either rule is refused at install. A
+manifest cannot choose a slot's body. The active revision names each
+body's filler. To let a plugin serve a body in some scopes only, have it
+declare `variant_of = ["slot.<slot>"]` and pin it through the
+experimentation seam (see [Plugins](#plugins)).
+
+The active revision stays as you wrote it. Each turn serves that revision
+with the placements of every plugin enabled in the turn's topic composed
+in. A plugin enabled for one topic adds its steps and hooks to that topic's
+turns only, as it does its tools. The gateway composes the placements again
+whenever the active revision or the installed plugins change. A placement
+comes out when its plugin is disabled, when a new plugin revision drops
+the declaration, and when the plugin stops serving.
+
+Placements compose by fixed rules, so two plugins need not know of each
+other:
+
+- **Order.** Plugins are taken in name order, and each plugin's
+  placements in manifest order. A placed step runs after the revision's own
+  steps on the same side of its slot, and after any steps placed before it.
+  A placed hook runs after the hooks already attached at its point.
+- **The revision decides.** A revision that places a step with the
+  declared ID and that plugin as filler takes the step over: the
+  revision's position and order serve, and the declaration adds nothing.
+  The same holds for a revision that attaches the plugin at the declared
+  point. This is also how you change the order of placed steps. A step ID
+  the revision uses for anything else refuses the declaration.
+  `declined_placements` in a revision lists plugins whose placements that
+  revision does not take, so their steps and hooks run only where the
+  revision places them itself.
+- **Validation.** Each placement must pass the rules a proposed revision
+  does. The graph with the placement added must validate, or the placement
+  is refused with the validator's reason and the others compose without
+  it. A step around a slot the revision has removed is refused, and so is
+  a step whose ID another plugin's placement already took.
+
+`GET /api/turn-graph` lists each placement in `placements`: the plugin and
+revision that declared it (`source`), what it places, its outcome
+(`placed`, `taken_by_revision`, `declined`, or `refused` with a `reason`)
+and when that outcome was first reached (`since`). `composed` is the active
+revision with every placed step and hook added, each marked `placed_by`. A
+revision that carries `placed_by` itself is refused, because only the
+gateway marks placements. Each change to the placements is one
+`turn_graph_placements_changed` audit event. The event records every
+placement with its source and outcome, those that changed, and those
+withdrawn. The diff between two revisions lists the plugins one declines
+and the other takes (`placements_declined`, `placements_readmitted`).

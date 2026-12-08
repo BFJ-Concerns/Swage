@@ -1872,6 +1872,32 @@
       ],
       "type": "object"
     },
+    "DeclaredPlacement": {
+      "description": "One placement a serving package declares, as the gateway composed it.",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/PlacementOutcome"
+        },
+        "placement": {
+          "$ref": "#/$defs/GraphPlacement"
+        },
+        "since": {
+          "description": "When the gateway first reached this outcome for this declaration.",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/PlacementSource",
+          "description": "The package revision that declares it."
+        }
+      },
+      "required": [
+        "source",
+        "placement",
+        "outcome",
+        "since"
+      ],
+      "type": "object"
+    },
     "DelegationStartResult": {
       "description": "A delegated child's state observed when its start request returns.",
       "properties": {
@@ -2767,6 +2793,57 @@
       },
       "type": "object"
     },
+    "GraphPlacement": {
+      "description": "Where a package's manifest asks to attach in the turn graph (its\n`[graph]` table): an added step around a slot, or a hook at a point.",
+      "oneOf": [
+        {
+          "description": "An added step, its ID also the function the package registers with\n`swage.provide.slot`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "step",
+              "type": "string"
+            },
+            "position": {
+              "$ref": "#/$defs/StepPosition"
+            },
+            "slot": {
+              "$ref": "#/$defs/TurnSlot"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "slot",
+            "position"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A direct hook attachment at `point`.",
+          "properties": {
+            "kind": {
+              "const": "hook",
+              "type": "string"
+            },
+            "mode": {
+              "$ref": "#/$defs/HookMode"
+            },
+            "point": {
+              "$ref": "#/$defs/HookPoint"
+            }
+          },
+          "required": [
+            "kind",
+            "point",
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "HitlConfig": {
       "additionalProperties": false,
       "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of question, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
@@ -2876,6 +2953,17 @@
         "mode": {
           "$ref": "#/$defs/HookMode",
           "description": "The most the selected hook may do at this position."
+        },
+        "placed_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacementSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The package whose manifest placed this hook, in the graph a turn\nserves. The gateway sets it; a proposed revision never carries it."
         },
         "plugin": {
           "description": "The package to run for a direct attachment, or the default for a shared function.",
@@ -4367,6 +4455,85 @@
           "type": "object"
         }
       ]
+    },
+    "PlacementOutcome": {
+      "description": "What became of one declared placement against the active revision.",
+      "oneOf": [
+        {
+          "description": "Composed into the graph: turns run it wherever the package serves.",
+          "properties": {
+            "status": {
+              "const": "placed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The active revision places this step or attaches this hook itself,\nso the revision's placement serves and the declaration adds nothing.",
+          "properties": {
+            "status": {
+              "const": "taken_by_revision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The active revision declines this package's placements.",
+          "properties": {
+            "status": {
+              "const": "declined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The placement cannot serve; `reason` says why.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PlacementSource": {
+      "description": "The installed package revision whose manifest declared a placement.",
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "plugin",
+        "revision"
+      ],
+      "type": "object"
     },
     "PlaintextCredentialPolicy": {
       "description": "What a provider does with a request that would carry its credential over\nplain `http://` to an address that is not loopback: refuse every request,\nsend after one recorded warning, or send silently.",
@@ -10398,6 +10565,13 @@
           },
           "type": "array"
         },
+        "declined_placements": {
+          "description": "Packages whose declared placements this revision does not take:\ntheir steps and hooks run only where the revision places them itself.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "hooks": {
           "default": [],
           "items": {
@@ -10486,6 +10660,20 @@
           "description": "Whether the attachments present in both run in a different order —\norder is executable, since each hook at a point sees the event as\nthe one before left it.",
           "type": "boolean"
         },
+        "placements_declined": {
+          "description": "Packages whose declared placements the later revision declines and\nthe earlier one took.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "placements_readmitted": {
+          "description": "Packages whose declared placements the earlier revision declined and\nthe later one takes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "steps_added": {
           "items": {
             "$ref": "#/$defs/TurnStep"
@@ -10528,17 +10716,30 @@
         "hooks_detached",
         "hooks_reordered",
         "branches_added",
-        "branches_removed"
+        "branches_removed",
+        "placements_declined",
+        "placements_readmitted"
       ],
       "type": "object"
     },
     "TurnGraphResponse": {
-      "description": "The graph as it stands: the active revision and every revision recorded.",
+      "description": "The graph as it stands: the active revision, every revision recorded,\nthe placements serving packages declare, and the graph they compose.",
       "properties": {
         "active": {
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "composed": {
+          "$ref": "#/$defs/TurnGraph",
+          "description": "The active revision with every placed declaration composed in. A\nturn runs a placed step or hook only where its package serves."
+        },
+        "placements": {
+          "description": "Every placement declared by a package serving in some scope, in the\norder the gateway composes them.",
+          "items": {
+            "$ref": "#/$defs/DeclaredPlacement"
+          },
+          "type": "array"
         },
         "revisions": {
           "items": {
@@ -10549,7 +10750,9 @@
       },
       "required": [
         "active",
-        "revisions"
+        "revisions",
+        "placements",
+        "composed"
       ],
       "type": "object"
     },
@@ -10826,6 +11029,17 @@
         "id": {
           "description": "The step's own name in the graph, unique across the live path and\nits branches.",
           "type": "string"
+        },
+        "placed_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacementSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The package whose manifest placed this step, in the graph a turn\nserves. The gateway sets it; a proposed revision never carries it."
         },
         "position": {
           "$ref": "#/$defs/StepPosition"
