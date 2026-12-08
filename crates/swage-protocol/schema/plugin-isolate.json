@@ -50,7 +50,7 @@
     },
     "CuratorInput": {
       "additionalProperties": false,
-      "description": "The host composes the brief from an attended conversation or an operator\ninstruction. The serving curator definition supplies its prompt and tools.",
+      "description": "What a curation pass starts from, handed to each step before the pass\nand to the slot's body. The host composes the brief from an attended\nconversation or an operator instruction.\n\nThe body runs the pass as one turn of the curator, which reads the brief\nas its message (`swage.runTurn`), and returns a [`CuratorOutput`]. The\ncurator's definition supplies the turn's tools, and its instructions\nunless the body names its own.",
       "properties": {
         "brief": {
           "type": "string"
@@ -63,14 +63,14 @@
     },
     "CuratorOutput": {
       "additionalProperties": false,
-      "description": "The reply to a curation pass. After steps may edit the reply. The session,\nturn and ordered page references must match the host's record of the pass.",
+      "description": "A curation pass as it ended: what the slot's body returns, and what each\nstep after the pass receives and returns. Only `reply` is the body's or a\nstep's to write. The session, turn and ordered page references must match\nthe host's record of the pass, so the body takes them from the turn it\nran and a step returns them as given.",
       "properties": {
         "curator_session_id": {
           "format": "uuid",
           "type": "string"
         },
         "entries_written": {
-          "description": "Successful memory_write references in call order.",
+          "description": "The `reference` argument of each `memory_write` call of the pass's\nturn that succeeded, in call order.",
           "items": {
             "type": "string"
           },
@@ -393,6 +393,82 @@
         }
       ],
       "description": "The default determines the field's editor and the type accepted on save."
+    },
+    "PluginTurnReply": {
+      "additionalProperties": false,
+      "description": "A reply to `swage.runTurn`: the turn as the host recorded it. The handler\nbuilds its slot's output from this.",
+      "properties": {
+        "reply": {
+          "description": "The agent's closing reply.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session the turn ran in.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "tool_calls": {
+          "description": "Every tool call the turn made, in the order they were made.",
+          "items": {
+            "$ref": "#/$defs/PluginTurnToolCall"
+          },
+          "type": "array"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "turn_id",
+        "reply",
+        "tool_calls"
+      ],
+      "type": "object"
+    },
+    "PluginTurnRequest": {
+      "additionalProperties": false,
+      "description": "Request for one agent turn, made by a slot's handler with\n`swage.runTurn`.\n\nThe turn runs in the session the slot was invoked for, as that session's\nagent: the handler names no session, model or tool, and the turn holds\nexactly the tools the agent's definition grants. It is recorded as any\nturn of the session is, its tool calls checked under the session's grants\nand approvals.\n\nAn invocation runs one turn: a second request is refused. So is a turn\nthat would call back into the plugin asking for it, such as one a hook of\nthe same plugin is attached to, since an isolate serves one call at a\ntime. A turn that has started is never run again: a handler that fails\nafter its turn fails its step, and nothing reruns the turn in its place.\nA site with no session for a turn to run in refuses the request.",
+      "properties": {
+        "instructions": {
+          "description": "The instructions the agent works under for this turn, in place of the\nones its definition holds. Omitted or null, the turn runs under the\ndefinition's own, as the host selects and records them.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "What the agent is sent: the turn's input, read as a message that\narrives in the session.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "PluginTurnToolCall": {
+      "additionalProperties": false,
+      "description": "One tool call an agent turn made, as the host recorded it.",
+      "properties": {
+        "arguments": {
+          "description": "The arguments as the agent gave them."
+        },
+        "name": {
+          "type": "string"
+        },
+        "succeeded": {
+          "description": "Whether the tool ran and reported success. A call that was refused,\nrejected or failed is listed with `false`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "arguments",
+        "succeeded"
+      ],
+      "type": "object"
     },
     "ProviderMessage": {
       "description": "A single message in a conversation, potentially containing multimodal content.\n\nThe `content` field holds structured `ContentPart`s for text and image input.\nTool replay is carried in a provider-neutral shape so adapters do not need\nto reverse-engineer another provider's wire blocks.",
@@ -717,6 +793,13 @@
     "tool_dispatch_output": {
       "$ref": "#/$defs/ToolResult",
       "description": "The result returned to the model. The host retains the call identity,\nexecution status and audit record when an after step edits the text."
+    },
+    "turn_reply": {
+      "$ref": "#/$defs/PluginTurnReply"
+    },
+    "turn_request": {
+      "$ref": "#/$defs/PluginTurnRequest",
+      "description": "Argument to swage.runTurn, under the `run_turn` grant."
     }
   },
   "required": [
@@ -727,6 +810,8 @@
     "read_secret_reply",
     "completion_request",
     "completion_reply",
+    "turn_request",
+    "turn_reply",
     "model_call_input",
     "model_call_output",
     "succession_summary",

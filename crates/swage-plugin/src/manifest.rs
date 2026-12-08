@@ -44,6 +44,10 @@ pub enum HostGrant {
     /// Compose context through the host: token counting, history compaction,
     /// and the configured named assembly.
     Context,
+    /// Run one agent turn through the host, in the session the plugin's slot
+    /// was invoked for and as that session's agent, recorded as the
+    /// session's own: `swage.runTurn({ message, instructions? })`.
+    RunTurn,
 }
 
 impl HostGrant {
@@ -53,6 +57,7 @@ impl HostGrant {
             Self::Tools => "tools",
             Self::Model => "model",
             Self::Context => "context",
+            Self::RunTurn => "run_turn",
         }
     }
 }
@@ -325,6 +330,12 @@ impl PluginManifest {
         {
             return Err(ManifestError::Invalid(
                 "a process plugin provides tools only; providers, slots, hooks, reply controls and settings sections run in an isolate".into(),
+            ));
+        }
+        if self.grants(HostGrant::RunTurn) && self.provides.slots.is_empty() {
+            return Err(ManifestError::Invalid(
+                "the run_turn grant serves a slot's handler, and the plugin provides no slot"
+                    .into(),
             ));
         }
         let mut providers = std::collections::HashSet::new();
@@ -623,6 +634,22 @@ mod tests {
         ))
         .expect("a variant providing its slot parses");
         assert!(with.shares_location("slot.succession"));
+    }
+
+    #[test]
+    fn the_run_turn_grant_is_refused_to_a_plugin_that_provides_no_slot() {
+        let granted = ECHO.replace(r#"grants = ["tools"]"#, r#"grants = ["run_turn"]"#);
+        let without = PluginManifest::parse(&granted);
+        assert!(
+            matches!(&without, Err(ManifestError::Invalid(message)) if message.contains("provides no slot")),
+            "{without:?}"
+        );
+        let with = PluginManifest::parse(&format!(
+            "{granted}\n[[provides.slots]]\nname = \"curator\"\n"
+        ))
+        .expect("a slot's plugin may hold the grant");
+        assert!(with.grants(HostGrant::RunTurn));
+        assert_eq!(HostGrant::RunTurn.as_str(), "run_turn");
     }
 
     #[test]
