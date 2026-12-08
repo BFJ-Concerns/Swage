@@ -1048,7 +1048,7 @@ async fn stopping_the_turn_cancels_a_workflow_step_s_run() {
     .await
     .expect("the stop ends the wait");
     stopper.await.unwrap();
-    let error = result.unwrap_err();
+    let error = result.unwrap_err().to_string();
     assert!(error.contains("the turn was stopped"), "{error}");
     let run = storage
         .list_workflow_runs(topic.id)

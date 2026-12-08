@@ -3,9 +3,13 @@
 //! Each visit is recorded as a `turn_graph_step` audit event under the
 //! captured revision, whichever site it ran at.
 //!
-//! A transform's output goes on to a tool, a model or another step, so its
-//! host withholds the secrets a filler may read: a value it returns cannot
-//! carry a credential out.
+//! A step runs under its plugin's own grants, so it may read a secret its
+//! serving revision is granted. What it returns goes on to a tool, a model
+//! or another step, so a step that read one may not change which tool calls
+//! run, and the record of every visit masks registered secret values.
+//!
+//! A step is handed a site's value as the model would read it: a site whose
+//! value can carry a registered secret masks it first ([`mask_for_step`]).
 
 use std::sync::Arc;
 
@@ -92,6 +96,60 @@ pub(crate) async fn record_step(
     }
 }
 
+/// Why a step failed: the whole account its record keeps, and, where the
+/// failure is the step's own word on the value it was given (a plugin's
+/// thrown error, a return the site refused), that word alone. A site that
+/// tells the model why a step stopped something says the word and never the
+/// account, which names the step and its filler.
+#[derive(Debug, Clone)]
+pub(crate) struct StepFailure {
+    recorded: String,
+    told: Option<String>,
+}
+
+impl StepFailure {
+    /// A failure of the machinery around the step, which says nothing the
+    /// model can act on.
+    pub(crate) fn host(recorded: impl Into<String>) -> Self {
+        Self {
+            recorded: recorded.into(),
+            told: None,
+        }
+    }
+
+    /// A failure in the step's own words, kept under `recorded`.
+    pub(crate) fn told(recorded: impl Into<String>, told: impl Into<String>) -> Self {
+        Self {
+            recorded: recorded.into(),
+            told: Some(told.into()),
+        }
+    }
+
+    /// The step's own word on why it failed, where it gave one.
+    pub(crate) fn reason(&self) -> Option<&str> {
+        self.told.as_deref()
+    }
+
+    fn for_step(self, step: &str) -> Self {
+        Self {
+            recorded: format!("step '{step}': {}", self.recorded),
+            told: self.told,
+        }
+    }
+}
+
+impl std::fmt::Display for StepFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.recorded)
+    }
+}
+
+/// `text` with each registered secret value masked, as the turn masks a
+/// tool's result or a reply before the model or the record reads it.
+pub(crate) fn mask_for_step(state: &AppState, text: &mut String) {
+    state.storage.registered_secret_values().mask(text);
+}
+
 /// Whether a step's `returned` value changes which tool calls run: the call
 /// a step before a dispatch hands on, or the calls a step after the model
 /// call leaves in its reply. A step that read a secret may not, as a
@@ -160,13 +218,14 @@ impl StepRunner {
 
     /// Run `call`'s filler over `input`, decode what it returned and record
     /// the visit. A failed filler, or a value `decode` refuses, is the
-    /// step's failure.
+    /// step's failure; what `decode` refuses with is told as the step's own
+    /// word.
     pub(crate) async fn transform<T>(
         &self,
         call: StepInvocation<'_>,
         input: Value,
         decode: impl FnOnce(Value) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, StepFailure> {
         let mut implementation = None;
         let mut fallback = None;
         let given = input.clone();
@@ -199,15 +258,15 @@ impl StepRunner {
                                         &returned.value,
                                     )
                                 {
-                                    Err("a step that reads a secret cannot change which tool \
-                                         calls run"
-                                        .into())
+                                    let reason = "a step that reads a secret cannot change \
+                                                  which tool calls run";
+                                    Err(StepFailure::told(reason, reason))
                                 } else {
                                     Ok(returned.value)
                                 }
                             })
                     }
-                    Err(reason) => Err(reason),
+                    Err(reason) => Err(StepFailure::host(reason)),
                 }
             }
             StepFiller::Workflow { name } => {
@@ -223,22 +282,25 @@ impl StepRunner {
                     Some(&call.step.id),
                 ));
                 // Stopping the turn drops the wait, which cancels the run.
-                match &self.serving.stop {
+                let ran = match &self.serving.stop {
                     Some(stop) => tokio::select! {
                         result = run => result,
                         () = stop.cancelled() => Err("the turn was stopped".into()),
                     },
                     None => run.await,
-                }
+                };
+                ran.map_err(StepFailure::host)
             }
-            StepFiller::Builtin => Err("the kernel has no added step of its own".into()),
+            StepFiller::Builtin => {
+                Err(StepFailure::host("the kernel has no added step of its own"))
+            }
         };
         let mut recorded = None;
         let result = value.and_then(|value| {
             recorded = Some(value.clone());
-            decode(value)
+            decode(value).map_err(|refusal| StepFailure::told(refusal.clone(), refusal))
         });
-        let result = result.map_err(|error| format!("step '{}': {error}", call.step.id));
+        let result = result.map_err(|failure| failure.for_step(&call.step.id));
         record_step(
             &self.state,
             call,
@@ -252,7 +314,7 @@ impl StepRunner {
             },
             match &result {
                 Ok(_) => Ok(recorded.unwrap_or(Value::Null)),
-                Err(error) => Err(error.clone()),
+                Err(failure) => Err(failure.to_string()),
             },
         )
         .await;
