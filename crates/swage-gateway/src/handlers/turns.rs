@@ -128,7 +128,7 @@ pub async fn submit_turn(
             })
         })?;
     let (config, _) =
-        crate::turn::resolve_turn_admission_config(&state, &topic.location(), &session)
+        crate::turn::resolve_turn_admission_config(&state, &topic.location(), &session, None)
             .await
             .map_err(ApiError::from)?;
 

@@ -1188,7 +1188,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let (target_resolved, browser) = {
             let _settings = self.state.config_updates.lock().await;
             let target_resolved =
-                load_agent_config(&self.state, &topic.location(), target_agent_id, topic_id)
+                load_agent_config(&self.state, &topic.location(), target_agent_id, topic_id, None)
                     .await
                     .map_err(|error| {
                         AgentError::InvalidConfig(format!(

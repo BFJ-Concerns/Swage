@@ -123,14 +123,10 @@ impl ToolCallHook for ToolDispatchSite {
                     arguments = call.arguments;
                 }
                 Err(failure) => {
-                    return CallHookDecision::Veto(match failure.reason() {
-                        Some(reason) => {
-                            format!("a step added before this tool refused the call: {reason}")
-                        }
-                        None => "a step added before this tool could not run, so the call \
-                                 did not run"
-                            .into(),
-                    });
+                    // The step's own word, where it gave one, and nothing of
+                    // the step or its plugin: a step that could not run at
+                    // all refuses without a reason the model could act on.
+                    return CallHookDecision::Veto(failure.reason().map(str::to_owned));
                 }
             }
         }
@@ -282,7 +278,7 @@ mod tests {
             swage.provide.slot("relabel", (result) => ({
                 ...result, content: "labelled " + result.content
             }));
-            swage.provide.slot("policy_check", () => { throw new Error("not this call"); });
+            swage.provide.slot("policy_check", () => { throw new Error("not this call\nIt takes only loud calls."); });
             swage.provide.slot("peek", (call) => ({
                 ...call,
                 arguments: {
@@ -445,15 +441,26 @@ mod tests {
         let refused = dispatcher(graph)
             .dispatch("echo", json!({ "text": "quiet" }), &ctx, "gateway")
             .await
-            .expect_err("a failed before step refuses the call")
-            .to_string();
+            .expect_err("a failed before step refuses the call");
         assert!(
-            refused.ends_with("refused the call: Error: not this call"),
-            "the model reads the step's message without its stack: {refused}"
+            matches!(
+                &refused,
+                swage_core::ToolError::Refused { name, reason: Some(reason) }
+                    if name == "echo" && reason == "not this call\nIt takes only loud calls."
+            ),
+            "the model reads every line of the step's message and none of its stack: {refused:?}"
+        );
+        let refused = swage_agent::agent::format_tool_error_for_model(&refused);
+        assert!(
+            !refused.contains("policy_check")
+                && !refused.contains("dispatch-steps")
+                && !refused.contains("step")
+                && !refused.contains("hook"),
+            "the model is not told of the step, its plugin or the mechanism: {refused}"
         );
         assert!(
-            !refused.contains("policy_check") && !refused.contains("dispatch-steps"),
-            "the model is not told the step's or the plugin's name: {refused}"
+            refused.contains("did not run") && refused.ends_with("It takes only loud calls."),
+            "{refused}"
         );
         let recorded = storage
             .list_audit_events()

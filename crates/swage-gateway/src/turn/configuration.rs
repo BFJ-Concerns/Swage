@@ -414,20 +414,42 @@ pub(crate) fn load_session_config(
 /// A definition that fails to resolve falls open to the file configuration:
 /// a broken definition must not brick the agent. A present but invalid scope
 /// file still fails.
+///
+/// `instructions`, when given, stand in for the definition's own for this
+/// one run (a plugin's turn that names its own); with no definition to
+/// stand in for, the run is refused rather than left without them.
 pub(crate) async fn load_agent_config(
     state: &AppState,
     scope: &ScopeLocation,
     agent_id: &str,
     topic_id: Uuid,
+    instructions: Option<&str>,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
     let config = load_session_config(state, scope, agent_id)?;
-    match crate::service::resolve_effective_agent_definition(
+    let resolved = crate::service::resolve_effective_agent_definition(
         state.storage.as_ref(),
         agent_id,
         topic_id,
     )
-    .await
-    {
+    .await;
+    if let Some(instructions) = instructions {
+        let mut definition = match resolved {
+            Ok(Some(definition)) => definition.definition,
+            Ok(None) => {
+                return Err(GatewayError::ConfigError(format!(
+                    "agent {agent_id} has no definition whose instructions this turn could replace"
+                )));
+            }
+            Err(error) => {
+                return Err(GatewayError::ConfigError(format!(
+                    "agent {agent_id}'s definition could not be read, so this turn's instructions cannot stand in for it: {error}"
+                )));
+            }
+        };
+        instructions.clone_into(&mut definition.instructions);
+        return Ok(apply_agent_definition(config, &definition));
+    }
+    match resolved {
         Ok(Some(definition)) => Ok(apply_agent_definition(config, &definition.definition)),
         Ok(None) => Ok(config),
         Err(error) => {

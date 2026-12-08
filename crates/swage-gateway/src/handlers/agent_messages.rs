@@ -194,6 +194,7 @@ async fn execute_external_delegate_message(
             &topic.location(),
             &delegate_msg.recipient_agent_id,
             topic_id,
+            None,
         )
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;

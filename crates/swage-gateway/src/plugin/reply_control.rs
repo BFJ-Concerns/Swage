@@ -561,9 +561,10 @@ async fn session_config(
     // layers, the session agent's stored definition, and every bound a
     // dispatching context placed on it, so a control's calls are held to
     // the grants and denials the session's own calls meet.
-    let (config, _) = crate::turn::resolve_turn_admission_config(state, &topic.location(), session)
-        .await
-        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+    let (config, _) =
+        crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None)
+            .await
+            .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
     let config =
         crate::turn::effective_session_config(config, session.selected_model_id.as_deref());
     Ok((topic, config))

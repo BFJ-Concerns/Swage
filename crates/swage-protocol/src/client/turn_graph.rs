@@ -306,10 +306,13 @@ pub const SHIPPED_SUCCESSION_SUMMARISER: &str = "succession-summariser";
 /// The shipped context composition plugin.
 pub const SHIPPED_CONTEXT_PROGRAM: &str = "context-program";
 
+/// The shipped plugin that runs a memory curation pass.
+pub const SHIPPED_MEMORY_CURATOR: &str = "memory-curator";
+
 impl TurnGraph {
-    /// The graph the kernel ships with: context composition and succession
-    /// filled by their shipped plugins, every other slot the kernel's own, no
-    /// hooks, no branches. Revision 0 on every install.
+    /// The graph the kernel ships with: context composition, succession and
+    /// memory curation filled by their shipped plugins, every other slot the
+    /// kernel's own, no hooks, no branches. Revision 0 on every install.
     pub fn shipped() -> Self {
         Self {
             steps: TurnSlot::ALL
@@ -324,6 +327,9 @@ impl TurnGraph {
                         },
                         TurnSlot::Succession => StepFiller::Plugin {
                             name: SHIPPED_SUCCESSION_SUMMARISER.to_owned(),
+                        },
+                        TurnSlot::Curator => StepFiller::Plugin {
+                            name: SHIPPED_MEMORY_CURATOR.to_owned(),
                         },
                         _ => StepFiller::Builtin,
                     },
