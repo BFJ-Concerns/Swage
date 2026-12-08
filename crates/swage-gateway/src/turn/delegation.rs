@@ -1539,7 +1539,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 tool_root,
                 silent_ws_tx,
                 effective_tool_permissions_record(
-                    &effective_target_resolved,
+                    target_dispatcher.permissions(),
                     &target_dispatcher.enforced_approvals(),
                 ),
                 composition.clone(),
