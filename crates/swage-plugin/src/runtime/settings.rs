@@ -95,3 +95,50 @@ impl InvocationSettings {
         serde_json::to_string(&context).expect("typed plugin context serialises")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_override_is_layered_field_by_field_over_the_saved_default() {
+        let section: PluginSettingsSection = serde_json::from_value(json!({
+            "name": "editing", "label": "Editing", "varies_by": "model",
+            "fields": {
+                "mode": { "label": "Mode", "default": "manifest" },
+                "width": { "label": "Width", "default": 80 },
+                "added": { "label": "Added", "default": false },
+            },
+        }))
+        .unwrap();
+        let section_values = |values: serde_json::Value| -> PluginSettings {
+            BTreeMap::from([(
+                "editing".to_owned(),
+                serde_json::from_value(values).unwrap(),
+            )])
+        };
+        let saved = SavedPluginSettings {
+            defaults: section_values(json!({ "mode": "saved", "width": 100, "added": true })),
+            // Saved before `added` was declared, and with `width` of a type
+            // the current declaration no longer accepts.
+            overrides: BTreeMap::from([(
+                PluginSettingsDimension::Model,
+                BTreeMap::from([(
+                    "fast".to_owned(),
+                    section_values(json!({ "mode": "override", "width": "wide" })),
+                )]),
+            )]),
+        };
+        let resolved = |key| serde_json::to_value(saved.resolve(&section, key)).unwrap();
+        assert_eq!(
+            resolved(Some("fast")),
+            json!({ "mode": "override", "width": 100, "added": true })
+        );
+        assert_eq!(
+            resolved(Some("other")),
+            json!({ "mode": "saved", "width": 100, "added": true })
+        );
+        assert_eq!(resolved(None), resolved(Some("other")));
+    }
+}
