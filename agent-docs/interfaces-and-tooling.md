@@ -1550,7 +1550,10 @@ independently of attached workspace write permission:
 a non-truncated stream is reported inline and the artefact file is removed.
 `browser_click`, `browser_select`, and `browser_scroll` write a post-action
 screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. Every browser tool writes the full accessibility snapshot
+never captures. Every later capture of the page hides the text of each
+field `browser_type` filled (`hide_typed_text`, `-webkit-text-security`
+set on it for the capture and restored after); where a filled field of the
+current document cannot be found and hidden, the capture is skipped. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
 returned snapshot was elided or cut; otherwise the result is inline with no
 artefact. `url_fetch` keeps every successfully fetched body

@@ -464,6 +464,9 @@ struct PageSession {
     refs: RefTable,
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
+    /// The fields typed into on the current main document, hidden in its
+    /// screenshots.
+    typed_fields: Option<TypedFields>,
     snapshot_seq: u64,
 }
 
@@ -821,6 +824,7 @@ impl BrowserTurn {
                 page.refs.clear();
                 page.masked_backend_nodes.clear();
                 page.masked_selectors.clear();
+                page.typed_fields = None;
                 self.observe_locked(page, BrowserActionKind::Read).await
             })
             .await
@@ -1099,31 +1103,41 @@ impl BrowserTurn {
         &self,
         tool_name: &str,
     ) -> Result<Option<Vec<u8>>, ToolError> {
-        // Text-tree masking cannot redact screenshot pixels. Type actions are
-        // therefore never post-captured: an honest absence beats a leaked JPEG.
+        // A type action is never post-captured, and a later capture hides
+        // the text of every field typed into on the document: text-tree
+        // masking cannot reach pixels, and an honest absence beats a leaked
+        // JPEG.
         if tool_name == "browser_type" {
             return Ok(None);
         }
-        self.with_existing_page(
-            SiteDecisions::Keep,
-            tool_name,
-            BrowserActionKind::Read,
-            async |page| {
-                page.page
-                    .screenshot(
-                        CaptureScreenshotParams::builder()
-                            .format(CaptureScreenshotFormat::Jpeg)
-                            .quality(60)
-                            .build(),
-                    )
-                    .await
-                    .map_err(browser_error(
+        Ok(self
+            .with_existing_page(
+                SiteDecisions::Keep,
+                tool_name,
+                BrowserActionKind::Read,
+                async |page| {
+                    if !page.hide_typed_text().await {
+                        page.show_typed_text().await;
+                        return Ok(None);
+                    }
+                    let captured = page
+                        .page
+                        .screenshot(
+                            CaptureScreenshotParams::builder()
+                                .format(CaptureScreenshotFormat::Jpeg)
+                                .quality(60)
+                                .build(),
+                        )
+                        .await;
+                    page.show_typed_text().await;
+                    captured.map(Some).map_err(browser_error(
                         "browser",
                         "failed to capture browser screenshot",
                     ))
-            },
-        )
-        .await
+                },
+            )
+            .await?
+            .flatten())
     }
 
     async fn act_on_ref<F>(
@@ -1487,6 +1501,35 @@ async fn watch_sites(
     })))
 }
 
+/// The fields typed into on one main document; `document` is `None` where
+/// it could not be read, and the fields are then hidden on every document.
+struct TypedFields {
+    document: Option<chromiumoxide::cdp::browser_protocol::network::LoaderId>,
+    nodes: HashSet<BackendNodeId>,
+    selectors: HashSet<String>,
+}
+
+/// Shows a field's text as dots, keeping the inline style it had so that
+/// `SHOW_TEXT` can put it back.
+const HIDE_TEXT: &str = "function () { \
+    const hidden = globalThis[Symbol.for('swage.hidden-text')] ??= new Map(); \
+    if (!hidden.has(this)) { \
+        hidden.set(this, [this.style.getPropertyValue('-webkit-text-security'), \
+            this.style.getPropertyPriority('-webkit-text-security')]); \
+        this.style.setProperty('-webkit-text-security', 'disc', 'important'); \
+    } \
+}";
+
+const SHOW_TEXT: &str = "() => { \
+    const hidden = globalThis[Symbol.for('swage.hidden-text')]; \
+    if (!hidden) return; \
+    for (const [field, [value, priority]] of hidden) { \
+        if (value) field.style.setProperty('-webkit-text-security', value, priority); \
+        else field.style.removeProperty('-webkit-text-security'); \
+    } \
+    hidden.clear(); \
+}";
+
 /// Resolves once a request `call` started has been refused. A refusal that
 /// belongs to another call does not end the wait.
 async fn refused_during(gate: &Arc<std::sync::Mutex<SiteGate>>, call: u64) {
@@ -1654,6 +1697,7 @@ impl PageSession {
             refs: HashMap::new(),
             masked_backend_nodes: HashSet::new(),
             masked_selectors: HashSet::new(),
+            typed_fields: None,
             snapshot_seq: 0,
         })
     }
@@ -1786,28 +1830,109 @@ impl PageSession {
         }
     }
 
+    /// Hide the text of every field typed into on the current document,
+    /// for a screenshot. False where a field cannot be found and hidden,
+    /// when no screenshot may be taken; fields filled on an earlier document
+    /// left with it.
+    async fn hide_typed_text(&self) -> bool {
+        let Some(typed) = &self.typed_fields else {
+            return true;
+        };
+        let Ok(tree) = self.page.execute(GetFrameTreeParams::default()).await else {
+            return false;
+        };
+        if typed
+            .document
+            .as_ref()
+            .is_some_and(|document| *document != tree.result.frame_tree.frame.loader_id)
+        {
+            return true;
+        }
+        for backend_node_id in &typed.nodes {
+            let Ok(object_id) = resolve_object(&self.page, *backend_node_id, "browser").await
+            else {
+                return false;
+            };
+            let hidden = self
+                .page
+                .execute(
+                    CallFunctionOnParams::builder()
+                        .function_declaration(HIDE_TEXT)
+                        .object_id(object_id)
+                        .build()
+                        .expect("valid hide function"),
+                )
+                .await;
+            if !hidden.is_ok_and(|called| called.result.exception_details.is_none()) {
+                return false;
+            }
+        }
+        for selector in &typed.selectors {
+            let hidden = self
+                .page
+                .evaluate_function(format!(
+                    "() => document.querySelectorAll({}).forEach(el => ({HIDE_TEXT}).call(el))",
+                    serde_json::to_string(selector).expect("selector serialises"),
+                ))
+                .await;
+            if hidden.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Give back the fields `hide_typed_text` hid the look they had.
+    async fn show_typed_text(&self) {
+        if self.typed_fields.is_none() {
+            return;
+        }
+        if let Err(error) = self.page.evaluate_function(SHOW_TEXT).await {
+            debug!(%error, "fields hidden for a screenshot could not be shown again");
+        }
+    }
+
     async fn mask_ref_target(&mut self, target: &RefEntry) {
+        let document = self
+            .page
+            .execute(GetFrameTreeParams::default())
+            .await
+            .ok()
+            .map(|tree| tree.result.frame_tree.frame.loader_id);
+        let mut typed = match self.typed_fields.take() {
+            Some(typed) if typed.document.is_none() || typed.document == document => typed,
+            _ => TypedFields {
+                document,
+                nodes: HashSet::new(),
+                selectors: HashSet::new(),
+            },
+        };
+        let mut backend_node_id = target.backend_node_id;
+        let mut selector = target.selector.clone();
         // AX and DOM fallback snapshots use different native identifiers. Keep
         // both populated where possible so a masked field stays masked when the
         // renderer changes path later in the session.
-        if target.backend_node_id != BackendNodeId::new(0) {
-            self.masked_backend_nodes.insert(target.backend_node_id);
-            if target.selector.is_none()
-                && let Ok(Some(selector)) =
-                    selector_for_backend_node(&self.page, target.backend_node_id).await
-            {
-                self.masked_selectors.insert(selector);
-            }
+        if backend_node_id != BackendNodeId::new(0) && selector.is_none() {
+            selector = selector_for_backend_node(&self.page, backend_node_id)
+                .await
+                .ok()
+                .flatten();
         }
-        if let Some(selector) = &target.selector {
+        if let Some(selector) = &selector
+            && backend_node_id == BackendNodeId::new(0)
+            && let Ok(Some(found)) = backend_node_for_selector(&self.page, selector).await
+        {
+            backend_node_id = found;
+        }
+        if backend_node_id != BackendNodeId::new(0) {
+            self.masked_backend_nodes.insert(backend_node_id);
+            typed.nodes.insert(backend_node_id);
+        }
+        if let Some(selector) = selector {
             self.masked_selectors.insert(selector.clone());
-            if target.backend_node_id == BackendNodeId::new(0)
-                && let Ok(Some(backend_node_id)) =
-                    backend_node_for_selector(&self.page, selector).await
-            {
-                self.masked_backend_nodes.insert(backend_node_id);
-            }
+            typed.selectors.insert(selector);
         }
+        self.typed_fields = Some(typed);
     }
 }
 

@@ -620,6 +620,58 @@ async fn a_navigation_given_up_with_its_turn_lets_the_next_start_at_once() {
     host.shutdown().await;
 }
 
+/// The text of a field `browser_type` filled never shows in a later
+/// screenshot of the page: two fields typed with different text of one
+/// length capture alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screenshot_after_typing_hides_the_typed_text() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config_with_screenshots(
+        &binary,
+        temp.path(),
+        fixture.host(),
+        BrowserScreenshotPolicy::default(),
+    ));
+    let turn = host.turn("typed-screenshot");
+    let mut captures = Vec::new();
+    for text in ["AAAAAAAAAAAAAAAA", "zzzzzzzzzzzzzzzz"] {
+        let page = turn
+            .navigate(&fixture.url("/typed-field"))
+            .await
+            .expect("open the field");
+        let field = extract_ref_for_name(&page.output, "Account").expect("field ref");
+        let empty = turn
+            .screenshot_after_action("browser_click")
+            .await
+            .expect("capture")
+            .expect("a screenshot is written");
+        let (typed, _) = turn
+            .type_text(&field, text, true, false)
+            .await
+            .expect("type into the field");
+        let more = extract_ref_for_name(&typed.output, "More").expect("button ref");
+        turn.click(&more).await.expect("act on the page again");
+        let shot = turn
+            .screenshot_after_action("browser_click")
+            .await
+            .expect("capture")
+            .expect("a screenshot is written");
+        assert!(empty != shot, "the filled field shows something");
+        captures.push(shot);
+    }
+    assert!(
+        captures[0] == captures[1],
+        "the typed text shows in the screenshot"
+    );
+
+    host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_site_question_preserves_the_current_document() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
@@ -2341,6 +2393,7 @@ impl FixtureServer {
             .route("/prefilled", get(prefilled_form))
             .route("/prefilled-result", get(prefilled_result))
             .route("/long-login", get(long_login_page))
+            .route("/typed-field", get(typed_field_page))
             .route("/fallback-mask", get(fallback_mask_page))
             .route("/single-action", get(single_action_page))
             .route("/mutate", get(mutate_page))
@@ -2447,6 +2500,18 @@ async fn login_page() -> Html<&'static str> {
             <label>Password <input name="password" type="password" autocomplete="current-password"></label>
             <a href="/set-cookie">Sign in</a>
         </form>"#,
+    )
+}
+
+// A visible text field with no caret drawn, so two captures differ only by
+// the text the field shows.
+async fn typed_field_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Typed field</title>
+        <style>input { caret-color: transparent; font: 24px monospace; width: 30ch; }</style>
+        <label>Account <input name="account"></label>
+        <button type="button">More</button>"#,
     )
 }
 
