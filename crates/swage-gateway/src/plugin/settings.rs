@@ -344,6 +344,11 @@ impl PluginService {
     ) -> Result<(), StorageError> {
         let _saving = self.install_lock.lock().await;
         let dimension = PluginSettingsDimension::Model;
+        // The store masks each discarded value with the registered secret
+        // values it holds. Read them first: at startup it holds none yet, and
+        // a file-backed secret may have changed since they were last read.
+        let manager = crate::secret::SecretManager::new(std::sync::Arc::clone(&self.storage));
+        crate::turn::registered_secret_values(&manager).await?;
         let result = self
             .storage
             .prune_plugin_settings(dimension.as_str(), models.entries.keys().cloned().collect())

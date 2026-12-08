@@ -591,3 +591,71 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discarding_a_model_override_masks_a_secret_that_rotated_to_its_value() {
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let state = &fixture.state;
+    let material = "override-value-now-a-registered-secret";
+    let event = || NewAuditEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_id: None,
+        entity_kind: "plugin_settings".into(),
+        entity_id: "notes/files/model/removed".into(),
+        event_kind: "configuration_change".into(),
+        summary: "Saved override".into(),
+        metadata: json!({}),
+    };
+    fixture
+        .storage
+        .save_plugin_settings(
+            "notes",
+            "files",
+            Some(("model", "removed")),
+            1,
+            Some(json!({"path": material})),
+            event(),
+        )
+        .await
+        .unwrap();
+    let secret_file = state.config_root.join("rotating-credential");
+    std::fs::write(&secret_file, "earlier-material").unwrap();
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "rotating".into(),
+            material_kind: "text".into(),
+            owner_kind: "operator".into(),
+            backend_kind: crate::secret::FILE_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(secret_file.display().to_string()),
+        })
+        .await
+        .unwrap();
+    state.secret_manager.refresh_registered_values().await;
+    // The file rotates after the store last read the registered values.
+    std::fs::write(&secret_file, material).unwrap();
+
+    state
+        .plugins
+        .prune_model_settings(&state.active_config().models)
+        .await
+        .unwrap();
+    let discarded = fixture
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "plugin_settings_override_discarded")
+        .expect("discard was recorded");
+    assert!(!discarded.metadata.to_string().contains(material));
+}
