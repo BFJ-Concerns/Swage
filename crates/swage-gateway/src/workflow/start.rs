@@ -105,6 +105,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     inherited_model: Option<String>,
     graph_step: Option<&str>,
 ) -> Result<Value, String> {
+    let graph_step = graph_step.map(str::to_owned);
     let general = state
         .topic_store
         .general_scope()
@@ -146,48 +147,65 @@ pub(crate) async fn run_saved_workflow_for_slot(
         ),
         None => (workflow.topic_id, SessionRunBounds::default()),
     };
-    let run = start_run(
-        state.clone(),
-        topic_id,
-        session_id,
-        workflow.script_version_id,
-        workflow.inline_identity(),
-        workflow.source.clone(),
-        workflow.argument_schema.clone(),
-        None,
-        args,
-        WorkflowBudget::default(),
-        workflow.delivery_grant.clone(),
-        workflow.carrying_skill.clone(),
-        bounds.agent_ids,
-        bounds.task_definition_ids,
-        bounds.workflow_call_tools,
-        bounds.worker_placement,
-        Some(WorkflowRunModels {
-            catalogue_scope,
-            inherited: inherited_model,
-            graph_step: graph_step.map(str::to_owned),
-            ..Default::default()
-        }),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    // Until the run ends, the step owns it: a step that stops waiting —
-    // timed out, or its turn stopped — cancels it, so it neither holds a run
-    // slot nor delivers to no one later.
-    let mut owned = OwnedRun {
-        state: state.clone(),
-        run_id: Some(run.id),
-        session_id,
-    };
+    // The run is started on a task of its own, which hands back the guard
+    // that owns it. A step dropped while the run is still starting — its
+    // turn stopped between the run's record being written and its engine
+    // taking its cancellation — drops the handle, not the start: the start
+    // finishes, and the guard it returns is dropped with the output nobody
+    // reads, cancelling the launched run.
+    let starting = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let run = start_run(
+                state.clone(),
+                topic_id,
+                session_id,
+                workflow.script_version_id,
+                workflow.inline_identity(),
+                workflow.source.clone(),
+                workflow.argument_schema.clone(),
+                None,
+                args,
+                WorkflowBudget::default(),
+                workflow.delivery_grant.clone(),
+                workflow.carrying_skill.clone(),
+                bounds.agent_ids,
+                bounds.task_definition_ids,
+                bounds.workflow_call_tools,
+                bounds.worker_placement,
+                Some(WorkflowRunModels {
+                    catalogue_scope,
+                    inherited: inherited_model,
+                    graph_step,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            // Until the run ends, the step owns it: a step that stops waiting —
+            // timed out, or its turn stopped — cancels it, so it neither holds
+            // a run slot nor delivers to no one later.
+            Ok::<_, String>((
+                run.id,
+                OwnedRun {
+                    state,
+                    run_id: Some(run.id),
+                    session_id,
+                },
+            ))
+        }
+    });
+    let (run_id, mut owned) = starting
+        .await
+        .map_err(|error| format!("starting workflow '{name}' failed: {error}"))??;
     let started = std::time::Instant::now();
     loop {
         let record = state
             .storage
-            .get_workflow_run(run.id)
+            .get_workflow_run(run_id)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("run {} vanished", run.id))?;
+            .ok_or_else(|| format!("run {} vanished", run_id))?;
         match record.state.as_str() {
             "running" | "parked" => {}
             "completed" => {
@@ -206,7 +224,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
             return Err(format!(
                 "workflow '{name}' did not complete within {}s; the run {} is cancelled",
                 wait.as_secs(),
-                run.id
+                run_id
             ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
