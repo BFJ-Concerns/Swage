@@ -101,8 +101,10 @@ struct AnthropicThinkingConfig {
 /// gives each model (read 2026-12-08): `low`, `medium` and `high` on every
 /// model that takes effort, `max` on Opus 4.6 and later, Sonnet 4.6 and
 /// later and Haiku 5.5, and `xhigh` on the same models less Opus 4.6,
-/// Sonnet 4.6 and Mythos Preview. Opus 5.5 always thinks and refuses a
-/// disabled `thinking`. An id matches exactly or with a dated snapshot
+/// Sonnet 4.6 and Mythos Preview. Whether thinking can be switched off is
+/// the "disabled" column of the per-model table at
+/// platform.claude.com/docs/en/build-with-claude/thinking (read
+/// 2026-12-08): Fable, Mythos, Opus 5.5 and Sonnet 5.5 refuse it. An id matches exactly or with a dated snapshot
 /// suffix, as `anthropic_output_limit` matches it. `None` for a model the
 /// page does not list, whose effort the adapter cannot vouch for.
 pub(crate) fn model_effort_capability(model: &str) -> Option<EffortCapability> {
@@ -117,16 +119,16 @@ pub(crate) fn model_effort_capability(model: &str) -> Option<EffortCapability> {
     const TO_HIGH: &[Effort] = &[Effort::Low, Effort::Medium, Effort::High];
     // Longer ids first, so `claude-opus-5-5` is not read as `claude-opus-5`.
     const DOCUMENTED: &[(&str, &[Effort], bool)] = &[
-        ("claude-fable-5-2", TO_XHIGH_AND_MAX, true),
-        ("claude-mythos-5-2", TO_XHIGH_AND_MAX, true),
-        ("claude-fable-5-1", TO_XHIGH_AND_MAX, true),
-        ("claude-mythos-5-1", TO_XHIGH_AND_MAX, true),
-        ("claude-mythos-preview", TO_MAX, true),
-        ("claude-fable-5", TO_XHIGH_AND_MAX, true),
-        ("claude-mythos-5", TO_XHIGH_AND_MAX, true),
+        ("claude-fable-5-2", TO_XHIGH_AND_MAX, false),
+        ("claude-mythos-5-2", TO_XHIGH_AND_MAX, false),
+        ("claude-fable-5-1", TO_XHIGH_AND_MAX, false),
+        ("claude-mythos-5-1", TO_XHIGH_AND_MAX, false),
+        ("claude-mythos-preview", TO_MAX, false),
+        ("claude-fable-5", TO_XHIGH_AND_MAX, false),
+        ("claude-mythos-5", TO_XHIGH_AND_MAX, false),
         ("claude-opus-5-5", TO_XHIGH_AND_MAX, false),
         ("claude-opus-5", TO_XHIGH_AND_MAX, true),
-        ("claude-sonnet-5-5", TO_XHIGH_AND_MAX, true),
+        ("claude-sonnet-5-5", TO_XHIGH_AND_MAX, false),
         ("claude-sonnet-5", TO_XHIGH_AND_MAX, true),
         ("claude-haiku-5-5", TO_XHIGH_AND_MAX, true),
         ("claude-opus-4-8", TO_XHIGH_AND_MAX, true),
@@ -292,9 +294,12 @@ impl StatedOutputLimits {
 /// The two Anthropic request fields a resolved effort becomes. Adapters
 /// express the resolved `control` only — the intent has already been
 /// reconciled with the declared capability, so a level here is one the
-/// wire accepts.
+/// wire accepts. A level travels with adaptive thinking except on a model
+/// that refuses `"adaptive"` (Opus 4.5, per the thinking page's per-model
+/// table), where the level is sent alone.
 fn anthropic_effort_controls(
     control: EffortControl,
+    model: &str,
 ) -> (
     Option<AnthropicOutputConfig>,
     Option<AnthropicThinkingConfig>,
@@ -304,7 +309,7 @@ fn anthropic_effort_controls(
             Some(AnthropicOutputConfig {
                 effort: level.as_str(),
             }),
-            Some(AnthropicThinkingConfig {
+            accepts_adaptive_thinking(model).then_some(AnthropicThinkingConfig {
                 kind: "adaptive",
                 display: Some("omitted"),
             }),
@@ -318,6 +323,14 @@ fn anthropic_effort_controls(
         ),
         EffortControl::Budget { .. } | EffortControl::Omitted => (None, None),
     }
+}
+
+fn accepts_adaptive_thinking(model: &str) -> bool {
+    const REFUSES_ADAPTIVE: &[&str] = &["claude-opus-4-5", "claude-opus-4-5@20251101"];
+    let model = model.trim().to_ascii_lowercase();
+    !REFUSES_ADAPTIVE
+        .iter()
+        .any(|id| matches_anthropic_model_id(&model, id))
 }
 
 /// Request body for POST /v1/messages/count_tokens — the messages-request
@@ -1358,7 +1371,7 @@ impl AnthropicProvider {
         let (output_config, thinking) = request
             .effort
             .as_ref()
-            .map(|effort| anthropic_effort_controls(effort.control))
+            .map(|effort| anthropic_effort_controls(effort.control, &model))
             .unwrap_or((None, None));
         let max_tokens = self.max_tokens_for(request.max_tokens, &model);
         MessagesRequest {
@@ -2712,16 +2725,22 @@ mod tests {
             Effort::Max,
         ];
         for (model, expected, expected_disable) in [
-            ("claude-fable-5-2", &to_xhigh_and_max, true),
+            ("claude-fable-5-2", &to_xhigh_and_max, false),
+            ("claude-fable-5-1", &to_xhigh_and_max, false),
+            ("claude-fable-5", &to_xhigh_and_max, false),
+            ("claude-mythos-5-2", &to_xhigh_and_max, false),
+            ("claude-mythos-5-1", &to_xhigh_and_max, false),
+            ("claude-mythos-5", &to_xhigh_and_max, false),
             ("claude-opus-5-5", &to_xhigh_and_max, false),
             ("claude-opus-5", &to_xhigh_and_max, true),
             ("claude-opus-5-20261001", &to_xhigh_and_max, true),
-            ("claude-sonnet-5-5", &to_xhigh_and_max, true),
+            ("claude-sonnet-5-5", &to_xhigh_and_max, false),
+            ("claude-sonnet-5", &to_xhigh_and_max, true),
             ("claude-haiku-5-5", &to_xhigh_and_max, true),
             ("claude-opus-4-7", &to_xhigh_and_max, true),
             ("claude-opus-4-6", &to_max, true),
             ("claude-sonnet-4-6", &to_max, true),
-            ("claude-mythos-preview", &to_max, true),
+            ("claude-mythos-preview", &to_max, false),
             ("claude-opus-4-5-20251101", &to_high, true),
         ] {
             let capability = model_effort_capability(model).unwrap();
@@ -2737,7 +2756,7 @@ mod tests {
             levels.sort();
             assert_eq!(&levels, expected, "{model}");
             for level in levels {
-                let (output_config, _) = anthropic_effort_controls(EffortControl::Level { level });
+                let (output_config, _) = anthropic_effort_controls(EffortControl::Level { level }, model);
                 assert_eq!(
                     output_config.map(|config| config.effort),
                     Some(level.as_str()),
@@ -2747,6 +2766,22 @@ mod tests {
         }
         for model in ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-3-7-sonnet"] {
             assert!(model_effort_capability(model).is_none(), "{model}");
+        }
+    }
+
+    /// Opus 4.5 refuses `thinking: {type: "adaptive"}`, so its level is
+    /// sent without it; a model that takes adaptive thinking gets both.
+    #[test]
+    fn a_level_goes_without_adaptive_thinking_where_the_model_refuses_it() {
+        for (model, adaptive) in [("claude-opus-4-5-20251101", false), ("claude-opus-4-6", true)] {
+            let provider = AnthropicProvider::new("key", model);
+            let body = serde_json::to_value(provider.build_request_for_completion(
+                &effort_request(Some(resolved_for(model, Effort::Medium))),
+                false,
+            ))
+            .unwrap();
+            assert_eq!(body["output_config"]["effort"], "medium", "{model}");
+            assert_eq!(body.get("thinking").is_some(), adaptive, "{model}");
         }
     }
 
