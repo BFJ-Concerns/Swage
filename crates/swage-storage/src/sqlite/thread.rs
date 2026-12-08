@@ -1654,6 +1654,74 @@ mod tests {
             notices_on_branch_from(ids[1]).await,
             vec!["the lookup step failed".to_owned()]
         );
+
+        // A turn that settles without a reply keeps its notices on a branch
+        // from a later message, and leaves them behind on a branch from its
+        // own request, which predates its ending.
+        let unanswered = storage
+            .create_turn(NewTurn {
+                thread_id: parent.id,
+                agent_id: "agent-1".into(),
+                state: TurnState::Processing,
+                user_input: Some("ask again".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let mut later = Vec::new();
+        for (position, turn_id, content) in [
+            (2, unanswered.id, "ask again"),
+            (3, turn.id, "and once more"),
+        ] {
+            if position == 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                storage
+                    .append_step_failure_notice(unanswered.id, "the check step failed")
+                    .await
+                    .unwrap();
+                storage
+                    .update_turn_state(unanswered.id, TurnState::Failed)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let message = storage
+                .create_message(NewMessage {
+                    thread_id: parent.id,
+                    attachments: Vec::new(),
+                    turn_id: Some(turn_id),
+                    role: Role::User,
+                    origin: crate::model::MessageOrigin::User,
+                    delivered: false,
+                    content: content.into(),
+                    position,
+                    agent_id: "agent-1".into(),
+                })
+                .await
+                .unwrap();
+            later.push(message.id);
+        }
+        let unanswered_notices_on_branch_from = async |message_id| {
+            let branch = storage
+                .create_branch(parent.id, message_id, false)
+                .await
+                .unwrap();
+            storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|copy| copy.user_input.as_deref() == Some("ask again"))
+                .map(|copy| copy.step_failure_notices)
+        };
+        assert_eq!(
+            unanswered_notices_on_branch_from(later[0]).await,
+            Some(Vec::new())
+        );
+        assert_eq!(
+            unanswered_notices_on_branch_from(later[1]).await,
+            Some(vec!["the check step failed".to_owned()])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
