@@ -4557,8 +4557,21 @@
       "type": "object"
     },
     "PluginServiceState": {
-      "description": "Whether the plugin's isolate is up.",
+      "description": "Whether an installed plugin has a revision available to serve calls.",
       "oneOf": [
+        {
+          "description": "The plugin has saved revisions but none is active.",
+          "properties": {
+            "state": {
+              "const": "inactive",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
         {
           "description": "The isolate serves calls — or, for a process plugin, the gateway\nstarts a session's process on its first call.",
           "properties": {
@@ -4722,17 +4735,21 @@
           "type": "string"
         },
         "profile": {
-          "description": "How the plugin runs: `isolate` (a script in a V8 isolate the kernel\nbuilds) or `process` (a process the gateway brokers per session).",
-          "type": "string"
+          "description": "How the plugin runs: `isolate` (a script in a V8 isolate the kernel\nbuilds) or `process` (a process the gateway brokers per session).\nAbsent when no revision is active.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "provenance": {
           "$ref": "#/$defs/PluginProvenance",
-          "description": "The active revision's provenance."
+          "description": "The provenance of the revision described by `revision`."
         },
         "provides": {
           "$ref": "#/$defs/PluginProvides"
         },
         "revision": {
+          "description": "The active revision number, or the highest saved revision number.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -4768,7 +4785,7 @@
           "type": "array"
         },
         "version": {
-          "description": "The active revision's version.",
+          "description": "The version of the active revision, or the latest saved revision.",
           "type": "string"
         }
       },
@@ -4787,7 +4804,6 @@
         "enabled_topics",
         "disabled_topics",
         "service",
-        "profile",
         "sessions"
       ],
       "type": "object"

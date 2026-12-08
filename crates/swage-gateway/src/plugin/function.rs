@@ -108,12 +108,12 @@ impl PluginService {
     pub(crate) fn scoped_functions(&self, topic_id: Option<Uuid>) -> ScopedFunctions {
         let mut by_function = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (owner, plugin) in self.read().iter() {
-            if plugin.eligible_execution(topic_id).is_some() {
-                for function in Function::provided_by(&plugin.manifest) {
+            if let Some((active, _)) = plugin.eligible_execution(topic_id) {
+                for function in Function::provided_by(&active.manifest) {
                     by_function
                         .entry(function)
                         .or_default()
-                        .insert(owner.clone(), plugin.active.revision);
+                        .insert(owner.clone(), active.record.revision);
                 }
             }
         }
@@ -210,13 +210,13 @@ impl FunctionBinding {
     ) -> Option<T> {
         let installed = plugins.read();
         let plugin = installed.get(&self.owner)?;
-        let execution = plugin.eligible_execution(self.topic_id)?;
-        if plugin.active.revision != self.revision
-            || !Function::provided_by(&plugin.manifest).any(|function| function == self.function)
+        let (active, execution) = plugin.eligible_execution(self.topic_id)?;
+        if active.record.revision != self.revision
+            || !Function::provided_by(&active.manifest).any(|function| function == self.function)
         {
             return None;
         }
-        project(&self.function, &plugin.manifest, execution)
+        project(&self.function, &active.manifest, execution)
     }
 
     /// Materialise the tool for one use. A provider round likewise holds one
@@ -248,9 +248,10 @@ impl PluginService {
     pub(crate) fn serving_tool_names(&self) -> Vec<String> {
         self.read()
             .values()
-            .filter(|plugin| plugin.execution.is_ok())
-            .flat_map(|plugin| {
-                plugin
+            .filter_map(|plugin| plugin.active.as_ref())
+            .filter(|active| active.execution.is_ok())
+            .flat_map(|active| {
+                active
                     .manifest
                     .provides
                     .tools
@@ -337,11 +338,12 @@ impl PluginService {
     pub(crate) fn attached_hook_mode(&self, attachment: &HookAttachment) -> Option<String> {
         let installed = self.read();
         let plugin = installed.get(&attachment.plugin)?;
-        let Ok(Execution::Isolate(_)) = &plugin.execution else {
+        let active = plugin.active.as_ref()?;
+        let Ok(Execution::Isolate(_)) = &active.execution else {
             return None;
         };
         hook_declaration(
-            &plugin.manifest,
+            &active.manifest,
             attachment.point,
             attachment.variant_location().as_deref(),
         )
@@ -356,11 +358,11 @@ impl PluginService {
     ) -> Option<HookBinding> {
         let installed = self.read();
         let plugin = installed.get(owner)?;
-        let Execution::Isolate(runtime) = plugin.eligible_execution(topic_id)? else {
+        let (active, Execution::Isolate(runtime)) = plugin.eligible_execution(topic_id)? else {
             return None;
         };
         let declared = hook_declaration(
-            &plugin.manifest,
+            &active.manifest,
             attachment.point,
             attachment.variant_location().as_deref(),
         )?;
@@ -369,7 +371,7 @@ impl PluginService {
         }
         Some(HookBinding {
             owner: owner.to_owned(),
-            revision: plugin.active.revision,
+            revision: active.record.revision,
             runtime: std::sync::Arc::clone(runtime),
         })
     }
@@ -390,17 +392,18 @@ impl PluginService {
             .read()
             .iter()
             .filter_map(|(owner, plugin)| {
-                let Execution::Isolate(runtime) = plugin.eligible_execution(topic_id)? else {
+                let (active, Execution::Isolate(runtime)) = plugin.eligible_execution(topic_id)?
+                else {
                     return None;
                 };
                 let declared =
-                    hook_declaration(&plugin.manifest, attachment.point, Some(location))?;
+                    hook_declaration(&active.manifest, attachment.point, Some(location))?;
                 attachment.mode.accepts_declaration(declared).then(|| {
                     (
                         owner.clone(),
                         HookBinding {
                             owner: owner.clone(),
-                            revision: plugin.active.revision,
+                            revision: active.record.revision,
                             runtime: runtime.clone(),
                         },
                     )
@@ -484,7 +487,10 @@ pub(super) fn validate_functions(
         if *owner == manifest.name {
             continue;
         }
-        let other = &plugin.manifest;
+        let Some(active) = &plugin.active else {
+            continue;
+        };
+        let other = &active.manifest;
         for existing in Function::provided_by(other) {
             for function in functions
                 .iter()

@@ -220,6 +220,11 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- Plugin installs use saved revision history to choose the next number and
+  preserve existing packages if an install fails. Settings → Plugins and
+  `GET /api/plugins` show plugins with no active revision, including their
+  saved history.
+
 - Failed workflow workers count their reported tokens against the run's
   budget, including when worktree completion fails. Workers that fail
   before calling a provider leave the budget complete.
