@@ -475,12 +475,14 @@ async fn audit_events_mask_scalar_metadata_as_values() {
         .create_audit_event(event("document", None, json!(r#"{"token":"sample"}"#)))
         .await
         .unwrap();
-    assert!(
-        !document.metadata.to_string().contains("sample"),
-        "{}",
-        document.metadata
-    );
-    assert_eq!(storage.list_audit_events().await.unwrap().len(), 2);
+    // The string still holds a document: the marker, as a JSON string.
+    assert_eq!(document.metadata, json!(r#""[REDACTED_SECRET]""#));
+    let unrelated = storage
+        .create_audit_event(event("unrelated", None, json!(654_321)))
+        .await
+        .unwrap();
+    assert_eq!(unrelated.metadata, json!(654_321));
+    assert_eq!(storage.list_audit_events().await.unwrap().len(), 3);
 }
 
 /// A media type is read from the event's text, so a registered value it
@@ -523,4 +525,33 @@ async fn audit_payloads_keep_repeated_unfinished_prefixes_inline() {
         .unwrap();
     assert_eq!(created.metadata, metadata);
     assert_eq!(counts(&storage).await, (0, 0));
+}
+
+/// A body that is not taken out can end in the `data` of the next URL's
+/// scheme, and that next URL is still packed.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_payloads_pack_a_url_that_follows_a_rejected_body() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let image = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(vec![5; MIN_PAYLOAD_BYTES])
+    );
+    // Too short, empty, and long but not decodable.
+    let rejected = [
+        "data:text/plain;base64,QUJD".to_owned(),
+        "data:;base64,".to_owned(),
+        format!(
+            "data:text/plain;base64,{}",
+            "A".repeat(MIN_PAYLOAD_BYTES * 2 + 1)
+        ),
+    ];
+    for (index, prefix) in rejected.iter().enumerate() {
+        let metadata = json!(format!("{prefix}{image}"));
+        let created = storage
+            .create_audit_event(event(&format!("after-{index}"), None, metadata.clone()))
+            .await
+            .unwrap();
+        assert_eq!(created.metadata, metadata);
+        assert_eq!(counts(&storage).await, (1, index as i64 + 1), "{prefix}");
+    }
 }

@@ -3,8 +3,10 @@
 //! The Rust audit writer masks an event's metadata, then moves each base64
 //! `data:` URL body of at least [`MIN_PAYLOAD_BYTES`] decoded into
 //! `audit_payloads`, keyed by the SHA-256 of its bytes, and records where it
-//! was in `audit_payload_refs`. Packing happens only in that writer: an
-//! event a schema trigger writes stays inline whatever its size.
+//! was in `audit_payload_refs`. It keeps the event whole instead when taking
+//! a body out would join the text around it into a registered value. Packing
+//! happens only in that writer: an event a schema trigger writes stays inline
+//! whatever its size.
 
 use std::{collections::BTreeMap, fmt::Write as _};
 
@@ -191,7 +193,6 @@ fn compact_string(text: &mut String, pointer: &str, packed: &mut PackedMetadata)
                 continue;
             }
         };
-        search_from = url.body_end;
         let encoded = &text[url.body_start..url.body_end];
         let body = encoded.trim_end_matches('=');
         let padding = encoded.len() - body.len();
@@ -200,12 +201,14 @@ fn compact_string(text: &mut String, pointer: &str, packed: &mut PackedMetadata)
         } else {
             &STANDARD
         };
-        let Ok(decoded) = decoder.decode(encoded) else {
-            continue;
+        let decoded = match decoder.decode(encoded) {
+            Ok(decoded) if decoded.len() >= MIN_PAYLOAD_BYTES => decoded,
+            _ => {
+                search_from = resume_after_rejected_body(url.body_start, url.body_end);
+                continue;
+            }
         };
-        if decoded.len() < MIN_PAYLOAD_BYTES {
-            continue;
-        }
+        search_from = url.body_end;
         let mut digest = String::with_capacity(64);
         for byte in Sha256::digest(&decoded) {
             write!(digest, "{byte:02x}").expect("writing to a String cannot fail");
@@ -277,8 +280,10 @@ impl DataUrl {
             .take_while(|byte| **byte == b'=')
             .count();
         if body_len + padding < MIN_PAYLOAD_BYTES.div_ceil(3) * 4 - 2 {
-            // A base64 body holds no `:`, so no URL starts inside it.
-            return Err(body_start + body_len);
+            return Err(resume_after_rejected_body(
+                body_start,
+                body_start + body_len + padding,
+            ));
         }
         let media_type = media
             .split(';')
@@ -292,6 +297,13 @@ impl DataUrl {
             body_end: body_start + body_len + padding,
         })
     }
+}
+
+/// Where to search on from after a body that is not taken out. A body holds
+/// no `:`, so a later URL can start inside it only with the `data` of its
+/// scheme as the body's last four characters.
+fn resume_after_rejected_body(body_start: usize, body_end: usize) -> usize {
+    body_end.saturating_sub(4).max(body_start)
 }
 
 struct StoredReference {
