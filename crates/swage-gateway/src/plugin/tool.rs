@@ -191,7 +191,6 @@ impl Tool for PluginTool {
                 name: self.name().to_owned(),
                 turn_id: ctx.turn_id(),
                 parent_call_id: Some(call_id.clone()),
-                default_model: None,
             },
         });
         let context = InvocationContext {
@@ -283,16 +282,17 @@ impl PluginHost for GatewayPluginHost {
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
         let config = self
             .completion_config
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| HostCallFailure {
                 name: "HostUnavailableError".to_owned(),
                 message: "the conversation's model configuration is unavailable".to_owned(),
             })?;
-        completion::complete_for_conversation(
+        completion::complete(
             &self.state,
-            config,
+            Arc::clone(config),
             &self.lifetime,
             &self.caller,
+            None,
             request,
         )
         .await

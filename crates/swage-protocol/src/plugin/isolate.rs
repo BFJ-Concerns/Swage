@@ -97,6 +97,7 @@ pub struct PluginCompletionMessage {
 #[ts(optional_fields = nullable)]
 pub struct PluginCompletionRequest {
     pub messages: Vec<PluginCompletionMessage>,
+    /// Catalogue key or unique alias. Omit to use the conversation's model.
     pub model: Option<String>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,

@@ -640,12 +640,15 @@ async fn curator_body(
     );
     match crate::plugin::slot::slot_for_plugin(state, &draw.name, &context, Some(topic_id)) {
         Ok(mut slot) => {
+            // The curator body can name a catalogue model before it starts
+            // the turn that selects the conversation's model.
+            let mut config = config.clone();
+            config.models.default.clear();
             slot.serve_turn(&crate::plugin::slot::ServingTurn {
                 turn_id,
                 topic_id,
                 graph_revision: graph.revision,
-                default_model: None,
-                session_model: None,
+                config: Arc::new(config),
                 stop: None,
             });
             served.served = format!("plugin {}", slot.plugin);

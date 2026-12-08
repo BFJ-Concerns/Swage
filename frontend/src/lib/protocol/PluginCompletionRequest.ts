@@ -5,4 +5,8 @@ import type { PluginCompletionMessage } from "./PluginCompletionMessage";
  * Request for a plain model completion. Omitted or null generation
  * options use the session provider's defaults.
  */
-export type PluginCompletionRequest = { messages: Array<PluginCompletionMessage>, model?: string | null, max_tokens?: number | null, temperature?: number | null, };
+export type PluginCompletionRequest = { messages: Array<PluginCompletionMessage>,
+/**
+ * Catalogue key or unique alias. Omit to use the conversation's model.
+ */
+model?: string | null, max_tokens?: number | null, temperature?: number | null, };

@@ -97,9 +97,7 @@ pub(in crate::turn) async fn apply_succession(
         turn_id: turn.turn_id,
         topic_id: turn.topic_id,
         graph_revision: turn.graph.revision,
-        default_model: Some(turn.config.default_model_id().to_owned())
-            .filter(|model| !model.is_empty()),
-        session_model: turn.config.session_model(),
+        config: Arc::new(turn.config.clone()),
         stop: turn.stop.cloned(),
     };
     summariser.use_provider(turn.state, &provider);
@@ -121,6 +119,7 @@ pub(in crate::turn) async fn apply_succession(
         .await;
         for shadow in &mut shadows {
             shadow.summariser.use_provider(turn.state, &provider);
+            shadow.summariser.serve_turn(&serving);
         }
     }
     let diagnosis_models = diagnosis_models(turn.config);
@@ -429,10 +428,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
         mut input: Self::Input,
     ) -> Result<Self::Input, Self::Error> {
         let mut value = succession::summary_request_record(&input);
-        let input_model = match &call.step.filler {
-            StepFiller::Workflow { .. } => self.visit.model_key.clone(),
-            _ => input.model.clone(),
-        };
+        let input_model = self.visit.model_key.clone();
         value["model"] = json!(input_model);
         self.transform(
             call,

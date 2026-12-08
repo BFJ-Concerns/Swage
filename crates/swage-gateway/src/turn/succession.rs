@@ -195,7 +195,7 @@ impl Summariser {
     ) -> Result<String, SuccessionError> {
         match self {
             Self::Builtin => succession::complete_summary(provider, completion, calls).await,
-            Self::Plugin(slot) => slot.summarise(completion, calls).await,
+            Self::Plugin(slot) => slot.summarise(completion, model_key, calls).await,
             Self::Workflow {
                 name,
                 state,
