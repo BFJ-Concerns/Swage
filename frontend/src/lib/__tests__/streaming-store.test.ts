@@ -131,6 +131,36 @@ describe("reconnect reconciliation", () => {
     expect(store.streamedContent).toBe("");
   });
 
+  it("streams a turn another route starts after its predecessor settled from the record", () => {
+    const messages: MessageView[] = [{
+      role: "assistant", content: "Recovered response", timestamp: "2026-08-24T10:00:00Z",
+      turn_state: "completed", turn_id: "recovered-turn",
+    }];
+    const appendAssistantMessage = vi.fn();
+    const store = createStreamingStore({ conversationStore: {
+      get activeConversation() { return { id: "conv-1", messages }; },
+      appendOptimisticUserMessage: () => {}, appendAssistantMessage,
+    } });
+    store.startTurn("Continue the recovered turn");
+    const generation = store.activeTurnGeneration;
+    store.handleServerEvent({ type: "context_assembled", turn_id: "recovered-turn", report: {} as never }, "conv-1");
+    store.reconcileAfterReconnect(generation, "conv-1", messages, [], false);
+    store.handleServerEvent({ type: "token", content: "late" }, "conv-1");
+    expect(store.streamFor("conv-1").streamedContent).toBe("");
+
+    // A script's socket turn carries no client id; its start alone marks the new output.
+    store.handleServerEvent({ type: "turn_started", turn_id: "script-turn", thread_id: "root-1" }, "conv-1");
+    store.handleServerEvent({ type: "tool_start", call_id: "call-1", tool: "shell", arguments: {} }, "conv-1");
+    store.handleServerEvent({ type: "token", content: "Script reply" }, "conv-1");
+    expect(store.streamFor("conv-1").isStreaming).toBe(true);
+    expect(store.streamFor("conv-1").streamedContent).toBe("Script reply");
+    expect(store.streamFor("conv-1").activeToolCalls).toHaveLength(1);
+    store.handleServerEvent({ type: "turn_complete", turn_id: "script-turn" }, "conv-1");
+    expect(appendAssistantMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ content: "Script reply", turn_id: "script-turn" }), "conv-1",
+    );
+  });
+
   it("keeps a sent request visible when recovery reads before the gateway records it", () => {
     let messages: MessageView[] = [{
       role: "assistant", content: "Previous completed reply",
@@ -1712,10 +1742,15 @@ describe("an undeliverable message beside a turn this tab only reads", () => {
     });
     store.startTurn("Follow-up");
     expect(sendMessage).toHaveBeenCalled();
-    store.handleServerEvent({ type: "error", code: "not_connected", message: "Not connected to the conversation — the message was not sent." }, "other-tab");
+    const message = "Not connected to the conversation — the message was not sent.";
+    store.handleServerEvent({
+      type: "error", code: "not_connected", message, deliveryClientId: sendMessage.mock.lastCall![5],
+    }, "other-tab");
     expect(settleUnansweredRequest).not.toHaveBeenCalled();
-    expect(store.streamFor!("other-tab").isStreaming).toBe(true);
-    expect(store.streamFor!("other-tab").turnError?.code).toBe("not_connected");
+    const stream = store.streamFor("other-tab");
+    expect(stream.isStreaming).toBe(true);
+    expect(stream.turnError).toBeNull();
+    expect(stream.waitingSends).toEqual([expect.objectContaining({ content: "Follow-up", unconfirmed: message })]);
   });
 
   it("still ends a send this tab started", () => {
@@ -1879,5 +1914,114 @@ describe("approval card", () => {
     expect(store.streamFor!("conv").pendingApproval).toBeNull();
     store.handleServerEvent(actionQuestion("still-waiting", "reply"), "conv");
     expect(store.streamFor!("conv").pendingApproval?.approval_id).toBe("still-waiting");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Messages sent while a turn runs
+// ---------------------------------------------------------------------------
+
+describe("a message sent while a turn runs", () => {
+  function runningTurn() {
+    const conversation = createMockConversationStore();
+    const conversationStore = {
+      ...conversation,
+      activeConversation: { ...conversation.activeConversation, id: "conv-1" },
+      appendQueuedMessage: vi.fn(),
+    };
+    const connection = createMockConnectionStore();
+    const store = createStreamingStore({ conversationStore, connectionStore: connection });
+    store.startTurn("First request");
+    const first = connection.sendMessage.mock.lastCall![5];
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first }, "conv-1");
+    store.startTurn("Follow-up");
+    const clientId = connection.sendMessage.mock.lastCall![5]!;
+    return { store, conversation, conversationStore, connection, clientId };
+  }
+
+  it("waits in view until the gateway announces it queued", () => {
+    const { store, conversation, conversationStore, clientId } = runningTurn();
+    expect(store.streamFor("conv-1").waitingSends).toEqual([
+      expect.objectContaining({ client_id: clientId, content: "Follow-up", thread_id: null }),
+    ]);
+    expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
+    expect(conversation.getMessages().map((message) => message.content)).toEqual(["First request"]);
+
+    const queued = {
+      id: "queued-1", client_id: clientId, thread_id: "root-1", origin: "user" as const,
+      content: "Follow-up", queued_at: "2026-12-08T00:00:00Z",
+    };
+    store.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued }, "conv-1");
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+    expect(conversationStore.appendQueuedMessage).toHaveBeenCalledWith(queued, "conv-1");
+  });
+
+  it("becomes the request of the turn it starts", () => {
+    const { store, conversation, clientId } = runningTurn();
+    store.handleServerEvent({ type: "turn_complete", turn_id: "turn-1" }, "conv-1");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-2", thread_id: "root-1", client_id: clientId }, "conv-1");
+    store.handleServerEvent({ type: "token", content: "Answer" }, "conv-1");
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+    expect(conversation.appendOptimisticUserMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ client_id: clientId, content: "Follow-up", thread_id: "root-1" }), "conv-1",
+    );
+    expect(store.streamFor("conv-1").isStreaming).toBe(true);
+    expect(store.streamFor("conv-1").streamedContent).toBe("Answer");
+  });
+
+  it("marks only the follow-up whose delivery failed while a reply streams", () => {
+    const { store, connection, clientId: earlierId } = runningTurn();
+    store.handleServerEvent({ type: "token", content: "Partial" }, "conv-1");
+    store.startTurn("Another follow-up");
+    const deliveryClientId = connection.sendMessage.mock.lastCall![5];
+    const message = "Not connected to the conversation — the message was not sent.";
+    store.handleServerEvent({ type: "error", code: "not_connected", message, deliveryClientId }, "conv-1");
+    store.handleServerEvent({
+      type: "error", code: "not_connected", message, deliveryClientId: "unknown-send",
+    }, "conv-1");
+    const stream = store.streamFor("conv-1");
+    expect(stream.waitingSends).toEqual([
+      expect.objectContaining({ client_id: earlierId, content: "Follow-up" }),
+      expect.objectContaining({ client_id: deliveryClientId, content: "Another follow-up", unconfirmed: message }),
+    ]);
+    expect(stream.waitingSends[0]).not.toHaveProperty("unconfirmed");
+    expect(stream.turnError).toBeNull();
+    expect(stream.isStreaming).toBe(true);
+    expect(stream.streamedContent).toBe("Partial");
+  });
+
+  it("settles a send from the shared queue in a read of another thread", () => {
+    const { store, clientId } = runningTurn();
+    store.reconcileWaitingSends("conv-1", "branch-1", [], [{
+      id: "queued-1", client_id: clientId, thread_id: "root-1", origin: "user",
+      content: "Follow-up", queued_at: "2026-12-08T00:00:00Z",
+    }], false);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+  });
+
+  it("settles against the gateway's record after reconnecting", () => {
+    const { store, clientId } = runningTurn();
+    const idle: MessageView[] = [{
+      role: "assistant", content: "Done", timestamp: "2026-12-08T00:00:00Z", turn_state: "completed", turn_id: "turn-1",
+    }];
+    const running: MessageView[] = [{ ...idle[0], turn_state: "processing" }];
+
+    store.reconcileWaitingSends("conv-1", "branch-1", idle, [], true);
+    expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
+    store.reconcileWaitingSends("conv-1", null, running, [], true);
+    expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
+    store.reconcileWaitingSends("conv-1", null, idle, [], false);
+    expect(store.streamFor("conv-1").waitingSends[0]).not.toHaveProperty("unconfirmed");
+
+    store.reconcileWaitingSends("conv-1", null, idle, [], true);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([expect.objectContaining({
+      content: "Follow-up", unconfirmed: "The gateway has no record of this message after reconnecting.",
+    })]);
+
+    store.reconcileWaitingSends("conv-1", null, [...idle, {
+      id: "request-2", client_id: clientId, role: "user", content: "Follow-up",
+      timestamp: "2026-12-08T00:00:01Z", turn_state: "completed", turn_id: "turn-2",
+    }], [], true);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
   });
 });

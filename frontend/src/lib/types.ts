@@ -270,7 +270,10 @@ export function isKnownServerEventType(type: string): type is KnownServerEventTy
 }
 
 export type UnknownServerEvent = Extract<WireServerEvent, { type: "unknown" }>;
-export type ServerEvent = WireServerEvent;
+// The browser attaches the failed submission's ID to its local delivery error.
+export type ServerEvent =
+  | Exclude<WireServerEvent, { type: "error" }>
+  | (Extract<WireServerEvent, { type: "error" }> & { deliveryClientId?: string });
 // -------------------------------------------------------------------------
 // Connection state
 // -------------------------------------------------------------------------

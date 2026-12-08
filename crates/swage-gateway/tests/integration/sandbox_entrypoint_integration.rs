@@ -1,26 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
 use serde_json::json;
-use swage_core::{CompletionRequest, CompletionResponse, FinishReason, SandboxError};
-use swage_sandbox::llm_handler::HostLlmHandler;
+use swage_core::SandboxError;
 use swage_sandbox::{BubblewrapSandbox, FallbackSandbox, Sandbox, SandboxConfig, find_bwrap};
 
 use crate::support::ProcessEnvGuard;
-
-fn test_llm_handler() -> HostLlmHandler {
-    HostLlmHandler::new(|_req: CompletionRequest| async {
-        Ok(CompletionResponse {
-            content: "ok".into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
-            finish_reason: FinishReason::Stop,
-            provider_stop_reason: None,
-            cost: None,
-            model: None,
-        })
-    })
-}
 
 fn test_config(temp_dir: &tempfile::TempDir) -> SandboxConfig {
     SandboxConfig::builder()
@@ -42,7 +26,7 @@ async fn bubblewrap_sandbox_real_binary_runs_git_and_standard_device_io_through_
 
     let mut env_guard = ProcessEnvGuard::new();
     let temp_dir = tempfile::tempdir().unwrap();
-    let mut sandbox = BubblewrapSandbox::new(test_config(&temp_dir), test_llm_handler());
+    let mut sandbox = BubblewrapSandbox::new(test_config(&temp_dir));
 
     env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
 
@@ -251,12 +235,10 @@ async fn bubblewrap_sandbox_reads_broadly_masks_private_paths_and_reaches_the_ne
         .build()
         .unwrap();
     env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
-    let mut sandbox = BubblewrapSandbox::new(config, test_llm_handler()).with_egress(
-        swage_sandbox::EgressSetup {
-            policy: std::sync::Arc::new(OnlyPort(port)),
-            recorder: recorded.clone(),
-        },
-    );
+    let mut sandbox = BubblewrapSandbox::new(config).with_egress(swage_sandbox::EgressSetup {
+        policy: std::sync::Arc::new(OnlyPort(port)),
+        recorder: recorded.clone(),
+    });
     sandbox.spawn_agent().await.unwrap();
 
     let shell = |command: String| {
@@ -375,7 +357,7 @@ async fn bubblewrap_sandbox_reads_broadly_masks_private_paths_and_reaches_the_ne
 async fn fallback_sandbox_real_binary_strips_credentials_from_child_env() {
     let mut env_guard = ProcessEnvGuard::new();
     let temp_dir = tempfile::tempdir().unwrap();
-    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir), test_llm_handler());
+    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir));
 
     env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
     env_guard.set_var("OPENAI_API_KEY", "sk-test-host-key");
@@ -404,7 +386,7 @@ async fn fallback_sandbox_real_binary_runs_workspace_tools() {
     let mut env_guard = ProcessEnvGuard::new();
     let temp_dir = tempfile::tempdir().unwrap();
     std::fs::write(temp_dir.path().join("note.txt"), "hello from sandbox").unwrap();
-    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir), test_llm_handler());
+    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir));
 
     env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
 
@@ -460,7 +442,7 @@ async fn fallback_sandbox_real_binary_honours_the_tool_output_limit() {
         })
         .build()
         .unwrap();
-    let mut sandbox = FallbackSandbox::new(config, test_llm_handler());
+    let mut sandbox = FallbackSandbox::new(config);
     env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
     sandbox.spawn_agent().await.unwrap();
 
@@ -482,7 +464,7 @@ async fn fallback_sandbox_real_binary_honours_the_tool_output_limit() {
 async fn fallback_sandbox_real_binary_rejects_oversized_ipc_payloads() {
     let mut env_guard = ProcessEnvGuard::new();
     let temp_dir = tempfile::tempdir().unwrap();
-    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir), test_llm_handler());
+    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir));
 
     env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
 
@@ -613,7 +595,7 @@ async fn bubblewrap_sandbox_real_binary_stops_abandoned_shell_command() {
 
     let mut env_guard = ProcessEnvGuard::new();
     let temp_dir = tempfile::tempdir().unwrap();
-    let mut sandbox = BubblewrapSandbox::new(test_config(&temp_dir), test_llm_handler());
+    let mut sandbox = BubblewrapSandbox::new(test_config(&temp_dir));
     env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
     sandbox.spawn_agent().await.unwrap();
 
@@ -627,7 +609,7 @@ async fn bubblewrap_sandbox_real_binary_stops_abandoned_shell_command() {
 async fn fallback_sandbox_real_binary_stops_abandoned_shell_command() {
     let mut env_guard = ProcessEnvGuard::new();
     let temp_dir = tempfile::tempdir().unwrap();
-    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir), test_llm_handler());
+    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir));
     env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
     sandbox.spawn_agent().await.unwrap();
 
@@ -650,12 +632,9 @@ async fn native_file_mutations_in_sandbox_child_refuse_without_attachment_author
         // The working directory is deliberately writable at the OS boundary:
         // only the tool's missing attachment authority can refuse this write.
         let mut sandbox: Box<dyn Sandbox> = if bubblewrap {
-            Box::new(BubblewrapSandbox::new(
-                test_config(&root),
-                test_llm_handler(),
-            ))
+            Box::new(BubblewrapSandbox::new(test_config(&root)))
         } else {
-            Box::new(FallbackSandbox::new(test_config(&root), test_llm_handler()))
+            Box::new(FallbackSandbox::new(test_config(&root)))
         };
         sandbox.spawn_agent().await.unwrap();
         let write = sandbox
@@ -758,7 +737,7 @@ async fn fallback_sandbox_real_binary_uses_configured_shell_timeout_then_serves_
             .tool_runtime(runtime)
             .build()
             .unwrap();
-        let mut sandbox = FallbackSandbox::new(config, test_llm_handler());
+        let mut sandbox = FallbackSandbox::new(config);
         sandbox.spawn_agent().await.unwrap();
         assert_configured_shell_timeout(&sandbox, root.path(), seconds).await;
     }
@@ -800,7 +779,7 @@ async fn bubblewrap_sandbox_real_binary_uses_configured_shell_timeout_then_serve
             .tool_runtime(runtime)
             .build()
             .unwrap();
-        let mut sandbox = BubblewrapSandbox::new(config, test_llm_handler());
+        let mut sandbox = BubblewrapSandbox::new(config);
         sandbox.spawn_agent().await.unwrap();
         assert_configured_shell_timeout(&sandbox, root.path(), seconds).await;
     }
@@ -904,7 +883,7 @@ async fn regression_read_only_workspace_shell_returns_output_and_readable_runtim
         .build()
         .unwrap();
     env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
-    let mut sandbox = BubblewrapSandbox::new(config, test_llm_handler());
+    let mut sandbox = BubblewrapSandbox::new(config);
     sandbox.spawn_agent().await.unwrap();
     let result = sandbox
         .execute_tool("shell", json!({"command":"ls -la; seq 1 30000"}))

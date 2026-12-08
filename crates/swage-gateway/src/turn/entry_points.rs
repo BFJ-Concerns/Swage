@@ -74,13 +74,13 @@ pub(crate) async fn process_person_turn(
         }
     };
     let events = crate::turn_queue::deliver_turn_to_session(state, session_id, turn.id).await;
-    if let Some(client_id) = input.client_id {
-        let _ = events.send(ServerEvent::TurnStarted {
-            turn_id: turn.id,
-            thread_id: turn.thread_id,
-            client_id: Some(client_id),
-        });
-    }
+    // Every view on the session learns of the turn before its output, so one
+    // that settled an earlier turn from the record knows this output is new.
+    let _ = events.send(ServerEvent::TurnStarted {
+        turn_id: turn.id,
+        thread_id: turn.thread_id,
+        client_id: input.client_id,
+    });
     Box::pin(process_turn_with_existing_turn(
         state,
         session_id,
