@@ -118,7 +118,7 @@
   // the store still shows rather than naming one it could not open.
   function switchThread(id: string): void {
     const next = id === "" ? null : id;
-    if (next === activeThreadId) return;
+    if (next === activeThreadId && !conversationStore.historyRecoveryIncomplete) return;
     conversationStore.selectThread?.(next).catch((error: unknown) => {
       console.error("Failed to switch thread:", error);
       selectedThreadId = activeThreadId ?? "";
@@ -195,7 +195,14 @@
     </div>
   {/if}
   {#if activeConversation}<ConnectionIndicator store={connectionStore} {onRetry} />{/if}
-  <MessageDisplay store={conversationStore} {streamingStore} {displayPreferences} {onNavigate} sendRequest={(content, attachments) => composer?.sendRequest(content, attachments)} />
+  <MessageDisplay
+    store={conversationStore}
+    {streamingStore}
+    {displayPreferences}
+    {onNavigate}
+    threadAbandoned={activeBranchAbandoned}
+    sendRequest={(content, attachments) => composer?.sendRequest(content, attachments)}
+  />
   <!-- Keep the composer, and any waiting question above it, visible while the transcript scrolls. -->
   <div class="composer-slot">
     <!-- A waiting question is answerable on every branch, an abandoned one

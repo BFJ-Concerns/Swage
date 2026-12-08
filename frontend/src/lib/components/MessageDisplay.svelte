@@ -158,11 +158,16 @@
     /** Injected by App.svelte — provides streaming state. */
     streamingStore?: StreamingStore;
     displayPreferences?: DisplayPreferences;
+    threadAbandoned?: boolean;
     onNavigate?: (path: string) => void;
     sendRequest?: (content: string, attachments?: MessageAttachment[]) => void | Promise<string | null>;
   }
 
-  let { store, streamingStore, onNavigate, sendRequest, displayPreferences = DEFAULT_DISPLAY_PREFERENCES }: Props = $props();
+  let {
+    store, streamingStore, onNavigate, sendRequest,
+    displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
+    threadAbandoned = false,
+  }: Props = $props();
 
   function messageLinks(node: HTMLElement) {
     return {
@@ -577,11 +582,12 @@
       <p class="empty-help">Pick up a conversation from the selector above, or start a new one there.</p>
       <p class="empty-label">Empty · Conversation</p>
     </div>
-  {:else if messages.length === 0 && !isStreaming}
+  {:else if messages.length === 0 && !isStreaming && !store?.historyRecoveryIncomplete
+    && queued.length === 0 && waiting.length === 0}
     <!-- Conversation created but no messages exchanged yet. -->
     <div class="empty-state">
       <p class="empty-headline">No messages</p>
-      <p class="empty-help">Send a message below to start the conversation.</p>
+      {#if !threadAbandoned}<p class="empty-help">Send a message below to start the conversation.</p>{/if}
     </div>
   {:else}
     <!-- ---- Committed messages from conversation history ---- -->
@@ -799,6 +805,9 @@
 
     {#if store?.historyRecoveryIncomplete}
       <p class="interrupted-notice" role="status">Could not recover the complete conversation. The messages and queue shown may be incomplete.</p>
+      {#if store.selectThread}
+        <button type="button" class="branch-link" onclick={() => store?.selectThread?.(store.activeThreadId ?? null)}>Retry reading thread</button>
+      {/if}
     {/if}
 
     <!-- ---- Turn error: shown inline after any partial response ---- -->
@@ -823,9 +832,11 @@
         {#if send.unconfirmed}
           <p class="waiting-note" role="status">{send.unconfirmed}</p>
           <div class="error-actions">
-            <button type="button" class="branch-link" onclick={() => {
-              if (streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
-            }}>Send again</button>
+            {#if !threadAbandoned}
+              <button type="button" class="branch-link" onclick={() => {
+                if (streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
+              }}>Send again</button>
+            {/if}
             <button type="button" class="branch-link"
               onclick={() => streamingStore?.clearUnconfirmedSend?.(send.client_id)}>Clear</button>
           </div>
