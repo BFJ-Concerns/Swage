@@ -838,8 +838,9 @@ pub async fn discover_models(
     };
 
     let mut models = match provider.protocol {
-        swage_config::Protocol::OpenRouter => discover_openrouter_models().await?,
-        swage_config::Protocol::OpenAi | swage_config::Protocol::OpenAiResponses => {
+        swage_config::Protocol::OpenAi
+        | swage_config::Protocol::OpenAiResponses
+        | swage_config::Protocol::OpenRouter => {
             let base_url = provider.request_base_url();
             let api_key = discovery_credential_for_endpoint(
                 state,
@@ -1429,44 +1430,6 @@ fn parse_openai_compatible_models(
     Ok(models)
 }
 
-async fn discover_openrouter_models() -> Result<Vec<DiscoveredModel>, ApiError> {
-    let body: serde_json::Value = reqwest::Client::new()
-        .get("https://openrouter.ai/api/v1/models")
-        .send()
-        .await
-        .map_err(|error| ApiError::validation(format!("model discovery failed: {error}")))?
-        .json()
-        .await
-        .map_err(|error| {
-            ApiError::validation(format!("model discovery response failed: {error}"))
-        })?;
-
-    let models = body
-        .get("data")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let id = item.get("id")?.as_str()?.to_string();
-            let name = item
-                .get("name")
-                .and_then(|value| value.as_str())
-                .unwrap_or(&id)
-                .to_string();
-            let context_window = item
-                .get("context_length")
-                .and_then(|value| value.as_u64())
-                .and_then(|value| u32::try_from(value).ok());
-            Some(DiscoveredModel {
-                id,
-                name,
-                context_window,
-            })
-        })
-        .collect();
-    Ok(models)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::secret::CreateSecretRequest;
@@ -1794,7 +1757,7 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        for protocol in ["openai", "anthropic"] {
+        for protocol in ["openai", "openai-responses", "openrouter", "anthropic"] {
             let draft = serde_json::from_value(json!({
                 "protocol": protocol, "base_url": format!("{origin}/key-in-path/v1")
             }))
@@ -1811,6 +1774,40 @@ mod tests {
             assert!(!message.contains("secret-echo"), "{message}");
         }
         server.abort();
+    }
+
+    /// Discovery takes the key a turn would send, so a provider whose
+    /// environment credential is missing fails discovery as it would fail
+    /// a turn, on every protocol that lists models from its endpoint.
+    #[tokio::test]
+    async fn discovery_fails_where_a_turn_would_have_no_key() {
+        use std::sync::Arc;
+
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        for protocol in ["openai", "openai-responses", "openrouter", "anthropic"] {
+            let draft = serde_json::from_value(json!({
+                "protocol": protocol,
+                "base_url": "http://127.0.0.1:9/probe",
+                "api_key_env": "SWAGE_DISCOVERY_TEST_MISSING_KEY",
+            }))
+            .unwrap();
+            let message = discover_models(&state, "probe".into(), None, Some(draft))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("SWAGE_DISCOVERY_TEST_MISSING_KEY"),
+                "{protocol}: {message}"
+            );
+        }
     }
 
     /// Model discovery sends the provider's credential to its base URL, so
