@@ -432,7 +432,7 @@ impl PluginStore for SqliteStorage {
                 let mut statement = transaction.prepare(
                     "DELETE FROM plugin_settings WHERE dimension = ?1
                      AND target_key NOT IN (SELECT value FROM json_each(?2))
-                     RETURNING plugin_name, section, target_key, revision",
+                     RETURNING plugin_name, section, target_key, revision, setting_values",
                 )?;
                 statement
                     .query_map(params![dimension, keys], |row| {
@@ -441,11 +441,12 @@ impl PluginStore for SqliteStorage {
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
                             row.get::<_, u32>(3)?,
+                            parse_json(&row.get::<_, String>(4)?)?,
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?
             };
-            for (plugin, section, key, revision) in removed {
+            for (plugin, section, key, revision, values) in removed {
                 super::audit::insert_audit_event(
                     &transaction,
                     NewAuditEvent {
@@ -457,7 +458,7 @@ impl PluginStore for SqliteStorage {
                         summary: format!("Discarded settings for removed {dimension} '{key}'"),
                         metadata: serde_json::json!({
                             "plugin": plugin, "section": section, "dimension": dimension,
-                            "key": key, "revision": revision,
+                            "key": key, "revision": revision, "values": values,
                         }),
                     },
                 )?;
@@ -484,6 +485,7 @@ impl PluginStore for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::AuditStore;
 
     fn settings_event(id: &str) -> NewAuditEvent {
         NewAuditEvent {
@@ -538,15 +540,6 @@ mod tests {
         assert_eq!(rows[2].values["path"], "two.md");
 
         storage
-            .prune_plugin_settings("model", vec!["two".into()])
-            .await
-            .unwrap();
-        let rows = storage.list_plugin_settings().await.unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].target_key, "");
-        assert_eq!(rows[1].target_key, "two");
-
-        storage
             .save_plugin_settings(
                 "notes",
                 "files",
@@ -557,7 +550,27 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(storage.list_plugin_settings().await.unwrap().len(), 1);
+        let rows = storage.list_plugin_settings().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].target_key, "");
+        assert_eq!(rows[1].target_key, "one");
+
+        storage
+            .prune_plugin_settings("model", vec!["two".into()])
+            .await
+            .unwrap();
+        let rows = storage.list_plugin_settings().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_key, "");
+        let discarded = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_kind == "plugin_settings_override_discarded")
+            .unwrap();
+        assert_eq!(discarded.entity_id, "notes/files/model/one");
+        assert_eq!(discarded.metadata["values"]["path"], "one-again.md");
     }
 
     fn revision(name: &str, revision: u32) -> NewPluginRevision {
