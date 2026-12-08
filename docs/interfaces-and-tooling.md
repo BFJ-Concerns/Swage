@@ -1002,9 +1002,10 @@ about at the end are:
   partial text the model produced is kept on the assistant message, and a
   separate platform message records the cause — what the conversation shows
   as the incomplete marker after a reload.
-- **Failed** — an error ended the turn. A failed turn keeps its explanation
-  and any tool calls it made, visible in the conversation after a reload.
-  The web UI offers **Retry** on a failed turn.
+- **Failed** — an error ended the turn, including a failed step the reply
+  depends on. A failed turn keeps its explanation and any tool calls it
+  made, visible in the conversation after a reload. The web UI offers
+  **Retry** on a failed turn.
 
 A turn you stop is **Cancelled**; one ended by a gateway restart or
 shutdown, or by a question timer under the `interrupt` policy, is
@@ -1013,6 +1014,10 @@ cancelled turn also keeps its tool calls and any explanation. The tool calls
 appear on the assistant reply, including a partial reply. If there is no
 assistant reply, they appear on the turn's last message. The explanation
 appears on the last message in either case.
+
+A reply that continues after a reported step failure shows the step's
+reason beside the reply, both live and after reload. A turn without
+assistant text shows the notice on its last message.
 
 Failed shell commands and workflow runs show as failed on their tool
 rows, both live and after reload.
@@ -1713,7 +1718,10 @@ value as its `data`:
 ```js
 swage.provide.replyControl("redo_briefly", ({ text }) => ({
   message: "Asking again, briefly.",
-  fresh_reply: { data: { style: "brief" } },
+  fresh_reply: {
+    data: { style: "brief" },
+    on_step_failure: { prepare_brief_reply: "stop" },
+  },
 }));
 ```
 
@@ -1732,6 +1740,14 @@ started. In either case the control is shown as failed, with the handler's
 message and why the reply was not started; whatever else the handler did
 stands.
 
+A control can set `fresh_reply.on_step_failure` with the IDs of added
+steps the reply depends on. `"stop"` ends the reply as failed if that step
+fails. `"report"` shows the failure and uses the site's usual fallback.
+The gateway refuses an unknown ID or a body step before opening a branch.
+The choices apply to this reply alone, under the graph revision the
+gateway checks when it starts the reply. The example assumes the graph
+declares an added step named `prepare_brief_reply`.
+
 The session's audit trail records each invocation and its tool calls.
 
 | Event | When | Write failure |
@@ -1745,7 +1761,7 @@ The session's audit trail records each invocation and its tool calls.
 The invocation outcome is `succeeded`, `fresh_reply_not_started` (the
 handler finished and the gateway refused the fresh reply), `failed`, or
 `interrupted`. When the handler asks for a fresh reply, `fresh_reply`
-records its `data` and either the new branch's `thread_id` and `turn_id` or
+records its `data`, any `on_step_failure` choices, and either the new branch's `thread_id` and `turn_id` or
 the reason the reply did not start in `not_started`. The audit trail
 records questions against the reply the control was used on.
 
@@ -1967,9 +1983,24 @@ that has read a secret cannot change which tool calls run: before
 `model_call` it must keep the reply's calls. The value it returns is
 masked like any plugin result. The `turn_graph_step` audit events
 identify the captured graph revision, turn, site, step, implementation,
-outcome, the input the step received and its result for every site.
-Ordinary and delegated turns use these steps; succession steps run only
-when the turn's history is eligible.
+outcome, the input the step received and its result for every site. A
+failed visit records the selected `failure_action`, whether a notice was
+`reported`, and whether the failure `stopped` the reply. It keeps the
+notice beside the internal diagnosis.
+
+A reply's caller may select `report` or `stop` by added step ID at any
+site it visits. Steps without a selection use the site rules above. A
+selected step that the turn never reaches makes no difference to its
+outcome. Ordinary and delegated turns use these steps. Succession steps
+run only when the turn's history is eligible. Curation steps belong to
+the curator's own pass. An operator calling `POST /api/memory/instructions`
+can set `on_step_failure` for that pass. Its successful response includes
+any `step_failure_notices`.
+
+A notice uses the reason the step gave, with registered secrets masked.
+A failure without a public reason uses a generic message. The conversation
+keeps the notice with the reply. A dependency failure ends the turn as
+**Failed** with that reason and preserves any work that already ran.
 
 Any plugin, without a grant, reads the model the conversation is served by
 with `swage.model()`, in a slot body (the context program's included), a

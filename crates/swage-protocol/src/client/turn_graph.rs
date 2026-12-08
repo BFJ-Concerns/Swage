@@ -552,3 +552,12 @@ impl TurnGraphDiff {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum StepFailureAction {
+    /// Show the failure and take the site's usual fallback.
+    Report,
+    /// Show the failure and end the reply as failed.
+    Stop,
+}

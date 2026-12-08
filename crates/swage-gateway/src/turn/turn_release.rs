@@ -112,6 +112,33 @@ pub(crate) async fn record_terminal_state(
     Ok(())
 }
 
+/// Finish a reply whose graph dependency failed before the runtime started.
+pub(super) async fn end_on_required_step(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    reason: &str,
+    events: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+) -> Result<(), GatewayError> {
+    record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
+    let event = match state
+        .storage
+        .get_turn(turn_id)
+        .await?
+        .map(|turn| turn.state)
+    {
+        Some(TurnState::Failed) => ServerEvent::TurnFailed {
+            turn_id,
+            code: "required_step_failed".into(),
+            message: reason.into(),
+        },
+        Some(TurnState::Cancelled) => ServerEvent::Cancelled { turn_id },
+        _ => return Ok(()),
+    };
+    let _ = events.send(event);
+    Ok(())
+}
+
 /// What the conversation keeps of a message a plugin refused: the message
 /// itself is not recorded, so that it never reaches the agent's history.
 const REFUSED_INBOUND_ACCOUNT: &str = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
@@ -347,7 +374,7 @@ async fn settle_failed_turn_records(
 /// Flush the live events and publish the transcript rows needed to settle
 /// the view before another turn takes the session. A view that opened
 /// mid-turn may have missed the beginning of the reply or its tool calls.
-pub(super) async fn publish_recorded_ending(
+pub(crate) async fn publish_recorded_ending(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
@@ -389,6 +416,16 @@ async fn announce_ending_rows(
         let event = match message.role.as_str() {
             "user" if announce_request && message.origin == swage_storage::MessageOrigin::User => {
                 ServerEvent::RequestRecorded {
+                    session_id,
+                    message,
+                }
+            }
+            "user"
+                if message.origin == swage_storage::MessageOrigin::Platform
+                    && (message.failure_message.is_some()
+                        || !message.step_failure_notices.is_empty()) =>
+            {
+                ServerEvent::MessageAppended {
                     session_id,
                     message,
                 }

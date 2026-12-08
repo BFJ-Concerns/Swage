@@ -36,4 +36,8 @@ attachments?: Array<MessageAttachment>, timestamp: string, turn_state?: TurnStat
  * Why the message's turn ended without a reply, as the person was told
  * live; carried on the message that holds the turn's account.
  */
-failure_message?: string | null, };
+failure_message?: string | null,
+/**
+ * Step failures the reply reports while continuing with its fallbacks.
+ */
+step_failure_notices?: Array<string>, };

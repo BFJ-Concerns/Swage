@@ -312,6 +312,7 @@ async fn coordinate_turn(
         client_id,
         instructions,
         reply_request,
+        step_failure_plan,
     } = input;
 
     let cancel_token = match &authority {
@@ -627,7 +628,10 @@ async fn coordinate_turn(
     // resolved here against what serves this scope; an attachment skipped
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
-    let active_graph = served_graph(state, workflow_run_id).await?;
+    let (active_graph, step_failures) = match step_failure_plan {
+        Some(plan) => (Arc::clone(&plan.graph), Some(plan.into_policy())),
+        None => (served_graph(state, workflow_run_id).await?, None),
+    };
     let slot_context = swage_plugin::InvocationContext {
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
@@ -668,6 +672,7 @@ async fn coordinate_turn(
             graph_revision: active_graph.revision,
             provider: &hook_provider,
             stop: Some(&cancel_token),
+            failures: step_failures.as_ref(),
         }),
     );
 
@@ -1167,14 +1172,25 @@ async fn coordinate_turn(
             graph_revision: active_graph.revision,
             provider: &hook_provider,
             stop: Some(&cancel_token),
+            failures: step_failures.as_ref(),
         },
     );
-    let output = context_program.assemble(&elements).await;
+    let finish_dependency_failure = |reason: String| {
+        let events = &ws_tx;
+        async move {
+            turn_release::end_on_required_step(state, session_id, prepared_turn_id, &reason, events)
+                .await
+        }
+    };
+    let output = match context_program.assemble(&elements).await {
+        Ok(output) => output,
+        Err(reason) => return finish_dependency_failure(reason).await,
+    };
     let succession::SuccessionOutcome {
         output,
         account: succession_record,
         compaction_summariser,
-    } = Box::pin(succession::apply_succession(
+    } = match Box::pin(succession::apply_succession(
         succession::SuccessionTurn {
             state,
             graph: &active_graph,
@@ -1188,12 +1204,17 @@ async fn coordinate_turn(
             variables: &session_variables,
             tokeniser: &tokeniser,
             stop: Some(&cancel_token),
+            failures: step_failures.as_ref(),
         },
         elements,
         output,
         &mut context_program,
     ))
-    .await;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(reason) => return finish_dependency_failure(reason).await,
+    };
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
     redact_report_texts(state, &mut assembly_report).await;
     assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
@@ -1306,6 +1327,7 @@ async fn coordinate_turn(
             graph_revision: active_graph.revision,
             provider: &hook_provider,
             stop: Some(&cancel_token),
+            failures: step_failures.as_ref(),
         },
     );
     let agent_handle = launch_turn_runtime(
@@ -1328,6 +1350,7 @@ async fn coordinate_turn(
             assembled_messages,
             compaction_summariser,
             model_call_steps,
+            step_failures,
             agent_config,
             dispatcher,
             compaction_focus,

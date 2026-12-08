@@ -44,7 +44,10 @@ use swage_protocol::plugin::ContextProgramInput;
 /// assembler serves the first pass and any successor under the captured turn.
 #[async_trait::async_trait]
 pub(super) trait TurnAssembler: Send {
-    async fn assemble(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput;
+    async fn assemble(
+        &mut self,
+        elements: &[Box<dyn ContextElement>],
+    ) -> Result<AssemblyOutput, String>;
 }
 
 /// A turn's context program selection, retained when succession reassembles
@@ -146,9 +149,9 @@ impl ContextProgram<'_> {
     /// `ContextProgramOutput` and returns the messages to send. A step that
     /// fails, or answers messages a provider would refuse, leaves the
     /// messages as they were; the record says why.
-    async fn run_after_steps(&self, mut output: AssemblyOutput) -> AssemblyOutput {
+    async fn run_after_steps(&self, mut output: AssemblyOutput) -> Result<AssemblyOutput, String> {
         let Some(after) = &self.steps else {
-            return output;
+            return Ok(output);
         };
         for step in after
             .graph
@@ -193,6 +196,9 @@ impl ContextProgram<'_> {
                     Ok(messages)
                 })
                 .await;
+            if let Some(reason) = after.runner.stopped() {
+                return Err(reason.to_owned());
+            }
             match edited {
                 Ok(messages) => output.messages = messages,
                 Err(error) => {
@@ -205,14 +211,19 @@ impl ContextProgram<'_> {
         report.budget_remaining = report
             .budget
             .map(|budget| budget as isize - report.total_tokens as isize);
-        output
+        Ok(output)
     }
 }
 
 #[async_trait::async_trait]
 impl TurnAssembler for ContextProgram<'_> {
-    async fn assemble(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput {
-        let Some(edited) = self.run_before_steps(elements).await else {
+    async fn assemble(
+        &mut self,
+        elements: &[Box<dyn ContextElement>],
+    ) -> Result<AssemblyOutput, String> {
+        let edited = self.run_before_steps(elements).await?;
+
+        let Some(edited) = edited else {
             let output = self.assemble_body(elements).await;
             return self.run_after_steps(output).await;
         };
@@ -231,8 +242,10 @@ impl ContextProgram<'_> {
     async fn run_before_steps(
         &self,
         elements: &[Box<dyn ContextElement>],
-    ) -> Option<AcceptedElements> {
-        let steps = self.steps.as_ref()?;
+    ) -> Result<Option<AcceptedElements>, String> {
+        let Some(steps) = &self.steps else {
+            return Ok(None);
+        };
         let settings = &self.settings;
         let mut accepted: Option<AcceptedElements> = None;
         for step in steps
@@ -266,6 +279,9 @@ impl ContextProgram<'_> {
                     accept_input(held, &given, returned, settings.tokeniser, &step.id)
                 })
                 .await;
+            if let Some(reason) = steps.runner.stopped() {
+                return Err(reason.to_owned());
+            }
             match returned {
                 Ok(mut returned) => {
                     if let Some(earlier) = accepted.take() {
@@ -280,7 +296,7 @@ impl ContextProgram<'_> {
                 }
             }
         }
-        accepted
+        Ok(accepted)
     }
 }
 

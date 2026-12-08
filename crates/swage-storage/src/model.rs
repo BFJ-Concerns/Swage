@@ -1333,6 +1333,8 @@ impl TurnIsolation {
 /// the token counts for billing and context management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
+    /// Added step failures reported while taking their site's fallback.
+    pub step_failure_notices: Vec<String>,
     pub id: Uuid,
     /// The thread that owns this turn.
     pub thread_id: Uuid,
@@ -3581,6 +3583,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3640,6 +3643,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3673,6 +3677,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3709,6 +3714,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3743,6 +3749,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };

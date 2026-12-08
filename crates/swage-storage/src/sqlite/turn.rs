@@ -48,7 +48,7 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 /// completed_at, cost_microcents, structured_output, parent_turn_id,
 /// delegated_input_tokens, delegated_output_tokens, isolation_kind,
 /// isolation_detail, failure_message, attendance, delivery, automation,
-/// resume_delegation, client_id
+/// resume_delegation, client_id, step_failure_notices
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     let id: String = row.get(0)?;
     let thread_id: String = row.get(1)?;
@@ -119,6 +119,15 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
                 })?
         },
         failure_message: row.get(18)?,
+        step_failure_notices: serde_json::from_str(&row.get::<_, String>(24)?).map_err(
+            |error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    24,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            },
+        )?,
         attribution: TurnAttribution {
             client_id: row
                 .get::<_, Option<String>>(23)?
@@ -203,6 +212,7 @@ impl TurnStore for SqliteStorage {
                 delegated_output_tokens: None,
                 execution_isolation: None,
                 failure_message: None,
+                step_failure_notices: Vec::new(),
                 attribution,
                 resume_delegation: false,
             })
@@ -218,7 +228,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices
                  FROM turns WHERE id = ?1",
                 params![id.to_string()],
                 row_to_turn,
@@ -249,7 +259,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices
                  FROM turns WHERE thread_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -267,7 +277,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices
                  FROM turns WHERE parent_turn_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -347,7 +357,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices
                  FROM turns WHERE state IN ('pending', 'processing', 'awaiting_approval', 'delegating') AND agent_id = ?1",
             )?;
             let rows = stmt.query_map(params![&agent_id], row_to_turn)?;
@@ -470,6 +480,27 @@ impl TurnStore for SqliteStorage {
                  WHERE id = ?2 AND failure_message IS NULL",
                 params![message, id.to_string()],
             )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn append_step_failure_notice(
+        &self,
+        id: Uuid,
+        message: &str,
+    ) -> Result<(), StorageError> {
+        let mut message = message.to_owned();
+        self.mask(&mut message);
+        self.with_conn(move |conn| {
+            let updated = conn.execute(
+                "UPDATE turns SET step_failure_notices = json_insert(step_failure_notices, '$[#]', ?1)
+                 WHERE id = ?2",
+                params![message, id.to_string()],
+            )?;
+            if updated == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
             Ok(())
         })
         .await

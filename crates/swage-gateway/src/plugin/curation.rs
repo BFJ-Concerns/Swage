@@ -136,8 +136,12 @@ impl PluginSlot {
 /// adapter is drawn round by round, so it is not counted here: the turn is
 /// marked as one the plugin awaits, and its own adapter refuses the turn's
 /// rounds.
-pub(crate) fn turn_would_reenter(state: &AppState, plugin: &str, topic_id: Uuid) -> Option<String> {
-    let graph = state.turn_graph.active();
+pub(crate) fn turn_would_reenter(
+    state: &AppState,
+    plugin: &str,
+    topic_id: Uuid,
+    graph: &crate::turn_graph::ActiveGraph,
+) -> Option<String> {
     let candidate = |named: &str, location: Option<String>| {
         named == plugin
             || location.is_some_and(|location| {

@@ -326,6 +326,35 @@ pub enum HookAction {
     Veto(Option<String>),
 }
 
+use crate::turn_graph::steps::StepFailure;
+
+/// Why a summary step gave no usable notes: the plugin failed, or the
+/// model reply its notes rest on was cut, refused or filtered. The pass
+/// keeps the second as its own kind; a step around the pass reads both
+/// as the step's failure.
+enum SummaryStepFailure {
+    Plugin(StepFailure),
+    Unusable(SuccessionError),
+}
+
+impl From<SummaryStepFailure> for SuccessionError {
+    fn from(failure: SummaryStepFailure) -> Self {
+        match failure {
+            SummaryStepFailure::Plugin(failure) => Self::Summariser(failure.to_string()),
+            SummaryStepFailure::Unusable(unusable) => unusable,
+        }
+    }
+}
+
+impl From<SummaryStepFailure> for StepFailure {
+    fn from(failure: SummaryStepFailure) -> Self {
+        match failure {
+            SummaryStepFailure::Plugin(failure) => failure,
+            SummaryStepFailure::Unusable(unusable) => Self::host(unusable.to_string()),
+        }
+    }
+}
+
 impl PluginSlot {
     #[cfg(test)]
     pub fn new(
@@ -464,7 +493,8 @@ impl PluginSlot {
                 calls,
                 self.summary_host("succession")?,
             )
-            .await?;
+            .await
+            .map_err(SuccessionError::from)?;
         let summary: swage_protocol::plugin::isolate::SuccessionSummary =
             serde_json::from_value(output).map_err(|error| {
                 SuccessionError::Summariser(format!("{}: invalid summary: {error}", self.plugin))
@@ -484,10 +514,13 @@ impl PluginSlot {
         input: &Value,
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
-    ) -> Result<Value, SuccessionError> {
-        let host = self.summary_host(function)?;
+    ) -> Result<Value, StepFailure> {
+        let host = self
+            .summary_host(function)
+            .map_err(|error| StepFailure::host(error.to_string()))?;
         self.invoke_summary_step(function, input, model, calls, host)
             .await
+            .map_err(StepFailure::from)
     }
 
     /// An added step's transform at a site other than succession: the
@@ -502,7 +535,6 @@ impl PluginSlot {
         function: &str,
         input: &Value,
     ) -> Result<StepReturn, crate::turn_graph::steps::StepFailure> {
-        use crate::turn_graph::steps::StepFailure;
         let host = self
             .invocation_host("slot", function)
             .map_err(|error| StepFailure::host(format!("{}: {error}", self.plugin)))?;
@@ -515,22 +547,22 @@ impl PluginSlot {
             .runtime
             .invoke_slot(function, input, &self.context, host)
             .await
-            .map_err(|error| {
-                self.note_failure(function, &error);
-                let recorded = format!("{}: {error}", self.plugin);
-                match error {
-                    // What the script threw is its message, every line of
-                    // it; the stack beneath it stays in the record.
-                    swage_plugin::PluginError::Script(thrown) => {
-                        StepFailure::told(recorded, thrown_reason(&thrown))
-                    }
-                    _ => StepFailure::host(recorded),
-                }
-            })?;
+            .map_err(|error| self.step_failure(function, error))?;
         Ok(StepReturn {
             value,
             read_secret: read_secret.load(Ordering::SeqCst),
         })
+    }
+
+    fn step_failure(&self, function: &str, error: swage_plugin::PluginError) -> StepFailure {
+        self.note_failure(function, &error);
+        let recorded = format!("{}: {error}", self.plugin);
+        match error {
+            swage_plugin::PluginError::Script(thrown) => {
+                StepFailure::told(recorded, thrown_reason(&thrown))
+            }
+            _ => StepFailure::host(recorded),
+        }
     }
 
     fn summary_host(&self, function: &str) -> Result<Arc<dyn PluginHost>, SuccessionError> {
@@ -545,7 +577,7 @@ impl PluginSlot {
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
         host: Arc<dyn PluginHost>,
-    ) -> Result<Value, SuccessionError> {
+    ) -> Result<Value, SummaryStepFailure> {
         let recorder = Arc::new(CompletionRecorder {
             inner: host,
             completions: std::sync::Mutex::new(Vec::new()),
@@ -575,14 +607,12 @@ impl PluginSlot {
                     recorded.call
                 }),
         );
-        let output = output.map_err(|error| {
-            self.note_failure(function, &error);
-            SuccessionError::Summariser(format!("{}: {error}", self.plugin))
-        })?;
+        let output = output
+            .map_err(|error| SummaryStepFailure::Plugin(self.step_failure(function, error)))?;
         // Notes written from a reply cut, refused or filtered are not
         // whole: they are not handed on as though they were.
         if let Some(unusable) = fails_pass {
-            return Err(unusable);
+            return Err(SummaryStepFailure::Unusable(unusable));
         }
         Ok(output)
     }

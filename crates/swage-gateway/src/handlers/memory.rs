@@ -76,8 +76,24 @@ pub async fn apply_memory_instruction(
 ) -> Result<Json<swage_protocol::client::memory::MemoryInstructionResponse>, ApiError> {
     let (topic_id, location) =
         crate::memory_curation::topic_for_scope(&state, &request.scope).await?;
-    let pass =
-        crate::memory_curation::apply_instruction(&state, topic_id, &request.instruction).await?;
+    let plan = crate::turn_graph::steps::StepFailurePlan::validate(
+        state.turn_graph.active(),
+        request.on_step_failure,
+    )
+    .map_err(ApiError::validation)?;
+    let pass = crate::memory_curation::apply_instruction_with_plan(
+        &state,
+        topic_id,
+        &request.instruction,
+        plan,
+    )
+    .await?;
+    let turn = state
+        .storage
+        .get_turn(pass.turn_id)
+        .await
+        .map_err(swage_core::GatewayError::from)?
+        .ok_or_else(|| ApiError::internal("the curator's turn is missing".into()))?;
     let mut pages_changed = Vec::with_capacity(pass.entries_written.len());
     for reference in &pass.entries_written {
         let entry_location = crate::memory::scope_location_for(reference, &location)
@@ -97,6 +113,7 @@ pub async fn apply_memory_instruction(
     Ok(Json(
         swage_protocol::client::memory::MemoryInstructionResponse {
             reply: pass.reply,
+            step_failure_notices: turn.step_failure_notices,
             pages_changed,
             curator_session_id: pass.curator_session_id,
             turn_id: pass.turn_id,

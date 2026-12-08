@@ -744,6 +744,9 @@ pub trait TurnStore: Send + Sync {
         id: Uuid,
         message: &str,
     ) -> Result<(), StorageError>;
+    /// Append a failure reported on a reply that took its site's fallback.
+    async fn append_step_failure_notice(&self, id: Uuid, message: &str)
+    -> Result<(), StorageError>;
     /// Persist the validated structured output for a completed turn.
     ///
     /// Called when output schema validation succeeds. The `output` value is
@@ -3123,6 +3126,9 @@ mod tests {
             _id: Uuid,
             _message: &str,
         ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn append_step_failure_notice(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn record_turn_isolation(

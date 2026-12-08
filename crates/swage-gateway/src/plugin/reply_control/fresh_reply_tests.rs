@@ -55,13 +55,68 @@ struct Conversation {
 /// A conversation that has had one turn, with the `redo` plugin's step and
 /// the `other` plugin's step before each model call.
 async fn conversation() -> Conversation {
+    conversation_with_failing_step(None).await
+}
+
+struct ReadFixture;
+
+#[async_trait::async_trait]
+impl swage_tool::tool::Tool for ReadFixture {
+    fn name(&self) -> &str {
+        "file_read"
+    }
+
+    fn description(&self) -> &str {
+        "Read a fixture."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"path": {"type": "string"}}})
+    }
+
+    async fn execute(
+        &self,
+        _: Value,
+        _: &dyn swage_tool::context::ToolContext,
+    ) -> Result<Value, swage_core::ToolError> {
+        Ok(json!({"content": "fixture"}))
+    }
+}
+
+const FAILURE: &str = "The requested preparation could not finish.";
+const FAILING_STEP: &str = "fail_preparation";
+
+async fn conversation_with_failing_step(
+    failing_step: Option<(TurnSlot, StepPosition)>,
+) -> Conversation {
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
-    let (provider, requests) = CapturingMultiRoundProvider::new(vec![
-        provider_witness_chunks(),
-        provider_witness_chunks(),
-    ]);
+    let answer = if matches!(failing_step, Some((TurnSlot::ToolDispatch, _))) {
+        use swage_core::{FinishReason, StreamChunk};
+        vec![
+            StreamChunk::Delta {
+                content: "Working.".into(),
+            },
+            StreamChunk::ToolUse {
+                call_id: "first".into(),
+                name: "file_read".into(),
+                arguments: json!({"path": "fixture"}),
+            },
+            StreamChunk::ToolUse {
+                call_id: "second".into(),
+                name: "file_read".into(),
+                arguments: json!({"path": "fixture"}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]
+    } else {
+        provider_witness_chunks()
+    };
+    let (provider, requests) =
+        CapturingMultiRoundProvider::new(vec![provider_witness_chunks(), answer]);
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
     let state = AppState::new_with_config_root(
@@ -69,7 +124,9 @@ async fn conversation() -> Conversation {
         storage.clone() as Arc<dyn TopicStore>,
         Arc::new(provider) as Arc<dyn swage_provider::LlmProvider>,
         config,
-        crate::tool::ToolDispatcher::allow_all(vec![]),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(ReadFixture) as Arc<dyn swage_tool::tool::Tool>
+        ]),
         None,
         root.path().to_owned(),
     );
@@ -78,12 +135,17 @@ async fn conversation() -> Conversation {
         "redo",
         "[[provides.reply_controls]]\nname = \"redo\"\nlabel = \"Redo\"\ntext_label = \"How\"\n\
          [[provides.reply_controls]]\nname = \"note\"\nlabel = \"Note\"\n\
-         [[provides.slots]]\nname = \"redo_tell\"\n",
+         [[provides.slots]]\nname = \"redo_tell\"\n\
+         [[provides.slots]]\nname = \"fail_preparation\"\n",
         &format!(
-            r#"swage.provide.replyControl("redo", () => ({{
+            r#"swage.provide.replyControl("redo", ({{ text }}) => ({{
                 message: "Asking again.",
-                fresh_reply: {{ data: {{ tone: "brief" }} }},
+                fresh_reply: {{
+                    data: {{ tone: "brief" }},
+                    ...(text === "shorter" || !text ? {{}} : {{ on_step_failure: JSON.parse(text) }}),
+                }},
             }}));
+            swage.provide.slot("{FAILING_STEP}", () => {{ throw new Error("{FAILURE}"); }});
             swage.provide.replyControl("note", () => ({{ message: "Noted." }}));
             {}"#,
             tell_step("redo_tell")
@@ -124,6 +186,29 @@ async fn conversation() -> Conversation {
                 slot: TurnSlot::ModelCall,
                 position: StepPosition::Before,
                 filler: StepFiller::Plugin { name: name.into() },
+            },
+        );
+    }
+    if let Some((slot, position)) = failing_step {
+        let body = graph
+            .steps
+            .iter()
+            .position(|step| step.slot == slot && step.position == StepPosition::Body)
+            .unwrap();
+        let index = if position == StepPosition::After {
+            body + 1
+        } else {
+            body
+        };
+        graph.steps.insert(
+            index,
+            TurnStep {
+                id: FAILING_STEP.into(),
+                slot,
+                position,
+                filler: StepFiller::Plugin {
+                    name: "redo".into(),
+                },
             },
         );
     }
@@ -397,4 +482,340 @@ async fn a_reply_that_answers_no_persons_request_has_nothing_to_ask_again() {
         error.to_string().contains("nothing to ask again"),
         "{error}"
     );
+}
+
+async fn prepare_failed_reply(
+    conversation: &Conversation,
+    policy: Value,
+) -> Result<ReplyControlOutcome, ReplyControlError> {
+    let reply = conversation
+        .storage
+        .list_messages_by_thread(conversation.thread_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .rfind(|message| message.role == Role::Assistant)
+        .unwrap();
+    invoke_on(conversation, reply.id, "redo", Some(&policy.to_string())).await
+}
+
+async fn step_visits(conversation: &Conversation, turn_id: Uuid) -> Vec<Value> {
+    conversation
+        .storage
+        .list_audit_events_by_session(conversation.session_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.event_kind == "turn_graph_step"
+                && event.entity_id == FAILING_STEP
+                && event.metadata["turn_id"] == json!(turn_id)
+        })
+        .map(|event| event.metadata)
+        .collect()
+}
+
+async fn settled_reply(
+    conversation: &Conversation,
+    started: &swage_protocol::client::plugin::StartedReply,
+) -> swage_storage::Turn {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let turn = conversation
+                .storage
+                .get_turn(started.turn_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if turn.state.is_terminal() {
+                return turn;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the requested reply settles")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_failure_reports_on_the_reply_and_preserves_the_fallback() {
+    let conversation =
+        conversation_with_failing_step(Some((TurnSlot::ModelCall, StepPosition::Before))).await;
+    let ordinary = conversation
+        .storage
+        .list_turns_by_thread(conversation.thread_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(ordinary.state, swage_storage::TurnState::Completed);
+    assert!(ordinary.step_failure_notices.is_empty());
+    assert!(ordinary.failure_message.is_none());
+    let silent = &step_visits(&conversation, ordinary.id).await[0];
+    assert_eq!(silent["outcome"], "failed");
+    assert_eq!(silent["reported"], false);
+    assert_eq!(silent["stopped"], false);
+
+    let started = prepare_failed_reply(&conversation, json!({ (FAILING_STEP): "report" }))
+        .await
+        .unwrap()
+        .started_reply
+        .unwrap();
+    let turn = settled_reply(&conversation, &started).await;
+    assert_eq!(turn.state, swage_storage::TurnState::Completed);
+    assert_eq!(turn.assistant_response.as_deref(), Some("answer"));
+    assert_eq!(turn.step_failure_notices, [FAILURE]);
+    assert_eq!(conversation.requests.lock().unwrap().len(), 2);
+    let detail = crate::service::ConversationService::new(
+        conversation.storage.clone(),
+        conversation.storage.clone(),
+    )
+    .get_thread_detail(turn.thread_id)
+    .await
+    .unwrap();
+    assert!(detail.messages[0].step_failure_notices.is_empty());
+    assert_eq!(detail.messages[1].step_failure_notices, [FAILURE]);
+    let visit = &step_visits(&conversation, turn.id).await[0];
+    assert_eq!(visit["failure_action"], "report");
+    assert_eq!(visit["reported"], true);
+    assert_eq!(visit["stopped"], false);
+    assert_eq!(visit["notice"], FAILURE);
+    assert!(visit["failure"].as_str().unwrap().contains(FAILING_STEP));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_failure_stops_at_context_and_model_boundaries() {
+    for (slot, position, requests) in [
+        (TurnSlot::ContextProgram, StepPosition::Before, 1),
+        (TurnSlot::ContextProgram, StepPosition::After, 1),
+        (TurnSlot::ModelCall, StepPosition::Before, 1),
+        (TurnSlot::ModelCall, StepPosition::After, 2),
+    ] {
+        let conversation = conversation_with_failing_step(Some((slot, position))).await;
+        let started = prepare_failed_reply(&conversation, json!({ (FAILING_STEP): "stop" }))
+            .await
+            .unwrap()
+            .started_reply
+            .unwrap();
+        let turn = settled_reply(&conversation, &started).await;
+        assert_eq!(
+            turn.state,
+            swage_storage::TurnState::Failed,
+            "{slot:?} {position:?}"
+        );
+        assert_eq!(turn.failure_message.as_deref(), Some(FAILURE));
+        assert!(turn.assistant_response.is_none());
+        assert_eq!(conversation.requests.lock().unwrap().len(), requests);
+        let detail = crate::service::ConversationService::new(
+            conversation.storage.clone(),
+            conversation.storage.clone(),
+        )
+        .get_thread_detail(turn.thread_id)
+        .await
+        .unwrap();
+        assert_eq!(detail.messages.len(), 1);
+        assert_eq!(detail.messages[0].failure_message.as_deref(), Some(FAILURE));
+
+        let visits = step_visits(&conversation, turn.id).await;
+        assert_eq!(visits.len(), 1);
+        assert_eq!(visits[0]["failure_action"], "stop");
+        assert_eq!(visits[0]["reported"], true);
+        assert_eq!(visits[0]["stopped"], true);
+        assert_eq!(visits[0]["notice"], FAILURE);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_failure_policy_refuses_unknown_or_body_steps_and_invalid_actions() {
+    let conversation =
+        conversation_with_failing_step(Some((TurnSlot::ModelCall, StepPosition::Before))).await;
+    for policy in [
+        json!({ "missing_step": "stop" }),
+        json!({ "model_call": "stop" }),
+        json!({ (FAILING_STEP): "ignore" }),
+    ] {
+        let result = prepare_failed_reply(&conversation, policy).await;
+        assert!(matches!(result, Err(ReplyControlError::Failed(_))));
+    }
+    assert_eq!(
+        ThreadStore::list_by_session(conversation.storage.as_ref(), conversation.session_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(conversation.requests.lock().unwrap().len(), 1);
+    let records = invocations(&conversation).await;
+    assert_eq!(
+        records
+            .iter()
+            .filter(|event| event["outcome"] == "fresh_reply_not_started")
+            .count(),
+        2
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|event| event["outcome"] == "failed")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_failure_stops_tool_dispatch_and_keeps_the_call_outcome() {
+    use swage_protocol::client::conversation::ToolOutcome;
+    use swage_storage::ToolCallStore;
+
+    for (position, outcome) in [
+        (StepPosition::Before, ToolOutcome::Refused),
+        (StepPosition::After, ToolOutcome::Succeeded),
+    ] {
+        let conversation =
+            conversation_with_failing_step(Some((TurnSlot::ToolDispatch, position))).await;
+        let started = prepare_failed_reply(&conversation, json!({ (FAILING_STEP): "stop" }))
+            .await
+            .unwrap()
+            .started_reply
+            .unwrap();
+        let turn = settled_reply(&conversation, &started).await;
+        assert_eq!(turn.state, swage_storage::TurnState::Failed);
+        assert_eq!(turn.failure_message.as_deref(), Some(FAILURE));
+        assert_eq!(turn.assistant_response.as_deref(), Some("Working."));
+        let calls = conversation
+            .storage
+            .list_tool_calls_by_turn(turn.id)
+            .await
+            .unwrap();
+        assert_eq!(calls.len(), 1, "the second call did not run");
+        assert_eq!(calls[0].execution.unwrap().outcome, outcome);
+        assert_eq!(
+            conversation.requests.lock().unwrap().len(),
+            2,
+            "no later provider round"
+        );
+        let visit = &step_visits(&conversation, turn.id).await[0];
+        assert_eq!(visit["stopped"], true);
+        assert_eq!(visit["site"], "tool_dispatch");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_failure_notice_masks_secrets_and_uses_a_generic_reason_for_host_failures() {
+    use crate::turn_graph::{
+        execution::StepInvocation,
+        steps::{StepFailure, StepFailurePlan, StepRecord, record_step},
+    };
+    use swage_protocol::client::turn_graph::StepFailureAction;
+
+    let conversation = conversation().await;
+    let turn = conversation
+        .storage
+        .list_turns_by_thread(conversation.thread_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let secret = "example-suppressed-value-4815";
+    let secret_file = conversation.state.config_root.join("fixture-credential");
+    std::fs::write(&secret_file, secret).unwrap();
+    conversation
+        .state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Fixture".into(),
+            material_kind: "text".into(),
+            owner_kind: "operator".into(),
+            backend_kind: crate::secret::FILE_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(secret_file.display().to_string()),
+        })
+        .await
+        .unwrap();
+    let graph = conversation.state.turn_graph.active();
+    let plan = StepFailurePlan::validate(
+        graph.clone(),
+        [("redo_tell".into(), StepFailureAction::Report)].into(),
+    )
+    .unwrap()
+    .unwrap();
+    let policy = plan.into_policy();
+    let step = graph
+        .graph
+        .steps
+        .iter()
+        .find(|step| step.id == "redo_tell")
+        .unwrap();
+    for failure in [
+        StepFailure::told(
+            format!("internal step account contains {secret}"),
+            format!("Cannot use {secret}."),
+        ),
+        StepFailure::host("Failed to initialise the internal filler."),
+    ] {
+        record_step(
+            &conversation.state,
+            StepInvocation {
+                graph_revision: graph.revision,
+                step,
+            },
+            StepRecord {
+                session_id: conversation.session_id,
+                turn_id: turn.id,
+                site: "model_call",
+                implementation: Some("plugin redo"),
+                fallback: None,
+                input: None,
+                failures: Some(&policy),
+                cancellation: None,
+            },
+            Err(failure),
+        )
+        .await;
+    }
+    let turn = conversation
+        .storage
+        .get_turn(turn.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        turn.step_failure_notices,
+        [
+            "Cannot use [REDACTED_SECRET].",
+            "A step for this reply failed.",
+        ]
+    );
+    let events = conversation
+        .storage
+        .list_audit_events_by_session(conversation.session_id)
+        .await
+        .unwrap();
+    let recorded = events
+        .iter()
+        .filter(|event| event.metadata["reported"] == true)
+        .collect::<Vec<_>>();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded
+            .iter()
+            .all(|event| !event.metadata.to_string().contains(secret))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_failure_policy_ignores_an_unselected_failure_and_a_selected_step_that_succeeds() {
+    let conversation =
+        conversation_with_failing_step(Some((TurnSlot::ModelCall, StepPosition::Before))).await;
+    let started = prepare_failed_reply(&conversation, json!({ "redo_tell": "stop" }))
+        .await
+        .unwrap()
+        .started_reply
+        .unwrap();
+    let turn = settled_reply(&conversation, &started).await;
+    assert_eq!(turn.state, swage_storage::TurnState::Completed);
+    assert!(turn.failure_message.is_none());
+    assert!(turn.step_failure_notices.is_empty());
 }

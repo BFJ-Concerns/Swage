@@ -762,6 +762,13 @@
         "data": {
           "default": null,
           "description": "Any JSON value; absent is null."
+        },
+        "on_step_failure": {
+          "additionalProperties": {
+            "$ref": "#/$defs/StepFailureAction"
+          },
+          "description": "How this reply handles failures of named added steps in its graph.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -1883,6 +1890,20 @@
         "drops_earlier_reasoning"
       ],
       "type": "object"
+    },
+    "StepFailureAction": {
+      "oneOf": [
+        {
+          "const": "report",
+          "description": "Show the failure and take the site's usual fallback.",
+          "type": "string"
+        },
+        {
+          "const": "stop",
+          "description": "Show the failure and end the reply as failed.",
+          "type": "string"
+        }
+      ]
     },
     "StepFiller": {
       "description": "What runs in a slot's place.",

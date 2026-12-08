@@ -697,6 +697,11 @@
             </p>
           {/if}
         {/if}
+        {#each message.step_failure_notices ?? [] as notice}
+          {#if notice !== message.failure_message}
+            <p class="interrupted-notice">{notice}</p>
+          {/if}
+        {/each}
         {#if message.failure_message && isLastTurnMessage(message)}
           {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
         {/if}

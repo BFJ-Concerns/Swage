@@ -2141,6 +2141,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
                     graph_revision: graph.revision,
                     provider: &provider,
                     stop: None,
+                    failures: None,
                 })
             }
             _ => None,

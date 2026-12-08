@@ -516,7 +516,7 @@ impl ThreadStore for SqliteStorage {
                                 input_tokens, output_tokens, state, created_at, completed_at,
                                 cost_microcents, structured_output, parent_turn_id, failure_message,
                                 NOT EXISTS(SELECT 1 FROM messages
-                                           WHERE turn_id = turns.id AND position >= ?2)
+                                           WHERE turn_id = turns.id AND position >= ?2), step_failure_notices
                          FROM turns WHERE id = ?1",
                         params![original_turn_id, source_position],
                         |row| {
@@ -535,6 +535,7 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, Option<String>>(11)?,
                                 row.get::<_, Option<String>>(12)?,
                                 row.get::<_, bool>(13)?,
+                                row.get::<_, String>(14)?,
                             ))
                         },
                     )
@@ -555,6 +556,7 @@ impl ThreadStore for SqliteStorage {
                     parent_turn_id,
                     failure_message,
                     messages_before_branch_point,
+                    step_failure_notices,
                 )) = turn
                 {
                     let recorded_state = state.parse::<TurnState>().map_err(|error| {
@@ -577,8 +579,8 @@ impl ThreadStore for SqliteStorage {
                         "INSERT INTO turns
                          (id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
                           input_tokens, output_tokens, state, created_at, completed_at,
-                          cost_microcents, structured_output, parent_turn_id, failure_message)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                          cost_microcents, structured_output, parent_turn_id, failure_message, step_failure_notices)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                         params![
                             &child_turn_id,
                             child_thread_id.to_string(),
@@ -595,6 +597,7 @@ impl ThreadStore for SqliteStorage {
                             structured_output,
                             parent_turn_id,
                             failure_message,
+                            step_failure_notices,
                         ],
                     )?;
 

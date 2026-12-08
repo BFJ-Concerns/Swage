@@ -15,17 +15,21 @@
 //! changes nothing a step left alone. Where a step changed a list, a secret
 //! goes back only into the item it came from (`restore_unchanged`).
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use serde_json::{Value, json};
 use swage_config::model::ExperimentationConfig;
 use swage_plugin::InvocationContext;
-use swage_protocol::client::turn_graph::{StepFiller, StepPosition};
+use swage_protocol::client::turn_graph::{StepFailureAction, StepFiller, StepPosition};
 use swage_provider::LlmProvider;
 use swage_storage::NewAuditEvent;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::execution::StepInvocation;
+use super::{ActiveGraph, execution::StepInvocation};
 use crate::plugin::slot::{ServingTurn, slot_for_plugin, slot_variant};
 use crate::state::AppState;
 
@@ -40,6 +44,80 @@ pub(crate) struct StepRecord<'a> {
     /// The value the step was given, where the record keeps it beside what
     /// the step returned.
     pub input: Option<&'a Value>,
+    pub failures: Option<&'a StepFailurePolicy>,
+    pub cancellation: Option<&'a CancellationToken>,
+}
+
+/// A reply's failure choices, bound to the graph in which the caller named them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepFailurePlan {
+    pub graph: Arc<ActiveGraph>,
+    actions: BTreeMap<String, StepFailureAction>,
+}
+
+impl StepFailurePlan {
+    pub(crate) fn validate(
+        graph: Arc<ActiveGraph>,
+        actions: BTreeMap<String, StepFailureAction>,
+    ) -> Result<Option<Self>, String> {
+        if actions.is_empty() {
+            return Ok(None);
+        }
+        for id in actions.keys() {
+            if !graph
+                .graph
+                .steps
+                .iter()
+                .any(|step| step.id == *id && step.position != StepPosition::Body)
+            {
+                return Err(format!(
+                    "'{id}' is not an added step in the active turn graph"
+                ));
+            }
+        }
+        Ok(Some(Self { graph, actions }))
+    }
+
+    pub(crate) fn into_policy(self) -> Arc<StepFailurePolicy> {
+        Arc::new(StepFailurePolicy {
+            actions: self.actions,
+            stopped: Arc::new(OnceLock::new()),
+            settling: tokio::sync::Mutex::new(()),
+            stop_signal: CancellationToken::new(),
+        })
+    }
+}
+
+/// The choices made by the caller of one reply, shared by every site it visits.
+/// A required failure settles once, and wakes runtimes that make their own rounds.
+pub(crate) struct StepFailurePolicy {
+    actions: BTreeMap<String, StepFailureAction>,
+    stopped: Arc<OnceLock<String>>,
+    settling: tokio::sync::Mutex<()>,
+    stop_signal: CancellationToken,
+}
+
+impl StepFailurePolicy {
+    pub(crate) fn stopped(&self) -> Option<&str> {
+        self.stopped.get().map(String::as_str)
+    }
+
+    pub(crate) fn stop_reason(&self) -> Arc<OnceLock<String>> {
+        Arc::clone(&self.stopped)
+    }
+
+    pub(crate) fn stop(&self, message: String) {
+        if self.stopped.set(message).is_ok() {
+            self.stop_signal.cancel();
+        }
+    }
+
+    pub(crate) async fn wait_for_failure(&self) -> String {
+        self.stop_signal.cancelled().await;
+        self.stopped()
+            .expect("the reason is set before signalling")
+            .to_owned()
+    }
 }
 
 /// Record one visit to a step. Registered secret values are masked in what
@@ -49,8 +127,8 @@ pub(crate) async fn record_step(
     state: &AppState,
     call: StepInvocation<'_>,
     record: StepRecord<'_>,
-    result: Result<Value, String>,
-) {
+    result: Result<Value, StepFailure>,
+) -> Option<String> {
     let outcome = if result.is_ok() {
         "completed"
     } else {
@@ -60,6 +138,64 @@ pub(crate) async fn record_step(
         Ok(value) => (Some(value), None),
         Err(failure) => (None, Some(failure)),
     };
+    let secrets = crate::turn::registered_secret_values(&state.secret_manager).await;
+    let policy = record
+        .failures
+        .filter(|policy| failure.is_some() && policy.actions.contains_key(&call.step.id));
+    let _settling = match policy {
+        Some(policy) => Some(policy.settling.lock().await),
+        None => None,
+    };
+    let action = policy
+        .filter(|policy| {
+            policy.stopped().is_none()
+                && !record
+                    .cancellation
+                    .is_some_and(CancellationToken::is_cancelled)
+        })
+        .and_then(|policy| policy.actions.get(&call.step.id).copied());
+    let mut notice = None;
+    let mut reported = false;
+    let mut stopped = None;
+    if let (Some(action), Some(failure)) = (action, &failure) {
+        let mut message = match secrets.as_ref().ok().and(failure.reason()) {
+            Some(reason) if !reason.trim().is_empty() => reason.to_owned(),
+            _ => "A step for this reply failed.".to_owned(),
+        };
+        if let Ok(values) = &secrets {
+            swage_core::secret_masking::mask_record_text(&mut message, values);
+        }
+        let write = match action {
+            StepFailureAction::Report => {
+                state
+                    .storage
+                    .append_step_failure_notice(record.turn_id, &message)
+                    .await
+            }
+            StepFailureAction::Stop => {
+                stopped = Some(message.clone());
+                state
+                    .storage
+                    .record_turn_failure_message(record.turn_id, &message)
+                    .await
+            }
+        };
+        match write {
+            Ok(()) => reported = true,
+            Err(error) => {
+                tracing::warn!(%error, turn_id = %record.turn_id, "could not record step failure notice");
+                let _ = crate::record_durability::record_reconstruction_gap(
+                    state.storage.as_ref(),
+                    Some(record.session_id),
+                    record.turn_id,
+                    "step failure notice",
+                    &error,
+                )
+                .await;
+            }
+        }
+        notice = Some(message);
+    }
     let mut metadata = json!({
         "turn_id": record.turn_id,
         "input": record.input,
@@ -69,10 +205,14 @@ pub(crate) async fn record_step(
         "implementation": record.implementation,
         "fallback": record.fallback,
         "outcome": outcome,
-        "failure": failure,
+        "failure": failure.as_ref().map(ToString::to_string),
+        "failure_action": action,
+        "reported": reported,
+        "stopped": stopped.is_some(),
+        "notice": notice,
         "result": result,
     });
-    match crate::turn::registered_secret_values(&state.secret_manager).await {
+    match secrets {
         Ok(values) => {
             swage_core::secret_masking::mask_json_strings(&mut metadata, &values);
         }
@@ -98,17 +238,22 @@ pub(crate) async fn record_step(
     {
         tracing::warn!(%error, "could not record turn graph step");
     }
+    if let (Some(policy), Some(message)) = (policy, stopped) {
+        policy.stop(message);
+    }
+    notice
 }
 
 /// Why a step failed: the whole account its record keeps, and, where the
 /// failure is the step's own word on the value it was given (a plugin's
 /// thrown error, a return the site refused), that word alone. A site that
-/// tells the model why a step stopped something says the word and never the
-/// account, which names the step and its filler.
+/// tells the person or the model why a step failed uses the public reason.
+/// The internal account names the step and its filler.
 #[derive(Debug, Clone)]
 pub(crate) struct StepFailure {
     recorded: String,
     told: Option<String>,
+    notice: Option<String>,
 }
 
 impl StepFailure {
@@ -118,6 +263,7 @@ impl StepFailure {
         Self {
             recorded: recorded.into(),
             told: None,
+            notice: None,
         }
     }
 
@@ -126,6 +272,7 @@ impl StepFailure {
         Self {
             recorded: recorded.into(),
             told: Some(told.into()),
+            notice: None,
         }
     }
 
@@ -134,10 +281,14 @@ impl StepFailure {
         self.told.as_deref()
     }
 
-    fn for_step(self, step: &str) -> Self {
+    pub(crate) fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    pub(crate) fn for_step(self, step: &str) -> Self {
         Self {
             recorded: format!("step '{step}': {}", self.recorded),
-            told: self.told,
+            ..self
         }
     }
 }
@@ -299,6 +450,7 @@ pub(crate) struct StepRunner {
     /// The session's catalogue entry, which a workflow filler's agents
     /// inherit.
     pub model_key: Option<String>,
+    failures: Option<Arc<StepFailurePolicy>>,
 }
 
 /// The serving turn a site's steps are bound to.
@@ -311,6 +463,7 @@ pub(crate) struct StepTurn<'a> {
     pub graph_revision: u32,
     pub provider: &'a Arc<dyn LlmProvider>,
     pub stop: Option<&'a tokio_util::sync::CancellationToken>,
+    pub failures: Option<&'a Arc<StepFailurePolicy>>,
 }
 
 impl StepRunner {
@@ -331,7 +484,14 @@ impl StepRunner {
                 stop: turn.stop.cloned(),
             },
             model_key: Some(turn.config.models.default.clone()).filter(|key| !key.is_empty()),
+            failures: turn.failures.cloned(),
         }
+    }
+
+    pub(crate) fn stopped(&self) -> Option<&str> {
+        self.failures
+            .as_deref()
+            .and_then(StepFailurePolicy::stopped)
     }
 
     /// Run `call`'s filler over `input`, masked ([`StepSecrets`]), decode
@@ -422,8 +582,8 @@ impl StepRunner {
             decode(secrets.restore(value))
                 .map_err(|refusal| StepFailure::told(refusal.clone(), refusal))
         });
-        let result = result.map_err(|failure| failure.for_step(&call.step.id));
-        record_step(
+        let mut result = result.map_err(|failure| failure.for_step(&call.step.id));
+        let notice = record_step(
             &self.state,
             call,
             StepRecord {
@@ -433,13 +593,18 @@ impl StepRunner {
                 implementation: implementation.as_deref(),
                 fallback: fallback.as_deref(),
                 input: Some(&given),
+                failures: self.failures.as_deref(),
+                cancellation: self.serving.stop.as_ref(),
             },
             match &result {
                 Ok(_) => Ok(recorded.unwrap_or(Value::Null)),
-                Err(failure) => Err(failure.to_string()),
+                Err(failure) => Err(failure.clone()),
             },
         )
         .await;
+        if let Err(failure) = &mut result {
+            failure.notice = notice;
+        }
         result
     }
 }

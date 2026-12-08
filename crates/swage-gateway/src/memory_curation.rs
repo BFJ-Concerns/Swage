@@ -429,7 +429,14 @@ async fn run_curator_turn(
     state: &AppState,
     curator_session_id: Uuid,
     brief: String,
+    plan: Option<crate::turn_graph::steps::StepFailurePlan>,
 ) -> Result<CurationPass, GatewayError> {
+    let graph = plan
+        .as_ref()
+        .map_or_else(|| state.turn_graph.active(), |plan| Arc::clone(&plan.graph));
+    let failures = plan
+        .clone()
+        .map(crate::turn_graph::steps::StepFailurePlan::into_policy);
     let turn_id = crate::automated_turn::create_placeholder_turn(
         state,
         curator_session_id,
@@ -440,8 +447,18 @@ async fn run_curator_turn(
     // Setting the steps up reads the topic's configuration, which can fail
     // like a step can; either failure settles the turn, so it no longer
     // holds the curator session against the next pass.
+    let unserved_brief = failures
+        .as_ref()
+        .map(|_| crate::turn::TurnInput::text(brief.clone()).with_origin(MessageOrigin::Platform));
     let prepared = async {
-        let steps = CuratorSteps::for_pass(state, curator_session_id, turn_id).await?;
+        let steps = CuratorSteps::for_pass(
+            state,
+            curator_session_id,
+            turn_id,
+            &graph,
+            failures.as_ref(),
+        )
+        .await?;
         let brief = match &steps {
             Some(steps) => steps.before(brief).await?,
             None => brief,
@@ -458,29 +475,39 @@ async fn run_curator_turn(
                 curator_session_id,
                 turn_id,
                 &error,
-                None,
+                unserved_brief.as_ref(),
             )
             .await;
+            if unserved_brief.is_some() {
+                crate::turn::turn_release::publish_recorded_ending(
+                    state,
+                    curator_session_id,
+                    turn_id,
+                    false,
+                )
+                .await;
+            }
             return Err(error);
         }
     };
     // The curator's plugin can be switched off after the pass was admitted;
     // the built-in does not run in its place then either.
-    let (body, mut served) = match curator_body(state, &config, curator_session_id, turn_id).await {
-        Ok(body) => body,
-        Err(reason) => {
-            let error = GatewayError::ValidationError(reason);
-            crate::turn::turn_release::settle_failed_turn(
-                state,
-                curator_session_id,
-                turn_id,
-                &error,
-                None,
-            )
-            .await;
-            return Err(error);
-        }
-    };
+    let (body, mut served) =
+        match curator_body(state, &config, curator_session_id, turn_id, &graph).await {
+            Ok(body) => body,
+            Err(reason) => {
+                let error = GatewayError::ValidationError(reason);
+                crate::turn::turn_release::settle_failed_turn(
+                    state,
+                    curator_session_id,
+                    turn_id,
+                    &error,
+                    None,
+                )
+                .await;
+                return Err(error);
+            }
+        };
     let turn = Arc::new(CuratorPassTurn {
         state: state.clone(),
         session_id: curator_session_id,
@@ -488,6 +515,7 @@ async fn run_curator_turn(
         experimentation: config.experimentation.clone(),
         plugin: body.as_ref().map(|slot| slot.plugin.clone()),
         consumed: AtomicBool::new(false),
+        step_failure_plan: plan,
     });
     let answered = match body {
         Some(slot) => {
@@ -503,6 +531,13 @@ async fn run_curator_turn(
             {
                 PluginCuration::Answered(output) => Some(output),
                 PluginCuration::FailedAfterTurn(reason) => {
+                    if failures.is_some()
+                        && let Some(turn) = state.storage.get_turn(turn_id).await?
+                        && turn.state == swage_storage::TurnState::Failed
+                        && let Some(message) = turn.failure_message
+                    {
+                        return Err(GatewayError::RuntimeError(message));
+                    }
                     return Err(GatewayError::RuntimeError(reason));
                 }
                 PluginCuration::NoTurn(reason) => {
@@ -539,10 +574,31 @@ async fn run_curator_turn(
             )));
         }
     }
-    Ok(match &steps {
-        Some(steps) => steps.after(pass).await,
-        None => pass,
-    })
+    let Some(steps) = steps else { return Ok(pass) };
+    let pass = steps.after(pass).await;
+    if let Some(reason) = steps.runner.stopped() {
+        // The curator's turn has answered, but the enclosing pass depends
+        // on this step. Keep the reply and writes as the partial record.
+        state.storage.force_turn_failure(turn_id).await?;
+        crate::turn::turn_release::publish_recorded_ending(
+            state,
+            curator_session_id,
+            turn_id,
+            false,
+        )
+        .await;
+        return Err(GatewayError::RequiredStepFailed(reason.to_owned()));
+    }
+    if failures.is_some() {
+        crate::turn::turn_release::publish_recorded_ending(
+            state,
+            curator_session_id,
+            turn_id,
+            false,
+        )
+        .await;
+    }
+    Ok(pass)
 }
 
 /// The pass as its turn recorded it: `reply`, and every entry the turn's
@@ -597,9 +653,9 @@ async fn curator_body(
     config: &swage_config::ResolvedConfig,
     curator_session_id: Uuid,
     turn_id: Uuid,
+    graph: &crate::turn_graph::ActiveGraph,
 ) -> Result<(Option<PluginSlot>, CuratorServing), String> {
     use swage_protocol::client::turn_graph::{StepFiller, TurnSlot};
-    let graph = state.turn_graph.active();
     let filler = graph.graph.filler_for(TurnSlot::Curator);
     let mut served = CuratorServing {
         filler: filler.clone(),
@@ -679,6 +735,7 @@ struct CuratorPassTurn {
     /// come through [`crate::plugin::curation::PassTurn`].
     plugin: Option<String>,
     consumed: AtomicBool,
+    step_failure_plan: Option<crate::turn_graph::steps::StepFailurePlan>,
 }
 
 impl CuratorPassTurn {
@@ -700,8 +757,12 @@ impl CuratorPassTurn {
                     id: self.session_id,
                 })?
                 .topic_id;
+            let graph = self
+                .step_failure_plan
+                .as_ref()
+                .map_or_else(|| state.turn_graph.active(), |plan| Arc::clone(&plan.graph));
             if let Some(reason) =
-                crate::plugin::curation::turn_would_reenter(state, plugin, topic_id)
+                crate::plugin::curation::turn_would_reenter(state, plugin, topic_id, &graph)
             {
                 return Err(GatewayError::ValidationError(format!(
                     "the pass's turn cannot run for this plugin: {reason}"
@@ -719,9 +780,10 @@ impl CuratorPassTurn {
         // request must not clear the running turn's mark.
         let _awaited =
             asking.map(|plugin| state.plugin_invocations.awaiting_turn(plugin, self.turn_id));
-        let input = crate::turn::TurnInput::text(message)
+        let mut input = crate::turn::TurnInput::text(message)
             .with_origin(MessageOrigin::Platform)
             .with_instructions(instructions);
+        input.step_failure_plan = self.step_failure_plan.clone();
         if input.instructions.is_none() {
             // The draw follows the curator session's topic's experimentation
             // switches and pins; a draw that fails settles the turn, so it no
@@ -819,9 +881,10 @@ impl CuratorSteps {
         state: &AppState,
         curator_session_id: Uuid,
         turn_id: Uuid,
+        graph: &Arc<crate::turn_graph::ActiveGraph>,
+        failures: Option<&Arc<crate::turn_graph::steps::StepFailurePolicy>>,
     ) -> Result<Option<Self>, GatewayError> {
         use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
-        let graph = state.turn_graph.active();
         if !graph
             .graph
             .steps
@@ -854,9 +917,13 @@ impl CuratorSteps {
                 graph_revision: graph.revision,
                 provider: &provider,
                 stop: None,
+                failures,
             },
         );
-        Ok(Some(Self { graph, runner }))
+        Ok(Some(Self {
+            graph: Arc::clone(graph),
+            runner,
+        }))
     }
 
     fn steps(
@@ -890,7 +957,11 @@ impl CuratorSteps {
                     Ok(input.brief)
                 })
                 .await
-                .map_err(|failure| GatewayError::ValidationError(failure.to_string()))?;
+                .map_err(|failure| match (self.runner.stopped(), failure.notice()) {
+                    (Some(reason), _) => GatewayError::RequiredStepFailed(reason.to_owned()),
+                    (_, Some(reason)) => GatewayError::ValidationError(reason.to_owned()),
+                    _ => GatewayError::ValidationError(failure.to_string()),
+                })?;
         }
         Ok(brief)
     }
@@ -926,6 +997,9 @@ impl CuratorSteps {
                     Ok(output.reply)
                 })
                 .await;
+            if self.runner.stopped().is_some() {
+                break;
+            }
             match edited {
                 Ok(reply) => pass.reply = reply,
                 Err(error) => {
@@ -1065,7 +1139,7 @@ async fn curate_thread(
     };
     let brief = transcript_brief(attended, &unread);
     let curator_session_id = curator_session_for(state, attended).await?;
-    let pass = run_curator_turn(state, curator_session_id, brief).await?;
+    let pass = run_curator_turn(state, curator_session_id, brief, None).await?;
 
     // The position advances only once the pass has run: a pass that fails
     // leaves the stretch unread for the next one. The positions are one key
@@ -1118,6 +1192,15 @@ pub async fn apply_instruction(
     topic_id: Uuid,
     instruction: &str,
 ) -> Result<CurationPass, GatewayError> {
+    apply_instruction_with_plan(state, topic_id, instruction, None).await
+}
+
+pub(crate) async fn apply_instruction_with_plan(
+    state: &AppState,
+    topic_id: Uuid,
+    instruction: &str,
+    plan: Option<crate::turn_graph::steps::StepFailurePlan>,
+) -> Result<CurationPass, GatewayError> {
     if instruction.trim().is_empty() {
         return Err(GatewayError::ValidationError(
             "an instruction to the curator must say something".into(),
@@ -1127,7 +1210,13 @@ pub async fn apply_instruction(
         return Err(GatewayError::ValidationError(reason));
     }
     let curator_session_id = create_curator_session(state, topic_id, None).await?;
-    let pass = run_curator_turn(state, curator_session_id, instruction_brief(instruction)).await?;
+    let pass = run_curator_turn(
+        state,
+        curator_session_id,
+        instruction_brief(instruction),
+        plan,
+    )
+    .await?;
     record_pass(state, None, &pass, CurationTrigger::Instruction, None).await?;
     Ok(pass)
 }
@@ -1991,6 +2080,106 @@ mod tests {
             && event.metadata["turn_id"] == json!(pass.turn_id)));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn step_failure_policy_applies_to_curator_steps_and_saved_workflows() {
+        use swage_protocol::client::turn_graph::{
+            RevisionActivation, StepFailureAction, StepFiller, StepPosition, TurnGraph, TurnSlot,
+            TurnStep,
+        };
+        use swage_storage::WorkflowStore;
+
+        for (position, action) in [
+            (StepPosition::Before, StepFailureAction::Stop),
+            (StepPosition::After, StepFailureAction::Report),
+            (StepPosition::After, StepFailureAction::Stop),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (state, storage) = state_with(vec![reply_only("Curator reply")], root.path()).await;
+            let topic = storage.general_scope().await.unwrap();
+            storage
+                .create_workflow_script(swage_storage::NewWorkflowScript {
+                    topic_id: topic.id,
+                    name: "review_memory".into(),
+                    description: String::new(),
+                    source: "throw new Error('The requested memory check failed.');".into(),
+                    delivery_grant: None,
+                    captured_sources_grant: false,
+                    authoring_session_id: None,
+                })
+                .await
+                .unwrap();
+            let mut graph = TurnGraph::shipped();
+            for step in &mut graph.steps {
+                step.filler = StepFiller::Builtin;
+            }
+            let body = graph
+                .steps
+                .iter()
+                .position(|step| step.slot == TurnSlot::Curator)
+                .unwrap();
+            let index = if position == StepPosition::After {
+                body + 1
+            } else {
+                body
+            };
+            graph.steps.insert(
+                index,
+                TurnStep {
+                    id: "review_memory".into(),
+                    slot: TurnSlot::Curator,
+                    position,
+                    filler: StepFiller::Workflow {
+                        name: "review_memory".into(),
+                    },
+                },
+            );
+            let revision = state.turn_graph.propose(graph, None).await.unwrap();
+            assert_eq!(
+                revision.activation,
+                RevisionActivation::Active,
+                "{revision:?}"
+            );
+            let plan = crate::turn_graph::steps::StepFailurePlan::validate(
+                state.turn_graph.active(),
+                [("review_memory".into(), action)].into(),
+            )
+            .unwrap();
+            let session_id = create_curator_session(&state, topic.id, None)
+                .await
+                .unwrap();
+            let pass = run_curator_turn(&state, session_id, "Check memory".into(), plan).await;
+            let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+            let turn = storage
+                .list_turns_by_thread(thread.id)
+                .await
+                .unwrap()
+                .remove(0);
+            let reason = "Error: The requested memory check failed.";
+            if action == StepFailureAction::Report {
+                assert_eq!(pass.unwrap().reply, "Curator reply");
+                assert_eq!(turn.step_failure_notices, [reason]);
+                assert_eq!(turn.state, swage_storage::TurnState::Completed);
+            } else {
+                assert_eq!(pass.unwrap_err().to_string(), reason);
+                assert_eq!(turn.failure_message.as_deref(), Some(reason));
+                assert_eq!(turn.state, swage_storage::TurnState::Failed);
+                assert_eq!(
+                    turn.assistant_response.as_deref(),
+                    (position == StepPosition::After).then_some("Curator reply")
+                );
+            }
+            let visit = storage
+                .list_audit_events_by_session(session_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|event| event.event_kind == "turn_graph_step")
+                .unwrap();
+            assert_eq!(visit.metadata["reported"], true);
+            assert_eq!(visit.metadata["notice"], reason);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_instruction_runs_a_pass_in_a_curator_session_that_names_no_conversation() {
         let root = tempfile::tempdir().unwrap();
@@ -2155,7 +2344,7 @@ mod tests {
             );
         }
 
-        let error = run_curator_turn(&state, session_id, "Brief".into())
+        let error = run_curator_turn(&state, session_id, "Brief".into(), None)
             .await
             .expect_err("an unreadable topic configuration fails the pass");
         let thread =
@@ -2168,7 +2357,7 @@ mod tests {
         assert_eq!(turns[0].failure_message, Some(error.to_string()));
 
         std::fs::remove_file(topic_dir.join("config.toml")).unwrap();
-        let pass = run_curator_turn(&state, session_id, "Brief".into())
+        let pass = run_curator_turn(&state, session_id, "Brief".into(), None)
             .await
             .expect("the mended topic's next pass runs");
         assert_eq!(pass.reply, "Nothing to keep");
@@ -2208,7 +2397,7 @@ mod tests {
         let session_id = create_curator_session(&state, topic.id, None)
             .await
             .unwrap();
-        run_curator_turn(&state, session_id, "Brief".into())
+        run_curator_turn(&state, session_id, "Brief".into(), None)
             .await
             .unwrap();
         let events = storage
@@ -2251,10 +2440,10 @@ mod tests {
         let session_id = create_curator_session(&state, topic.id, None)
             .await
             .unwrap();
-        let first = run_curator_turn(&state, session_id, "First brief".into())
+        let first = run_curator_turn(&state, session_id, "First brief".into(), None)
             .await
             .unwrap();
-        let second = run_curator_turn(&state, session_id, "Second brief".into())
+        let second = run_curator_turn(&state, session_id, "Second brief".into(), None)
             .await
             .unwrap();
         assert_ne!(first.turn_id, second.turn_id);

@@ -443,6 +443,7 @@ impl TurnQueueStore for SqliteStorage {
                     delegated_output_tokens: None,
                     execution_isolation: None,
                     failure_message: None,
+                    step_failure_notices: Vec::new(),
                     attribution,
                     resume_delegation: false,
                 },

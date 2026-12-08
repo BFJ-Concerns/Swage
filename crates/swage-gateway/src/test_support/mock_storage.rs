@@ -2637,6 +2637,7 @@ impl TurnStore for MockStorage {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution,
             resume_delegation: false,
         };
@@ -2785,6 +2786,17 @@ impl TurnStore for MockStorage {
     ) -> Result<(), StorageError> {
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
             t.failure_message.get_or_insert_with(|| message.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn append_step_failure_notice(
+        &self,
+        id: Uuid,
+        message: &str,
+    ) -> Result<(), StorageError> {
+        if let Some(turn) = self.db.lock().await.turns.get_mut(&id) {
+            turn.step_failure_notices.push(message.to_owned());
         }
         Ok(())
     }
