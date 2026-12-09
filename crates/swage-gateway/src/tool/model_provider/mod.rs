@@ -544,6 +544,57 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_switched_off_model_cannot_become_the_default_but_its_other_settings_change() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        crate::settings::change_settings(
+            &state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::SettingsEntity::Document,
+            |document| {
+                document.models.get_mut("local:plain").unwrap().offered = false;
+                Ok(crate::settings::SettingsEdit {
+                    action: "update_model",
+                    summary: "switched off".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        let default_before = state.active_config().models.default.clone();
+
+        let error = ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain",
+                    "make_default": true, "supports_tools": false
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("which is switched off"), "{error}");
+        let plain = || state.active_config().models.withheld["local:plain"].clone();
+        assert_eq!(state.active_config().models.default, default_before);
+        assert_eq!(plain().capabilities.supports_tools, None);
+        assert!(provider_changes(&state).await.is_empty());
+
+        let changed = ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain",
+                    "supports_tools": false
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed["supports_tools"], false);
+        assert_eq!(plain().capabilities.supports_tools, Some(false));
+        assert_eq!(provider_changes(&state).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_default_effort_no_request_would_carry_is_refused() {
         let (context, state, _session_id, _home) = configured_session().await;
         let error = ModelProviderTool
