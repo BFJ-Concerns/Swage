@@ -430,8 +430,10 @@ plugin and nested Python dispatchers:
   refusal (`SiteGate::refused`), and chromiumoxide's wait for that
   navigation is released (`release_abandoned_navigation`). Each refusal
   carries the call running when the page asked (`CallOnPage`): it fails
-  that call alone, and any other is told as a note with whatever the
-  browser returns next, an error included. The person's answer is awaited
+  that call alone, and any other is told as a note at the head of the next
+  observation a call returns (`observe_locked`); a call that fails, its own
+  refusal included, carries no note, and the notes wait for the next
+  successful page read. The person's answer is awaited
   in a task of its own, so a site question whose timer ends the turn still
   tells the page it went unanswered; a question cancelled by stopping the
   turn reads as cancelled. A `browser_navigate` that ends with its turn
