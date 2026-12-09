@@ -201,6 +201,40 @@ impl PluginStore for SqliteStorage {
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            let prior_state = transaction.query_row(
+                "SELECT json_object(
+                    'enablement', json((
+                        SELECT json_group_array(json_object(
+                            'topic_id', NULLIF(scope, 'install'),
+                            'enabled', json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END)
+                        ) ORDER BY scope)
+                        FROM plugin_enablement WHERE plugin_name = ?1
+                    )),
+                    'settings', json((
+                        SELECT json_group_array(json_object(
+                            'section', section, 'dimension', NULLIF(dimension, ''),
+                            'key', NULLIF(target_key, ''), 'revision', revision,
+                            'values', json(setting_values)
+                        ) ORDER BY section, dimension, target_key)
+                        FROM plugin_settings WHERE plugin_name = ?1
+                    )),
+                    'secret_bindings', json((
+                        SELECT json_group_array(json_object(
+                            'revision', revision, 'name', declared_name, 'secret_id', secret_id
+                        ) ORDER BY revision, declared_name)
+                        FROM plugin_secret_grants WHERE plugin_name = ?1
+                    ))
+                )",
+                [name],
+                |row| parse_json(&row.get::<_, String>(0)?),
+            )?;
+            let mut metadata = serde_json::json!({
+                "revision": revision,
+                "source": "operator_http",
+                "prior_state": prior_state,
+                "new_state": {"enablement": [], "settings": [], "secret_bindings": []},
+            });
+            self.mask_json(&mut metadata);
             transaction.execute("DELETE FROM plugin_enablement WHERE plugin_name = ?1", [name])?;
             transaction.execute("DELETE FROM plugin_secret_grants WHERE plugin_name = ?1", [name])?;
             transaction.execute("DELETE FROM plugin_settings WHERE plugin_name = ?1", [name])?;
@@ -211,7 +245,7 @@ impl PluginStore for SqliteStorage {
                 entity_id: name.into(),
                 event_kind: "plugin_removed".into(),
                 summary: format!("Removed plugin {name} at revision {revision}"),
-                metadata: serde_json::json!({"revision": revision, "source": "operator_http"}),
+                metadata,
             })?;
             transaction.commit()
         })

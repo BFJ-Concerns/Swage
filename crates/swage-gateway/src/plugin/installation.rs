@@ -90,6 +90,9 @@ pub async fn set_enablement(
     session_id: Option<Uuid>,
 ) -> Result<PluginSummary, PluginServiceError> {
     if let Some(topic_id) = topic_id {
+        if !state.plugins.read().contains_key(name) {
+            return Err(PluginServiceError::NotFound(name.to_owned()));
+        }
         require_topic(state, topic_id).await?;
     }
     let summary = state

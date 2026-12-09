@@ -394,6 +394,66 @@ async fn an_install_naming_an_unknown_topic_is_refused_before_installing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn general_topic_enablement_overrides_the_install_only_for_that_topic() {
+    let fixture = fixture().await;
+    let general = fixture.storage.general_scope().await.unwrap();
+    let uri = "/api/plugins/greeter/enablement";
+    assert_eq!(
+        fixture.install(Some(json!({"scope": "unchanged"}))).await.0,
+        StatusCode::OK
+    );
+    assert!(!fixture.serves_greeting(Some(general.id)).await);
+
+    let (status, updated) = fixture
+        .request("PUT", uri, json!({"topic_id": general.id, "enabled": true}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(fixture.serves_greeting(Some(general.id)).await);
+    assert!(!fixture.serves_greeting(Some(fixture.topic)).await);
+
+    let (status, updated) = fixture.request("PUT", uri, json!({"enabled": true})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, updated) = fixture
+        .request(
+            "PUT",
+            uri,
+            json!({"topic_id": general.id, "enabled": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(!fixture.serves_greeting(Some(general.id)).await);
+    assert!(fixture.serves_greeting(Some(fixture.topic)).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_routes_report_missing_installations_in_words() {
+    let fixture = fixture().await;
+    for (method, path, request) in [
+        ("DELETE", "/api/plugins/missing", Value::Null),
+        ("GET", "/api/plugins/missing/settings/format", Value::Null),
+        (
+            "PUT",
+            "/api/plugins/missing/settings/format",
+            json!({"revision": 1, "values": {"loud": true}}),
+        ),
+        (
+            "PUT",
+            "/api/plugins/missing/enablement",
+            json!({"enabled": true, "topic_id": Uuid::new_v4()}),
+        ),
+        (
+            "PUT",
+            "/api/plugins/missing/secret-bindings",
+            json!({"action": "revoke", "revision": 1, "name": "key"}),
+        ),
+    ] {
+        let (status, body) = fixture.request(method, path, request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert_eq!(body["message"], "Plugin 'missing' is not installed.");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn removing_a_plugin_clears_its_configuration_and_preserves_its_history() {
     let fixture = fixture().await;
     let source = fixture.package();
@@ -412,6 +472,9 @@ label = "Format"
 [provides.settings_sections.fields.loud]
 label = "Loud"
 default = false
+[provides.settings_sections.fields.phrase]
+label = "Phrase"
+default = ""
 "#
         ),
     )
@@ -440,7 +503,7 @@ default = false
         .request(
             "PUT",
             settings,
-            json!({"revision": 1, "values": {"loud": true}}),
+            json!({"revision": 1, "values": {"loud": true, "phrase": "rotated secret material"}}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
@@ -494,6 +557,8 @@ default = true
         .await;
     assert_eq!(status, StatusCode::OK, "{other}");
 
+    // This value became a secret only after being saved as a setting.
+    std::fs::write(&held_path, "rotated secret material").unwrap();
     let path = "/api/plugins/greeter";
     let (status, body) = fixture.request("DELETE", path, Value::Null).await;
     assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
@@ -535,7 +600,29 @@ default = true
         .filter(|event| event["event_kind"] == "plugin_removed")
         .collect();
     assert_eq!(removal.len(), 1);
-    assert_eq!(removal[0]["metadata"]["revision"], 1);
+    let metadata = &removal[0]["metadata"];
+    assert_eq!(metadata["revision"], 1);
+    let prior = &metadata["prior_state"];
+    let decisions = prior["enablement"].as_array().unwrap();
+    assert_eq!(decisions.len(), 2);
+    assert!(decisions.contains(&json!({"topic_id": null, "enabled": true})));
+    assert!(decisions.contains(&json!({"topic_id": fixture.topic, "enabled": false})));
+    assert_eq!(
+        prior["settings"],
+        json!([{
+            "section": "format", "dimension": null, "key": null, "revision": 1,
+            "values": {"loud": true, "phrase": swage_core::secret_masking::REDACTED_SECRET},
+        }])
+    );
+    assert_eq!(
+        prior["secret_bindings"],
+        json!([{"revision": 1, "name": "key", "secret_id": held["id"]}])
+    );
+    assert_eq!(
+        metadata["new_state"],
+        json!({"enablement": [], "settings": [], "secret_bindings": []})
+    );
+    assert!(!metadata.to_string().contains("rotated secret material"));
 
     let (status, reinstalled) = install("unchanged").await;
     assert_eq!(status, StatusCode::OK, "{reinstalled}");
