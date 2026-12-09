@@ -162,15 +162,20 @@
     const provider = settings.providers[id];
     if (!provider || id in baseUrlDrafts || discoveryWaitingForSave(id)) return "";
     if (provider.protocol === "codex" && savedProviders[id] && !codexModelsUsable(id)) return "";
-    return JSON.stringify([id, discoveryFields(provider), providerCredentialRevisions[id] ?? 0]);
+    // Whether the provider is saved: only a saved provider's listing becomes
+    // the models it offers, so saving it reads the listing again.
+    return JSON.stringify([id, discoveryFields(provider), providerCredentialRevisions[id] ?? 0, id in savedProviders]);
   }
   let discoveredFrom = $state<string | null>(null);
   const listedCount = $derived(discoveredFrom === discoverySource(selectedProvider) && discovered ? discoveredModels.length : null);
-  // Discover again after Settings accepts a changed endpoint or credential.
+  // Discover again after Settings accepts a changed endpoint or credential,
+  // and as soon as a first provider is saved, so its models are offered
+  // without anyone asking for its listing.
   $effect(() => {
     const source = discoverySource(selectedProvider);
     untrack(() => {
-      if (discoveredFrom !== null && source && source !== discoveredFrom) void loadModels();
+      const asked = discoveredFrom !== null || selectedProvider in savedProviders;
+      if (asked && source && source !== discoveredFrom) void loadModels();
     });
   });
 

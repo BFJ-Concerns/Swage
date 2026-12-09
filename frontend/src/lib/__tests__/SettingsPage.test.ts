@@ -1616,6 +1616,27 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).toContain("The provider's listing names 1 model.");
   });
 
+  it("reads a first provider's listing as soon as it is saved", async () => {
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "providers" },
+    });
+    await flushUi();
+
+    buttonContaining("Add provider").click();
+    await flushUi();
+    buttonContaining("OpenRouter").click();
+    await flushUi();
+    expect(settingsApi.discoverModels).not.toHaveBeenCalled();
+    await waitForSaveCall();
+
+    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenCalledWith(
+      "openrouter",
+      undefined,
+      expect.objectContaining({ protocol: "openrouter", base_url: "https://openrouter.ai/api/v1" }),
+    ));
+  });
+
   it("adds OpenRouter with its canonical base URL", async () => {
     component = mount(SettingsPage, {
       target: document.body,
