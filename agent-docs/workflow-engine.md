@@ -289,8 +289,11 @@ journalled as a write-ahead intent — with one deliberate exception:
 a reading the command loop refreshes as each agent call settles, not
 journalled commands. `budget.spent()` adds the settled spend of the
 fallback ledger and every configured route ledger; `budget.remaining()` is
-the fallback ledger's ceiling less its spend, as the snapshot's top-level
-`remaining` is, and never adds a route's unused allowance into it. They exist for
+the fallback ledger's `max_total_tokens` less its spend, and never adds a
+route's unused allowance into it. It equals the snapshot's top-level
+`remaining` only until a wind-down begins; during a wind-down the snapshot's
+`remaining` is the closing limit less spend, and `budget.remaining()` is
+still `max_total_tokens` less spend. They exist for
 informational display; branching on them is unsafe because replay sees
 end-state values. The journalled route for budget reads is
 `budgetSnapshot()`, which records the reading so replay returns the

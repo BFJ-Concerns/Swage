@@ -10,9 +10,10 @@ what order, with what structure — and the engine executes it inside a caged V8
 isolate of its own on a dedicated OS thread. Every non-deterministic host call is journalled, so a crashed or
 restarted run replays from its journal and picks up where it left off.
 The one deliberate exception is the synchronous budget accessors
-`budget.spent()` and `budget.remaining()` — these are live reads against
-an atomic counter, not journal entries, so they reflect end-state values
-during replay and must not be used for branching. Where a script needs a
+`budget.spent()` and `budget.remaining()` — these read a reading of spend
+and of the fallback allowance that the engine keeps beside its ledgers and
+refreshes as each agent call settles. They are not journal entries, so they
+reflect end-state values during replay and must not be used for branching. Where a script needs a
 replay-safe budget reading, `budgetSnapshot()` provides a journalled
 snapshot that replays identically.
 
@@ -405,10 +406,13 @@ per_route, usage_unavailable_calls}` — and is the only budget function safe
 for branching, because replay returns the recorded reading. The `per_route`
 map is empty when there are no explicit route budgets. The synchronous
 `budget.spent()` adds the reported spend of the fallback and all configured
-route ledgers. `budget.remaining()` is the fallback ledger's unused
-allowance, the same figure as the snapshot's top-level `remaining`: route
-ceilings are separate allowances and are never added into it, so a route's
-headroom is read from its entry in `per_route`. It is undefined when the run
+route ledgers. `budget.remaining()` is the fallback ledger's
+`max_total_tokens` less its spend: route ceilings are separate allowances
+and are never added into it, so a route's headroom is read from its entry in
+`per_route`. Until a wind-down begins this is the same figure as the
+snapshot's top-level `remaining`. Once one has begun they part: the
+snapshot's `remaining` counts down to the closing limit, while
+`budget.remaining()` still counts down to `max_total_tokens`. It is undefined when the run
 has no top-level `max_total_tokens` or the fallback ledger has unavailable
 usage. These reads reflect end-state values during replay, so
 branching on them can produce non-deterministic results.
