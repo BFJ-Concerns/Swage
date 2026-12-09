@@ -60,12 +60,6 @@ pub trait ToolContext: Send + Sync {
     /// started or not.
     fn mark_execution_started(&self) {}
 
-    /// The execution strategy's report of the roots this call was given to
-    /// work in beyond [`allowed_paths`](Self::allowed_paths), such as a
-    /// folder attached or trusted while the turn runs, so the images the
-    /// call names from them are read as its own.
-    fn grant_roots(&self, _roots: &[PathBuf]) {}
-
     /// The turn_id for the currently executing turn.
     ///
     /// Available when the dispatcher is invoked from within an agent turn.

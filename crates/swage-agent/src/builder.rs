@@ -174,7 +174,6 @@ impl AgentBuilder {
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
             compaction_summariser: self.compaction_summariser,
             records_failure_explanation: self.records_failure_explanation,
-            granted_image_roots: Default::default(),
         })
     }
 }

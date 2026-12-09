@@ -1708,43 +1708,33 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 Contract (`swage-tool/src/result_images.rs`): a tool's JSON result object
 may carry `images`, an array of `{path}` or `{data, media_type}` entries.
 
-- `GatewayExecutionStrategy::execute` (`tool_executor.rs`) calls
-  `save_inline_result_images` (`tool/result_images.rs`) after every call,
-  built-in or plugin: each `{data}` entry is decoded, sniffed and written
-  through `create_pending_tool_output_artifact` as `image-<n>.<ext>` in the
-  call's tool-output directory, and the entry becomes `{path}`. A write
-  that fails or is dropped removes its file where it can
-  (`PendingToolOutput`'s drop); a gateway killed mid-write leaves it.
-- The agent loop (`swage-agent/src/agent.rs`, `take_result_images`)
-  resolves each path against the turn's reach (`Agent::image_reach` →
-  `ImageReach`): the working directory, `allowed_paths`, the session's
-  remembered location answers, the roots this turn's calls were granted
-  (`Agent::grant_image_roots`, kept as each granted call is dispatched in
-  `dispatch_into_locations`, and `ToolContext::grant_roots`, through which
-  the gateway's `run_call` reports the folders `refresh_attachment_roots`
-  added while the turn runs) and `<tool_output_directory>/.swage/tool-output`
-  (`TOOL_OUTPUT_ROOT`, resolved through `tool_output_directory` alone, so a
-  link in its place reaches nothing), less `AgentConfig.private_places` —
-  the sandbox's masked paths (`tool::workspace::private_place_paths`, set in
-  `runtime_launch.rs` and `build_agent_config_for_topic_workspace`), open
-  only through a root at or beneath them: the canonical path is judged
-  against the root's canonical path and the configured spelling against the
-  root's configured spelling, so a grant relinked above a private place
-  opens nothing in it. A path holding `..` is refused; any other is made
-  absolute (a relative one against the working directory's canonical
-  path), placed beneath the root's canonical path with nothing below the
-  root resolved, so the component-by-component open refuses a link anywhere
-  below it. A root holding `..` is matched by its canonical path alone. A
-  root that cannot be resolved still matches by its configured spelling,
-  so the open, not the grant check, refuses a file under it (`no file is
-  there to read` where the root is missing); one that also holds `..`, or
-  has no absolute spelling (an empty path), reaches nothing. It sniffs the bytes (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB) and
-  rewrites the entry to `{path, media_type, width?, height?}`; a refused
-  entry gains `not_attached: <reason>`. The rewritten result is the stored
-  record and the `ToolEnd` content; a record that cannot be settled drops
-  the call's images with its result. Each accepted image becomes a
-  `ToolResultImage` on the round's `ToolReplayPart::ToolResult` (`images`,
-  `data: None`), attached by `ChatMessage::with_result_images`.
+- `GatewayExecutionStrategy::execute` (`tool_executor.rs`) builds the
+  call's `GatewayToolContext` (`refresh_attachment_roots` included), runs
+  the call under it, and then calls `save_result_images`
+  (`tool/result_images.rs`) with that same context, for every call,
+  built-in or plugin. `result_image_sources` takes each entry's source: a
+  `{data}` entry is decoded (and loses `data`); a `{path}` entry is
+  resolved once by `resolve_context_path`, the file tools' resolver, so the
+  call's working directory, allowed and attached paths, tool output and
+  private places decide it exactly as for `file_read`, and read as a
+  regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote device
+  (`remote_device`) reads no named path: the entry is marked, as the file
+  is on the device. `ResultImage::check` sniffs the bytes
+  (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB), the copy is
+  written through `create_pending_tool_output_artifact` as
+  `image-<n>.<ext>` in the call's tool-output directory, and
+  `settle_result_image` rewrites the entry to `{path, media_type, width?,
+  height?}` naming the copy's absolute path; a refused entry keeps the
+  tool's path and gains `not_attached: <reason>`. A write that fails or is
+  dropped removes its file where it can (`PendingToolOutput`'s drop); a
+  gateway killed mid-write leaves it.
+- The agent loop (`swage-agent/src/agent.rs`, `take_result_images`) takes
+  the settled entries with `settled_result_images` (an entry still holding
+  `data` is marked `not saved`). The result is the stored record and the
+  `ToolEnd` content; a record that cannot be settled drops the call's
+  images with its result. Each image becomes a `ToolResultImage` on the
+  round's `ToolReplayPart::ToolResult` (`images`, `data: None`), attached
+  by `ChatMessage::with_result_images`.
 - History rebuild (`turn/history.rs`, `record_result_images`) recovers the
   same entries from each stored record's result, and `with_image_paths`
   names on a line before the replay any path its stored preview cut off
@@ -1759,9 +1749,10 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   is measured as `ChatMessage::without_images` instead), and in `consume_provider_stream`
   on the messages each request sends, after the before-model steps. It
   calls `swage_core::carry_recent_result_images`, which loads the newest
-  `AgentConfig.recent_result_images` images (`ImageReach::load`: re-resolved
-  through the turn's reach, opened component by component without
-  following links and with `O_NONBLOCK`, size cap, re-sniff) as base64
+  `AgentConfig.recent_result_images` images (`load_saved_result_image`:
+  read only where the path, links resolved, lies under the turn's
+  `<tool_output_directory or working_directory>/.swage/tool-output`, as a
+  regular file opened with `O_NONBLOCK`, size cap, re-sniff) as base64
   `data` and clears `data` on the rest. The count is
   `turn_recent_result_images`: zero where the session model reads none,
   else `[tools] recent_result_images`, else the session's draw at

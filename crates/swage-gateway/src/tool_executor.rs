@@ -518,9 +518,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         Ok(())
     }
 
-    /// Run the call, then save among its tool output any image its result
-    /// holds in memory, so the result names each image by where it is saved
-    /// (`swage_tool::result_images`).
+    /// Run the call, then save among its tool output a copy of each image
+    /// its result returns, read with the call's own file access, so the
+    /// result names each image by its copy (`swage_tool::result_images`).
     async fn execute(
         &self,
         tool: &dyn Tool,
@@ -528,19 +528,44 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
-        let mut result = self.run_call(tool, tool_name, params, ctx).await?;
-        crate::tool::result_images::save_inline_result_images(&mut result, ctx).await;
+        let mut gateway_ctx = self.gateway_context(ctx);
+        crate::turn::refresh_attachment_roots(
+            &self.storage,
+            ctx.session_id(),
+            &mut gateway_ctx.base.allowed_paths,
+        )
+        .await;
+        let mut result = self
+            .run_call(tool, tool_name, params, ctx, &mut gateway_ctx)
+            .await?;
+        let place = if self.remote_device().is_some() {
+            crate::tool::result_images::CallPlace::RemoteDevice
+        } else {
+            crate::tool::result_images::CallPlace::Gateway
+        };
+        crate::tool::result_images::save_result_images(&mut result, &gateway_ctx, place).await;
         Ok(result)
     }
 }
 
 impl GatewayExecutionStrategy {
+    /// The paired device this strategy sends its calls to, where that is
+    /// not the gateway's own machine.
+    fn remote_device(&self) -> Option<&RegisteredDevice> {
+        self.device
+            .as_ref()
+            .filter(|host| host.kind != crate::device::DeviceKind::Local)
+    }
+
+    /// Run the call under `gateway_ctx`, the context it runs with in the
+    /// gateway, its attachment roots already refreshed.
     async fn run_call(
         &self,
         tool: &dyn Tool,
         tool_name: &str,
         params: &Value,
         ctx: &dyn ToolContext,
+        gateway_ctx: &mut GatewayToolContext,
     ) -> Result<Value, ToolError> {
         let (resolved_params, resolved_secrets) = if tool.device_secret_keys().is_empty() {
             (params.clone(), Vec::new())
@@ -554,25 +579,14 @@ impl GatewayExecutionStrategy {
             .await?
         };
         self.check_admission(tool_name)?;
-        let mut gateway_ctx = self.gateway_context(ctx);
         gateway_ctx.resolved_secrets = resolved_secrets;
-        crate::turn::refresh_attachment_roots(
-            &self.storage,
-            ctx.session_id(),
-            &mut gateway_ctx.base.allowed_paths,
-        )
-        .await;
-        ctx.grant_roots(&gateway_ctx.base.allowed_paths);
+        let gateway_ctx = &*gateway_ctx;
 
-        if let Some(device) = self
-            .device
-            .as_ref()
-            .filter(|host| host.kind != crate::device::DeviceKind::Local)
-        {
+        if let Some(device) = self.remote_device() {
             crate::tool::workspace::require_native_file_write_access(
                 tool_name,
                 &resolved_params,
-                &gateway_ctx,
+                gateway_ctx,
                 true,
             )
             .await?;
@@ -610,7 +624,7 @@ impl GatewayExecutionStrategy {
             crate::tool::workspace::require_native_file_write_access(
                 tool_name,
                 &resolved_params,
-                &gateway_ctx,
+                gateway_ctx,
                 false,
             )
             .await
@@ -619,7 +633,7 @@ impl GatewayExecutionStrategy {
 
         if tool.requires_device_execution() {
             ctx.mark_execution_started();
-            tool.execute(resolved_params, &gateway_ctx)
+            tool.execute(resolved_params, gateway_ctx)
                 .await
                 .map_err(ToolError::execution_uncertain)
         } else {
@@ -627,7 +641,7 @@ impl GatewayExecutionStrategy {
             if !tool.device_secret_keys().is_empty() {
                 ctx.mark_execution_started();
                 return tool
-                    .execute(resolved_params, &gateway_ctx)
+                    .execute(resolved_params, gateway_ctx)
                     .await
                     .map_err(ToolError::execution_uncertain);
             }
@@ -635,12 +649,12 @@ impl GatewayExecutionStrategy {
                 Some(strategy) => {
                     ctx.mark_execution_started();
                     strategy
-                        .execute(tool, tool_name, &resolved_params, &gateway_ctx)
+                        .execute(tool, tool_name, &resolved_params, gateway_ctx)
                         .await
                 }
                 None => {
                     ctx.mark_execution_started();
-                    tool.execute(resolved_params, &gateway_ctx)
+                    tool.execute(resolved_params, gateway_ctx)
                         .await
                         .map_err(ToolError::execution_uncertain)
                 }
@@ -1083,9 +1097,8 @@ mod tests {
     }
 
     /// A folder attached to the session's topic after the turn fixed its
-    /// roots is the turn's to read at its next call, and to read the
-    /// call's images from. A location the person allowed that is also an
-    /// untrusted attachment's folder stays allowed.
+    /// roots is the turn's to read at its next call. A location the person
+    /// allowed that is also an untrusted attachment's folder stays allowed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_tool_follows_the_attachments_as_they_stand_at_each_call() {
         use swage_storage::store::TopicStore;
@@ -1111,16 +1124,13 @@ mod tests {
         let attached = tempfile::tempdir().unwrap();
         let folder = attached.path().canonicalize().unwrap();
         std::fs::write(folder.join("notes.txt"), "attached mid-turn").unwrap();
-        let mut ctx = swage_agent::context::AgentToolContext::new(
-            "agent",
-            session.id.to_string(),
-            scratch.path(),
-        );
+        let mut ctx = MockToolContext::new("agent", session.id.to_string());
+        ctx.working_directory = scratch.path().to_path_buf();
         let tool = crate::tool::file_read::FileReadTool {
             max_output_bytes: 1_000,
         };
         let path = folder.join("notes.txt").to_string_lossy().into_owned();
-        let read = async |ctx: &swage_agent::context::AgentToolContext| {
+        let read = async |ctx: &MockToolContext| {
             executor
                 .execute(&tool, "file_read", &json!({ "path": path }), ctx)
                 .await
@@ -1138,11 +1148,6 @@ mod tests {
             .unwrap();
         let output = read(&ctx).await.expect("the attached folder is readable");
         assert_eq!(output["output"], "attached mid-turn");
-        assert_eq!(
-            ctx.granted_roots.lock().unwrap().as_slice(),
-            std::slice::from_ref(&folder),
-            "the turn reads the call's images from the attached folder"
-        );
 
         storage
             .set_workspace_trust(attachment.id, false)
@@ -1160,6 +1165,93 @@ mod tests {
             .await
             .expect("the person's answer for the folder still holds");
         assert_eq!(output["output"], "attached mid-turn");
+    }
+
+    /// A tool that names an image file has it read once, as the call's own
+    /// file access reaches it, folders attached during the turn included,
+    /// and copied among its tool output; the result names the copy, which
+    /// keeps what the tool returned when the file it came from changes. A
+    /// file the call cannot reach is not read, and the entry says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_named_image_is_copied_as_the_call_reaches_it() {
+        use swage_storage::store::TopicStore;
+
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let sqlite = Arc::new(SqliteStorage::in_memory().unwrap());
+        let storage: Arc<dyn swage_storage::store::Storage> = sqlite.clone();
+        let secret_manager = Arc::new(crate::secret::SecretManager::new(Arc::clone(&storage)));
+        let executor = GatewayExecutionStrategy::new(
+            None,
+            ws_tx,
+            None,
+            secret_manager,
+            Arc::clone(&storage),
+            None,
+        );
+        let topic = sqlite.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let attached = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let folder = attached.path().canonicalize().unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03".to_vec();
+        png.extend([0; 8]);
+        std::fs::write(folder.join("shot.png"), &png).unwrap();
+        std::fs::write(elsewhere.path().join("shot.png"), &png).unwrap();
+        storage
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id: topic.id,
+                label: "attached".into(),
+                path: folder.to_string_lossy().into_owned(),
+                permissions: vec!["read".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        let mut ctx = MockToolContext::new("agent", session.id.to_string());
+        ctx.working_directory = scratch.path().to_path_buf();
+        ctx.call_id = Some("call-1".into());
+        let tool = ObservingTool::new(json!({"images": [
+            {"path": folder.join("shot.png")},
+            {"path": elsewhere.path().join("shot.png")},
+        ]}));
+
+        let result = executor
+            .execute(&tool, "observing", &json!({}), &ctx)
+            .await
+            .unwrap();
+
+        let copy = result["images"][0]["path"].as_str().expect("copied");
+        assert!(
+            copy.starts_with(
+                &scratch
+                    .path()
+                    .join(".swage/tool-output")
+                    .to_string_lossy()
+                    .into_owned()
+            ) && copy.ends_with("/call-1/image-0.png"),
+            "{copy}"
+        );
+        assert_eq!(result["images"][0]["media_type"], "image/png");
+        assert_eq!(
+            (
+                &result["images"][0]["width"],
+                &result["images"][0]["height"]
+            ),
+            (&json!(2), &json!(3))
+        );
+        std::fs::write(folder.join("shot.png"), b"changed").unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), png);
+        assert!(
+            result["images"][1]["not_attached"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("outside")),
+            "{}",
+            result["images"][1]
+        );
     }
 
     #[tokio::test]

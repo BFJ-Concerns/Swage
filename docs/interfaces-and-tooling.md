@@ -1434,26 +1434,22 @@ an object whose `images` field lists them. Each entry is one of
 - `{ "path": "<file>" }`, an image the tool saved, relative to the call's
   working directory or absolute; or
 - `{ "data": "<base64>", "media_type": "image/png" }`, an image the tool
-  holds in memory. The gateway saves it among the call's
-  [tool output](#workspace-tool-output) as `image-<n>.<ext>` and puts that
-  path in the entry in place of the data, so the bytes never enter the
-  result's text.
+  holds in memory.
+
+When the call returns, the gateway saves a copy of each image among the
+call's [tool output](#workspace-tool-output) as `image-<n>.<ext>` and puts
+that copy's path in the entry, so the bytes never enter the result's text.
 
 An image is PNG, JPEG, GIF or WebP, judged by its own bytes whatever its
-name or `media_type` says, and at most 5 MiB. A path is read only where the
-call's working directory, tool output or granted paths reach — a location
-approved for a call during the turn, a folder attached and trusted while
-the turn runs, or a location remembered for the session, among them — and
-never in a private place — the gateway's data root or the operator's stores
-of keys and credentials — except through a location at or beneath that
-place. A symbolic link in a working directory or granted location that
-reaches the file, or above it, is followed; the tool output's own
-`.swage/tool-output` folder is read only where it is not a link. Below
-that location, the file is opened without following one, and a path that
-goes up with `..` is refused. Once the call returns, each entry names the absolute path its image is read from, with its
-`media_type`, and its `width` and `height` where the file's header gives
-them; an entry whose image cannot be taken says why under `not_attached`,
-and the call still stands.
+name or `media_type` says, and at most 5 MiB. A named file is read once, as
+the call returns, wherever that call could read it with `file_read` — its
+working directory, tool output and granted paths, a folder attached while
+the turn runs among them, and never a private place it could not read. A
+tool that ran on a paired device names a file on that device, which the
+gateway does not read. Once the call returns, each entry names its copy's
+absolute path, with its `media_type`, and its `width` and `height` where
+the image's header gives them; an entry whose image cannot be taken says
+why under `not_attached`, and the call still stands.
 
 Images reach the model from tool calls the main agent loop makes; a
 turn-graph tool step or a plugin's slot call returns its result as text.
@@ -1478,10 +1474,10 @@ none). Where it is unset, a session draws the count at the
 three; a configured count always wins over a draw. The count applies on
 every request of a turn and on later turns alike, counted on the messages
 the request actually sends: a later turn's history names each earlier image
-by its path, and the files of the most recent are read again for the
-request, through the same reach the turn's own calls have. A file that
-reach no longer covers, or that is no longer an image, is read as its path
-alone.
+by its path, and the most recent are read again for the request from
+their copies, so a model is shown the image the tool returned, whatever has
+since happened to the file it came from. A copy that is gone, or that is
+no longer an image, is read as its path alone.
 
 The context budget counts each image carried by its size, the images a
 turn's first request carries included: scaled to the
@@ -1491,7 +1487,7 @@ unknown size, and an attached image, counts as that most. An image read as
 its reference counts only as that text.
 
 The stored record keeps every image by its path: the call's record holds
-the result with each entry naming its file, the file stays among the
+the result with each entry naming its copy, the copy stays among the
 session's tool output, and the conversation view shows the result's text,
 paths included. The view does not show the images themselves. The entries are text,
 so registered secret masking applies to them as to the rest of the result;

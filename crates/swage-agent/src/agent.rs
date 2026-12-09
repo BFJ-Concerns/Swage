@@ -244,49 +244,6 @@ mod approval_tests {
         }
     }
 
-    /// A turn reads tool images through the locations its calls were
-    /// granted and the session's remembered location answers, beside its
-    /// configured paths, short of its private places.
-    #[test]
-    fn a_turn_reads_images_through_the_locations_it_was_granted() {
-        let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
-        config.remembered_answers = vec![
-            location_question("/remembered", LocationAccess::Read),
-            shell_question(),
-        ];
-        config.private_places = vec!["/work/data".into(), "/keys".into()];
-        let agent = Agent {
-            config,
-            provider: Arc::new(swage_provider::UnsupportedLlmProvider::new("not called")),
-            storage: Arc::new(SqliteStorage::in_memory().expect("in-memory storage")),
-            tool_dispatcher: None,
-            hook_registry: None,
-            leak_detector: None,
-            approval_registrar: None,
-            request_judge: None,
-            model_call_steps: None,
-            delegation_handler: None,
-            context_transfer_config: swage_config::ContextTransferConfig::default(),
-            compaction_summariser: None,
-            records_failure_explanation: false,
-            required_step_failure: None,
-            granted_image_roots: Default::default(),
-        };
-
-        agent.grant_image_roots(&["/work".into(), "/first".into()]);
-        agent.grant_image_roots(&["/work".into(), "/first".into(), "/second".into()]);
-        assert_eq!(
-            agent.image_reach().readable,
-            [
-                std::path::PathBuf::from("/work"),
-                "/remembered".into(),
-                "/first".into(),
-                "/second".into()
-            ]
-        );
-        assert_eq!(agent.image_reach().private, agent.config.private_places);
-    }
-
     #[test]
     fn an_answer_remembered_in_the_turn_passes_only_the_gates_it_covers() {
         let mut scope = TurnApprovalScope::default();
@@ -695,7 +652,6 @@ mod approval_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
-            granted_image_roots: Default::default(),
         };
         let execution = TurnExecutionContext {
             session_id: session.id,
@@ -1251,7 +1207,6 @@ mod approval_tests {
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
                 records_failure_explanation: false,
-                granted_image_roots: Default::default(),
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
             let running = agent.process_turn_streaming(
@@ -1575,7 +1530,6 @@ mod compaction_caller_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
-            granted_image_roots: Default::default(),
         };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -1867,9 +1821,6 @@ pub struct Agent {
     /// the gateway records the explanation it shows the person, and a turn
     /// keeps the first explanation recorded.
     pub(crate) records_failure_explanation: bool,
-    /// The locations this turn's calls were granted beyond the configured
-    /// paths, through which the turn also reads its tool-result images.
-    pub(crate) granted_image_roots: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4031,7 +3982,6 @@ impl Agent {
         reached_ctx: &AgentToolContext,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
-        self.grant_image_roots(&reached_ctx.allowed_paths);
         let result = self
             .race_tool_dispatch(
                 dispatcher,
@@ -4173,10 +4123,10 @@ impl Agent {
             .display_summary(&call.name, &call.arguments)
     }
 
-    /// A tool's result with the images it names taken out for the model
+    /// A tool's result with the images it returns taken out for the model
     /// (`swage_tool::result_images`): the result as text, each image entry
-    /// naming the absolute path its image is read from, and the images. A
-    /// result naming none is returned as it came.
+    /// naming the copy its image was saved at, and the images. A result
+    /// naming none is returned as it came.
     fn take_result_images(&self, content: &str) -> (String, Vec<swage_core::ToolResultImage>) {
         let Ok(mut result) = serde_json::from_str::<Value>(content) else {
             return (content.to_owned(), Vec::new());
@@ -4187,8 +4137,7 @@ impl Agent {
         {
             return (content.to_owned(), Vec::new());
         }
-        let images =
-            swage_tool::result_images::take_result_images(&mut result, &self.image_reach());
+        let images = swage_tool::result_images::settled_result_images(&mut result);
         (
             serde_json::to_string(&result).unwrap_or_else(|_| content.to_owned()),
             images,
@@ -4196,60 +4145,24 @@ impl Agent {
     }
 
     /// Carry the most recent tool-result images in `messages` as images,
-    /// each read again through this turn's reach, and the rest as the text
-    /// naming where each is saved. A model that reads no images is carried
-    /// none, whatever the count.
+    /// each read from the copy saved among this turn's tool output, and the
+    /// rest as the text naming where each is saved. A model that reads no
+    /// images is carried none, whatever the count.
     fn carry_recent_result_images(&self, messages: &mut [ChatMessage]) {
-        let reach = self.image_reach();
+        let tool_output_root = self
+            .config
+            .tool_output_directory
+            .as_deref()
+            .unwrap_or(&self.config.working_directory)
+            .join(swage_tool::context::TOOL_OUTPUT_ROOT);
         let count = if self.config.reads_images {
             self.config.recent_result_images as usize
         } else {
             0
         };
-        swage_core::carry_recent_result_images(messages, count, &mut |image| reach.load(image));
-    }
-
-    /// Where this turn reads tool-result images from: its working
-    /// directory, its granted paths and its tool output, short of the
-    /// private places none of them opens.
-    fn image_reach(&self) -> swage_tool::result_images::ImageReach {
-        let remembered = self
-            .config
-            .remembered_answers
-            .iter()
-            .filter_map(|answer| match answer {
-                QuestionSubject::Location { path, .. } => Some(std::path::PathBuf::from(path)),
-                _ => None,
-            });
-        let granted = self
-            .granted_image_roots
-            .lock()
-            .map(|roots| roots.clone())
-            .unwrap_or_default();
-        swage_tool::result_images::ImageReach {
-            working_directory: self.config.working_directory.clone(),
-            readable: self
-                .config
-                .allowed_paths
-                .iter()
-                .cloned()
-                .chain(remembered)
-                .chain(granted)
-                .collect(),
-            tool_output: self.config.tool_output_directory.clone(),
-            private: self.config.private_places.clone(),
-        }
-    }
-
-    /// Keep the roots in `reached` that a call of this turn was granted
-    /// beyond the configured paths, so the images it returns from them are
-    /// read for the rest of the turn.
-    fn grant_image_roots(&self, reached: &[std::path::PathBuf]) {
-        crate::context::grant_roots_beyond(
-            &self.granted_image_roots,
-            &self.config.allowed_paths,
-            reached,
-        );
+        swage_core::carry_recent_result_images(messages, count, &mut |image| {
+            swage_tool::result_images::load_saved_result_image(image, &tool_output_root)
+        });
     }
 
     /// Dispatch a single tool call through the dispatcher, handling the
@@ -4303,7 +4216,6 @@ impl Agent {
             admission: admission.clone(),
             allowed_paths: self.config.allowed_paths.clone(),
             tool_output_directory: self.config.tool_output_directory.clone(),
-            granted_roots: Arc::clone(&self.granted_image_roots),
             ..ctx
         };
         let dispatch_started_at = std::time::Instant::now();
@@ -5631,7 +5543,6 @@ mod judge_seam_tests {
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
-            granted_image_roots: Default::default(),
         };
         let execution = TurnExecutionContext {
             session_id: session.id,

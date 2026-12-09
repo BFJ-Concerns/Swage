@@ -112,12 +112,6 @@ pub struct AgentConfig {
     /// context is measured that way too.
     #[serde(default = "images_read_by_default")]
     pub reads_images: bool,
-    /// Places a tool's result images are read from only through a root at
-    /// or beneath them, never through a broader workspace or grant that
-    /// contains them: the gateway's data root and the operator's stores of
-    /// keys and credentials.
-    #[serde(default)]
-    pub private_places: Vec<PathBuf>,
 }
 
 const fn default_identical_failure_bound() -> u32 {
@@ -161,7 +155,6 @@ impl AgentConfig {
             working_directory: PathBuf::new(),
             allowed_paths: Vec::new(),
             tool_output_directory: None,
-            private_places: Vec::new(),
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
