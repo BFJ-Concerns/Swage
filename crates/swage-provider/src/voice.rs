@@ -184,6 +184,10 @@ impl OpenAiVoiceProvider {
             })
     }
 
+    fn http_client(&self) -> Result<reqwest::Client, ProviderError> {
+        crate::http::build_provider_client("openai-voice", &self.base_url, reqwest::Client::builder)
+    }
+
     fn auth_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         if let Some(ref key) = self.api_key
@@ -213,7 +217,8 @@ impl OpenAiVoiceProvider {
         }
         .to_string();
 
-        let response = reqwest::Client::new()
+        let response = self
+            .http_client()?
             .post(format!(
                 "{}/audio/speech",
                 self.base_url.trim_end_matches('/')
@@ -311,7 +316,8 @@ impl VoiceProvider for OpenAiVoiceProvider {
             .part("file", file_part)
             .text("model", model.to_string());
 
-        let response = reqwest::Client::new()
+        let response = self
+            .http_client()?
             .post(format!(
                 "{}/audio/transcriptions",
                 self.base_url.trim_end_matches('/')

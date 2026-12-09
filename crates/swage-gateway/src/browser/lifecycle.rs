@@ -47,7 +47,10 @@ pub(crate) struct BrowserRuntime {
 impl BrowserRuntime {
     pub fn new(launch: BrowserConfig, storage: Arc<dyn swage_storage::Storage>) -> Self {
         Self {
-            current: Mutex::new(Some(BrowserHost::new(launch))),
+            current: Mutex::new(Some(BrowserHost::with_secrets(
+                launch,
+                storage.registered_secret_values(),
+            ))),
             storage,
         }
     }
@@ -70,7 +73,10 @@ impl BrowserRuntime {
                 .stop_all(PluginProcessStopReason::Superseded)
                 .await;
             drop(state);
-            *current = Some(BrowserHost::new(launch));
+            *current = Some(BrowserHost::with_secrets(
+                launch,
+                self.storage.registered_secret_values(),
+            ));
         }
     }
 

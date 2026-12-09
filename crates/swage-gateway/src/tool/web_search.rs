@@ -189,7 +189,14 @@ impl Tool for WebSearchTool {
         let provider: Box<dyn SearchProvider> = match config.provider_type {
             SearchBackend::SearxNg => Box::new(SearxNgProvider {
                 base_url: config.base_url.clone(),
-                client: reqwest::Client::new(),
+                client: swage_provider::http::build_client_for(
+                    &config.base_url,
+                    reqwest::Client::builder,
+                )
+                .map_err(|message| {
+                    search_failure(format!("Could not create the search client ({message})"))
+                        .before_execution()
+                })?,
             }),
         };
 
