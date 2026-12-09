@@ -41,6 +41,9 @@ pub struct TurnInput {
     pub(crate) reply_request: Option<Box<ReplyControlRequest>>,
     /// Selected by the host caller for this reply alone.
     pub(crate) step_failure_plan: Option<crate::turn_graph::steps::StepFailurePlan>,
+    /// The turn serves a pass that settles after it, so the pass, not the
+    /// turn, tells the hooks at `turn_end` once its ending is final.
+    pub(crate) turn_end_held: bool,
 }
 
 impl Default for TurnInput {
@@ -59,6 +62,7 @@ impl TurnInput {
             origin: MessageOrigin::User,
             reply_request: None,
             step_failure_plan: None,
+            turn_end_held: false,
         }
     }
 
@@ -71,6 +75,7 @@ impl TurnInput {
             origin: MessageOrigin::User,
             reply_request: None,
             step_failure_plan: None,
+            turn_end_held: false,
         }
     }
 
@@ -96,6 +101,13 @@ impl TurnInput {
     /// Name the platform path that composed this input — a schedule's brief,
     /// a workflow's prompt — so the stored message and every open view carry
     /// the fact. A person's own message keeps the default.
+    /// This turn's end is told to the hooks at `turn_end` by the pass it
+    /// serves ([`crate::turn::tell_turn_end`]), not by the turn.
+    pub(crate) fn with_turn_end_held(mut self) -> Self {
+        self.turn_end_held = true;
+        self
+    }
+
     pub fn with_origin(mut self, origin: MessageOrigin) -> Self {
         self.origin = origin;
         self

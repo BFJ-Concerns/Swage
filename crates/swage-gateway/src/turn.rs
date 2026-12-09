@@ -194,7 +194,8 @@ pub(super) async fn process_turn_with_composition_and_focus(
     };
     let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
     let announce_request_with_reply = unrecorded_input.is_some();
-    let mut turn_end_hooks = None;
+    let turn_end_held = input.turn_end_held;
+    let mut turn_end_hooks = TurnEnd::Unresolved;
     let result = Box::pin(coordinate_turn(
         state,
         session_id,
@@ -247,17 +248,25 @@ pub(super) async fn process_turn_with_composition_and_focus(
         Some(owner) => turn_release::hand_off(state, owner, result.as_ref().err()).await,
         None => None,
     };
-    // A turn that returned early once its hooks were resolved tells its
-    // `turn_end` hooks here, with the state it was settled in above.
-    if let (Some(hooks), Some(turn_id)) = (turn_end_hooks, prepared_turn_id) {
-        let final_state = match state.storage.get_turn(turn_id).await {
-            Ok(Some(turn)) => turn.state,
-            unreadable => {
-                tracing::warn!(?unreadable, %turn_id, "the ended turn's state could not be read for its turn_end hooks");
-                TurnState::Failed
+    // A turn that returned early tells its `turn_end` hooks here, with the
+    // state it was settled in above: the hooks it resolved, or, where it
+    // ended before resolving them, the hooks resolved for it now. A turn
+    // whose end its pass holds is told by the pass; one refused because
+    // another turn holds the session is that turn's to end.
+    if let Some(turn_id) = prepared_turn_id
+        && !turn_end_held
+        && !matches!(result, Err(GatewayError::TurnInProgress { .. }))
+    {
+        match turn_end_hooks {
+            TurnEnd::Pending(hooks) => {
+                let final_state = recorded_ending(state, turn_id).await;
+                observe_turn_end(&hooks, session_id, turn_id, final_state).await;
             }
-        };
-        observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+            TurnEnd::Unresolved => {
+                tell_turn_end(state, session_id, turn_id, None, workflow_run_id).await;
+            }
+            TurnEnd::Told => {}
+        }
     }
     if let Some(permission) = drain {
         crate::turn_queue::spawn_drain_after(state.clone(), permission);
@@ -270,6 +279,126 @@ type TurnEndHooks = Vec<(
     swage_protocol::client::turn_graph::HookMode,
     crate::plugin::slot::PluginSlot,
 )>;
+
+/// Where a turn stands with its hooks at `turn_end`.
+enum TurnEnd {
+    /// The turn has not resolved its hooks.
+    Unresolved,
+    /// Resolved, and waiting to be told of the turn's end.
+    Pending(TurnEndHooks),
+    /// Told of the turn's end.
+    Told,
+}
+
+/// The state `turn_id` ended in, as its row records it; a row that cannot
+/// be read is told as failed.
+async fn recorded_ending(state: &AppState, turn_id: Uuid) -> TurnState {
+    match state.storage.get_turn(turn_id).await {
+        Ok(Some(turn)) => turn.state,
+        unreadable => {
+            tracing::warn!(?unreadable, %turn_id, "the ended turn's state could not be read for its turn_end hooks");
+            TurnState::Failed
+        }
+    }
+}
+
+/// Tell the hooks at `turn_end` that `turn_id` ended, resolving them for
+/// it as the turn would have: under `graph`, or the graph served for its
+/// topic (less the step `workflow_run_id`'s run serves). For a turn that
+/// ended before resolving its own hooks, and for one whose end the pass it
+/// serves held ([`TurnInput::with_turn_end_held`]). A turn not yet ended
+/// tells nothing, and one whose hooks cannot be resolved — its session,
+/// topic, configuration or graph unreadable — is logged and tells nothing.
+pub(crate) async fn tell_turn_end(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    graph: Option<Arc<crate::turn_graph::ActiveGraph>>,
+    workflow_run_id: Option<Uuid>,
+) {
+    match resolve_turn_end(state, session_id, turn_id, graph, workflow_run_id).await {
+        Ok(Some((hooks, final_state))) => {
+            observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, %turn_id, "the turn_end hooks could not be resolved for an ended turn");
+        }
+    }
+}
+
+async fn resolve_turn_end(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    graph: Option<Arc<crate::turn_graph::ActiveGraph>>,
+    workflow_run_id: Option<Uuid>,
+) -> Result<Option<(TurnEndHooks, TurnState)>, GatewayError> {
+    let Some(turn) = state.storage.get_turn(turn_id).await? else {
+        return Ok(None);
+    };
+    if !turn.state.is_terminal() {
+        return Ok(None);
+    }
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    let topic =
+        state
+            .topic_store
+            .get(session.topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound {
+                id: session.topic_id,
+            })?;
+    let scope = topic.location();
+    let config = load_session_config(state, &scope, &session.agent_id)?;
+    let graph = match graph {
+        Some(graph) => graph,
+        None => served_graph(state, topic.id, workflow_run_id).await?,
+    };
+    let workspace_policy = load_trusted_workspace_policy(
+        &state.storage,
+        topic.id,
+        session.active_workspace_attachment_id,
+    )
+    .await;
+    let (tool_root, _) = resolve_turn_tool_root(
+        &state.config_root,
+        &workspace_policy,
+        &scope,
+        session.id,
+        worker_placement_path(session.metadata.as_ref()),
+    );
+    let slot_context = swage_plugin::InvocationContext {
+        conversation_position: crate::plugin::conversation_position::for_turn(
+            state.storage.as_ref(),
+            &session,
+            turn.thread_id,
+            turn_id,
+        )
+        .await?,
+        ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
+    };
+    let provider = crate::startup::conversation_completion_provider(state, &config).await;
+    let hooks = crate::plugin::slot::hooks_for_turn(
+        state,
+        &graph,
+        swage_protocol::client::turn_graph::HookPoint::TurnEnd,
+        &slot_context,
+        &crate::plugin::slot::HookTurn {
+            topic_id: Some(topic.id),
+            config: &config,
+            turn_id: Some(turn_id),
+            provider: &provider,
+            stop: None,
+        },
+    )
+    .await;
+    Ok(Some((hooks.attached, turn.state)))
+}
 
 /// Tell the hooks at `turn_end` that `turn_id` ended in `final_state`.
 async fn observe_turn_end(
@@ -346,7 +475,7 @@ async fn coordinate_turn(
     reuse_persisted_input: bool,
     prepared_turn_slot: &mut Option<Uuid>,
     unrecorded_input: &mut Option<TurnInput>,
-    pending_turn_end: &mut Option<TurnEndHooks>,
+    pending_turn_end: &mut TurnEnd,
 ) -> Result<(), GatewayError> {
     let existing_turn_id = match &authority {
         Some(authority) => authority.turn_id(),
@@ -360,6 +489,7 @@ async fn coordinate_turn(
         instructions,
         reply_request,
         step_failure_plan,
+        turn_end_held,
     } = input;
 
     let cancel_token = match &authority {
@@ -743,8 +873,12 @@ async fn coordinate_turn(
     let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
     let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
     // From here on the turn's end reaches its `turn_end` hooks, however it
-    // ends: an inbound veto included.
-    *pending_turn_end = Some(note(Box::pin(hooks_at(HookPoint::TurnEnd)).await));
+    // ends: an inbound veto included. A turn whose pass holds its end
+    // leaves them to the pass.
+    let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
+    if !turn_end_held {
+        *pending_turn_end = TurnEnd::Pending(turn_end_hooks);
+    }
     // What the steps after the turn's model calls change of the calls, read
     // where the calls are dispatched.
     let model_choices = crate::turn_graph::model_call::ModelChoices::default();
@@ -813,7 +947,7 @@ async fn coordinate_turn(
         None
     };
     for (message, refusal) in &refused {
-        record_failed_turn_on_error(
+        let refused_turn = record_failed_turn_on_error(
             state,
             session_id,
             prepared_turn_id,
@@ -828,6 +962,12 @@ async fn coordinate_turn(
             .await,
         )
         .await?;
+        // A refused message's own turn has ended; this turn's end hooks
+        // are told of it as of any other.
+        if let (Some(refused_turn), TurnEnd::Pending(hooks)) = (refused_turn, &*pending_turn_end) {
+            let final_state = recorded_ending(state, refused_turn).await;
+            observe_turn_end(hooks, session_id, refused_turn, final_state).await;
+        }
     }
     let inbound = match turn_refusal {
         Some((message, refusal)) => Err((Some(message.id), refusal)),
@@ -1753,7 +1893,7 @@ async fn end_before_runtime(
     announce_request_with_reply: bool,
     prepared_turn_slot: &mut Option<Uuid>,
     held: &mut Option<ownership::OwnedTurn>,
-    turn_end_hooks: &mut Option<TurnEndHooks>,
+    turn_end_hooks: &mut TurnEnd,
 ) -> Result<(), GatewayError> {
     let final_state =
         turn_release::end_on_required_step(state, session_id, turn_id, reason, events).await?;
@@ -1782,7 +1922,7 @@ async fn finish_ended_turn(
     announce_request_with_reply: bool,
     prepared_turn_slot: &mut Option<Uuid>,
     held: &mut Option<ownership::OwnedTurn>,
-    turn_end_hooks: &mut Option<TurnEndHooks>,
+    turn_end_hooks: &mut TurnEnd,
 ) {
     // The turn's own events told the session how it ended, so the session
     // is handed on as soon as they are delivered, before the hooks at
@@ -1799,7 +1939,7 @@ async fn finish_ended_turn(
 
     // The turn's end, as recorded: the hooks at `turn_end` see the state
     // the turn settled in, after every terminal write.
-    if let Some(hooks) = turn_end_hooks.take() {
+    if let TurnEnd::Pending(hooks) = std::mem::replace(turn_end_hooks, TurnEnd::Told) {
         observe_turn_end(&hooks, session_id, turn_id, final_state).await;
     }
     if let Some(permission) = drain {

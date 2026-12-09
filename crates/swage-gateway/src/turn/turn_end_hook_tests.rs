@@ -218,3 +218,54 @@ async fn a_turn_an_inbound_hook_vetoed_is_told_to_the_end_hook() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains(&expected), "{told:?}");
 }
+
+/// Each queued message an inbound hook vetoes takes a failed turn of its
+/// own, and the end hook is told of every turn the batch ended in: the
+/// refused messages' turns and the one the batch ran or ended on.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_turn_a_queued_batch_ends_in_is_told_to_the_end_hook() {
+    for batch in [["Veto me", "Veto me"], ["Veto me", "Run me"]] {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session_id) = gateway_with_end_hook(
+            root.path(),
+            Arc::new(crate::test_support::MockProvider::new(
+                crate::test_support::provider_witness_chunks(),
+            )),
+        )
+        .await;
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            state.storage.as_ref(),
+            session_id,
+            None,
+        )
+        .await
+        .unwrap();
+        state
+            .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+            .await;
+        for text in batch {
+            crate::turn_queue::queue_input(&state, session_id, thread.id, TurnInput::text(text))
+                .await
+                .expect("queued");
+        }
+        state.vacate_session(session_id).await;
+        let _ = crate::turn_queue::drain_queue(&state, session_id).await;
+
+        let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
+        assert_eq!(turns.len(), 2, "{batch:?}: {turns:?}");
+        let told = told_end(&state).await;
+        assert_eq!(told.len(), 2, "{batch:?}: {told:?}");
+        for turn in &turns {
+            assert!(turn.state.is_terminal(), "{batch:?}: {turn:?}");
+            let expected = format!(
+                "ended {} {}",
+                turn.id,
+                serde_json::to_value(&turn.state).unwrap().as_str().unwrap()
+            );
+            assert!(
+                told.iter().any(|said| said.contains(&expected)),
+                "{batch:?}: {expected} in {told:?}"
+            );
+        }
+    }
+}

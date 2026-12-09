@@ -1481,22 +1481,27 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `from` and `to`, each `{name, arguments}` masked) and a veto is
   `tool_call_refused` (`call_id`, `location`, `name`, `reason`), both under
   the hook's plugin; the model is told the reason alone.
+  `PluginRuntime::invoke_hook` answers a `HookInvocation` whose
+  `handler_ran` is set as the isolate enters the handler, after any reload.
   `PluginSlot::hook` records each hook's outcome: `plugin_hook_failed`
   (entity the plugin; `point`, `location`, `revision`, `turn_id`,
   `reason`) when the handler cannot be reached, throws, is terminated or
   is stopped mid-run, and `plugin_hook_answer_unused` (`problem`) for an
   unusable answer; at a `function` position, `plugin_hook_admitted` only
   once the handler has run, otherwise `plugin_hook_skipped` with `reason`
-  (no serving package, plugin switched off, host not begun, or the turn
-  stopped before the isolate took the call: `PluginError::CancelledBeforeStart`,
-  which the invocation is awaited for rather than dropped on Stop). Every
-  outcome but a used answer continues the event. `turn_end` hooks are
-  resolved without the turn's stop token; as soon as they are resolved
-  `coordinate_turn` hands them to its caller
-  (`process_turn_with_composition_and_focus`), which tells them of a turn
-  that returned early, inbound vetoes included, with the state it was
-  settled in. Exits before hook resolution (variant draws, tool root,
-  served graph, conversation position) reach no hook.
+  (no serving package, plugin switched off, host not begun, a failed
+  reload, or the turn stopped before the isolate took the call; on Stop
+  the invocation is interrupted and still awaited). Every outcome but a
+  used answer continues the event. `turn_end` hooks are resolved without
+  the turn's stop token; `coordinate_turn` holds them in `TurnEnd` for its
+  caller (`process_turn_with_composition_and_focus`), which tells them of
+  a turn that returned early with the state it was settled in, and the
+  refused turns of a queued batch are told as they are settled. A turn
+  that ended before resolving its hooks is told through
+  `turn::tell_turn_end`, which resolves them for it; the same call tells
+  a turn whose end its pass held (`TurnInput::with_turn_end_held`), which
+  `run_curator_turn` does once the steps around the curator have settled
+  the pass.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
