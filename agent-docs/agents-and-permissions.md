@@ -193,19 +193,35 @@ Effort resolves through a three-step fallback:
 2. **Session metadata** — set at session creation via the `effort` field
    of `CreateConversationRequest`. Stored in the session's metadata JSON
    and read back on each turn.
-3. **Model default** — `default_effort` on the model's catalogue entry
-   (`ModelEndpointConfig` in config, `ModelSettings` on the wire). When
-   set, every turn using that model inherits the default unless
+3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
+   the row's own `default_effort` (`ModelEndpointConfig` in config,
+   `ModelSettings` on the wire), else the listing's
+   `listed.default_effort`. Every turn using that model inherits it unless
    overridden above.
 
 When none of these supplies a value, the turn sends no effort control.
 
 When direct conversation creation omits `effort`, it stores the model's
-current `default_effort` in session metadata if set. The saved value takes
+current default effort in force (own, else listed) in session metadata if
+there is one. The saved value takes
 precedence over later changes to the model default.
 
-Settings → Providers exposes **Default effort** on each model entry, with
-all seven levels plus "No effort". It sets the catalogue's `default_effort`.
+Settings → Providers shows **Default effort** on a model row only where
+`SettingsResponse.model_effort_levels[<key>]` is non-empty or the row has
+its own `default_effort`. The options are those levels
+(`served_effort(protocol).levels_served_as_asked()`), a first option that
+clears the row's value (labelled `From listing (<level>)` where the
+listing declares a default, else `No effort`), and the row's own value as a
+disabled `(unavailable)` option when it is not among the levels. It sets
+the row's `default_effort`.
+
+A default effort is sent only where the model is served a control; over
+`None` it is sent as none and the turn's record says so. Load validation
+refuses `default_effort` only where `owner_effort` (the row's own
+`capabilities.effort`, as its protocol carries it) is `None`. A Settings
+save or `model_provider` update that sets or changes `default_effort` on a
+row whose `served_effort` is `None` is refused
+(`unserved_new_default_efforts`); an unchanged one is kept.
 
 Config example:
 
@@ -218,15 +234,18 @@ default_effort = "high"
 
 ### Resolution
 
-Each model declares an `EffortCapability` — either through the catalogue
-entry's `capabilities.effort` field (config or wire), or through the
-provider adapter's built-in declaration for models it serves. Three
-capability shapes:
+A model's `EffortCapability` is `ModelEndpointConfig::served_effort`:
+`declared_effort` (the row's `capabilities.effort`, else the listing's
+`listed.effort`) where the protocol carries it (`Protocol::carries_effort`),
+`None` where a declaration exists that it cannot carry, and the adapter's
+documented declaration (`documented_effort_capability`) where neither
+declares one. Four capability shapes (`control` on the wire):
 
 | Shape | Fields | Behaviour |
 |---|---|---|
 | `Levels` | `levels: [Effort]`, `can_disable: bool` | The control takes named levels from a fixed set. `can_disable` governs whether `off` sends the model's own disable or clamps to the lowest supported level. |
 | `Budget` | `min_tokens: u32`, `max_tokens: u32`, `can_disable: bool` | The control takes a numeric thinking budget. The six non-off levels spread monotonically across the declared range. |
+| `Switch` | — | Reasoning only on or off: `off` resolves to `Disabled`, every other level to `Enabled` with a note that no level was sent. Carried only by `openai`/`openrouter` with `effort_parameters.switch` set (own, else listed). |
 | `None` | — | No effort control; every intent is omitted from the request. |
 
 `resolve_effort` (`swage-core/src/effort.rs`) is the single resolution
@@ -257,8 +276,8 @@ The built-in adapters declare:
 | Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens; `can_disable: true`. Non-Flash Google models return `None`. |
 | Codex | Levels: `low`, `medium`, `high`, `xhigh`; `can_disable: false` (GPT-5.x models only; others return `None`) |
 
-A catalogue entry's `capabilities.effort` overrides the adapter's
-declaration for that model.
+A catalogue entry's `capabilities.effort` overrides the listing's and the
+adapter's declaration for that model.
 
 ### Audit trail
 

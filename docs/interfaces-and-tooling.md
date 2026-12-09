@@ -661,8 +661,9 @@ offered model the default; with none offered, the install has no default
 until a model is offered again.
 
 A model the listing alone supplies is not written to `config.toml` until
-you set something on it or make it the default; switching it off, giving it
-an alias or choosing an effort writes its row. A model with a row is yours:
+you set something on it, make it the default, or name it as a diagnosis
+model under `[context]`; switching it off, giving it an alias or choosing
+an effort writes its row. A model with a row is yours:
 it stays when the listing drops it, marked **Not in the provider's listing**
 (`missing_from_listing`), with what was last listed. A model with no row
 leaves the catalogue when the listing drops it, and comes back when the
@@ -690,8 +691,10 @@ Server. A Google provider reads the Gemini API's listing
 with their display name and input and output token limits.
 
 A listing that names a new model, or declares something new about one,
-changes only the saved listing: what you set stays as it is, and goes on
-overriding it. Each change is written to the audit trail as a change to the
+changes the saved listing and nothing you set: what you set stays as it is,
+and goes on overriding it. The one row a listing read writes is the
+default's: on an install with no default model, the first model offered
+becomes the default and its row is written. Each change is written to the audit trail as a change to the
 provider's configuration by `model_listing`, with the provider's models
 before and after. A listing that cannot be read changes nothing; its models
 keep what was last listed, and the gateway logs a warning.
