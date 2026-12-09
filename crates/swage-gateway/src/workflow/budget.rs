@@ -71,30 +71,26 @@ impl RouteTokenBudgetState {
         self.ledgers.entry(route.to_string()).or_default()
     }
 
+    /// What a script's synchronous `budget.spent()` and `budget.remaining()`
+    /// read. `spent` adds every ledger's settled spend, routed calls
+    /// included, since spend is a fact about the run. `remaining` is the
+    /// fallback ledger's alone, the same figure `budgetSnapshot().remaining`
+    /// reports: route ceilings are separate allowances and are never summed,
+    /// so a route's headroom is read from that route's own entry in
+    /// `budgetSnapshot().per_route`.
     pub(super) fn live_reading(&self, budget: &WorkflowBudget) -> LiveBudgetReading {
-        let ledgers = std::iter::once((Some(&self.default), budget.max_total_tokens)).chain(
-            budget
-                .per_route
-                .iter()
-                .map(|(route, budget)| (self.ledgers.get(route), budget.max_total_tokens)),
-        );
-        let mut reading = LiveBudgetReading {
-            spent: 0,
-            remaining: Some(0),
-        };
-        for (ledger, limit) in ledgers {
-            let spent = ledger.map_or(0, |ledger| ledger.spent);
-            reading.spent = reading.spent.saturating_add(spent);
-            reading.remaining = match (reading.remaining, limit) {
-                (Some(remaining), Some(limit))
-                    if ledger.is_none_or(|ledger| ledger.usage_unavailable_calls == 0) =>
-                {
-                    Some(remaining.saturating_add(limit.saturating_sub(spent)))
-                }
-                _ => None,
-            };
-        }
-        reading
+        let spent = budget
+            .per_route
+            .keys()
+            .filter_map(|route| self.ledgers.get(route))
+            .fold(self.default.spent, |spent, ledger| {
+                spent.saturating_add(ledger.spent)
+            });
+        let remaining = budget
+            .max_total_tokens
+            .filter(|_| self.default.usage_unavailable_calls == 0)
+            .map(|limit| limit.saturating_sub(self.default.spent));
+        LiveBudgetReading { spent, remaining }
     }
 }
 

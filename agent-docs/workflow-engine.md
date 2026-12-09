@@ -90,7 +90,7 @@ override, but `undefined` at the call site falls back to the default.
 | `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
 | `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present when `capabilities.captured_sources` is true. |
 | `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching (replay sees end-state values). |
-| `budget.remaining()` | `number \| undefined` | Synchronous, not journalled — NOT safe for branching. |
+| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance; a route's is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
 | `phase(title)` | — | Records via `host.record("phase", ...)`. |
 
@@ -285,8 +285,12 @@ their respective workflow grants.
 
 Every host call that could produce a different result on replay is
 journalled as a write-ahead intent — with one deliberate exception:
-`budget.spent()` and `budget.remaining()` are live synchronous reads
-against an atomic counter, not journalled commands. They exist for
+`budget.spent()` and `budget.remaining()` are live synchronous reads of
+a reading the command loop refreshes as each agent call settles, not
+journalled commands. `budget.spent()` adds the settled spend of the
+fallback ledger and every configured route ledger; `budget.remaining()` is
+the fallback ledger's ceiling less its spend, as the snapshot's top-level
+`remaining` is, and never adds a route's unused allowance into it. They exist for
 informational display; branching on them is unsafe because replay sees
 end-state values. The journalled route for budget reads is
 `budgetSnapshot()`, which records the reading so replay returns the

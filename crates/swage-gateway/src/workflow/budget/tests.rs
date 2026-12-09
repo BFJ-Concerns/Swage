@@ -2760,7 +2760,7 @@ async fn snapshot_transition_completion_retries_before_latching_on_resume() {
 }
 
 #[test]
-fn live_budget_remaining_preserves_independent_allowances() {
+fn live_budget_remaining_reads_the_fallback_allowance_alone() {
     let mut budget: WorkflowBudget = serde_json::from_value(serde_json::json!({
         "max_total_tokens": 4,
         "per_route": {
@@ -2771,23 +2771,33 @@ fn live_budget_remaining_preserves_independent_allowances() {
     .expect("route budget");
     let mut accounting = super::RouteTokenBudgetState::default();
     accounting.default.spent = 1;
-    let alpha = accounting.ledger_mut("alpha-route");
-    alpha.spent = 5;
+    accounting.ledger_mut("alpha-route").spent = 5;
     let reading = accounting.live_reading(&budget);
-    assert_eq!(reading.spent, 6);
+    assert_eq!(reading.spent, 6, "spent adds routed spend");
     assert_eq!(
         reading.remaining,
-        Some(6),
-        "alpha's overspend cannot consume the fallback or beta allowance"
+        Some(3),
+        "remaining is the fallback ceiling less fallback spend, never added to beta's unused allowance"
     );
 
-    budget.max_total_tokens = None;
-    assert_eq!(accounting.live_reading(&budget).remaining, None);
-    budget.max_total_tokens = Some(4);
     accounting.ledger_mut("alpha-route").usage_unavailable_calls = 1;
+    assert_eq!(
+        accounting.live_reading(&budget).remaining,
+        Some(3),
+        "a route's unknown usage leaves the fallback reading known"
+    );
+    accounting.default.usage_unavailable_calls = 1;
     let reading = accounting.live_reading(&budget);
     assert_eq!(reading.spent, 6, "known spend is still reported");
     assert_eq!(reading.remaining, None);
+
+    accounting.default.usage_unavailable_calls = 0;
+    budget.max_total_tokens = None;
+    assert_eq!(
+        accounting.live_reading(&budget).remaining,
+        None,
+        "route ceilings alone give the fallback ledger no ceiling"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2909,9 +2919,12 @@ async fn route_budgets_isolate_admission_and_journal_their_balances() {
     assert_eq!(output["beta"], "beta", "another route remains admissible");
     assert_eq!(output["exhausted"], "BudgetWindDownError");
     assert_eq!(output["fallbackSpent"], 1);
-    assert_eq!(output["fallbackRemaining"], 8);
+    assert_eq!(output["fallbackRemaining"], 3);
     assert_eq!(output["spentAfterRoutes"], 3);
-    assert_eq!(output["remainingAfterRoutes"], 6);
+    assert_eq!(
+        output["remainingAfterRoutes"], 3,
+        "routed calls leave the fallback allowance, and route allowances are not added to it"
+    );
     assert_eq!(
         output["unknown"], "AgentCallError",
         "unknown model is not a budget refusal"
@@ -2990,12 +3003,12 @@ async fn route_budgets_isolate_admission_and_journal_their_balances() {
         output["fallbackSpent"], 3,
         "replay starts with settled usage"
     );
-    assert_eq!(output["fallbackRemaining"], 6);
+    assert_eq!(output["fallbackRemaining"], 3);
     assert_eq!(
         output["spentAfterRoutes"], 3,
         "replayed calls do not charge twice"
     );
-    assert_eq!(output["remainingAfterRoutes"], 6);
+    assert_eq!(output["remainingAfterRoutes"], 3);
     assert_eq!(provider.requests.lock().expect("requests").len(), 3);
 }
 

@@ -302,7 +302,7 @@ All notable changes to Swage are documented in this file.
   stop after the run is recorded cancels it.
 - `workflow_save` explains when the script header supplies the name or
   description, which metadata an update keeps, and how to save a copy.
-- Workflow budget readings include settled usage on every provider route.
+- `budget.spent()` includes settled usage on every provider route, and `budget.remaining()` reads the fallback allowance alone, as `budgetSnapshot()` does, rather than adding route allowances into one figure.
 - Wind-down journal entries identify the ledger whose working allowance ran out.
 - `run_event_post` accepts only runs in the calling session's topic.
 - Schedule gates read up to five open workflow runs, five unseen workflow
