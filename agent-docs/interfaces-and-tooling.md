@@ -528,6 +528,16 @@ words it, and it converts to the `ModelAnswer { answer, why }` that
   metadata `turn_id`, `completion_id`, `model`, `messages` positions,
   `why`) beside that completion, whichever site supplied it: a
   `model_call` step, a `context_program` step or body.
+- A turn's assembly tokeniser (`turn::assembly_tokeniser`) counts
+  `ChatMessage::supplied_reasoning_token_estimate` only where the session
+  model accepts supplied reasoning
+  (`TiktokenTokeniser::for_supplied_reasoning`), so reasoning the request
+  will leave out drops no history. The same answer
+  (`turn::accepts_supplied_reasoning`) reaches the agent runtime as
+  `AgentConfig::accepts_supplied_reasoning`, and its compaction and the
+  succession threshold check measure the messages as sent
+  (`compaction::SuppliedReasoning`): the byte bound, the provider's count and
+  the estimate alike.
 - `ResolvedConfig::session_model()` gives the `SessionModel` that
   `swage.model()` answers.
 
@@ -1363,7 +1373,10 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     not accept it the adapter omits it and the messages keep it; see
     [Supplied reasoning](#supplied-reasoning) for the record. A returned request is
     read message by message (`accept_request_value`), so a refusal names
-    its position. It runs every round, after the `context_program`
+    its position, then as `ModelRequest` for the envelope.
+    `step_message_value` names a tool result without its `id`, a
+    `supplied_reasoning` that is not a string, and text that keeps
+    `reasoning` beside `supplied_reasoning`. It runs every round, after the `context_program`
     after steps. On Codex it runs once per turn, over the context the thread
     is handed. A failed or refused step leaves the messages unchanged.
   - `model_call`, after: receives each round's `ModelReply`
@@ -1394,7 +1407,11 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     (above). One on but not serving, or ending before the turn starts,
     gives way to the built-in; after the turn starts, its
     failure fails the pass. `memory_curated` records `curator`
-    `{filler, served, fallback}`.
+    `{filler, served, fallback}`. Where the revision has a live curator
+    step, the body's visit is a `turn_graph_step` (`record_body_visit`):
+    `implementation` is what served, `fallback` why the filler did not,
+    `input` the `CuratorInput`, and `result` the `CuratorOutput` or
+    `failure` the reason, a throw or a contradicted answer included.
 
   `StepFailurePlan` binds the caller's choices to a captured graph
   revision. It accepts the IDs of live added steps and rejects body and
@@ -1448,7 +1465,22 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   them, are not hooked. The settled `tool_call` audit event carries
   `admitted_as` (tool and arguments) when the call ran as something other
   than what was raised; its summary reads `tool <raised> ran as <admitted>
-  <status>` when the tool differs.
+  <status>` when the tool differs. `PluginCallHook` hands each hook the
+  call with registered secrets masked (`StepSecrets`); a rewrite that keeps
+  the tool has what it left unchanged restored, and one that names another
+  tool goes on with every registered value in its arguments masked, kept
+  or written (`StepSecrets::restore_calls`, which every added step's
+  return also passes through: a `tool_dispatch` before step's call, and a
+  `model_call` after step's `tool_calls` not matching a given call by
+  `call_id` and `name`). Chains are held to the model's own choice:
+  `ModelCallSite::after` masks every call its steps left off the model's
+  tool and notes it in the turn's `ModelChoices`, and `call_hook_for`
+  wraps the hooks and dispatch steps in `ModelChoiceGuard`, which masks a
+  call that ends on another tool than `ModelChoices::chosen` gives. Through
+  `audit_call_hook_recorder`, a rewrite is `tool_call_rewritten` (`call_id`,
+  `from` and `to`, each `{name, arguments}` masked) and a veto is
+  `tool_call_refused` (`call_id`, `location`, `name`, `reason`), both under
+  the hook's plugin; the model is told the reason alone.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
@@ -1823,6 +1855,9 @@ field. A completion's reply reports the provider-facing model ID, and its
 
 `swage.model()` needs no grant: `PluginHost::model` answers a
 `SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
+for the model the conversation selects, which after a failover may differ
+from the one that answers (each `completion` event names that). Like every
+host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
 host), and in a reply control or plugin tool (the conversation's

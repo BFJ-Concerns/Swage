@@ -20,7 +20,6 @@ use swage_agent::{
     AgentEvent, DelegatedAssembly, DelegatedChildContinuation, DelegationContextAssembler,
     DelegationOutcome, DelegationSnapshotRecorder,
 };
-use swage_context::tokeniser::TiktokenTokeniser;
 use swage_core::DelegateCompletionMode;
 use swage_protocol::client::turn_graph::{HookPoint, TurnGraphAccount, TurnHookAccount};
 use swage_provider::attribution::CompletionAttribution;
@@ -336,6 +335,9 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             hooks.attached
         };
         let start_hooks = account(hooks_at(HookPoint::TurnStart).await);
+        // What the steps after the child's model calls change of the calls,
+        // read where the calls are dispatched.
+        let model_choices = crate::turn_graph::model_call::ModelChoices::default();
         let dispatcher = match &self.delegated_tools {
             Some(tools) => {
                 let hooks = account(hooks_at(HookPoint::ToolCall).await);
@@ -355,6 +357,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                         stop: Some(cancel_token),
                         failures: None,
                     }),
+                    &model_choices,
                 );
                 Some(
                     tools
@@ -472,7 +475,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             &hierarchy,
             self.composition.elements.as_deref(),
         );
-        let tokeniser = TiktokenTokeniser::new(self.config.default_model_id());
+        let tokeniser = super::assembly_tokeniser(&self.config);
         let scope = self.topic.location();
         let mut context_program = ContextProgram::select(
             &self.state,
@@ -580,6 +583,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 stop: Some(cancel_token),
                 failures: None,
             },
+            &model_choices,
         );
         let session_id = session.id;
         Ok(DelegatedAssembly {
