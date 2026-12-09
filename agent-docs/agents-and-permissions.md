@@ -879,8 +879,7 @@ argument is then a subject of its own, under the same registered name.
 `ToolError::RequiresApproval`, and the agent loop, a Python program's
 nested runtime and a plugin's reply action ask about that subject; a
 pre-tool hook's request, which precedes dispatch, takes it from
-`ToolDispatcher::approval_subject`. No review holder builds a `tool_call`
-subject from a tool's name.
+`ToolDispatcher::approval_subject`.
 
 `topic` is offered only in a session that runs under a topic. The question
 is raised with its offered scopes (`QuestionSubject::offered_scopes`), the

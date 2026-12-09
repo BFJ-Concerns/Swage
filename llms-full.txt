@@ -880,8 +880,7 @@ argument is then a subject of its own, under the same registered name.
 `ToolError::RequiresApproval`, and the agent loop, a Python program's
 nested runtime and a plugin's reply action ask about that subject; a
 pre-tool hook's request, which precedes dispatch, takes it from
-`ToolDispatcher::approval_subject`. No review holder builds a `tool_call`
-subject from a tool's name.
+`ToolDispatcher::approval_subject`.
 
 `topic` is offered only in a session that runs under a topic. The question
 is raised with its offered scopes (`QuestionSubject::offered_scopes`), the
@@ -1852,7 +1851,7 @@ Settings discovery and a plugin adapter's `models()` both return.
   `supported_parameters`/`reasoning`, then plain `name` and
   `context_length`/`context_window`/`max_model_len`; earlier readers win
   (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
-  what cannot be honoured. A new format is a new entry in `READERS`.
+  what cannot be honoured.
 - Storage: `ModelListings` (`swage-config/src/model_listing.rs`), saved by
   the gateway alone in `model-listings.json` beside the global `config.toml`:
   per provider, the `ListingEndpoint` it was read from (protocol, base URL,

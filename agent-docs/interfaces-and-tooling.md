@@ -409,7 +409,7 @@ Settings discovery and a plugin adapter's `models()` both return.
   `supported_parameters`/`reasoning`, then plain `name` and
   `context_length`/`context_window`/`max_model_len`; earlier readers win
   (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
-  what cannot be honoured. A new format is a new entry in `READERS`.
+  what cannot be honoured.
 - Storage: `ModelListings` (`swage-config/src/model_listing.rs`), saved by
   the gateway alone in `model-listings.json` beside the global `config.toml`:
   per provider, the `ListingEndpoint` it was read from (protocol, base URL,
