@@ -5,6 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_core::secret_masking::{mask_json_strings, mask_record_text};
 use swage_storage::NewAuditEvent;
 use swage_tool::context::ToolContext;
 use swage_tool::question::QuestionError;
@@ -570,10 +571,10 @@ impl Tool for BrowserScrollTool {
 async fn finish_read_call(
     tool_name: &str,
     ctx: &dyn ToolContext,
-    observation: BrowserObservation,
+    mut observation: BrowserObservation,
     kind: BrowserActionKind,
 ) -> Result<Value, ToolError> {
-    let full_snapshot = write_full_snapshot(ctx, &observation).await?;
+    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_mut()).await?;
     write_audit_event(
         tool_name,
         ctx,
@@ -595,10 +596,10 @@ async fn finish_action_call(
     tool_name: &str,
     ctx: &dyn ToolContext,
     browser: &BrowserTurn,
-    observation: BrowserObservation,
+    mut observation: BrowserObservation,
     audit: BrowserActionAudit,
 ) -> Result<Value, ToolError> {
-    let full_snapshot = write_full_snapshot(ctx, &observation).await?;
+    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_mut()).await?;
     let screenshot = write_screenshot(tool_name, ctx, browser, &audit).await?;
     write_audit_event(
         tool_name,
@@ -618,11 +619,14 @@ async fn finish_action_call(
 
 async fn write_full_snapshot(
     ctx: &dyn ToolContext,
-    observation: &BrowserObservation,
+    full: Option<&mut String>,
 ) -> Result<Option<String>, ToolError> {
-    let Some(full) = observation.full_snapshot.as_ref() else {
+    let Some(full) = full else {
         return Ok(None);
     };
+    if let Some(gateway) = ctx.as_any().downcast_ref::<GatewayToolContext>() {
+        gateway.storage().registered_secret_values().mask(full);
+    }
     let path = tool_output_artifact_path(ctx, "snapshot.txt");
     let mut file = create_tool_output_artifact(ctx, &path.absolute)
         .await
@@ -669,7 +673,7 @@ async fn write_audit_event(
     let Some(gateway_ctx) = ctx.as_any().downcast_ref::<GatewayToolContext>() else {
         return Ok(());
     };
-    let summary = match &audit.target {
+    let mut summary = match &audit.target {
         Some(target) => format!(
             "{} \"{}\" — {}",
             tool_name.trim_start_matches("browser_"),
@@ -679,7 +683,7 @@ async fn write_audit_event(
         None => format!("opened {}", audit.url_after),
     };
     let session_id = uuid::Uuid::parse_str(ctx.session_id()).ok();
-    let metadata = json!({
+    let mut metadata = json!({
         "call_id": ctx.call_id(),
         "turn_id": ctx.turn_id(),
         "url_before": audit.url_before,
@@ -694,6 +698,9 @@ async fn write_audit_event(
             "full_snapshot": full_snapshot,
         }
     });
+    let secrets = gateway_ctx.storage().registered_secret_values().current();
+    mask_record_text(&mut summary, &secrets);
+    mask_json_strings(&mut metadata, &secrets);
     gateway_ctx
         .storage()
         .create_audit_event(NewAuditEvent {
