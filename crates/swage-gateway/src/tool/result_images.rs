@@ -117,7 +117,14 @@ async fn save_copy(
         Ok::<(), std::io::Error>(())
     }
     .await
-    .map(|()| path.absolute.to_string_lossy().into_owned())
+    // A copy is named absolutely whatever root the call's tool output lies
+    // under: a later request reads only an absolute path.
+    .map(|()| {
+        std::path::absolute(&path.absolute)
+            .unwrap_or(path.absolute)
+            .to_string_lossy()
+            .into_owned()
+    })
     .map_err(|error| format!("it could not be saved: {error}"))
 }
 
