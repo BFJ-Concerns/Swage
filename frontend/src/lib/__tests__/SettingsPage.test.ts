@@ -107,16 +107,6 @@ function buttonNamed(name: string): HTMLButtonElement {
   return button as HTMLButtonElement;
 }
 
-function clickDiscoveredModel(name: string): void {
-  const button = Array.from(document.querySelectorAll("button")).find(
-    (candidate) => candidate.title === `Add ${name}`,
-  );
-  if (!button) {
-    throw new Error(`Discovered model button not found: ${name}\n${document.body.textContent ?? ""}`);
-  }
-  (button as HTMLButtonElement).click();
-}
-
 // An installed plugin declaring the model provider adapters named.
 function pluginWithProviders(name: string, providers: string[], sharedLocations: string[] = []): PluginSummary {
   return {
@@ -492,24 +482,47 @@ describe("SettingsPage", () => {
     expect(cleared.listed).toMatchObject({ supports_tools: false });
   });
 
-  it("adds a discovered model with what its listing declares and no settings of its own", async () => {
-    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
-    vi.mocked(settingsApi.discoverModels).mockResolvedValue({
+  it("switches a model the listing offers off, keeping it in view, and offers no Remove for it", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy/listed-model"] = {
       provider_id: "proxy",
-      models: [{ id: "listed-model", name: "Listed Model", context_window: 32768, supports_tools: false }],
-    });
+      model_id: "listed-model",
+      aliases: [],
+      context_window: null,
+      generation_preset: null,
+      listed: { name: "Listed Model" },
+      from_listing: true,
+    };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
-    const add = await vi.waitFor(() => {
-      const button = document.querySelector<HTMLButtonElement>('button[title="Add Listed Model"]');
-      expect(button).not.toBeNull();
-      return button!;
-    });
-    add.click();
+    const offered = document.querySelector<HTMLInputElement>('input[aria-label="Offer proxy/listed-model"]')!;
+    expect(offered.checked).toBe(true);
+    expect(offered.closest(".model-row")?.textContent).toContain("From the listing");
+    expect([...offered.closest(".model-row")!.querySelectorAll("button")].map((button) => button.textContent)).not.toContain("Remove");
+    // The default model is always offered.
+    expect(document.querySelector<HTMLInputElement>('input[aria-label="Offer proxy:MixedCase-Model"]')?.disabled).toBe(true);
+
+    offered.click();
     await waitForSaveCall();
-    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:listed-model"];
-    expect(sent.context_window).toBeNull();
-    expect(sent.listed).toEqual({ name: "Listed Model", context_window: 32768, supports_tools: false });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy/listed-model"].offered).toBe(false);
+    expect(document.querySelector('input[aria-label="Offer proxy/listed-model"]')?.closest(".model-row")?.classList.contains("withheld")).toBe(true);
+  });
+
+  it("filters a provider's models by a search without asking the gateway", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy/listed-model"] = {
+      provider_id: "proxy", model_id: "listed-model", aliases: [], context_window: null, generation_preset: null, from_listing: true,
+    };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const calls = vi.mocked(settingsApi.discoverModels).mock.calls.length;
+    type(document.querySelector<HTMLInputElement>('input[aria-label="Search Homelab proxy\'s models"]')!, "listed");
+    await flushUi();
+    expect(document.querySelector('input[aria-label="Offer proxy/listed-model"]')).not.toBeNull();
+    expect(document.querySelector('input[aria-label="Offer proxy:MixedCase-Model"]')).toBeNull();
+    expect(vi.mocked(settingsApi.discoverModels).mock.calls.length).toBe(calls);
   });
 
   it("shows whether a model reads images and saves a text-only answer or a return to the protocol default", async () => {
@@ -634,9 +647,9 @@ describe("SettingsPage", () => {
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
     expect(sent.protocol).toBe("plugin");
     expect(sent.adapter).toBe("catalogue-provider/catalogue");
-    buttonNamed("Refresh").click();
+    buttonNamed("Read listing").click();
     await flushUi();
-    expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", "", expect.objectContaining({
+    expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", undefined, expect.objectContaining({
       protocol: "plugin",
       adapter: "catalogue-provider/catalogue",
     }));
@@ -672,8 +685,8 @@ describe("SettingsPage", () => {
       adapter: "providers.archive",
       base_url: "http://127.0.0.1:9000/v1",
     });
-    buttonNamed("Refresh").click(); await flushUi();
-    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("archive-endpoint", "", expect.objectContaining({
+    buttonNamed("Read listing").click(); await flushUi();
+    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("archive-endpoint", undefined, expect.objectContaining({
       protocol: "plugin",
       adapter: "providers.archive",
       base_url: "http://127.0.0.1:9000/v1",
@@ -704,7 +717,7 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy.adapter).toBe("ledger-provider/ledger");
   });
 
-  it("offers only the models the provider's current adapter discovered", async () => {
+  it("reads the listing again for the provider's current adapter", async () => {
     vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"]), pluginWithProviders("ledger-provider", ["ledger"])]);
     const settings = configuredProvider("stored");
     settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
@@ -714,14 +727,13 @@ describe("SettingsPage", () => {
       .mockResolvedValue({ provider_id: "proxy", models: [{ id: "ledger-model", name: "ledger-model" }] });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
-    const offered = () => Array.from(document.querySelectorAll("button")).map((button) => button.title).filter((title) => title.startsWith("Add "));
-    expect(offered()).toContain("Add catalogue-model");
+    const note = () => document.querySelector(".listing-note")?.textContent ?? null;
+    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 1 model."));
+    vi.mocked(settingsApi.discoverModels).mockResolvedValue({ provider_id: "proxy", models: [] });
     choose(document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!, "ledger-provider/ledger");
     await flushUi();
-    expect(offered()).not.toContain("Add catalogue-model");
-    await vi.waitFor(() => expect(offered()).toContain("Add ledger-model"));
-    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({ adapter: "ledger-provider/ledger" }));
-    expect(offered()).toEqual(["Add ledger-model"]);
+    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({ adapter: "ledger-provider/ledger" })));
+    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 0 models."));
   });
 
   it("retries the first plugin listing from the Providers screen", async () => {
@@ -750,14 +762,14 @@ describe("SettingsPage", () => {
     const destination = "https://new-endpoint.example/v1";
     type(baseUrl, destination);
     await waitForSaveCall();
-    buttonNamed("Refresh").click();
+    buttonNamed("Read listing").click();
     await flushUi();
     expect(settingsApi.discoverModels).not.toHaveBeenCalled();
 
     const answer = configuredProvider("stored");
     answer.providers.proxy.base_url = destination;
     finishSave(answer);
-    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", "", expect.objectContaining({ base_url: destination })));
+    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", undefined, expect.objectContaining({ base_url: destination })));
   });
 
   it("refreshes discovery after rotating a credential under the same reference", async () => {
@@ -765,16 +777,16 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
-    expect(document.querySelector('button[title="Add gpt-4.1-mini"]')).not.toBeNull();
+    const note = () => document.querySelector(".listing-note")?.textContent ?? null;
+    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 1 model."));
 
     vi.mocked(settingsApi.discoverModels).mockResolvedValue({
-      provider_id: "proxy", models: [{ id: "rotated", name: "Rotated" }],
+      provider_id: "proxy", models: [{ id: "rotated", name: "Rotated" }, { id: "other", name: "Other" }],
     });
     type(document.querySelector<HTMLInputElement>('input[type="password"]')!, "replacement");
     await flushUi();
-    expect(document.querySelector('button[title="Add gpt-4.1-mini"]')).toBeNull();
-    await vi.waitFor(() => expect(document.querySelector('button[title="Add Rotated"]')).not.toBeNull());
-    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({ api_key_secret_ref: "secret:existing" }));
+    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 2 models."));
+    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({ api_key_secret_ref: "secret:existing" }));
   });
 
   it("holds a blank plugin endpoint while other settings save", async () => {
@@ -1090,10 +1102,10 @@ describe("SettingsPage", () => {
     policy.value = "refuse";
     policy.dispatchEvent(new Event("change", { bubbles: true }));
     await flushUi();
-    buttonNamed("Refresh").click();
+    buttonNamed("Read listing").click();
     await flushUi();
 
-    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", "", expect.objectContaining({
+    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({
       plaintext_credentials: "refuse",
     })));
     const provider = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
@@ -1561,11 +1573,11 @@ describe("SettingsPage", () => {
     await flushUi();
     buttonContaining("OpenAI").click();
     await flushUi();
-    buttonNamed("Refresh").click();
+    buttonNamed("Read listing").click();
     await flushUi();
 
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    expect(settingsApi.discoverModels).toHaveBeenCalledWith("openai", "", {
+    expect(settingsApi.discoverModels).toHaveBeenCalledWith("openai", undefined, {
       protocol: "openai",
       base_url: null,
       api_key_secret_ref: null,
@@ -1574,7 +1586,7 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain(
       "Save settings before discovering models for a new provider.",
     );
-    expect(document.body.textContent).toContain("gpt-4.1-mini");
+    expect(document.body.textContent).toContain("The provider's listing names 1 model.");
   });
 
   it("adds OpenRouter with its canonical base URL", async () => {
@@ -1672,31 +1684,6 @@ describe("SettingsPage", () => {
     expect(workflowApi.downloadRecoveryExport).toHaveBeenCalledWith("export-2");
     expect(createObjectUrl).toHaveBeenCalled();
     expect(revokeObjectUrl).toHaveBeenCalledWith("blob:swage-recovery");
-  });
-
-  it("makes the first discovered model the default before saving", async () => {
-    component = mount(SettingsPage, {
-      target: document.body,
-      props: { tab: "providers" },
-    });
-    await flushUi();
-
-    buttonContaining("Add provider").click();
-    await flushUi();
-    buttonContaining("OpenAI").click();
-    await flushUi();
-    buttonNamed("Refresh").click();
-    await flushUi();
-    clickDiscoveredModel("gpt-4.1-mini");
-    await flushUi();
-    await waitForSaveCall();
-
-    expect(settingsApi.saveSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        default_model: "openai:gpt-4.1-mini",
-        default_provider: "openai",
-      }),
-    );
   });
 
   it("collapses provider sections", async () => {

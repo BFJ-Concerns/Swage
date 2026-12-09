@@ -298,7 +298,8 @@
       settings.default_provider = settings.models[settings.default_model].provider_id;
       return;
     }
-    const replacement = Object.keys(settings.models).sort()[0] ?? "";
+    const models = settings.models;
+    const replacement = Object.keys(models).filter((id) => models[id].offered !== false).sort()[0] ?? "";
     settings.default_model = replacement;
     if (replacement) {
       settings.default_provider = settings.models[replacement].provider_id;

@@ -522,7 +522,8 @@
     const request = ++catalogueRequest;
     const settings = await fetchSettings();
     if (request !== catalogueRequest) return;
-    globalModelOptions = Object.keys(settings.models);
+    // A model switched off in Settings is offered nowhere a model is chosen.
+    globalModelOptions = Object.keys(settings.models).filter((id) => settings.models[id].offered !== false);
     globalDefaultModelId = settings.default_model;
     modelCatalogueReady = true;
   }

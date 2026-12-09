@@ -5,7 +5,7 @@
   import type { ProviderCapabilitiesResponse } from "../../protocol/ProviderCapabilitiesResponse";
   import { settingsLabels } from "../../protocol/settings-labels";
   import { providerBaseUrlError } from "./provider-endpoint";
-  import type { DiscoveredModel, ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
+  import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import CodexProviderAuthentication from "./CodexProviderAuthentication.svelte";
@@ -18,14 +18,14 @@
     id: string; index: number; provider: ProviderSettings; displayName: string; kindLabel: string;
     models: [string, ModelSettings][]; modelEffortLevels: SettingsResponse["model_effort_levels"]; defaultModel: string; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
-    selected: boolean; discoveryWaiting: boolean; query: string; discoveredModels: DiscoveredModel[]; addedModelIds: Set<string>; isPersisting: boolean;
+    selected: boolean; discoveryWaiting: boolean; query: string; listedCount: number | null; isPersisting: boolean;
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
     onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string) => void;
-    onquery: (id: string, query: string) => void; onrefresh: (id: string) => void; ondiscoveradd: (model: DiscoveredModel) => void;
+    onquery: (id: string, query: string) => void; onrefresh: (id: string) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, index, provider = $bindable(), displayName, kindLabel, models, modelEffortLevels, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, discoveredModels, addedModelIds, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, ondiscoveradd, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, index, provider = $bindable(), displayName, kindLabel, models, modelEffortLevels, defaultModel, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, isPersisting, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   let collapsed = $state(false);
   let manualModelId = $state("");
 
@@ -156,8 +156,8 @@
       {:else}
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
-      {#if discoveryWaiting}<p role="status">Model discovery resumes after the provider changes are saved.</p>{/if}
-      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortLevels={effortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {discoveredModels} {addedModelIds} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {ondiscoveradd} />
+      {#if discoveryWaiting}<p role="status">The provider's listing is read once the provider changes are saved.</p>{/if}
+      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortLevels={effortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} />
     </div>
   {/if}
 </section>

@@ -3,7 +3,7 @@
   import type { ReasoningReplay } from "../../protocol/ReasoningReplay";
   import type { Effort } from "../../protocol/Effort";
   import type { ProtocolDefault } from "../../protocol/ProtocolDefault";
-  import type { DiscoveredModel, ModelSettings, SettingsResponse } from "../../types";
+  import type { ModelSettings, SettingsResponse } from "../../types";
 
   interface Props {
     providerId: string;
@@ -22,8 +22,8 @@
     supportsTools: ProtocolDefault | null;
     selected: boolean;
     query: string;
-    discoveredModels: DiscoveredModel[];
-    addedModelIds: Set<string>;
+    /** How many models the provider's listing named when last read; null until it has been read here. */
+    listedCount: number | null;
     isPersisting: boolean;
     manualModelId: string;
     onmanualadd: (providerId: string, modelId: string) => string | null;
@@ -32,10 +32,17 @@
     onselect: (id: string) => void;
     onquery: (id: string, query: string) => void;
     onrefresh: (id: string) => void;
-    ondiscoveradd: (model: DiscoveredModel) => void;
   }
 
-  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, discoveredModels, addedModelIds, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, ondiscoveradd }: Props = $props();
+  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+
+  /** The provider's rows a search names by model id, listed name or catalogue key. */
+  const shownModels = $derived.by(() => {
+    const needle = (selected ? query : "").trim().toLowerCase();
+    if (!needle) return models;
+    return models.filter(([key, model]) => [key, model.model_id, model.listed?.name ?? ""]
+      .some((text) => text.toLowerCase().includes(needle)));
+  });
 
   const effortLabel = settingsLabels["models.*.default_effort"];
   const effortLabels: Record<Effort, string> = {
@@ -89,17 +96,24 @@
 </script>
 
 <div class="field">
-  <div class="key">Models<small>Configured model IDs for this provider. The active default is marked.</small></div>
+  <div class="key">Models<small>Every model the provider's listing names is offered without being added. Switch one off to stop offering it; what is set on it is kept. The active default is marked.</small></div>
   <div class="val val-stack">
     {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
-    {#each models as [modelKey, model] (modelKey)}
+    <div class="search-row">
+      <input type="text" class="text search" value={selected ? query : ""} onfocus={() => onselect(providerId)} oninput={(event) => onquery(providerId, event.currentTarget.value)} placeholder="Search models" aria-label={`Search ${providerName}'s models`} autocomplete="off" />
+      <button type="button" class="opt" disabled={isPersisting || !codexUsable} onclick={() => onrefresh(providerId)} title="Read the provider's model listing again now. It is also read as the gateway starts and every hour.">Read listing</button>
+    </div>
+    {#if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
+    {#each shownModels as [modelKey, model] (modelKey)}
       {@const efforts = modelEffortLevels[modelKey] ?? []}
       {@const listedContext = model.context_window ? null : model.listed?.context_window}
-      <div class="model-row provider-model-row">
+      {@const offered = model.offered !== false}
+      <div class="model-row provider-model-row" class:withheld={!offered}>
         <div class="model-main"><span class="model-id">{model.model_id}</span><span class="model-sub">{model.listed?.name && model.listed.name !== model.model_id ? `${model.listed.name} · ${modelKey}` : modelKey}</span></div>
         <div class="model-facts">
           <span>{model.context_window ? `${model.context_window.toLocaleString()} ctx` : listedContext ? `${listedContext.toLocaleString()} ctx (listed)` : "context unknown"}</span>
           {#if model.missing_from_listing}<span class="fact-strong" title="The provider's model listing no longer names this model. It keeps what the listing last declared until it is removed.">Not in the provider's listing</span>{/if}
+          {#if model.from_listing}<span title="Offered because the provider's listing names it. Setting anything on it keeps it here if the listing later drops it.">From the listing</span>{/if}
           <span>{model.generation_preset ?? "provider generation defaults"}</span>
           {#if efforts.length || model.default_effort}
             <label class="model-effort">
@@ -127,33 +141,16 @@
           {#if defaultModel === modelKey}<span class="fact-strong">Default</span>{/if}
         </div>
         <div class="opt-row row-actions">
-          <button type="button" class="opt" class:active={defaultModel === modelKey} disabled={!codexUsable || defaultModel === modelKey} onclick={() => ondefault(modelKey)}>{defaultModel === modelKey ? "Default" : "Use"}</button>
-          <button type="button" class="opt opt-warn" onclick={() => onremove(modelKey)}>Remove</button>
+          <label class="model-offered" title={defaultModel === modelKey ? "The default model is always offered; choose another default to switch this one off." : "Whether this model is offered wherever a model is chosen."}><input type="checkbox" checked={offered} disabled={defaultModel === modelKey} aria-label={`Offer ${modelKey}`} onchange={(event) => { model.offered = event.currentTarget.checked; }} /><span>Offered</span></label>
+          <button type="button" class="opt" class:active={defaultModel === modelKey} disabled={!codexUsable || !offered || defaultModel === modelKey} onclick={() => ondefault(modelKey)}>{defaultModel === modelKey ? "Default" : "Use"}</button>
+          {#if !model.from_listing}<button type="button" class="opt opt-warn" onclick={() => onremove(modelKey)} title={model.missing_from_listing ? "Remove the model and what is set on it." : "Remove what is set on the model. A model the provider's listing names is then offered from the listing as it stands."}>Remove</button>{/if}
         </div>
       </div>
-    {:else}<p class="empty">No models configured for this provider.</p>{/each}
+    {:else}<p class="empty">{models.length ? "No model matches the search." : "No models for this provider yet."}</p>{/each}
     <div class="search-row">
       <input type="text" class="text search" bind:value={manualModelId} placeholder="model-id" aria-label={`Add model by id for ${providerName}`} autocomplete="off" disabled={!codexUsable} />
       <button type="button" class="opt opt-pick" disabled={!codexUsable} onclick={addManual}><span class="pick-mark" aria-hidden="true">+</span><span>Add model</span></button>
     </div>
-  </div>
-</div>
-
-<div class="field">
-  <div class="key">Discover<small>Fetch known models for this provider, then add the ones Swage should use.</small></div>
-  <div class="val val-stack">
-    <div class="search-row">
-      <input type="text" class="text search" value={selected ? query : ""} onfocus={() => onselect(providerId)} oninput={(event) => onquery(providerId, event.currentTarget.value)} placeholder="Search models" autocomplete="off" disabled={!codexUsable} />
-      <button type="button" class="opt" disabled={isPersisting || !codexUsable} onclick={() => onrefresh(providerId)}>Refresh</button>
-    </div>
-    {#if selected}
-      <div class="opt-grid">
-        {#each discoveredModels as model (model.id)}
-          {@const added = addedModelIds.has(model.id)}
-          <button type="button" class="opt" class:active={added} disabled={added || !codexUsable} onclick={() => ondiscoveradd(model)} title={added ? "Already added" : `Add ${model.name ?? model.id}`}><span class="opt-label">{model.name ?? model.id}</span><span class="opt-tag">{added ? "Added" : "Add"}</span></button>
-        {:else}<p class="empty">No discovered models to show.</p>{/each}
-      </div>
-    {/if}
   </div>
 </div>
 
@@ -163,10 +160,9 @@
   .opt-warn { border-color: var(--accent); color: var(--accent); }
   .opt-warn:hover:not(:disabled) { background: var(--accent); color: var(--paper); }
   .opt-pick:hover:not(:disabled):not(.active) .pick-mark { color: inherit; }
-  .opt-tag { font-family: var(--font-mono); font-weight: 500; font-size: 9px; letter-spacing: 0.12em; padding: 2px 6px; border: 1px solid currentColor; }
-  .opt.active .opt-tag { border-color: var(--paper); }
-  .opt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; max-height: 280px; overflow: auto; padding-right: 4px; }
-  .opt-grid .opt { justify-content: space-between; }
+  .model-offered { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 10px; color: var(--ink); }
+  .withheld .model-main, .withheld .model-facts { opacity: 0.6; }
+  .listing-note { margin: 0; font-family: var(--font-mono); font-size: 10px; color: var(--ink-soft); }
   .model-row:last-child { border-bottom: none; }
   .provider-model-row { grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) auto; align-items: start; }
   .model-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
