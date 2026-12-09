@@ -1718,15 +1718,14 @@ fn mask_browser_error(mut error: ToolError, secrets: &[String]) -> ToolError {
     error
 }
 
-/// Whether a DOM snapshot may hold any of `secrets`. A frame rendered in
-/// another process — a cross-site iframe, or a frame-like `object`,
-/// `embed` or `fencedframe` — has no document in the snapshot, so its
-/// contents cannot be searched; the page may have handed it a secret, as a
-/// message posted to a cross-site iframe does, and it counts as holding
-/// one.
+/// Whether a DOM snapshot shows a secret or leaves part of a page unread
+/// after the browser entered a secret there. Frames rendered in another
+/// process can be absent from the snapshot and can receive values from
+/// the page, for example through a cross-site message.
 fn snapshot_may_hold(
     snapshot: &chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotReturns,
     secrets: &[String],
+    typed_secret: bool,
 ) -> bool {
     const FRAMES: [&str; 5] = ["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME"];
     let strings = &snapshot.strings;
@@ -1736,26 +1735,27 @@ fn snapshot_may_hold(
     {
         return true;
     }
-    snapshot.documents.iter().any(|document| {
-        let nodes = &document.nodes;
-        let read: HashSet<i64> = nodes
-            .content_document_index
-            .as_ref()
-            .map(|documents| documents.index.iter().copied().collect())
-            .unwrap_or_default();
-        nodes
-            .node_name
-            .iter()
-            .flatten()
-            .enumerate()
-            .any(|(node, name)| {
-                usize::try_from(*name.inner())
-                    .ok()
-                    .and_then(|name| strings.get(name))
-                    .is_some_and(|name| FRAMES.contains(&name.to_ascii_uppercase().as_str()))
-                    && !i64::try_from(node).is_ok_and(|node| read.contains(&node))
-            })
-    })
+    typed_secret
+        && snapshot.documents.iter().any(|document| {
+            let nodes = &document.nodes;
+            let read: HashSet<i64> = nodes
+                .content_document_index
+                .as_ref()
+                .map(|documents| documents.index.iter().copied().collect())
+                .unwrap_or_default();
+            nodes
+                .node_name
+                .iter()
+                .flatten()
+                .enumerate()
+                .any(|(node, name)| {
+                    usize::try_from(*name.inner())
+                        .ok()
+                        .and_then(|name| strings.get(name))
+                        .is_some_and(|name| FRAMES.contains(&name.to_ascii_uppercase().as_str()))
+                        && !i64::try_from(node).is_ok_and(|node| read.contains(&node))
+                })
+        })
 }
 
 /// What `browser_type` enters: text the call gave, or a registered secret's
@@ -2121,12 +2121,10 @@ impl PageSession {
         }
     }
 
-    /// Whether a secret typed on the page may be anywhere in its documents:
-    /// a field's value, its text or an attribute, in the page, any frame
-    /// rendered with it, or a shadow root, open or closed. Read from the browser's own snapshot of the DOM,
-    /// which nothing the page runs can change or hide; true where that
-    /// snapshot cannot be had, or where it shows a frame whose document it
-    /// could not read (`snapshot_may_hold`).
+    /// Check the browser's DOM snapshot for visible secret values. After
+    /// the browser has entered a secret, unreadable frames also prevent a
+    /// capture. If the whole snapshot fails, there is no evidence that
+    /// its readable content is clear.
     async fn may_show_secret(&self, secrets: &[String]) -> bool {
         use chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotParams;
         if secrets.is_empty() {
@@ -2136,9 +2134,17 @@ impl PageSession {
         // one out of the request, so one style is asked for.
         let snapshot = CaptureSnapshotParams::new(vec!["visibility".into()]);
         match self.page.execute(snapshot).await {
-            Ok(snapshot) => snapshot_may_hold(&snapshot.result, secrets),
+            Ok(snapshot) => {
+                let typed_secret = !self
+                    .sites
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .typed_secrets
+                    .is_empty();
+                snapshot_may_hold(&snapshot.result, secrets, typed_secret)
+            }
             Err(error) => {
-                debug!(%error, "the page could not be read for typed secrets");
+                debug!(%error, "the page could not be read for secrets");
                 true
             }
         }
@@ -3227,24 +3233,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_snapshot_holds_a_typed_secret_where_it_shows_it_or_cannot_read_a_frame() {
+    fn screenshots_check_registered_values_and_guard_unreadable_frames_after_typing() {
         let secrets = ["REGISTERED-SECRET-123".to_string()];
-        assert!(!super::snapshot_may_hold(
-            &snapshot(&["HTML", "INPUT"], &[], &["", "plain"]),
-            &secrets
-        ));
-        assert!(super::snapshot_may_hold(
-            &snapshot(&["HTML", "INPUT"], &[], &["", "x REGISTERED-SECRET-123 y"]),
-            &secrets
-        ));
-        assert!(
-            !super::snapshot_may_hold(&snapshot(&["HTML", "IFRAME"], &[1], &[""]), &secrets),
-            "a frame whose document the snapshot read"
-        );
+        let visible_secret = snapshot(&["HTML", "INPUT"], &[], &["", "x REGISTERED-SECRET-123 y"]);
+        for typed_secret in [false, true] {
+            assert!(super::snapshot_may_hold(
+                &visible_secret,
+                &secrets,
+                typed_secret
+            ));
+        }
+        let readable_frame = snapshot(&["HTML", "IFRAME"], &[1], &[""]);
+        assert!(!super::snapshot_may_hold(&readable_frame, &secrets, true));
+
         for frame in ["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME"] {
+            let unreadable_frame = snapshot(&["HTML", frame], &[], &[""]);
             assert!(
-                super::snapshot_may_hold(&snapshot(&["HTML", frame], &[], &[""]), &secrets),
-                "an unread {frame}"
+                !super::snapshot_may_hold(&unreadable_frame, &secrets, false),
+                "an unrelated registered secret cannot reach an unread {frame} through browser_type"
+            );
+            assert!(
+                super::snapshot_may_hold(&unreadable_frame, &secrets, true),
+                "a typed secret can reach an unread {frame}"
             );
         }
     }
