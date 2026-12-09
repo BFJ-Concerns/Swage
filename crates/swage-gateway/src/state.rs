@@ -170,8 +170,6 @@ pub struct AppState {
     /// so this catalogue is intentionally process-local until the product has
     /// an explicit encrypted archive retention model.
     pub recovery_exports: Arc<AsyncMutex<Vec<RecoveryExportSnapshot>>>,
-    /// Capability surface used to gate attachment and media workflows.
-    pub workflow_capabilities: WorkflowCapabilities,
     /// True after persisted global settings differ from this running process.
     pub restart_required: Arc<AtomicBool>,
     /// Whether this process can restart itself via the desktop/runtime wrapper.
@@ -310,11 +308,6 @@ impl AppState {
         config_root: PathBuf,
     ) -> Self {
         let (broadcast, _) = broadcast::channel(16);
-        // The default provider's adapter ceiling, never narrowed by the
-        // default model's answer: each turn narrows it to its own model's.
-        // A protocol that carries no images refuses image uploads outright.
-        let workflow_capabilities =
-            WorkflowCapabilities::for_protocol(config.default_provider_protocol());
         let tool_dispatcher = Arc::new(tool_dispatcher);
         let codex_endpoint = config
             .providers
@@ -396,7 +389,6 @@ impl AppState {
             secret_manager: Arc::new(SecretManager::new(storage.clone())),
             telegram: None,
             recovery_exports: Arc::new(AsyncMutex::new(Vec::new())),
-            workflow_capabilities,
             restart_required: Arc::new(AtomicBool::new(false)),
             managed_gateway: std::env::var("SWAGE_MANAGED_GATEWAY")
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
@@ -536,6 +528,14 @@ impl AppState {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    /// What the running configuration's default provider's adapter carries,
+    /// never narrowed by any one model's answer: each turn narrows it to its
+    /// own model's. A protocol that carries no images refuses image uploads
+    /// outright. Read afresh, so a settings save is followed at once.
+    pub fn default_workflow_capabilities(&self) -> WorkflowCapabilities {
+        WorkflowCapabilities::for_protocol(self.active_config().default_provider_protocol())
     }
 
     pub fn active_provider(&self) -> Arc<dyn LlmProvider> {

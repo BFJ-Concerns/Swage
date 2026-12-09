@@ -14,6 +14,9 @@ use swage_protocol::client::question::LocationAccess;
 /// thread.
 pub(crate) const DELEGATED_CHILDREN_METADATA_KEY: &str = "delegated_children";
 pub(crate) const WORKER_PLACEMENT_CWD_METADATA_KEY: &str = "worker_placement_cwd";
+/// Where a session's tool output is saved, recorded where that is not the
+/// session's own managed scratch directory (`session_tool_output_directory`).
+pub(crate) const TOOL_OUTPUT_DIRECTORY_METADATA_KEY: &str = "tool_output_directory";
 pub(crate) const WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: &str = "worker_placement_can_write";
 pub(crate) const WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: &str =
     "worker_placement_authority_path";
@@ -332,6 +335,31 @@ pub(super) fn managed_scratch_workspace(
         .scratch_dir(config_root)
         .join("sessions")
         .join(session_id.to_string())
+}
+
+/// The directory a session's tool output is saved under: the one recorded
+/// when the session was opened (a delegated child's, made before its session
+/// existed), or the session's own managed scratch directory. A recorded
+/// directory is taken only where it lies among the scope's managed scratch
+/// directories, so a session's record cannot point its output elsewhere.
+pub(super) fn session_tool_output_directory(
+    config_root: &Path,
+    scope: &ScopeLocation,
+    session_id: Uuid,
+    session_metadata: Option<&serde_json::Value>,
+) -> PathBuf {
+    let managed = scope.scratch_dir(config_root).join("sessions");
+    session_metadata
+        .and_then(|metadata| metadata.get(TOOL_OUTPUT_DIRECTORY_METADATA_KEY))
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+        .filter(|recorded| {
+            recorded.parent() == Some(managed.as_path())
+                && recorded
+                    .components()
+                    .all(|component| !matches!(component, std::path::Component::ParentDir))
+        })
+        .unwrap_or_else(|| managed.join(session_id.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
