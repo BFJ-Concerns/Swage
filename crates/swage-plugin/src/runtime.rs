@@ -341,6 +341,13 @@ impl PluginRuntime {
                         }
                         if let Some(live) = program.as_mut() {
                             live.set_entry_cancellation(None);
+                            // A stop that reached the entry as it finished
+                            // terminated the program after its result was
+                            // taken; the next entry gets a fresh isolate
+                            // rather than one that ends as it starts.
+                            if live.termination().is_some() {
+                                program = None;
+                            }
                         }
                         if let Err(error) = &result {
                             if let PluginError::Terminated(termination) = error {
