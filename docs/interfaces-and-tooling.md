@@ -142,9 +142,11 @@ carries both the scope (general or the topic's id) and the page reference,
 since a reference alone does not identify a page across scopes.
 
 The curator cites where each fact came from as
-`(conversation <id>, message <n>)`. In a page opened on the Memory tab, each
-such citation is a link: it opens that conversation scrolled to the message,
-outlined so you can find it.
+`(conversation <id>, message <n>)`, or as
+`(conversation <id>, branch <thread id>, message <n>)` for a message said on
+a branch. In a page opened on the Memory tab, each such citation is a link:
+it opens that conversation, on the branch where the citation names one,
+scrolled to the message and outlined so you can find it.
 
 Memory is the only way the operator reads and edits pages from Settings; there
 is no direct page-editing interface — every change runs through the curator.
@@ -659,8 +661,9 @@ offered model the default; with none offered, the install has no default
 until a model is offered again.
 
 A model the listing alone supplies is not written to `config.toml` until
-you set something on it or make it the default; switching it off, giving it
-an alias or choosing an effort writes its row. A model with a row is yours:
+you set something on it, make it the default, or name it as a diagnosis
+model under `[context]`; switching it off, giving it an alias or choosing
+an effort writes its row. A model with a row is yours:
 it stays when the listing drops it, marked **Not in the provider's listing**
 (`missing_from_listing`), with what was last listed. A model with no row
 leaves the catalogue when the listing drops it, and comes back when the
@@ -688,8 +691,10 @@ Server. A Google provider reads the Gemini API's listing
 with their display name and input and output token limits.
 
 A listing that names a new model, or declares something new about one,
-changes only the saved listing: what you set stays as it is, and goes on
-overriding it. Each change is written to the audit trail as a change to the
+changes the saved listing and nothing you set: what you set stays as it is,
+and goes on overriding it. The one row a listing read writes is the
+default's: on an install with no default model, the first model offered
+becomes the default and its row is written. Each change is written to the audit trail as a change to the
 provider's configuration by `model_listing`, with the provider's models
 before and after. A listing that cannot be read changes nothing; its models
 keep what was last listed, and the gateway logs a warning.
@@ -718,8 +723,10 @@ template often do, names its own request fields:
 - a field that switches its reasoning on or off, sent `true` with any level
   and `false` for `off`, which then sends no level;
 - with no switch field, the word its level field takes for `off`
-  (`off_level`), where that is not `none`. A listing that names `off` among
-  a model's levels gives it as the listing spells it.
+  (`off_level`), where that is not `none`. A llama-swap listing that names
+  `off` among a model's `reasoning_levels`, and gives a `reasoning_key` but
+  no `reasoning_toggle`, sets it as the listing spells it. No other listing
+  sets it, so the word stays `none` unless you set it by hand.
 
 Each field sits at the top level of the request body or inside its
 `chat_template_kwargs` object. A model whose reasoning can only be switched
@@ -1637,17 +1644,19 @@ that copy's path in the entry, so the bytes never enter the result's text.
 
 An image is PNG, JPEG, GIF or WebP, judged by its own bytes whatever its
 name or `media_type` says, and at most 5 MiB. A named file is read once, as
-the call returns, wherever that call could read it with `file_read` — its
-working directory, tool output and granted paths, a folder attached while
-the turn runs among them, and never a private place it could not read. A
+the call returns, wherever the call's own file access reaches — its working
+directory, tool output and granted paths, a folder attached while the turn
+runs among them — whether or not the session grants `file_read`, and never
+from a private place that access excludes. A
 tool that ran on a paired device names a file on that device, which the
 gateway does not read. Once the call returns, each entry names its copy's
 absolute path, with its `media_type`, and its `width` and `height` where
 the image's header gives them; an entry whose image cannot be taken says
 why under `not_attached`, and the call still stands.
 
-Images reach the model from tool calls the main agent loop makes; a
-turn-graph tool step or a plugin's slot call returns its result as text.
+Images reach the model from tool calls the main agent loop makes. A tool
+step of the turn graph returns its result as text, and a slot or hook
+handler cannot call a tool at all: the host refuses its `swage.callTool`.
 The model reads the images with the tool's result only where it reads images
 (see [Models that read images](#models-that-read-images)). Elsewhere the
 result reaches it as text, still naming where each image is saved, and
@@ -1742,8 +1751,12 @@ A plugin that needs a real runtime — packages, native code, a long-lived
 driver — declares a `[process]` instead of a script: a command in the
 package the gateway starts for a session on its first call to one of the
 plugin's tools, keeps for that session, and stops when the session closes,
-after `idle_secs` without a call (300 by default), or when the gateway
-stops — each stop announced to the process with its reason, and recorded
+after `idle_secs` without a call (300 by default), when a newer revision of
+the plugin is installed, when the plugin is removed, when the session's
+turns move to another sandbox boundary (the process then starts again under
+the new one), or when the gateway stops. Each stop is announced to the
+process with its reason (`session_closed`, `idle`, `superseded`, `removed`,
+`boundary_changed` or `gateway_stopping`), and recorded
 as `plugin_process_started`, `plugin_process_stopped` and
 `plugin_process_exited` audit events. The process runs under the same
 boundary the session's turn runs its commands under — the sandbox with its
@@ -1802,20 +1815,25 @@ installed. An install whose enabling fails stands; the error says the
 plugin is installed and that enabling it failed. The install and the
 enablement are each an audit event (`plugin_installed`, then
 `plugin_enabled`). `PUT /api/plugins/{name}/enablement` changes one scope's
-answer afterwards, and Settings → Plugins has a switch for the install and
-one for the selected topic. A decision for the general topic applies to
-sessions in that topic.
+answer afterwards: with a `topic_id`, that topic's own answer; with none,
+the install's. Settings → Plugins has a switch for the install and one for
+the selected topic. A session started without a topic is in the general
+scope, which is not a topic and has no switch in Settings: it takes the
+install's answer, unless a request has given the general scope an answer
+of its own by naming the general scope's stored ID as `topic_id`.
 
-`DELETE /api/plugins/{name}` removes the installed package and stops its
+`DELETE /api/plugins/{name}` uninstalls the plugin and stops its
 execution. It returns HTTP 204 on success, 404 for a name that is not
 installed, and 422 for a name with a shipped revision. Removal clears the
 plugin's enablement in every scope, its secret bindings and its saved
 settings. The secret inventory, revision history, archived package copies
 and earlier audit events remain available. The gateway records a
 `plugin_removed` audit event with the cleared decisions, settings and bindings
-and their prior values. Registered secret material is masked. Reinstalling
-the same name takes the next revision and uses the new package's defaults
-and the new install request's enablement.
+and their prior values. Registered secret material is masked. A removed
+plugin is not in Settings → Plugins or `GET /api/plugins`, where a plugin
+with only inactive revisions is. Reinstalling the same name takes the next
+revision and uses the new package's defaults and the new install request's
+enablement.
 
 The install response, each enablement change and `GET /api/plugins` give
 each plugin's `placements`: every placement its manifest declares (see
@@ -2469,11 +2487,13 @@ built-in curator, which runs the turn over the brief itself; once the turn has
 started, a plugin that then fails fails the pass, and nothing runs the
 turn again. Each `memory_curated` audit event records under `curator`
 the revision's filler, what served (`builtin` or `plugin <name>`), and why
-the filler did not serve as chosen, when it did not. The body's visit is
-recorded as a `turn_graph_step` audit event, as every step's is, whether
-the pass finished or failed: what served it, the brief it was handed, and
+the filler did not serve as chosen, when it did not. Where the graph has a
+`curator` step, the body's visit is also recorded as a `turn_graph_step`
+audit event, as every step's is, whether the pass finished or failed: what served it, the brief it was handed, and
 the pass it made or why it failed, a plugin that threw or answered with a
-pass its turn contradicts included. The shapes are in the
+pass its turn contradicts included. A graph that omits `curator` has no
+step to record, so an instruction from the Memory tab that runs there is
+recorded by its `memory_curated` event alone. The shapes are in the
 `plugin-isolate` schema under `crates/swage-protocol/schema/`.
 
 A saved workflow's workers, in a step or in any run a conversation starts,
@@ -2519,10 +2539,10 @@ supports_tools }`, the model by its catalogue name and each answer as
 `{ answer, source, why }`: `source` is `model`, `listing` or
 `protocol_default` (see
 [What a model listing declares](#what-a-model-listing-declares)), and `why`
-a sentence the plugin may show a person. The selected model is the one each
-request goes to first: where it fails and another model takes over, the
-other model answers, and each request's `completion` audit event names the
-model that served it. Like every call to the host, `swage.model()` is
+a sentence the plugin may show a person. The conversation's requests name
+its selected model and go only to the provider configured for that model,
+so where that provider fails, no other model answers in its place. Each
+request's `completion` audit event names the model that served it. Like every call to the host, `swage.model()` is
 refused once the invocation has read a secret, so read the model before the
 secret. A provider adapter serves no one conversation,
 so there it is refused with `HostCapabilityError`.

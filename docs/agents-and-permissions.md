@@ -137,7 +137,7 @@ tools can also be granted individually in **Settings → Automation**.
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
-| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a default effort for a model that takes no effort setting. |
+| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics and their current settings. It can change a topic's name, description and tags. |
 | `security_settings` | The installation's or a topic's security checks and preset for new sessions. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
 | `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn; a switch to a looser one applies from the next turn. |
@@ -182,11 +182,15 @@ Effort can be set in three places, checked in this order:
 
 1. **Per-turn override** — passed explicitly by workflow dispatches and
    delegated turns.
-2. **Session level** — the `effort` field in the session-creation request.
-   Stored in the session's metadata and used for every turn in that session
-   unless overridden.
+2. **Session level** — the `effort` field in the session-creation request,
+   which the draft composer's **Effort** menu sets before the first message
+   (**Model's default** leaves it unset). Stored in the session's metadata
+   and used for every turn in that session unless overridden.
 3. **Model default** — the `default_effort` field on a model's catalogue
-   entry. Used at turn time when neither the call nor the session supplies effort.
+   entry, or, where the entry sets none, the default level the provider's
+   [model listing](interfaces-and-tooling.md#what-a-model-listing-declares)
+   declares. Used at turn time when neither the call nor the session
+   supplies effort.
 
 Direct conversation creation stores the selected model's current default
 in session metadata if the request omits effort and the model has a default.
@@ -197,9 +201,14 @@ effort is sent only where the model is served an effort control; one the
 model's provider listing no longer gives it is kept, shown unavailable in
 Settings, and sent as none.
 
-The web UI's **Settings → Providers** panel exposes a **Default effort**
-dropdown on each model entry, with all seven levels plus "No effort". The
-same setting can be written in `config.toml`:
+The web UI's **Settings → Providers** panel shows a **Default effort**
+dropdown on each model that is served an effort control, or that has a
+default of its own. It offers the levels the model's control takes as
+asked, and a first choice that leaves the default to the listing: **From
+listing** with the listed level where the listing declares one, **No
+effort** otherwise. A level the model is no longer served stays shown as
+unavailable while it is set. The same setting can be written in
+`config.toml`:
 
 A model entry with a default effort looks like this:
 
@@ -212,10 +221,12 @@ default_effort = "high"
 
 ### How resolution works
 
-Each model declares what kind of effort control its provider accepts — an
-`EffortCapability` — either through the catalogue entry's
-`capabilities.effort` field or through the provider adapter's built-in
-declaration for models it serves:
+Each model has an effort control — an `EffortCapability` — taken from, in
+order: the catalogue entry's own `capabilities.effort`; what the provider's
+model listing declares; and, where neither declares one, the provider
+adapter's built-in declaration for the models it serves. A declared control
+the provider's requests cannot carry gives the model no effort control.
+A control takes one of four shapes:
 
 - **Named levels** — the control takes specific levels from a fixed set and
   optionally supports a true disable (`off`).
@@ -223,6 +234,13 @@ declaration for models it serves:
   six non-off levels spread monotonically across the declared range. `off`
   is handled separately — it sends the model's own disable when available,
   or clamps to the minimum budget otherwise.
+- **Switch** — the control only switches reasoning on or off: every level
+  but `off` switches it on at the model's own depth, and `off` switches it
+  off. On an OpenAI-compatible or OpenRouter provider it needs a request
+  field that carries the switch (see
+  [Where a request carries effort](interfaces-and-tooling.md#where-a-request-carries-effort));
+  a plugin adapter is handed the switch as it is. Other providers cannot
+  carry it.
 - **None** — no effort control exists; the intent is omitted.
 
 The resolution rules are:
@@ -241,15 +259,22 @@ The resolution rules are:
 
 | Adapter | Levels | Can disable |
 |---|---|---|
-| Anthropic | `low`, `medium`, `high`, `max` | Yes (Claude models only) |
-| Chat Completions (OpenAI) | `minimal`, `low`, `medium`, `high`, `xhigh` | Yes (reasoning models only; non-reasoning models declare no control) |
+| Anthropic | Per model, as Anthropic documents it: `low` to `max` with `xhigh` on Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2, Opus 5 and 5.5, Sonnet 5 and 5.5, Haiku 5.5, and Opus 4.7 and 4.8; `low` to `max` without `xhigh` on Mythos Preview, Opus 4.6 and Sonnet 4.6; `low` to `high` on Opus 4.5. A Claude model not on Anthropic's list has no control | Yes, except on Fable, Mythos (Preview included), Opus 5.5 and Sonnet 5.5 |
+| Chat Completions (OpenAI), OpenRouter | `minimal`, `low`, `medium`, `high`, `xhigh` | Yes (OpenAI's reasoning models only: ids starting `gpt-5`, `gpt-6`, `o1`, `o3` or `o4`; other models declare no control) |
 | Responses (OpenAI) | Same as Chat Completions | Same |
 | Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens | Yes (Flash families only; other Google models declare no control) |
 | Codex | `low`, `medium`, `high`, `xhigh` | No (GPT-5.x models only; others declare no control) |
 
-A catalogue entry's `capabilities.effort` overrides the adapter's declaration
-for that model, so an operator can declare a custom capability for a
-self-hosted or proxied endpoint.
+A catalogue entry's `capabilities.effort` overrides both the listing's
+declaration and the adapter's for that model, so an operator can declare a
+custom capability for a self-hosted or proxied endpoint.
+
+A default effort is refused when the configuration loads only where the
+entry's own `capabilities.effort` gives the model no control its provider's
+requests carry. Where the control comes from the listing or the adapter,
+which can change without you, a default over no control is kept and sent as
+none. Setting or changing a default effort in Settings, or through
+`model_provider`, on a model that is served no effort control is refused.
 
 ### Audit trail
 
@@ -355,7 +380,8 @@ reviewed and confined.
   to or a form submits to. The page's request proceeds once you allow it.
   If you stop the turn while the question waits, or the question runs out
   of time, the page stays on what it had loaded, and the agent's next
-  browser step starts at once and is told what happened.
+  browser step starts at once. The agent is told what happened with the
+  next page a browser step reads back.
   Turning the sandbox off in Security changes only the sandbox: commands
   then run unconfined, and nothing more asks than with it on. A turn meant
   to run sandboxed that runs without it — the sandbox could not start —
@@ -492,7 +518,7 @@ POST /api/topics/{topic_id}/sessions
 ```
 
 The request body is the same `CreateConversationRequest` used elsewhere
-(with optional `selected_model_id` and `agent_id` fields), or it can be
+(with optional `selected_model_id`, `agent_id` and `effort` fields), or it can be
 omitted entirely. The endpoint returns 201 on success or 404 if the topic is
 not found.
 
@@ -1020,6 +1046,9 @@ account when the model's last round after tool rounds returns none),
 a model that has no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)
 setting of its own), `turn.short_replies_default` (whether a model with no
 `short_replies` setting of its own is asked for short replies),
+`turn.recent_result_images` (how many of the most recent
+[images in tool results](interfaces-and-tooling.md#images-in-tool-results)
+a model that reads images is sent as images, where no count is set),
 `browser.snapshot_priority` (what a browser snapshot
 too large for its limit keeps) and `prompts.delivered_material_frame` (the
 frame around material another conversation wrote, such as a delegated
@@ -1100,7 +1129,10 @@ which variants are available. `context.working_norms` offers `authored-v1`
 `default` respectively. `turn.reasoning_replay_default` has a single choice,
 `provider_default`, and a model's own setting always wins over it.
 `turn.short_replies_default` has a single choice, `model_default`, and a
-model's own setting always wins over it too.
+model's own setting always wins over it too. `turn.recent_result_images`
+has a single choice, `authored`, which sends three; it is drawn only for a
+model that reads images, and a count set as `recent_result_images` under
+`[tools]` always wins over it.
 
 `browser.snapshot_priority` offers `page-outline` (the default), which keeps
 a page's headings and navigation longest when a snapshot is cut down, and

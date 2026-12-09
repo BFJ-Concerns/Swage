@@ -119,12 +119,17 @@ Memory tab with that page selected. The `scope` parameter identifies
 whether the page belongs to the general memory or a specific topic;
 a reference alone does not identify a page across scopes.
 
-The curator cites a fact's source as `(conversation <uuid>, message <n>)`,
-`<n>` being the message's `position` (`transcript_brief` in
-`memory_curation.rs`). The Memory tab renders each citation in a page body
-as a link to `/conversations/<uuid>#message-<n>`. The conversation view
-gives each message of the conversation's root thread the id
-`message-<position>` (none while a branch is the active thread), scrolls a
+The curator cites a fact's source as `(conversation <uuid>, message <n>)`
+for a message on the conversation's root thread and as
+`(conversation <uuid>, branch <thread-uuid>, message <n>)` for a message on
+a branch, `<n>` being the message's `position` and `<thread-uuid>` the
+branch's thread id (`transcript_brief` in `memory_curation.rs`). The Memory
+tab renders each citation in a page body as a link: to
+`/conversations/<uuid>#message-<n>` for the root thread, and to
+`/conversations/<uuid>?branch=<thread-uuid>#branch-<thread-uuid>-message-<n>`
+for a branch. The conversation view opens the thread `?branch=` names, gives
+each message of the active thread the id `message-<position>` on the root
+thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
 fragment's message into view on load and outlines it.
 
 ## Operator history
@@ -404,7 +409,7 @@ Settings discovery and a plugin adapter's `models()` both return.
   `supported_parameters`/`reasoning`, then plain `name` and
   `context_length`/`context_window`/`max_model_len`; earlier readers win
   (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
-  what cannot be honoured. A new format is a new entry in `READERS`.
+  what cannot be honoured.
 - Storage: `ModelListings` (`swage-config/src/model_listing.rs`), saved by
   the gateway alone in `model-listings.json` beside the global `config.toml`:
   per provider, the `ListingEndpoint` it was read from (protocol, base URL,
@@ -466,15 +471,21 @@ Settings discovery and a plugin adapter's `models()` both return.
 - Tools: `supports_tools` false → `runtime_launch::tools_offered` swaps the
   turn's dispatcher for an empty one and records `tools_withheld` (the
   `ModelAnswer`) in the provider-visible snapshot.
-- Effort fields: `EffortParameters { level, switch }` of
-  `RequestParameter { key, placement: body | chat_template_kwargs }`, carried
+- Effort fields: `EffortParameters { level, switch, off_level }`, the first
+  two of `RequestParameter { key, placement: body | chat_template_kwargs }`,
+  `off_level` an optional string, carried
   by `Protocol::carries_effort_parameters` (`openai`, `openrouter`).
   `EffortCapability::Switch` resolves to `EffortControl::Disabled` for `off`
   and `EffortControl::Enabled` otherwise; `carries_effort` admits it only
   with a switch field. `runtime_launch::resolve_turn_effort` puts the
   fields on `ResolvedEffort.parameters` for a control that sends something;
   `openai.rs` `chat_effort_fields` writes them (default level field
-  `reasoning_effort`; `off` without a switch field is level `none`).
+  `reasoning_effort`; `off` without a switch field is sent as the level
+  `EffortParameters::off_level()`: `off_level` where set, else `none`).
+  Only llama-swap's `meta.llamaswap` reader (`read_llama_swap_meta`,
+  `settings/model_listing.rs`) sets `off_level`: to the listing's spelling of
+  `off` in `reasoning_levels`, where the block gives `reasoning_key` and no
+  `reasoning_toggle`. `read_openrouter` sets no `effort_parameters`.
 - Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
 
 ### Storage
@@ -1544,7 +1555,10 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     step, the body's visit is a `turn_graph_step` (`record_body_visit`):
     `implementation` is what served, `fallback` why the filler did not,
     `input` the `CuratorInput`, and `result` the `CuratorOutput` or
-    `failure` the reason, a throw or a contradicted answer included.
+    `failure` the reason, a throw or a contradicted answer included. A
+    revision with no live curator step (`curator` omitted, where only an
+    instruction pass runs) records no `turn_graph_step` for the body;
+    its `memory_curated` event is the pass's only record of what served.
 
   `StepFailurePlan` binds the caller's choices to a captured graph
   revision. It accepts the IDs of live added steps and rejects body and
@@ -1899,8 +1913,9 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   `{data}` entry is decoded (and loses `data`); a `{path}` entry is
   resolved once by `resolve_context_path`, the file tools' resolver, so the
   call's working directory, allowed and attached paths, tool output and
-  private places decide it exactly as for `file_read`, and read as a
-  regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote device
+  private places decide it exactly as for `file_read` (no tool grant is
+  consulted: a session without `file_read` still has the image read), and
+  read as a regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote device
   (`remote_device`) reads no named path: the entry is marked, as the file
   is on the device. `ResultImage::check` sniffs the bytes
   (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB), the copy is
@@ -1934,8 +1949,9 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   the escaped quotes of an envelope's preview). A result
   replayed as `REDACTED_SECRET` carries no images, and an image whose path
   now holds a registered secret is left out.
-- In the main agent loop only (not turn-graph tool steps or plugin slot
-  calls), `Agent::carry_recent_result_images` runs on the assembled context
+- In the main agent loop only (a turn-graph tool step returns its result
+  as text; a slot or hook handler's `swage.callTool` is refused by
+  `SlotHost`), `Agent::carry_recent_result_images` runs on the assembled context
   before the compaction threshold check (where `AgentConfig.reads_images` is
   false — `turn_reads_images`, the routed model answering no — the context
   is measured as `ChatMessage::without_images` instead), and in `consume_provider_stream`
@@ -2043,6 +2059,39 @@ inactive, including settings, secret bindings and reply control calls. An
 install of the same name activates a new revision using the saved enablement
 choices.
 
+`DELETE /api/plugins/{name}` (`handlers::plugins::remove_plugin` →
+`PluginService::remove`) answers 204; 404 for a name not installed; 422
+where any saved revision's provenance is `shipped`. One storage transaction
+(`remove_plugin`, `swage-storage/src/sqlite/plugin.rs`) deactivates the
+active revision, marks the newest revision `removed`, deletes the name's
+rows in `plugin_enablement`, `plugin_secret_grants` and `plugin_settings`,
+and writes a `plugin_removed` audit event (no session; metadata `revision`,
+`source: "operator_http"`, `prior_state` `{enablement, settings,
+secret_bindings}` as they stood, `new_state` with each list empty;
+registered secret values masked, refreshed first so a file-backed secret's
+current value is masked). The gateway then drops the plugin from the
+installed set and stops its active and retired executions: an isolate is
+stopped, a process plugin's processes with reason `removed`. Revision
+history, the package copies under `<data root>/plugins/<name>/`, the
+secret inventory and earlier audit events stay. A name whose newest
+revision is `removed` is not loaded at start and is absent from
+`GET /api/plugins`, unlike one with only inactive revisions. A later
+install of the name takes the next revision number with no saved
+enablement, settings or bindings, so its request's `enable` alone decides
+where it serves. A running isolate tool call or reply control that the
+removal cuts off fails, its message carrying `the plugin was removed while this was
+running, so it was stopped before it finished; the plugin is no longer
+installed` (`call_interruption::REMOVED`).
+
+Enablement (`InstalledPlugin::enabled_for`): a topic's own answer wins;
+with none, or with no topic ID, the install's answer applies.
+`PUT /api/plugins/{name}/enablement` with `topic_id` sets that topic's
+answer (an unknown ID is refused) and with none sets the install's. A
+session in the general scope carries the general scope's stored topic ID
+(`TopicStore::general_scope`), so an answer set under that ID governs it
+and the install's answer governs it otherwise. The topic list never shows
+that ID, and a general-scope session carries no `topic_id` on the wire.
+
 A script plugin loads in a V8 isolate during installation. A process plugin
 initialises a broker and starts its process on each session's first call. A
 scope that does not enable the plugin (`PUT /api/plugins/{name}/enablement`,
@@ -2085,7 +2134,12 @@ turn graph's placement rules). `[limits]`: `heap_mib` (default 64, at least 4) a
 `continuous_execution_secs` (default 5); an isolate crossing one is
 terminated, recorded as `plugin_terminated`, and restarts on its next call.
 `[process]`: `command` (relative to the package), `args`, `idle_secs`
-(default 300); a process plugin provides tools only.
+(default 300); a process plugin provides tools only. The gateway tells a
+process why it stops (`PluginProcessStopReason`): `session_closed`,
+`idle`, `gateway_stopping`, `superseded` (a newer revision installed),
+`removed` (the plugin removed) or `boundary_changed` (the session's turns
+now run under another sandbox boundary; the process starts again under
+it).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:
@@ -2110,9 +2164,13 @@ field. A completion's reply reports the provider-facing model ID, and its
 `provider_id`.
 
 `swage.model()` needs no grant: `PluginHost::model` answers a
-`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images }`
-for the model the conversation selects, which after a failover may differ
-from the one that answers (each `completion` event names that). Like every
+`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images, supports_tools }`
+for the model the conversation selects. The conversation's requests name
+that model, and a request naming a configured model is tried only on the
+first provider configured for it (`route_to_requested_model`,
+`crates/swage-provider/src/failover.rs`), so failover never puts another
+model's answer under it; each `completion` event names the model that
+served. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot

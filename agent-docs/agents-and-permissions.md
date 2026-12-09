@@ -137,7 +137,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer so the protocol's default applies; refused for no protocol), `reads_images` (the same, with `true` refused for a provider whose protocol cannot carry images), `supports_tools` (`true`, `false`, or `null` to clear) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer so the protocol's default applies; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
@@ -191,21 +191,39 @@ Effort resolves through a three-step fallback:
 1. **Per-turn override** — an explicit `effort_override` passed by the
    caller (workflow dispatches, delegated turns).
 2. **Session metadata** — set at session creation via the `effort` field
-   of `CreateConversationRequest`. Stored in the session's metadata JSON
+   of `CreateConversationRequest` (in the web UI, the draft composer's
+   **Effort** menu, shown only while no conversation is open; its empty
+   option, **Model's default**, sends none). Stored in the session's metadata JSON
    and read back on each turn.
-3. **Model default** — `default_effort` on the model's catalogue entry
-   (`ModelEndpointConfig` in config, `ModelSettings` on the wire). When
-   set, every turn using that model inherits the default unless
+3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
+   the row's own `default_effort` (`ModelEndpointConfig` in config,
+   `ModelSettings` on the wire), else the listing's
+   `listed.default_effort`. Every turn using that model inherits it unless
    overridden above.
 
 When none of these supplies a value, the turn sends no effort control.
 
 When direct conversation creation omits `effort`, it stores the model's
-current `default_effort` in session metadata if set. The saved value takes
+current default effort in force (own, else listed) in session metadata if
+there is one. The saved value takes
 precedence over later changes to the model default.
 
-Settings → Providers exposes **Default effort** on each model entry, with
-all seven levels plus "No effort". It sets the catalogue's `default_effort`.
+Settings → Providers shows **Default effort** on a model row only where
+`SettingsResponse.model_effort_levels[<key>]` is non-empty or the row has
+its own `default_effort`. The options are those levels
+(`served_effort(protocol).levels_served_as_asked()`), a first option that
+clears the row's value (labelled `From listing (<level>)` where the
+listing declares a default, else `No effort`), and the row's own value as a
+disabled `(unavailable)` option when it is not among the levels. It sets
+the row's `default_effort`.
+
+A default effort is sent only where the model is served a control; over
+`None` it is sent as none and the turn's record says so. Load validation
+refuses `default_effort` only where `owner_effort` (the row's own
+`capabilities.effort`, as its protocol carries it) is `None`. A Settings
+save or `model_provider` update that sets or changes `default_effort` on a
+row whose `served_effort` is `None` is refused
+(`unserved_new_default_efforts`); an unchanged one is kept.
 
 Config example:
 
@@ -218,15 +236,18 @@ default_effort = "high"
 
 ### Resolution
 
-Each model declares an `EffortCapability` — either through the catalogue
-entry's `capabilities.effort` field (config or wire), or through the
-provider adapter's built-in declaration for models it serves. Three
-capability shapes:
+A model's `EffortCapability` is `ModelEndpointConfig::served_effort`:
+`declared_effort` (the row's `capabilities.effort`, else the listing's
+`listed.effort`) where the protocol carries it (`Protocol::carries_effort`),
+`None` where a declaration exists that it cannot carry, and the adapter's
+documented declaration (`documented_effort_capability`) where neither
+declares one. Four capability shapes (`control` on the wire):
 
 | Shape | Fields | Behaviour |
 |---|---|---|
 | `Levels` | `levels: [Effort]`, `can_disable: bool` | The control takes named levels from a fixed set. `can_disable` governs whether `off` sends the model's own disable or clamps to the lowest supported level. |
 | `Budget` | `min_tokens: u32`, `max_tokens: u32`, `can_disable: bool` | The control takes a numeric thinking budget. The six non-off levels spread monotonically across the declared range. |
+| `Switch` | — | Reasoning only on or off: `off` resolves to `Disabled`, every other level to `Enabled` with a note that no level was sent. Carried by `openai`/`openrouter` only with `effort_parameters.switch` set (own, else listed), and by `plugin`, which carries every shape and hands the resolved control to the adapter; refused on the other protocols. |
 | `None` | — | No effort control; every intent is omitted from the request. |
 
 `resolve_effort` (`swage-core/src/effort.rs`) is the single resolution
@@ -251,14 +272,15 @@ The built-in adapters declare:
 
 | Adapter | Capability |
 |---|---|
-| Anthropic | Levels: `low`, `medium`, `high`, `max`; `can_disable: true` (Claude models only; non-Claude models return `None`) |
-| Chat Completions (OpenAI) | Levels: `minimal`, `low`, `medium`, `high`, `xhigh`; `can_disable: true` (reasoning models only; non-reasoning models return `None`) |
+| Anthropic | Per model id, exact or with a `-YYYYMMDD` snapshot suffix (`anthropic_effort_capability`, `swage-config/src/effort_control.rs`); any other id returns `None`. `low`–`max` with `xhigh`: `claude-fable-5`, `-5-1`, `-5-2`, `claude-mythos-5`, `-5-1`, `-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5` (`can_disable: false`); `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-4-8`, `claude-opus-4-7` (`can_disable: true`). `low`, `medium`, `high`, `max`: `claude-mythos-preview` (`false`); `claude-opus-4-6`, `claude-sonnet-4-6` (`true`). `low`, `medium`, `high`: `claude-opus-4-5` (`true`). |
+| Chat Completions (OpenAI), OpenRouter | Levels: `minimal`, `low`, `medium`, `high`, `xhigh`; `can_disable: true` for ids (lower-cased) starting `gpt-5`, `o1`, `o3` or `o4`, equal to `gpt-6`, or starting `gpt-6.` or `gpt-6-` (`is_openai_reasoning_model`); any other id returns `None` |
 | Responses (OpenAI) | Same as Chat Completions |
 | Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens; `can_disable: true`. Non-Flash Google models return `None`. |
-| Codex | Levels: `low`, `medium`, `high`, `xhigh`; `can_disable: false` (GPT-5.x models only; others return `None`) |
+| Codex | Levels: `low`, `medium`, `high`, `xhigh`; `can_disable: false` for ids starting `gpt-5.`; others return `None` |
+| Plugin | `None` from the adapter's own account; a plugin adapter's `models()` declares controls as a listing |
 
-A catalogue entry's `capabilities.effort` overrides the adapter's
-declaration for that model.
+A catalogue entry's `capabilities.effort` overrides the listing's and the
+adapter's declaration for that model.
 
 ### Audit trail
 
@@ -408,8 +430,10 @@ plugin and nested Python dispatchers:
   refusal (`SiteGate::refused`), and chromiumoxide's wait for that
   navigation is released (`release_abandoned_navigation`). Each refusal
   carries the call running when the page asked (`CallOnPage`): it fails
-  that call alone, and any other is told as a note with whatever the
-  browser returns next, an error included. The person's answer is awaited
+  that call alone, and any other is told as a note at the head of the next
+  observation a call returns (`observe_locked`); a call that fails, its own
+  refusal included, carries no note, and the notes wait for the next
+  successful page read. The person's answer is awaited
   in a task of its own, so a site question whose timer ends the turn still
   tells the page it went unanswered; a question cancelled by stopping the
   turn reads as cancelled. A `browser_navigate` that ends with its turn
@@ -855,8 +879,7 @@ argument is then a subject of its own, under the same registered name.
 `ToolError::RequiresApproval`, and the agent loop, a Python program's
 nested runtime and a plugin's reply action ask about that subject; a
 pre-tool hook's request, which precedes dispatch, takes it from
-`ToolDispatcher::approval_subject`. No review holder builds a `tool_call`
-subject from a tool's name.
+`ToolDispatcher::approval_subject`.
 
 `topic` is offered only in a session that runs under a topic. The question
 is raised with its offered scopes (`QuestionSubject::offered_scopes`), the
@@ -1109,6 +1132,9 @@ own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
 `turn.short_replies_default` (the short-replies answer for a model with no
 `short_replies` of its own; see
 [Short replies](interfaces-and-tooling.md#short-replies)),
+`turn.recent_result_images` (how many of the newest tool-result images a
+model that reads images is sent as images; see
+[Images in tool results](interfaces-and-tooling.md#images-in-tool-results)),
 `browser.snapshot_priority` (which subtrees an over-limit browser snapshot
 elides last) and `prompts.delivered_material_frame`
 (the frame around material another conversation wrote — a delegated agent's
@@ -1201,6 +1227,11 @@ way. A drawn answer is written into the turn's configuration for each model
 with no `short_replies` of its own
 (`turn::configuration::with_drawn_short_replies`), so the turn's provider is
 built with it; a model's own `short_replies` overrides it.
+`turn.recent_result_images` offers only `authored`
+(`swage_core::AUTHORED_RECENT_RESULT_IMAGES`, 3) and binds the same way. It
+is drawn only where `turn::configuration::recent_result_images_drawn` holds:
+the session model reads images and `[tools] recent_result_images` is unset,
+which overrides it.
 `browser.snapshot_priority` offers `page-outline` (default: subtrees holding
 a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved

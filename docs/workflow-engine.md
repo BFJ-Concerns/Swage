@@ -10,9 +10,10 @@ what order, with what structure — and the engine executes it inside a caged V8
 isolate of its own on a dedicated OS thread. Every non-deterministic host call is journalled, so a crashed or
 restarted run replays from its journal and picks up where it left off.
 The one deliberate exception is the synchronous budget accessors
-`budget.spent()` and `budget.remaining()` — these are live reads against
-an atomic counter, not journal entries, so they reflect end-state values
-during replay and must not be used for branching. Where a script needs a
+`budget.spent()` and `budget.remaining()` — these read a reading of spend
+and of the fallback allowance that the engine keeps beside its ledgers and
+refreshes as each agent call settles. They are not journal entries, so they
+reflect end-state values during replay and must not be used for branching. Where a script needs a
 replay-safe budget reading, `budgetSnapshot()` provides a journalled
 snapshot that replays identically.
 
@@ -220,9 +221,11 @@ resolve their model when opened.
 accepts being served at, in the same vocabulary as `effort`. The gateway
 resolves the call's effort against the model it would run on before any worker
 starts, and refuses the call with an `EffortFloorError` naming the shortfall
-where that model would serve it below the floor: the requested level is one
-the model lacks and clamps to a lower one, the call sets no effort and its
-model has no default, or the model takes no effort setting at all. The refusal
+in three cases. The level the model would serve is below the floor: the
+level asked for is itself lower, or the model lacks it and clamps it to a
+lower one. No effort is found: the call sets none, a continued worker's
+session recorded none, and the model has no default effort, of its own or
+from its provider's listing. Or the model takes no effort setting at all. The refusal
 is journalled with the call, and no provider request is made. The
 `model_list` tool gives each catalogue model's `effort_levels`, the levels it
 serves as asked. A declared `fallbackModel` that serves the call is not
@@ -405,10 +408,13 @@ per_route, usage_unavailable_calls}` — and is the only budget function safe
 for branching, because replay returns the recorded reading. The `per_route`
 map is empty when there are no explicit route budgets. The synchronous
 `budget.spent()` adds the reported spend of the fallback and all configured
-route ledgers. `budget.remaining()` is the fallback ledger's unused
-allowance, the same figure as the snapshot's top-level `remaining`: route
-ceilings are separate allowances and are never added into it, so a route's
-headroom is read from its entry in `per_route`. It is undefined when the run
+route ledgers. `budget.remaining()` is the fallback ledger's
+`max_total_tokens` less its spend: route ceilings are separate allowances
+and are never added into it, so a route's headroom is read from its entry in
+`per_route`. Until a wind-down begins this is the same figure as the
+snapshot's top-level `remaining`. Once one has begun they part: the
+snapshot's `remaining` counts down to the closing limit, while
+`budget.remaining()` still counts down to `max_total_tokens`. It is undefined when the run
 has no top-level `max_total_tokens` or the fallback ledger has unavailable
 usage. These reads reflect end-state values during replay, so
 branching on them can produce non-deterministic results.

@@ -324,6 +324,11 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- On a busy machine, a plugin's hook or added step is no longer cancelled
+  by the stop of the entry the same plugin ran before it. Such a hook's
+  rewrite was skipped, or a tool call was refused with "the plugin's
+  isolate was terminated: the program was cancelled", though nothing had
+  stopped it.
 - A tool result's image reaches the model in more of the places it should.
   An image upload is judged by the model the conversation's next turn would
   use, as Settings now has it, rather than by the provider configured when
