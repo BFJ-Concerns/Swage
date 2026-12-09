@@ -31,7 +31,7 @@
   import { openSharedWorkSurfaceChannel } from "../api/work-surface";
   import { ApiError } from "../api/error";
   import { fetchWorkflowRun } from "../api/workflow-runs";
-  import { conversationPath } from "../router";
+  import { conversationThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
   import type { Route, SettingsTab } from "../router";
   import type { DesktopRuntimeInfo } from "../runtime";
@@ -244,24 +244,23 @@
     Boolean(route?.conversationId && route.conversationId !== activeConversation?.id),
   );
 
-  function closeSettings(): void {
-    onNavigate?.(activeConversation?.id ? conversationPath(activeConversation.id) : "/");
-  }
-
-  function closeLibrary(): void {
-    onNavigate?.(activeConversation?.id ? conversationPath(activeConversation.id) : "/");
+  function returnToThread(): void {
+    if (activeConversation) openSurfaceRoute(null);
+    else onNavigate?.("/");
   }
 
   function selectSurface(next: Surface): void {
-    if (workflowRunId || libraryMode || settingsMode) {
-      onNavigate?.(activeConversation?.id ? conversationPath(activeConversation.id) : "/");
+    if (workflowRunId || libraryMode || settingsMode || (routedSurfaceId && next === "conversation")) {
+      returnToThread();
     }
     onSelectSurface(next);
   }
 
   function openSurfaceRoute(surfaceId: string | null): void {
     if (!activeConversation) return;
-    onNavigate?.(conversationPath(activeConversation.id, surfaceId));
+    onNavigate?.(conversationThreadPath(
+      activeConversation.id, conversationStore.activeThreadId ?? null, surfaceId,
+    ));
   }
 
   function openLibrary(): void {
@@ -327,7 +326,7 @@
             </button>
           {/each}
         </nav>
-        <button class="close" onclick={closeSettings} aria-label="Close settings">×</button>
+        <button class="close" onclick={returnToThread} aria-label="Close settings">×</button>
       </header>
     {/if}
     <div class:settings-body={settingsMode}>
@@ -385,7 +384,7 @@
         store={surfacesStore}
         sessionId={activeConversation?.id ?? null}
         topics={topicStore?.topics ?? []}
-        onClose={closeLibrary}
+        onClose={returnToThread}
         onSurfaceAdded={(surfaceId) => {
           onSelectSurface("surfaces");
           openSurfaceRoute(surfaceId);

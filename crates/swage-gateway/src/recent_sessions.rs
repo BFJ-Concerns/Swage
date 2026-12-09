@@ -73,7 +73,7 @@ pub async fn list_recent_sessions(
             latest_turn_state: activity
                 .latest_turn
                 .as_ref()
-                .map(|turn| crate::service::turn_state_to_wire(&turn.state)),
+                .and_then(|turn| crate::service::turn_state_to_wire(&turn.state)),
             has_running_turn: running.contains(&activity.session.id),
             awaiting_approval: running.contains(&activity.session.id)
                 && activity
