@@ -4,4 +4,4 @@ import type { Effort } from "./Effort";
 /**
  * The control a provider adapter puts on the wire.
  */
-export type EffortControl = { "kind": "level", level: Effort, } | { "kind": "budget", tokens: number, } | { "kind": "disabled" } | { "kind": "omitted" };
+export type EffortControl = { "kind": "level", level: Effort, } | { "kind": "budget", tokens: number, } | { "kind": "disabled" } | { "kind": "enabled" } | { "kind": "omitted" };

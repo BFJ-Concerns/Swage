@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use swage_config::{CapabilitySource, Sourced};
 use swage_core::{Effort, ReasoningReplay, ToolError};
 use swage_tool::{
     configuration, context::ToolContext, normalisation::without_ignored_arguments,
@@ -24,8 +25,9 @@ use swage_tool::{
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::settings::{
-    ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity, SettingsResponse,
-    change_settings, configured_provider_protocol, load_settings, provider_overview,
+    ModelCapabilitiesConfig, ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity,
+    SettingsResponse, change_settings, configured_provider_protocol, load_settings,
+    provider_overview,
 };
 use crate::tool::Given;
 
@@ -51,6 +53,8 @@ enum Request {
         #[serde(default)]
         reads_images: Given<bool>,
         #[serde(default)]
+        supports_tools: Given<bool>,
+        #[serde(default)]
         make_default: bool,
     },
 }
@@ -64,80 +68,48 @@ struct ProviderListing<'a> {
 
 #[derive(Serialize)]
 struct ModelListing<'a> {
+    model_id: &'a str,
+    aliases: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_preset: Option<&'a str>,
+    /// The model's own settings, as Settings holds them.
+    capabilities: &'a ModelCapabilitiesConfig,
+    /// Whether the model is offered wherever a model is chosen; one the
+    /// owner switched off is listed with what is set on it, and offered
+    /// nowhere.
+    offered: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    missing_from_listing: bool,
     #[serde(flatten)]
-    settings: &'a ModelSettings,
-    #[serde(flatten)]
-    reasoning_replay: ReasoningReplayInForce,
-    #[serde(flatten)]
-    reasoning_answers: ReasoningAnswersInForce,
+    in_force: InForce,
 }
 
-/// How far a model's earlier reasoning is sent back as Settings stand, and
-/// whether the model's own setting decides it or its provider's default.
+/// What a model is served with as Settings stand, each value beside where
+/// it comes from: the model's own settings (`model`), its provider's model
+/// listing (`listing`), or the default for its provider's protocol
+/// (`protocol_default`). A value no source gives is null with a null source.
 #[derive(Serialize)]
-struct ReasoningReplayInForce {
+struct InForce {
+    context_window: Option<u32>,
+    context_window_source: Option<CapabilitySource>,
+    output_limit: Option<u32>,
+    output_limit_source: Option<CapabilitySource>,
+    default_effort: Option<Effort>,
+    default_effort_source: Option<CapabilitySource>,
     reasoning_replay: ReasoningReplay,
-    reasoning_replay_source: ReasoningReplaySource,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ReasoningReplaySource {
-    Model,
-    ProviderDefault,
-}
-
-impl ReasoningReplayInForce {
-    /// A model whose provider is not configured is sent none, as a turn on
-    /// it would be.
-    fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
-        let protocol = settings
-            .providers
-            .get(&model.provider_id)
-            .map(|provider| configured_provider_protocol(&provider.protocol))
-            .transpose()?;
-        let model_override = protocol
-            .as_ref()
-            .filter(|protocol| protocol.supports_reasoning_replay())
-            .and(model.capabilities.reasoning_replay);
-        Ok(match model_override {
-            Some(reasoning_replay) => Self {
-                reasoning_replay,
-                reasoning_replay_source: ReasoningReplaySource::Model,
-            },
-            None => Self {
-                reasoning_replay: protocol
-                    .as_ref()
-                    .map(swage_config::Protocol::default_reasoning_replay)
-                    .unwrap_or(ReasoningReplay::Off),
-                reasoning_replay_source: ReasoningReplaySource::ProviderDefault,
-            },
-        })
-    }
-}
-
-/// A model's answers as Settings stand — its two supplied-reasoning answers
-/// and whether it reads images — each with whether the model's own setting
-/// decides it or its protocol's default.
-#[derive(Serialize)]
-struct ReasoningAnswersInForce {
+    reasoning_replay_source: CapabilitySource,
     accepts_supplied_reasoning: bool,
-    accepts_supplied_reasoning_source: AnswerSource,
+    accepts_supplied_reasoning_source: CapabilitySource,
     drops_earlier_reasoning: bool,
-    drops_earlier_reasoning_source: AnswerSource,
+    drops_earlier_reasoning_source: CapabilitySource,
     reads_images: bool,
-    reads_images_source: AnswerSource,
+    reads_images_source: CapabilitySource,
+    supports_tools: bool,
+    supports_tools_source: CapabilitySource,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum AnswerSource {
-    Model,
-    ProtocolDefault,
-}
-
-impl ReasoningAnswersInForce {
-    /// The answers a turn on `model` reads, from the same resolution.
+impl InForce {
+    /// The answers a turn on `model` reads (`swage_config::ModelEndpointConfig`).
     fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
         let provider = settings.providers.get(&model.provider_id).ok_or_else(|| {
             ApiError::internal(format!(
@@ -146,30 +118,41 @@ impl ReasoningAnswersInForce {
             ))
         })?;
         let protocol = configured_provider_protocol(&provider.protocol)?;
-        let model = swage_config::ModelEndpointConfig::from(model);
-        let source = |settled: swage_config::SettledAnswer| match settled.source {
-            swage_config::AnswerSource::Model => AnswerSource::Model,
-            swage_config::AnswerSource::Default => AnswerSource::ProtocolDefault,
-        };
-        let accepts = model.accepts_supplied_reasoning(&protocol);
-        let drops = model.drops_earlier_reasoning(&protocol);
-        // Over an adapter that cannot carry images the protocol decides: a
-        // model reads none, whatever its own setting says
-        // (`ModelEndpointConfig::reads_images`).
-        let reads_images_source =
-            if protocol.carries_images() && model.capabilities.reads_images.is_some() {
-                AnswerSource::Model
-            } else {
-                AnswerSource::ProtocolDefault
-            };
+        let entry = swage_config::ModelEndpointConfig::from(model.clone());
+        let (context_window, context_window_source) = split(entry.context_window_in_force());
+        let (output_limit, output_limit_source) = split(entry.output_limit_in_force());
+        let (default_effort, default_effort_source) = split(entry.default_effort_in_force());
+        let replay = entry.reasoning_replay_in_force(&protocol, None);
+        let accepts = entry.accepts_supplied_reasoning(&protocol);
+        let drops = entry.drops_earlier_reasoning(&protocol);
+        let reads_images = entry.reads_images(&protocol);
+        let supports_tools = entry.supports_tools(&protocol);
         Ok(Self {
+            context_window,
+            context_window_source,
+            output_limit,
+            output_limit_source,
+            default_effort,
+            default_effort_source,
+            reasoning_replay: replay.value,
+            reasoning_replay_source: replay.source,
             accepts_supplied_reasoning: accepts.answer,
-            accepts_supplied_reasoning_source: source(accepts),
+            accepts_supplied_reasoning_source: accepts.source,
             drops_earlier_reasoning: drops.answer,
-            drops_earlier_reasoning_source: source(drops),
-            reads_images: model.reads_images(&protocol).answer,
-            reads_images_source,
+            drops_earlier_reasoning_source: drops.source,
+            reads_images: reads_images.answer,
+            reads_images_source: reads_images.source,
+            supports_tools: supports_tools.answer,
+            supports_tools_source: supports_tools.source,
         })
+    }
+}
+
+/// A value and its source as two fields, each null where no source gives one.
+fn split<T>(sourced: Option<Sourced<T>>) -> (Option<T>, Option<CapabilitySource>) {
+    match sourced {
+        Some(Sourced { value, source }) => (Some(value), Some(source)),
+        None => (None, None),
     }
 }
 
@@ -228,13 +211,13 @@ impl super::Tool for ModelProviderTool {
                                 Ok((
                                     model_id.as_str(),
                                     ModelListing {
-                                        settings: model,
-                                        reasoning_replay: ReasoningReplayInForce::of(
-                                            &settings, model,
-                                        )?,
-                                        reasoning_answers: ReasoningAnswersInForce::of(
-                                            &settings, model,
-                                        )?,
+                                        model_id: &model.model_id,
+                                        aliases: &model.aliases,
+                                        generation_preset: model.generation_preset.as_deref(),
+                                        capabilities: &model.capabilities,
+                                        offered: model.offered,
+                                        missing_from_listing: model.missing_from_listing,
+                                        in_force: InForce::of(&settings, model)?,
                                     },
                                 ))
                             })
@@ -262,6 +245,7 @@ impl super::Tool for ModelProviderTool {
                 accepts_supplied_reasoning,
                 drops_earlier_reasoning,
                 reads_images,
+                supports_tools,
                 make_default,
             } => {
                 if !make_default
@@ -270,6 +254,7 @@ impl super::Tool for ModelProviderTool {
                     && accepts_supplied_reasoning == Given::Absent
                     && drops_earlier_reasoning == Given::Absent
                     && reads_images == Given::Absent
+                    && supports_tools == Given::Absent
                 {
                     return Err(super::invalid_configuration_call(
                         NAME,
@@ -326,7 +311,7 @@ impl super::Tool for ModelProviderTool {
                             entry.capabilities.reasoning_replay = replay;
                             summary.push(match replay {
                                 Some(reach) => format!("Earlier reasoning of model {model} set to {reach}"),
-                                None => format!("Earlier reasoning of model {model} returned to the provider default"),
+                                None => format!("Earlier reasoning of model {model} returned to its listing or provider default"),
                             });
                             actions.push("set_model_reasoning_replay");
                         }
@@ -356,9 +341,19 @@ impl super::Tool for ModelProviderTool {
                             summary.push(match answer {
                                 Some(true) => format!("Reads images of model {model} set to yes"),
                                 Some(false) => format!("Reads images of model {model} set to no"),
-                                None => format!("Reads images of model {model} returned to the protocol default"),
+                                None => format!("Reads images of model {model} returned to its listing or protocol default"),
                             });
                             actions.push("set_model_reads_images");
+                        }
+                        if supports_tools != Given::Absent {
+                            let answer = supports_tools.into_option();
+                            entry.capabilities.supports_tools = answer;
+                            summary.push(match answer {
+                                Some(true) => format!("Takes tools of model {model} set to yes"),
+                                Some(false) => format!("Takes tools of model {model} set to no"),
+                                None => format!("Takes tools of model {model} returned to its listing or protocol default"),
+                            });
+                            actions.push("set_model_supports_tools");
                         }
                         if make_default {
                             document.default_model.clone_from(&model);
@@ -381,24 +376,20 @@ impl super::Tool for ModelProviderTool {
                         ApiError::internal(format!("model '{model}' is missing after its update")),
                     )
                 })?;
-                let reasoning_replay = ReasoningReplayInForce::of(&settings, entry)
+                let in_force = InForce::of(&settings, entry)
                     .map_err(|error| super::configuration_call_error(NAME, error))?;
-                let answers = ReasoningAnswersInForce::of(&settings, entry)
-                    .map_err(|error| super::configuration_call_error(NAME, error))?;
-                Ok(json!({
+                let mut result = json!({
                     "provider": provider,
                     "model": model,
-                    "default_effort": entry.default_effort,
-                    "reasoning_replay": reasoning_replay.reasoning_replay,
-                    "reasoning_replay_source": reasoning_replay.reasoning_replay_source,
-                    "accepts_supplied_reasoning": answers.accepts_supplied_reasoning,
-                    "accepts_supplied_reasoning_source": answers.accepts_supplied_reasoning_source,
-                    "drops_earlier_reasoning": answers.drops_earlier_reasoning,
-                    "drops_earlier_reasoning_source": answers.drops_earlier_reasoning_source,
-                    "reads_images": answers.reads_images,
-                    "reads_images_source": answers.reads_images_source,
                     "default_model": settings.default_model,
-                }))
+                });
+                let in_force = serde_json::to_value(in_force).map_err(|error| {
+                    super::configuration_call_error(NAME, ApiError::internal(error.to_string()))
+                })?;
+                if let (Value::Object(result), Value::Object(in_force)) = (&mut result, in_force) {
+                    result.extend(in_force);
+                }
+                Ok(result)
             }
         }
     }
@@ -522,6 +513,84 @@ mod tests {
 
         // The same value again changes nothing, so nothing more is recorded.
         ModelProviderTool.execute(update, &context).await.unwrap();
+        assert_eq!(provider_changes(&state).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_says_which_models_are_offered_and_which_switched_off() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        crate::settings::change_settings(
+            &state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::SettingsEntity::Document,
+            |document| {
+                document.models.get_mut("local:plain").unwrap().offered = false;
+                Ok(crate::settings::SettingsEdit {
+                    action: "update_model",
+                    summary: "switched off".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        let listed = ModelProviderTool
+            .execute(json!({"action": "list"}), &context)
+            .await
+            .unwrap();
+        let models = &listed["providers"]["local"]["models"];
+        assert_eq!(models["local:plain"]["offered"], false);
+        assert_eq!(models["local:fast"]["offered"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switched_off_model_cannot_become_the_default_but_its_other_settings_change() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        crate::settings::change_settings(
+            &state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::SettingsEntity::Document,
+            |document| {
+                document.models.get_mut("local:plain").unwrap().offered = false;
+                Ok(crate::settings::SettingsEdit {
+                    action: "update_model",
+                    summary: "switched off".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        let default_before = state.active_config().models.default.clone();
+
+        let error = ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain",
+                    "make_default": true, "supports_tools": false
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("which is switched off"), "{error}");
+        let plain = || state.active_config().models.withheld["local:plain"].clone();
+        assert_eq!(state.active_config().models.default, default_before);
+        assert_eq!(plain().capabilities.supports_tools, None);
+        assert!(provider_changes(&state).await.is_empty());
+
+        let changed = ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain",
+                    "supports_tools": false
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed["supports_tools"], false);
+        assert_eq!(plain().capabilities.supports_tools, Some(false));
         assert_eq!(provider_changes(&state).await.len(), 1);
     }
 
@@ -703,7 +772,7 @@ mod tests {
 
         assert_eq!(
             in_force(&list().await.unwrap()),
-            (json!("every_request"), json!("provider_default"))
+            (json!("every_request"), json!("protocol_default"))
         );
 
         let changed = update(json!("tool_rounds")).await.unwrap();
@@ -735,7 +804,7 @@ mod tests {
 
         let cleared = update(Value::Null).await.unwrap();
         assert_eq!(cleared["reasoning_replay"], "every_request");
-        assert_eq!(cleared["reasoning_replay_source"], "provider_default");
+        assert_eq!(cleared["reasoning_replay_source"], "protocol_default");
         assert_eq!(
             state.active_config().models.entries["local:fast"]
                 .capabilities
@@ -940,6 +1009,67 @@ mod tests {
         let listing = list_plain(&context).await;
         assert_eq!(listing["reads_images"], false);
         assert_eq!(listing["reads_images_source"], "protocol_default");
+    }
+
+    /// A value the provider's listing declares is listed with the source
+    /// `listing`; the model's own setting overrides it, and clearing that
+    /// setting returns the model to the listing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_value_is_listed_as_such_and_an_own_setting_overrides_it() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let config = state.active_config();
+        let provider = config.providers.entries["local"].clone();
+        let model_id = config.models.entries["local:plain"].model_id.clone();
+        crate::settings::change_catalogue(
+            &state,
+            ConfigChangeCaller::MODEL_LISTING,
+            SettingsEntity::ModelProvider("local"),
+            |_, listings| {
+                let listed = swage_config::ListedCapabilities {
+                    supports_tools: Some(false),
+                    context_window: Some(65_536),
+                    ..swage_config::ListedCapabilities::default()
+                };
+                listings.follow("local", &provider, [(model_id, listed)]);
+                listings.follow("local", &provider, []);
+                Ok(SettingsEdit {
+                    action: "follow_model_listing",
+                    summary: "listing".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        let listed = list_plain(&context).await;
+        assert_eq!(listed["supports_tools"], false);
+        assert_eq!(listed["supports_tools_source"], "listing");
+        assert_eq!(listed["context_window"], 65_536);
+        assert_eq!(listed["context_window_source"], "listing");
+        assert_eq!(listed["output_limit"], Value::Null);
+        assert_eq!(listed["output_limit_source"], Value::Null);
+        assert_eq!(listed["missing_from_listing"], true);
+
+        let update = |answer: Value| {
+            ModelProviderTool.execute(
+                json!({"action": "update", "provider": "local", "model": "local:plain", "supports_tools": answer}),
+                &context,
+            )
+        };
+        let own = update(json!(true)).await.unwrap();
+        assert_eq!(own["supports_tools"], true);
+        assert_eq!(own["supports_tools_source"], "model");
+        assert_eq!(
+            state.active_config().models.entries["local:plain"]
+                .capabilities
+                .supports_tools,
+            Some(true)
+        );
+        let cleared = update(Value::Null).await.unwrap();
+        assert_eq!(cleared["supports_tools"], false);
+        assert_eq!(cleared["supports_tools_source"], "listing");
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes[0].metadata["action"], "set_model_supports_tools");
     }
 
     async fn list_plain(context: &GatewayToolContext) -> Value {

@@ -976,6 +976,7 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
                 },
                 clamped_to: None,
                 note: Some("selected medium".into()),
+                parameters: None,
             }),
             ..Default::default()
         }),

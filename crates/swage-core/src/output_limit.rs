@@ -1,6 +1,7 @@
 //! Output-limit resolution: the most output tokens a request asks for,
-//! chosen once from the caller's own value, the catalogue's declaration for
-//! the model, or the provider adapter's account of the documented limit.
+//! chosen once from the caller's own value, the model's declared limit (its
+//! catalogue entry's own, else its provider listing's), or the provider
+//! adapter's account of the documented limit.
 //!
 //! The caller's value — a generation preset, or a bounded job's own cap —
 //! always wins; a model's declared limit fills the request only where the
@@ -11,18 +12,25 @@
 pub use swage_protocol::provider::{OutputLimitSource, ResolvedOutputLimit};
 
 /// Resolve the output limit a request carries: the caller's value, else the
-/// catalogue's declaration, else the adapter's account; `None` when no
-/// source declares one.
+/// model's declared limit with the source that declared it, else the
+/// adapter's account; `None` when no source declares one.
 pub fn resolve_output_limit(
     caller: Option<u32>,
-    catalogue: Option<u32>,
+    declared: Option<ResolvedOutputLimit>,
     adapter: Option<u32>,
 ) -> Option<ResolvedOutputLimit> {
-    let (tokens, source) = caller
-        .map(|tokens| (tokens, OutputLimitSource::Caller))
-        .or_else(|| catalogue.map(|tokens| (tokens, OutputLimitSource::Catalogue)))
-        .or_else(|| adapter.map(|tokens| (tokens, OutputLimitSource::Adapter)))?;
-    Some(ResolvedOutputLimit { tokens, source })
+    caller
+        .map(|tokens| ResolvedOutputLimit {
+            tokens,
+            source: OutputLimitSource::Caller,
+        })
+        .or(declared)
+        .or_else(|| {
+            adapter.map(|tokens| ResolvedOutputLimit {
+                tokens,
+                source: OutputLimitSource::Adapter,
+            })
+        })
 }
 
 #[cfg(test)]
@@ -79,8 +87,12 @@ mod tests {
             (None, None, None, None),
         ];
         for (caller, catalogue, adapter, expected) in cases {
+            let declared = catalogue.map(|tokens| ResolvedOutputLimit {
+                tokens,
+                source: OutputLimitSource::Catalogue,
+            });
             assert_eq!(
-                resolve_output_limit(caller, catalogue, adapter),
+                resolve_output_limit(caller, declared, adapter),
                 expected,
                 "caller {caller:?}, catalogue {catalogue:?}, adapter {adapter:?}"
             );

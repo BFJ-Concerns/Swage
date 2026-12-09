@@ -401,13 +401,17 @@ append; do not copy an OpenAI `/v1` suffix into those routes.
 Paste your key into **API key** and wait for the saved notice and stored
 credential indicator. Settings autosaves the key into an encrypted managed
 secret and puts its reference in `api_key_secret_ref`; no shell export is
-needed. Once it is stored, choose **Refresh** under **Discover** and add a
-model, or enter an upstream model ID beside **Add model**. OpenAI-family
-discovery with a custom base URL reads the saved credential. Other kinds may
-show a built-in list or a public catalogue, so discovery does not prove your
-key works. Choose **Use** beside the model you want (or select it
-under **Default model**), then wait for autosave confirmation. These changes
-apply to new turns without restarting the gateway.
+needed. Once the provider is saved, Swage reads its model listing and offers
+every model the listing names, with what the listing declares about each
+(see [Models a provider offers](#models-a-provider-offers) and
+[What a model listing declares](#what-a-model-listing-declares)); nobody adds
+them one by one. **Read listing** beside the provider's models reads it again
+now. A model the listing does not name can still be entered by its upstream ID
+beside **Add model**. Discovery reads the saved credential, but some
+endpoints list their models without one, so a listing does not prove your key
+works. Choose **Use** beside the model you want (or select it under **Default
+model**), then wait for autosave confirmation. These changes apply to new
+turns without restarting the gateway.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or
@@ -453,7 +457,7 @@ reasoning back through them.
 
 | Choice | `reasoning_replay` | What is sent back |
 |---|---|---|
-| Provider default | (unset) | The reasoning on the requests that follow a tool result, and on every later turn |
+| Provider default | (unset) | What the provider's model listing declares, if it declares a value; otherwise the reasoning on the requests that follow a tool result, and on every later turn |
 | Sent back | `every_request` | The reasoning on the requests that follow a tool result, and on every later turn |
 | Within a turn only | `tool_rounds` | The reasoning only within the turn that produced it, on the requests that follow its tool results |
 | Not sent back | `off` | Nothing |
@@ -560,16 +564,192 @@ whether the protocol's adapter can carry an image at all:
 | `openrouter` | Yes | The adapter carries `image_url` parts |
 | `codex`, `plugin` | No | The adapter carries no images |
 
-A text-only model behind an endpoint that carries images, the common case
-behind a Chat Completions server, says so on its row in **Settings →
-Providers**: **Reads images** (Reads images or Text only). Its first choice,
-**Protocol default**, names the protocol's answer and what it rests on. The
+A model whose provider's listing says whether it reads images takes that
+answer before the protocol's (see
+[What a model listing declares](#what-a-model-listing-declares)). A
+text-only model behind an endpoint that carries images, the common case
+behind a Chat Completions server, can also say so on its row in **Settings →
+Providers**: **Reads images** (Reads images or Text only). Its first choice
+names the answer the row takes without a setting of its own: **From
+listing** where the listing declares one, else **Protocol default**, with
+what that rests on. The
 control appears only for a provider whose adapter carries images: the
 adapter is the ceiling, so a model on a `codex` or `plugin` provider reads
 none whatever its setting says, and configuration validation refuses
 `reads_images = true` for one. In `config.toml` the setting is
 `reads_images` under `[models.entries.<model>.capabilities]`, and an agent
 granted `model_provider` can read and change it too.
+
+### What a model listing declares
+
+Most endpoints list the models they serve, and many listings say more than
+the model's id: what it reads, how much context it takes, whether it calls
+tools, how its reasoning is controlled. Swage reads each entry of a listing
+into one set of answers about the model:
+
+- its display name;
+- its context window and output limit;
+- whether it reads images;
+- whether it takes tools;
+- its reasoning control: the effort levels it takes, its default level,
+  whether reasoning can be switched off, and the request fields the level
+  and the switch go in;
+- how far its earlier reasoning is sent back.
+
+A listing that says nothing of one of these leaves it unset. Swage
+understands these listing formats, and reads every entry in each, the more
+specific first; a value one format gives is not replaced by another:
+
+| Format | Where it is found | What it gives |
+|---|---|---|
+| llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
+| OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true |
+| Any OpenAI-compatible server | The entry itself | `name`, and the context window from `context_length`, `context_window` or `max_model_len` |
+
+Effort levels are read by Swage's names (`minimal`, `low`, `medium`,
+`high`, `xhigh`, `max`, with `none` or `off` meaning reasoning can be
+switched off); a level Swage has no name for is left out. A declaration
+Swage could not honour as written, such as a request field that would
+overwrite one the request already carries, is left unset. Media cost tables
+are not read. A [plugin adapter](#model-provider-adapters) declares the same
+answers for the models its endpoint lists.
+
+Each value a model is served with comes from, in order:
+
+1. the model's own setting on its row in **Settings → Providers** or in
+   `config.toml`;
+2. what the provider's listing declares;
+3. the default for the provider's protocol.
+
+Each control on a model's row offers, as its first choice, the answer the
+row takes without a setting of its own, and names its source: **From
+listing** or **Protocol default**. Choosing it again clears the row's own
+setting, and the model takes the listing's answer once more. A context
+window from the listing shows as `(listed)`. The `model_provider` tool lists
+each value beside its source (`model`, `listing` or `protocol_default`),
+`swage.model()` gives a plugin each answer's `source`, and a turn's record
+names an output limit taken from the listing with the source `listing`.
+
+What a listing declares is kept apart from `config.toml`, in
+`model-listings.json` beside it, so a gateway that starts without network
+access still serves each model with what was last listed. Swage writes that
+file; settings of your own belong on the model's row in `config.toml`, under
+`capabilities` and on the row itself, where they override it.
+
+### Models a provider offers
+
+The models Swage offers are two things combined:
+
+- **What each provider's listing offers.** Every model a listing names is
+  offered, under the key `<provider>/<model>` (for example
+  `openrouter/anthropic/claude-sonnet-4`), without anyone adding it. Such a
+  model is marked **From the listing** in Settings.
+- **What you decided about a model.** A row under `[models.entries.<key>]`
+  in `config.toml` names a provider and a model and holds what you set on
+  it: aliases, overrides of what the listing declares, a generation preset,
+  a default effort, and whether it is offered. A row takes what its model's
+  listing declares, matched by provider and model ID, whatever its key.
+
+Every model has an **Offered** switch in Settings. A model switched off
+(`offered = false` on its row) is offered nowhere a model is chosen: not in
+the composer's model menu, not as a default, not to an agent or workflow
+that names it. Everything set on it is kept, and switching it on again
+brings it back as it was. Switching the default model off makes another
+offered model the default; with none offered, the install has no default
+until a model is offered again.
+
+A model the listing alone supplies is not written to `config.toml` until
+you set something on it or make it the default; switching it off, giving it
+an alias or choosing an effort writes its row. A model with a row is yours:
+it stays when the listing drops it, marked **Not in the provider's listing**
+(`missing_from_listing`), with what was last listed. A model with no row
+leaves the catalogue when the listing drops it, and comes back when the
+listing names it again. **Remove** on a row deletes what you set on it; a
+model the listing still names is then offered from the listing again.
+
+A listing describes the endpoint it was read from. Pointing a provider at
+another address, adapter or credential sets its last listing aside until
+the new endpoint's listing is read. An install with no default model takes
+the first model offered, by key, once a listing offers one; a listing read
+never offers a switched-off model again or changes what is set on it.
+
+#### When the listing is read again
+
+Swage follows each listing as it changes. It reads a provider's listing
+again:
+
+- when Settings opens a saved provider's models, and on **Read listing**;
+- when the gateway starts, in the background, and every hour after that,
+  for every provider.
+
+A Codex provider's listing is read only from Settings, which starts its App
+Server. A Google provider reads the Gemini API's listing
+(`GET /v1beta/models`) and offers the models that serve `generateContent`,
+with their display name and input and output token limits.
+
+A listing that names a new model, or declares something new about one,
+changes only the saved listing: what you set stays as it is, and goes on
+overriding it. Each change is written to the audit trail as a change to the
+provider's configuration by `model_listing`, with the provider's models
+before and after. A listing that cannot be read changes nothing; its models
+keep what was last listed, and the gateway logs a warning.
+
+### Models that take no tools
+
+A model takes tools unless its own setting or its provider's listing says
+otherwise. A turn on a model that takes none runs with no tools offered,
+whatever tools its agent has: the request carries no tool definitions, and
+the turn's record notes that tools were withheld, with where that answer
+comes from and why. Set it on the model's row with **Takes tools** (Takes
+tools or No tools), as `supports_tools` under
+`[models.entries.<model>.capabilities]`, or through `model_provider`.
+`swage.model()` gives a plugin the same answer as `supports_tools`.
+
+### Where a request carries effort
+
+A model's effort control takes a level from its levels, and can be switched
+off where the model allows it. A Chat Completions request (the `openai` and
+`openrouter` protocols) carries the level in `reasoning_effort` and switches
+reasoning off by sending `none` there. A model whose server takes its
+reasoning control elsewhere, as open models served through their chat
+template often do, names its own request fields:
+
+- the field its level goes in;
+- a field that switches its reasoning on or off, sent `true` with any level
+  and `false` for `off`, which then sends no level;
+- with no switch field, the word its level field takes for `off`
+  (`off_level`), where that is not `none`. A listing that names `off` among
+  a model's levels gives it as the listing spells it.
+
+Each field sits at the top level of the request body or inside its
+`chat_template_kwargs` object. A model whose reasoning can only be switched
+on or off has a switch-only control (`control = "switch"`): every level but
+`off` switches it on at the model's own depth, and `off` switches it off.
+Its turns record the control as switched on, noting that no level was sent.
+
+These usually come from the provider's listing. To set them by hand:
+
+```toml
+[models.entries.local.capabilities.effort]
+control = "levels"
+levels = ["low", "medium", "high"]
+can_disable = true
+
+[models.entries.local.capabilities.effort_parameters]
+level = { key = "reasoning_strength", placement = "chat_template_kwargs" }
+switch = { key = "enable_thinking", placement = "chat_template_kwargs" }
+```
+
+`placement` is `body` or `chat_template_kwargs`. Configuration validation
+refuses effort fields on any other protocol, a field that would overwrite
+one the request already carries, and a switch-only control whose own
+fields name no switch. A switch-only control that names no fields of its
+own takes its switch field from the provider's listing, and is served no
+effort control while no listing names one. A turn's effort record names, under `parameters`, the fields the
+model names for its effort; which of them a request writes follows from the
+control the record gives (a switched-off model with a switch field is sent
+only the switch, for instance), and a level the model names no field for
+goes in `reasoning_effort`.
 
 ## Provider credentials
 
@@ -1834,7 +2014,7 @@ request, reply })`:
 
 | Function | Receives | Returns |
 |---|---|---|
-| `models` | The listing route's JSON document | The models Settings offers: each an `id`, a `name` and optionally a `context_window` |
+| `models` | The listing route's JSON document | The models Settings offers: each an `id`, and optionally what the listing declares about it — `name`, `context_window`, `output_limit`, `reads_images`, `supports_tools`, `effort`, `default_effort`, `effort_parameters` and `reasoning_replay` (see [What a model listing declares](#what-a-model-listing-declares)) |
 | `request` | The round's request: `model`, `messages`, `tool_definitions`, `max_tokens`, `temperature`, `stop_sequences`, `effort`, `metadata` | The body to post to the completion route |
 | `reply` | The endpoint's JSON answer | `output`, `finish_reason`, optionally `provider_stop_reason` and `usage` |
 
@@ -2334,14 +2514,17 @@ keeps the notice with the reply. A dependency failure ends the turn as
 Any plugin, without a grant, reads the model the conversation has selected
 with `swage.model()`, in a slot body (the context program's included), a
 step, a hook, a reply control or a tool: `{ model,
-accepts_supplied_reasoning, drops_earlier_reasoning, reads_images }`, the
-model by its
-catalogue name and each answer as `{ answer, why }`, `why` a sentence the
-plugin may show a person. The selected model is the one each request goes
-to first: where it fails and another model takes over, the other model
-answers, and each request's `completion` audit event names the model that
-served it. Like every call to the host, `swage.model()` is refused once
-the invocation has read a secret, so read the model before the secret. A provider adapter serves no one conversation,
+accepts_supplied_reasoning, drops_earlier_reasoning, reads_images,
+supports_tools }`, the model by its catalogue name and each answer as
+`{ answer, source, why }`: `source` is `model`, `listing` or
+`protocol_default` (see
+[What a model listing declares](#what-a-model-listing-declares)), and `why`
+a sentence the plugin may show a person. The selected model is the one each
+request goes to first: where it fails and another model takes over, the
+other model answers, and each request's `completion` audit event names the
+model that served it. Like every call to the host, `swage.model()` is
+refused once the invocation has read a secret, so read the model before the
+secret. A provider adapter serves no one conversation,
 so there it is refused with `HostCapabilityError`.
 
 With the `model` grant, a slot body, step, hook, reply control or tool can

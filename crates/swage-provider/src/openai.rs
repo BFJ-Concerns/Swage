@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
     EffortControl, FinishReason, NativeReasoning, NativeReasoningFormat,
-    ProviderAttemptDestination, ProviderError, Role, StreamChunk, ToolCall, ToolCompletionRequest,
-    ToolCompletionResponse, ToolReplayPart,
+    ProviderAttemptDestination, ProviderError, ResolvedEffort, Role, StreamChunk, ToolCall,
+    ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
 use crate::http::{HttpClient, SseEvent, request_destination};
@@ -25,6 +25,7 @@ use crate::provider::{
 pub(crate) use swage_config::effort_control::{
     is_openai_reasoning_model, openai_model_effort_capability as model_effort_capability,
 };
+use swage_protocol::client::settings::{ParameterPlacement, RequestParameter};
 
 /// The name this adapter's reasoning is kept under when its configuration
 /// names no provider.
@@ -48,16 +49,74 @@ pub(crate) fn openai_reasoning_effort(control: EffortControl) -> Option<String> 
     match control {
         EffortControl::Level { level } => Some(level.as_str().to_string()),
         EffortControl::Disabled => Some("none".to_string()),
-        EffortControl::Budget { .. } | EffortControl::Omitted => None,
+        // A switch is carried only in a field the model names
+        // (`chat_effort_fields`); there is no level to send.
+        EffortControl::Budget { .. } | EffortControl::Enabled | EffortControl::Omitted => None,
     }
+}
+
+/// The fields a Chat Completions request carries a resolved effort in. The
+/// level goes in the field the model names for it, else `reasoning_effort`;
+/// where the model names a switch field, it is sent `true` with a level or
+/// a switched-on control and `false` for `off`, which then sends no level;
+/// with no switch, `off` goes in the level's field under the name the
+/// model gives it (`EffortParameters::off_level`), else `none`.
+/// A field placed in `chat_template_kwargs` goes inside that object.
+fn chat_effort_fields(
+    effort: Option<&ResolvedEffort>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut fields = serde_json::Map::new();
+    let Some(effort) = effort else {
+        return fields;
+    };
+    let parameters = effort.parameters.as_deref().cloned().unwrap_or_default();
+    let (level, switched_on) = match effort.control {
+        EffortControl::Level { level } => (Some(level.as_str()), Some(true)),
+        EffortControl::Disabled if parameters.switch.is_some() => (None, Some(false)),
+        EffortControl::Disabled => (Some(parameters.off_level()), None),
+        EffortControl::Enabled => (None, Some(true)),
+        EffortControl::Budget { .. } | EffortControl::Omitted => (None, None),
+    };
+    if let Some(level) = level {
+        put_request_field(
+            &mut fields,
+            &parameters.level_field(),
+            serde_json::Value::from(level),
+        );
+    }
+    if let (Some(field), Some(on)) = (&parameters.switch, switched_on) {
+        put_request_field(&mut fields, field, serde_json::Value::Bool(on));
+    }
+    fields
+}
+
+fn put_request_field(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    field: &RequestParameter,
+    value: serde_json::Value,
+) {
+    let target = match field.placement {
+        ParameterPlacement::Body => fields,
+        ParameterPlacement::ChatTemplateKwargs => {
+            let kwargs = fields
+                .entry("chat_template_kwargs")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            match kwargs {
+                serde_json::Value::Object(kwargs) => kwargs,
+                _ => unreachable!("chat_template_kwargs is only ever written as an object"),
+            }
+        }
+    };
+    target.insert(field.key.clone(), value);
 }
 
 /// Request body for POST /chat/completions.
 #[derive(Serialize)]
 struct ChatCompletionsRequest {
     model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<String>,
+    /// The resolved effort, in the fields `chat_effort_fields` puts it.
+    #[serde(flatten)]
+    effort: serde_json::Map<String, serde_json::Value>,
     messages: Vec<OpenAiMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
@@ -701,10 +760,7 @@ impl OpenAiProvider {
         let messages = self.wire_messages(&request.messages, &model);
         ChatCompletionsRequest {
             model,
-            reasoning_effort: request
-                .effort
-                .as_ref()
-                .and_then(|effort| openai_reasoning_effort(effort.control)),
+            effort: chat_effort_fields(request.effort.as_ref()),
             messages,
             max_tokens: request.max_tokens,
             temperature: request.temperature,
@@ -739,7 +795,7 @@ impl OpenAiProvider {
         ChatCompletionsRequest {
             model,
             // ToolCompletionRequest has no per-call effort surface.
-            reasoning_effort: None,
+            effort: serde_json::Map::new(),
             messages,
             max_tokens: request.max_tokens,
             temperature: request.temperature,
@@ -1556,6 +1612,87 @@ mod tests {
         ));
         let body = serde_json::to_value(provider.build_request(&request, false)).unwrap();
         assert_eq!(body["reasoning_effort"], "none");
+    }
+
+    /// A model naming its own fields takes its level and switch there, top
+    /// level or inside `chat_template_kwargs`, and `off` switches it off
+    /// without a level; the resolution names the fields it went in.
+    #[test]
+    fn a_model_named_effort_field_and_switch_carry_the_resolved_control() {
+        use swage_protocol::client::settings::EffortParameters;
+        let provider = OpenAiProvider::from_config(local_provider_config());
+        let in_template = |key: &str| RequestParameter {
+            key: key.to_owned(),
+            placement: ParameterPlacement::ChatTemplateKwargs,
+        };
+        let parameters = EffortParameters {
+            level: Some(in_template("reasoning_strength")),
+            switch: Some(in_template("enable_thinking")),
+            off_level: None,
+        };
+        let levels = EffortCapability::Levels {
+            levels: vec![Effort::Low, Effort::Medium, Effort::Xhigh],
+            can_disable: true,
+        };
+        let body_for = |requested, capability: &EffortCapability, parameters: &EffortParameters| {
+            let mut request = empty_completion_request();
+            request.effort = Some(ResolvedEffort {
+                parameters: Some(Box::new(parameters.clone())),
+                ..swage_core::resolve_effort(requested, capability)
+            });
+            serde_json::to_value(provider.build_request(&request, false)).unwrap()
+        };
+
+        let high = body_for(Effort::High, &levels, &parameters);
+        assert_eq!(
+            high["chat_template_kwargs"],
+            serde_json::json!({"reasoning_strength": "medium", "enable_thinking": true})
+        );
+        assert!(high.get("reasoning_effort").is_none());
+
+        let off = body_for(Effort::Off, &levels, &parameters);
+        assert_eq!(
+            off["chat_template_kwargs"],
+            serde_json::json!({"enable_thinking": false})
+        );
+
+        let switch_only = EffortParameters {
+            level: None,
+            switch: Some(in_template("enable_thinking")),
+            off_level: None,
+        };
+        let on = body_for(Effort::High, &EffortCapability::Switch, &switch_only);
+        assert_eq!(
+            on["chat_template_kwargs"],
+            serde_json::json!({"enable_thinking": true})
+        );
+        assert!(on.get("reasoning_effort").is_none());
+
+        let top_level = EffortParameters {
+            level: Some(RequestParameter {
+                key: "thinking_level".to_owned(),
+                placement: ParameterPlacement::Body,
+            }),
+            switch: None,
+            off_level: None,
+        };
+        let body = body_for(Effort::Low, &levels, &top_level);
+        assert_eq!(body["thinking_level"], "low");
+        assert!(body.get("chat_template_kwargs").is_none());
+        let body = body_for(Effort::Off, &levels, &top_level);
+        assert_eq!(body["thinking_level"], "none");
+
+        // A level field whose model names its own word for off takes it.
+        let spelled = EffortParameters {
+            level: Some(in_template("reasoning_strength")),
+            switch: None,
+            off_level: Some("off".to_owned()),
+        };
+        let off = body_for(Effort::Off, &levels, &spelled);
+        assert_eq!(
+            off["chat_template_kwargs"],
+            serde_json::json!({"reasoning_strength": "off"})
+        );
     }
 
     #[test]

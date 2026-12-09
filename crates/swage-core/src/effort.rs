@@ -16,6 +16,7 @@ fn honoured(requested: Effort, control: EffortControl) -> ResolvedEffort {
         control,
         clamped_to: None,
         note: None,
+        parameters: None,
     }
 }
 
@@ -30,6 +31,7 @@ fn substituted(
         control,
         clamped_to: Some(clamped_to),
         note: Some(note),
+        parameters: None,
     }
 }
 
@@ -44,6 +46,9 @@ fn substituted(
 /// - A budget-only model receives its native budget, spread monotonically
 ///   across its declared range so a higher intent never resolves to a
 ///   smaller budget.
+/// - A model whose control is only a switch is switched off for `off` and
+///   on for every other level, which it reasons at its own depth; the note
+///   says the level itself was not sent.
 /// - A model declaring no control has the control omitted.
 pub fn resolve_effort(requested: Effort, capability: &EffortCapability) -> ResolvedEffort {
     match capability {
@@ -52,7 +57,20 @@ pub fn resolve_effort(requested: Effort, capability: &EffortCapability) -> Resol
             control: EffortControl::Omitted,
             clamped_to: None,
             note: Some("model declares no effort control; omitted".into()),
+            parameters: None,
         },
+        EffortCapability::Switch => {
+            if requested == Effort::Off {
+                honoured(requested, EffortControl::Disabled)
+            } else {
+                ResolvedEffort {
+                    note: Some(format!(
+                        "model takes no level; reasoning switched on for {requested}"
+                    )),
+                    ..honoured(requested, EffortControl::Enabled)
+                }
+            }
+        }
         EffortCapability::Levels {
             levels,
             can_disable,
@@ -134,6 +152,24 @@ mod tests {
             levels: levels.to_vec(),
             can_disable,
         }
+    }
+
+    #[test]
+    fn a_switch_turns_reasoning_off_for_off_and_on_for_every_other_level() {
+        let off = resolve_effort(Effort::Off, &EffortCapability::Switch);
+        assert_eq!(off.control, EffortControl::Disabled);
+        assert_eq!(off.clamped_to, None);
+        assert_eq!(off.note, None);
+        for level in [Effort::Minimal, Effort::Medium, Effort::Max] {
+            let on = resolve_effort(level, &EffortCapability::Switch);
+            assert_eq!(on.control, EffortControl::Enabled);
+            assert_eq!(on.clamped_to, None);
+            assert!(on.note.unwrap().contains("reasoning switched on"));
+        }
+        assert_eq!(
+            EffortCapability::Switch.levels_served_as_asked(),
+            Effort::ALL.to_vec()
+        );
     }
 
     #[test]

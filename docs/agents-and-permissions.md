@@ -137,7 +137,7 @@ tools can also be granted individually in **Settings → Automation**.
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
-| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, and set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning. It refuses replay changes for Codex and plugin providers, and a default effort for a model that takes no effort setting. |
+| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a default effort for a model that takes no effort setting. |
 | `topic` | The topics and their current settings. It can change a topic's name, description and tags. |
 | `security_settings` | The installation's or a topic's security checks and preset for new sessions. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
 | `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn; a switch to a looser one applies from the next turn. |
@@ -192,7 +192,10 @@ Direct conversation creation stores the selected model's current default
 in session metadata if the request omits effort and the model has a default.
 Later changes to that default leave the stored session effort in place.
 
-When none of these supplies a value, no effort control is sent.
+When none of these supplies a value, no effort control is sent. A default
+effort is sent only where the model is served an effort control; one the
+model's provider listing no longer gives it is kept, shown unavailable in
+Settings, and sent as none.
 
 The web UI's **Settings → Providers** panel exposes a **Default effort**
 dropdown on each model entry, with all seven levels plus "No effort". The

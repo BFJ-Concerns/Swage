@@ -108,6 +108,12 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         from_environment = std::env::var_os("SWAGE_HOME").is_some(),
         "Swage data root resolved"
     );
+    // The configuration loaded above took saved listings it could not read
+    // as none; the refresh started below reads each listing again and
+    // writes the file afresh.
+    if let Err(problem) = swage_config::ModelListings::load(&root) {
+        warn!(%problem, "the saved model listings could not be read");
+    }
     if let Err(problem) = ensure_managed_secret_key(&root) {
         eprintln!("{problem}");
         std::process::exit(1);
@@ -466,6 +472,14 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         )
     };
 
+    // Each provider's model listing is followed in the background. Shutdown
+    // abandons a listing read in flight but waits for a catalogue write
+    // already under way, so every write it makes is recorded.
+    let model_listing_handle = crate::settings::listing_refresh::spawn_periodic_refresh(
+        state.clone(),
+        background_shutdown.clone(),
+    );
+
     // Step 10: Bind the TCP listener.
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -542,6 +556,9 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         }
     }
 
+    if let Err(error) = model_listing_handle.await {
+        warn!(%error, "background model listing loop did not shut down cleanly");
+    }
     if let Err(error) = plugin_idle_handle.await {
         warn!(%error, "background plugin idle loop did not shut down cleanly");
     }
@@ -1282,7 +1299,7 @@ impl EntryServing {
     ) -> Self {
         let accepts = model.accepts_supplied_reasoning(&provider.protocol);
         Self {
-            reasoning_replay: model.capabilities.reasoning_replay,
+            reasoning_replay: model.declared_reasoning_replay(),
             short_replies: model.asks_for_short_replies(provider).answer,
             refused_reasoning: (!accepts.answer).then(|| {
                 crate::completion_record::RefusedReasoning {
@@ -2078,6 +2095,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2167,6 +2185,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2277,6 +2296,7 @@ mod tests {
                 entries: [("codex".to_string(), model("codex", "gpt-5.6-codex"))]
                     .into_iter()
                     .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2389,6 +2409,7 @@ mod tests {
             models: ModelCatalogConfig {
                 default: "test".into(),
                 entries: [("test".into(), model)].into_iter().collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2483,6 +2504,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2501,6 +2523,10 @@ mod tests {
             generation_preset: None,
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
+            listed: Default::default(),
+            missing_from_listing: false,
+            offered: true,
+            from_listing: false,
         }
     }
 
@@ -2564,6 +2590,7 @@ mod tests {
                 entries: [("lan-model".into(), model("lan", "lan-wire"))]
                     .into_iter()
                     .collect(),
+                ..Default::default()
             },
             ..Default::default()
         }
@@ -2862,6 +2889,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2994,6 +3022,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3090,6 +3119,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3184,6 +3214,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3204,10 +3235,10 @@ mod tests {
         assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
     }
 
-    /// Each model's provider is built with the model's own reasoning
-    /// setting: on OpenAI Responses an explicit reach asks for the reasoning
-    /// it sends back even of a model the gateway does not know to reason,
-    /// and `off` stops the ask even for one it does.
+    /// Each model's provider is built with the model's reasoning setting,
+    /// its own or else its listing's: on OpenAI Responses an explicit reach
+    /// asks for the reasoning it sends back even of a model the gateway does
+    /// not know to reason, and `off` stops the ask even for one it does.
     #[tokio::test(flavor = "multi_thread")]
     async fn each_models_provider_asks_for_reasoning_as_the_model_is_set() {
         let storage =
@@ -3243,9 +3274,20 @@ mod tests {
                         "known".to_string(),
                         set("gpt-6.2-sol", swage_config::ReasoningReplay::Off),
                     ),
+                    (
+                        "listed".to_string(),
+                        ModelEndpointConfig {
+                            listed: swage_config::ListedCapabilities {
+                                reasoning_replay: Some(swage_config::ReasoningReplay::ToolRounds),
+                                ..Default::default()
+                            },
+                            ..model("house", "listed-model")
+                        },
+                    ),
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3273,6 +3315,10 @@ mod tests {
             "{}",
             include("gpt-6.2-sol")
         );
+        assert_eq!(
+            include("listed-model"),
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
     }
 
     #[test]
@@ -3293,6 +3339,7 @@ mod tests {
                 entries: [("luna".to_string(), model("proxy", "gpt-6-luna"))]
                     .into_iter()
                     .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3355,6 +3402,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3398,6 +3446,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3762,6 +3811,10 @@ mod tests {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: swage_config::ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         );
 
@@ -3837,6 +3890,10 @@ mod tests {
             generation_preset: None,
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
+            listed: Default::default(),
+            missing_from_listing: false,
+            offered: true,
+            from_listing: false,
         };
 
         let config = resolve_provider_config(&provider, &model, &secret_manager)

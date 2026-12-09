@@ -106,7 +106,10 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
     assert_eq!(discovery.provider_id, "anthropic");
     assert_eq!(discovery.models.len(), 1);
     assert_eq!(discovery.models[0].id, "discovered-model");
-    assert_eq!(discovery.models[0].name, "Discovered model");
+    assert_eq!(
+        discovery.models[0].listed.name.as_deref(),
+        Some("Discovered model")
+    );
     endpoint_server.abort();
 
     let restart = http

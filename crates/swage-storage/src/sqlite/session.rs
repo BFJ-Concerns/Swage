@@ -1414,7 +1414,7 @@ mod tests {
                     delegated_selection: Some(DelegatedSelection {
                         model_key: "model".into(),
                         model_id: "fixture".into(),
-                        model: Some(swage_config::ModelEndpointConfig {
+                        model: Some(Box::new(swage_config::ModelEndpointConfig {
                             model_id: "fixture".into(),
                             default_effort: Some(Effort::Medium),
                             capabilities: swage_config::ModelCapabilitiesConfig {
@@ -1425,7 +1425,7 @@ mod tests {
                                 ..Default::default()
                             },
                             ..Default::default()
-                        }),
+                        })),
                         preset: Some(swage_config::GenerationPresetConfig {
                             max_tokens: Some(1200),
                             temperature: None,
@@ -1439,6 +1439,7 @@ mod tests {
                             },
                             clamped_to: None,
                             note: Some("note about medium".into()),
+                            parameters: None,
                         }),
                         prompt: None,
                     }),

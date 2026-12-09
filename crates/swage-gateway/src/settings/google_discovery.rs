@@ -1,0 +1,197 @@
+//! Reading the Gemini API's model listing (`GET /v1beta/models`).
+//!
+//! The listing names every model the key reaches, including embedding and
+//! other models a conversation cannot use; only those that serve
+//! `generateContent` are taken. Each declares its display name and its
+//! input and output token limits.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use super::DiscoveredModel;
+use crate::error::ApiError;
+use swage_protocol::client::settings::ListedCapabilities;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    #[serde(default)]
+    models: Vec<Model>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Model {
+    name: String,
+    display_name: Option<String>,
+    input_token_limit: Option<u64>,
+    output_token_limit: Option<u64>,
+    #[serde(default)]
+    supported_generation_methods: Vec<String>,
+}
+
+impl Model {
+    fn into_discovered(self) -> Option<DiscoveredModel> {
+        if !self
+            .supported_generation_methods
+            .iter()
+            .any(|method| method == "generateContent")
+        {
+            return None;
+        }
+        let id = self
+            .name
+            .strip_prefix("models/")
+            .unwrap_or(&self.name)
+            .to_owned();
+        let tokens = |limit: Option<u64>| limit.and_then(|value| u32::try_from(value).ok());
+        Some(DiscoveredModel {
+            id,
+            listed: ListedCapabilities {
+                name: self.display_name,
+                context_window: tokens(self.input_token_limit),
+                output_limit: tokens(self.output_token_limit),
+                ..ListedCapabilities::default()
+            },
+        })
+    }
+}
+
+pub(super) async fn discover_models(
+    provider: &swage_config::ProviderEndpointConfig,
+    api_key: Option<&str>,
+) -> Result<Vec<DiscoveredModel>, ApiError> {
+    let url = super::listing_url(provider)?;
+    let endpoint = super::endpoint_origin(&url);
+    let discovery_error = |error: reqwest::Error| {
+        ApiError::validation(format!(
+            "model discovery at {endpoint} failed: {}",
+            error.without_url()
+        ))
+    };
+
+    // A redirect can carry the credential header to another origin.
+    let client = swage_provider::http::build_client_for(url.as_str(), || {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+    })
+    .map_err(|reason| {
+        ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
+    })?;
+    let mut models = Vec::new();
+    let mut page_token: Option<String> = None;
+    let mut visited = HashSet::new();
+    loop {
+        let mut request = client.get(url.clone()).query(&[("pageSize", "1000")]);
+        if let Some(key) = api_key {
+            request = request.header("x-goog-api-key", key);
+        }
+        if let Some(token) = &page_token {
+            request = request.query(&[("pageToken", token)]);
+        }
+        let response = request.send().await.map_err(discovery_error)?;
+        if !response.status().is_success() {
+            return Err(ApiError::validation(format!(
+                "model discovery at {endpoint} returned HTTP {}",
+                response.status()
+            )));
+        }
+        let page: Page = response.json().await.map_err(discovery_error)?;
+        models.extend(page.models.into_iter().filter_map(Model::into_discovered));
+        match page.next_page_token.filter(|token| !token.is_empty()) {
+            None => return Ok(models),
+            Some(token) if visited.insert(token.clone()) => page_token = Some(token),
+            Some(_) => {
+                return Err(ApiError::validation(format!(
+                    "model discovery at {endpoint} returned a page token it had already given"
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn every_page_is_read_and_only_models_that_generate_content_are_taken() {
+        let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let recorded = Arc::clone(&seen);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = axum::Router::new().route(
+            "/v1beta/models",
+            axum::routing::get(
+                move |headers: axum::http::HeaderMap,
+                      axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let recorded = Arc::clone(&recorded);
+                    async move {
+                        recorded.lock().unwrap().push((
+                            headers
+                                .get("x-goog-api-key")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned),
+                            query.get("pageToken").cloned(),
+                        ));
+                        axum::Json(match query.get("pageToken").map(String::as_str) {
+                            None => serde_json::json!({
+                                "models": [
+                                    {
+                                        "name": "models/gemini-pro",
+                                        "displayName": "Gemini Pro",
+                                        "inputTokenLimit": 1_048_576,
+                                        "outputTokenLimit": 65_536,
+                                        "supportedGenerationMethods": ["generateContent", "countTokens"]
+                                    },
+                                    {
+                                        "name": "models/text-embedding",
+                                        "supportedGenerationMethods": ["embedContent"]
+                                    }
+                                ],
+                                "nextPageToken": "second"
+                            }),
+                            Some(_) => serde_json::json!({
+                                "models": [{
+                                    "name": "models/gemini-flash",
+                                    "supportedGenerationMethods": ["generateContent"]
+                                }]
+                            }),
+                        })
+                    }
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let provider = swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::Google,
+            base_url: Some(base_url),
+            ..swage_config::ProviderEndpointConfig::default()
+        };
+
+        let models = discover_models(&provider, Some("key")).await.unwrap();
+        server.abort();
+
+        let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-pro", "gemini-flash"]);
+        assert_eq!(models[0].listed.name.as_deref(), Some("Gemini Pro"));
+        assert_eq!(models[0].listed.context_window, Some(1_048_576));
+        assert_eq!(models[0].listed.output_limit, Some(65_536));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (Some("key".to_owned()), None),
+                (Some("key".to_owned()), Some("second".to_owned()))
+            ]
+        );
+    }
+}

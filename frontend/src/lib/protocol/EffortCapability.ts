@@ -13,4 +13,4 @@ export type EffortCapability = { "control": "levels",
  * The levels the control accepts, in any order; never `off`,
  * which is expressed through `can_disable`.
  */
-levels: Array<Effort>, can_disable: boolean, } | { "control": "budget", min_tokens: number, max_tokens: number, can_disable: boolean, } | { "control": "none" };
+levels: Array<Effort>, can_disable: boolean, } | { "control": "budget", min_tokens: number, max_tokens: number, can_disable: boolean, } | { "control": "switch" } | { "control": "none" };

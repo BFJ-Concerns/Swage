@@ -127,9 +127,13 @@ Open `http://localhost:5173`, then **Settings → Providers**:
 2. Paste the provider key into **API key** and wait for the saved notice
    and stored credential indicator. Settings stores an encrypted governed
    secret and writes `api_key_secret_ref`; no key export is needed.
-3. Choose **Refresh** under **Discover**, then add a model, or enter a model
-   ID your provider serves beside **Add model**. Choose **Use** on its row
-   to make it the default and wait for autosave confirmation.
+3. Once the provider is saved, Swage reads its model listing and offers
+   every model it names, each with an **Offered** switch; an install with
+   no default model takes the first of them by ID. Choose **Read listing**
+   to read it again.
+   Where the provider serves no listing, enter a model ID it serves beside
+   **Add model**. Choose **Use** on a model's row to make it the default
+   and wait for autosave confirmation.
 
 Provider and model changes saved here apply to new turns without a gateway
 restart. For file-based configuration, see

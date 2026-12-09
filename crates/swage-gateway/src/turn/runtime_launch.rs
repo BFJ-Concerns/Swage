@@ -22,8 +22,9 @@ use super::{
 };
 use swage_agent::OutboundMessage;
 
-/// Catalogue declaration, then the documented capability of its serving
-/// protocol. A runtime provider can answer for an unconfigured entry.
+/// Catalogue declaration (the entry's own, else its provider listing's),
+/// then the documented capability of its serving protocol. A runtime
+/// provider can answer for an unconfigured entry.
 pub(crate) fn effort_capability_for_model(
     config: &swage_config::ResolvedConfig,
     catalogue_entry: &str,
@@ -38,11 +39,9 @@ pub(crate) fn effort_capability_for_model(
             .get(&entry.provider_id)
             .map(|endpoint| (endpoint, entry))
     }) {
-        Some((endpoint, entry)) => endpoint
-            .protocol
-            .served_effort_capability(model, entry.capabilities.effort.clone()),
+        Some((endpoint, entry)) => entry.served_effort(&endpoint.protocol),
         None => entry
-            .and_then(|entry| entry.capabilities.effort.clone())
+            .and_then(swage_config::ModelEndpointConfig::declared_effort)
             .or_else(|| provider.and_then(|provider| provider.effort_capability(model)))
             .unwrap_or(swage_core::EffortCapability::None),
     }
@@ -54,17 +53,46 @@ pub(crate) fn served_effort(
     config: &swage_config::ResolvedConfig,
     requested: swage_core::Effort,
 ) -> swage_core::ResolvedEffort {
-    swage_core::resolve_effort(
+    resolve_turn_effort(config, &config.models.default, None, requested)
+}
+
+/// Resolve `requested` against the effort capability of `catalogue_entry`
+/// (`effort_capability_for_model`), naming the request fields the control
+/// goes in where the model names its own. A control that sends nothing
+/// names no fields.
+pub(crate) fn resolve_turn_effort(
+    config: &swage_config::ResolvedConfig,
+    catalogue_entry: &str,
+    provider: Option<&dyn swage_provider::LlmProvider>,
+    requested: swage_core::Effort,
+) -> swage_core::ResolvedEffort {
+    let resolved = swage_core::resolve_effort(
         requested,
-        &effort_capability_for_model(config, &config.models.default, None),
-    )
+        &effort_capability_for_model(config, catalogue_entry, provider),
+    );
+    let sends_a_control = !matches!(
+        resolved.control,
+        swage_core::EffortControl::Omitted | swage_core::EffortControl::Budget { .. }
+    );
+    let parameters = sends_a_control
+        .then(|| {
+            let entry = config.models.entries.get(catalogue_entry)?;
+            let endpoint = config.providers.entries.get(&entry.provider_id)?;
+            entry.effort_parameters(&endpoint.protocol)
+        })
+        .flatten()
+        .map(Box::new);
+    swage_core::ResolvedEffort {
+        parameters,
+        ..resolved
+    }
 }
 
 /// The output limit a turn's request carries: the caller's own value (a
 /// generation preset's `max_tokens`), else the catalogue entry's declaration,
-/// else the provider adapter's account of the documented limit for the
-/// effective model; `None` where no source declares one, and the adapter
-/// chooses what to send on the wire.
+/// else what its provider's listing declares, else the provider adapter's
+/// account of the documented limit for the effective model; `None` where no
+/// source declares one, and the adapter chooses what to send on the wire.
 pub(crate) fn output_limit_for_model(
     caller: Option<u32>,
     config: &swage_config::ResolvedConfig,
@@ -72,11 +100,49 @@ pub(crate) fn output_limit_for_model(
     provider: &dyn swage_provider::LlmProvider,
 ) -> Option<swage_core::ResolvedOutputLimit> {
     let model = config.models.entries.get(catalogue_entry);
+    let declared = model
+        .and_then(swage_config::ModelEndpointConfig::output_limit_in_force)
+        .map(|limit| swage_core::ResolvedOutputLimit {
+            tokens: limit.value,
+            source: match limit.source {
+                swage_config::CapabilitySource::Listing => swage_core::OutputLimitSource::Listing,
+                _ => swage_core::OutputLimitSource::Catalogue,
+            },
+        });
     swage_core::resolve_output_limit(
         caller,
-        model.and_then(|model| model.capabilities.output_limit),
+        declared,
         provider.output_limit(model.map_or(catalogue_entry, |model| &model.model_id)),
     )
+}
+
+/// Where the model a turn under `config` is served by takes no tools, the
+/// answer saying so and where it comes from; such a turn, delegated or not,
+/// is offered no tools, and its context names none.
+pub(crate) fn tools_withheld(
+    config: &swage_config::ResolvedConfig,
+) -> Option<swage_protocol::plugin::isolate::ModelAnswer> {
+    config
+        .session_model()
+        .map(|model| model.supports_tools)
+        .filter(|supports_tools| !supports_tools.answer)
+}
+
+/// The tools a turn offers its model: those the agent has, or none where
+/// the model takes no tools. A turn on such a model runs without them, and
+/// its snapshot records that they were withheld, and why.
+fn tools_offered(
+    config: &swage_config::ResolvedConfig,
+    dispatcher: ToolDispatcher,
+    report_json: &mut serde_json::Value,
+) -> ToolDispatcher {
+    match tools_withheld(config) {
+        Some(supports_tools) => {
+            super::record_tools_withheld_snapshot(report_json, &supports_tools);
+            ToolDispatcher::allow_all(Vec::new())
+        }
+        None => dispatcher,
+    }
 }
 
 /// The effort a turn asks for: the caller's override, else the session's
@@ -97,17 +163,18 @@ pub(crate) fn requested_effort(
             .map_err(|error| {
                 GatewayError::ConfigError(format!("session effort is invalid: {error}"))
             })?
-            .or_else(
-                || match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
+            .or_else(|| {
+                match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
                     Some(model_id) => resolve_model_catalogue_entry(&config.models, model_id)
-                        .and_then(|(_, model)| model.default_effort),
+                        .and_then(|(_, model)| model.default_effort_in_force()),
                     None => config
                         .models
                         .entries
                         .get(&config.models.default)
-                        .and_then(|model| model.default_effort),
-                },
-            ),
+                        .and_then(swage_config::ModelEndpointConfig::default_effort_in_force),
+                }
+                .map(|default| default.value)
+            }),
     })
 }
 
@@ -180,13 +247,10 @@ pub(super) async fn launch_turn_runtime(
         cancel_token,
         admission,
     } = launch;
+    let dispatcher = tools_offered(config, dispatcher, report_json);
     let handle = if is_codex_turn {
-        let effort = requested_effort.map(|requested| {
-            swage_core::resolve_effort(
-                requested,
-                &effort_capability_for_model(config, &config.models.default, None),
-            )
-        });
+        let effort = requested_effort
+            .map(|requested| resolve_turn_effort(config, &config.models.default, None, requested));
         if let Some(resolved) = effort.as_ref() {
             record_effort_snapshot(report_json, resolved);
         }
@@ -313,12 +377,12 @@ pub(super) async fn launch_turn_runtime(
         // outcome is written into the turn's audit snapshot so a clamp or an
         // unsupported `off` is reconstructable from the record.
         let effort = requested_effort.map(|requested| {
-            let capability = effort_capability_for_model(
+            resolve_turn_effort(
                 config,
                 &config.models.default,
                 Some(provider.as_ref()),
-            );
-            swage_core::resolve_effort(requested, &capability)
+                requested,
+            )
         });
         if let Some(resolved) = effort.as_ref() {
             record_effort_snapshot(report_json, resolved);

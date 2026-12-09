@@ -74,6 +74,19 @@
           "type": "object"
         },
         {
+          "description": "Reasoning switched on, for a model whose control is only a switch:\nit reasons at its own depth, since it takes no level.",
+          "properties": {
+            "kind": {
+              "const": "enabled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "No control sent: the model declares none.",
           "properties": {
             "kind": {
@@ -87,6 +100,42 @@
           "type": "object"
         }
       ]
+    },
+    "EffortParameters": {
+      "additionalProperties": false,
+      "description": "Where a request puts a model's effort: the field its level goes in and\nthe field that switches its reasoning on or off. A model that names\nneither takes its level in its adapter's own field (`reasoning_effort`\non Chat Completions) and is switched off through that field's `none`.",
+      "properties": {
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field the level's name is sent in; absent, the adapter's own."
+        },
+        "off_level": {
+          "description": "With no switch, the name the level's field is sent to switch\nreasoning off, as the model's listing spells it; absent, `none`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "switch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
+        }
+      },
+      "type": "object"
     },
     "FinishReason": {
       "description": "Reason the model stopped generating tokens.",
@@ -246,6 +295,38 @@
       ],
       "type": "object"
     },
+    "ParameterPlacement": {
+      "description": "Where a request field sits.",
+      "oneOf": [
+        {
+          "const": "body",
+          "description": "At the top level of the request body.",
+          "type": "string"
+        },
+        {
+          "const": "chat_template_kwargs",
+          "description": "Inside the body's `chat_template_kwargs` object, which a server\nrunning an open model's chat template passes to the template.",
+          "type": "string"
+        }
+      ]
+    },
+    "RequestParameter": {
+      "additionalProperties": false,
+      "description": "One field of a request body, named by its key and where it sits.",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "placement": {
+          "$ref": "#/$defs/ParameterPlacement"
+        }
+      },
+      "required": [
+        "key",
+        "placement"
+      ],
+      "type": "object"
+    },
     "ResolvedEffort": {
       "description": "The outcome of resolving an intent against a capability — what was\nasked, what is sent, and whether the two differ.",
       "properties": {
@@ -270,6 +351,17 @@
             "string",
             "null"
           ]
+        },
+        "parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The fields the model names for its effort, where it names any; the\ncontrol decides which of them the request writes. Absent, the\nadapter's own field carried the control."
         },
         "requested": {
           "$ref": "#/$defs/Effort",

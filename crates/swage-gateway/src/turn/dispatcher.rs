@@ -2073,6 +2073,9 @@ pub(crate) fn turn_offered_tools(
     device: Option<&crate::device::RegisteredDevice>,
     remembered_answers: &crate::question::SessionAnswers,
 ) -> swage_tool::registry::OfferedTools {
+    if super::runtime_launch::tools_withheld(config).is_some() {
+        return swage_tool::registry::OfferedTools::default();
+    }
     let permissions =
         build_permission_config(config, &state.active_config(), remembered_answers, registry);
     let protocol = config.default_provider_protocol();

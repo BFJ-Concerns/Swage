@@ -159,10 +159,15 @@ async fn process_turn_uses_hot_swapped_runtime_config_for_next_turn() {
                     generation_preset: Some("quick".to_string()),
                     default_effort: None,
                     capabilities: swage_config::ModelCapabilitiesConfig::default(),
+                    listed: Default::default(),
+                    missing_from_listing: false,
+                    offered: true,
+                    from_listing: false,
                 },
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
         generation: swage_config::GenerationConfig {
             presets: [(
@@ -234,6 +239,10 @@ fn effective_session_config_uses_known_selected_model_as_default() {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: swage_config::ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
+                        offered: true,
+                        from_listing: false,
                     },
                 ),
                 (
@@ -246,11 +255,16 @@ fn effective_session_config_uses_known_selected_model_as_default() {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: swage_config::ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
+                        offered: true,
+                        from_listing: false,
                     },
                 ),
             ]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
         ..Default::default()
     };

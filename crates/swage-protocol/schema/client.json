@@ -489,6 +489,26 @@
       ],
       "type": "object"
     },
+    "CapabilitySource": {
+      "description": "Where the value a model is served with comes from.",
+      "oneOf": [
+        {
+          "const": "model",
+          "description": "The model's own settings.",
+          "type": "string"
+        },
+        {
+          "const": "listing",
+          "description": "What the provider's model listing declares.",
+          "type": "string"
+        },
+        {
+          "const": "protocol_default",
+          "description": "The default for the provider's protocol, where neither says.",
+          "type": "string"
+        }
+      ]
+    },
     "ChannelLinkCodeListResponse": {
       "description": "The readable, unredeemed codes, represented on the wire as an array.",
       "items": {
@@ -2126,8 +2146,10 @@
       "type": "object"
     },
     "DiscoveredModel": {
+      "description": "One model a provider's listing names, by the provider's own id for it,\nwith what the listing declares about it.",
       "properties": {
         "context_window": {
+          "description": "The most tokens of context the model takes.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2135,16 +2157,84 @@
             "null"
           ]
         },
+        "default_effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The level the model reasons at when a request names none."
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model's reasoning control: its levels and whether it can be\nswitched off."
+        },
+        "effort_parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a request puts the level and the on/off switch."
+        },
         "id": {
           "type": "string"
         },
         "name": {
-          "type": "string"
+          "description": "The name the listing shows the model under.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_limit": {
+          "description": "The most output tokens one response may carry.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reads_images": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "reasoning_replay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningReplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How far the model's earlier reasoning is sent back to it."
+        },
+        "supports_tools": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
-        "id",
-        "name"
+        "id"
       ],
       "type": "object"
     },
@@ -2401,6 +2491,19 @@
           "type": "object"
         },
         {
+          "description": "The control only switches reasoning on or off: the model takes no\nlevel, so every level but `off` switches it on at the model's own\ndepth, and `off` switches it off.",
+          "properties": {
+            "control": {
+              "const": "switch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "control"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The model has no effort control; every intent is omitted.",
           "properties": {
             "control": {
@@ -2468,6 +2571,19 @@
           "type": "object"
         },
         {
+          "description": "Reasoning switched on, for a model whose control is only a switch:\nit reasons at its own depth, since it takes no level.",
+          "properties": {
+            "kind": {
+              "const": "enabled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "No control sent: the model declares none.",
           "properties": {
             "kind": {
@@ -2481,6 +2597,42 @@
           "type": "object"
         }
       ]
+    },
+    "EffortParameters": {
+      "additionalProperties": false,
+      "description": "Where a request puts a model's effort: the field its level goes in and\nthe field that switches its reasoning on or off. A model that names\nneither takes its level in its adapter's own field (`reasoning_effort`\non Chat Completions) and is switched off through that field's `none`.",
+      "properties": {
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field the level's name is sent in; absent, the adapter's own."
+        },
+        "off_level": {
+          "description": "With no switch, the name the level's field is sent to switch\nreasoning off, as the model's listing spells it; absent, `none`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "switch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
+        }
+      },
+      "type": "object"
     },
     "ElementReport": {
       "properties": {
@@ -3354,6 +3506,93 @@
       ],
       "type": "object"
     },
+    "ListedCapabilities": {
+      "description": "What a provider's model listing declares about one model. Each value is\nunset where the listing says nothing of it; a value the model's own\nsettings give overrides the listing's, and a value neither gives takes\nthe default for its provider's protocol.",
+      "properties": {
+        "context_window": {
+          "description": "The most tokens of context the model takes.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "default_effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The level the model reasons at when a request names none."
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model's reasoning control: its levels and whether it can be\nswitched off."
+        },
+        "effort_parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a request puts the level and the on/off switch."
+        },
+        "name": {
+          "description": "The name the listing shows the model under.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_limit": {
+          "description": "The most output tokens one response may carry.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reads_images": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "reasoning_replay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningReplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How far the model's earlier reasoning is sent back to it."
+        },
+        "supports_tools": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "LocationAccess": {
       "description": "What a location is asked for.",
       "enum": [
@@ -3883,6 +4122,28 @@
       ],
       "type": "object"
     },
+    "ModelAnswer": {
+      "description": "One answer about a model, with where it comes from and why it is so.",
+      "properties": {
+        "answer": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/CapabilitySource",
+          "description": "The model's own settings, its provider's model listing, or the\ndefault for its provider's protocol."
+        },
+        "why": {
+          "description": "Why, in a sentence a plugin may show a person: the model's own\nsetting, the provider's listing, or what the default for its\nprovider's protocol rests on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer",
+        "source",
+        "why"
+      ],
+      "type": "object"
+    },
     "ModelCapabilitiesConfig": {
       "additionalProperties": false,
       "properties": {
@@ -3910,6 +4171,17 @@
             }
           ],
           "description": "The model's effort control, when the catalogue declares one; absent,\nthe provider adapter's declaration for the models it serves applies."
+        },
+        "effort_parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a request puts the model's effort level and its on/off\nswitch; absent, what the provider's model listing declares applies,\nelse the adapter's own field. Only Chat Completions adapters (the\n`openai` and `openrouter` protocols) carry these."
         },
         "output_limit": {
           "description": "The most output tokens one response may carry, when the catalogue\ndeclares it; absent, the provider adapter's account for the models it\nserves applies, and a model neither declares takes the adapter's\nfloor. A caller's own `max_tokens` is sent as it is either way.",
@@ -3944,6 +4216,13 @@
             "boolean",
             "null"
           ]
+        },
+        "supports_tools": {
+          "description": "Whether the model takes tools. A model that takes none is offered\nno tools, and its turns run without them. Absent, what the\nprovider's model listing declares applies, else yes.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -3962,6 +4241,42 @@
             }
           ],
           "default": null
+        },
+        "effort_parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The request fields the row names for its effort, if it names any."
+        },
+        "listed_effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The effort control the provider's model listing declares for the\nrow, which applies where the row declares none."
+        },
+        "listed_effort_parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The request fields the provider's model listing declares for the\nrow's effort, which apply where the row names none."
         },
         "model_id": {
           "type": "string"
@@ -4071,7 +4386,8 @@
         },
         "capabilities": {
           "$ref": "#/$defs/ModelCapabilitiesConfig",
-          "default": {}
+          "default": {},
+          "description": "The model's own settings, each of which overrides what its\nprovider's model listing declares."
         },
         "context_window": {
           "format": "uint32",
@@ -4091,14 +4407,31 @@
             }
           ]
         },
+        "from_listing": {
+          "description": "Whether the provider's listing alone offers the model, with nothing\nset on it of its own. Saved unchanged, such a model is not written\nto the configuration, and it leaves the catalogue when the listing\ndrops it. The gateway reports it; a save ignores it.",
+          "type": "boolean"
+        },
         "generation_preset": {
           "type": [
             "string",
             "null"
           ]
         },
+        "listed": {
+          "$ref": "#/$defs/ListedCapabilities",
+          "description": "What the provider's model listing last declared about the model,\nkept so a gateway that cannot reach the listing still knows it.\nThe gateway reads it from the listing; a save ignores it."
+        },
+        "missing_from_listing": {
+          "description": "Whether the provider's listing, when last read, did not name the\nmodel. A model the owner set something on stays in the catalogue\nwith what was last listed; one the listing alone offered leaves it.\nThe gateway reports it; a save ignores it.",
+          "type": "boolean"
+        },
         "model_id": {
           "type": "string"
+        },
+        "offered": {
+          "default": true,
+          "description": "Whether the model is offered wherever a model is chosen. A model\nswitched off is offered nowhere and keeps everything set on it.",
+          "type": "boolean"
         },
         "provider_id": {
           "type": "string"
@@ -4340,6 +4673,11 @@
           "type": "string"
         },
         {
+          "const": "listing",
+          "description": "What the provider's model listing declares for the model.",
+          "type": "string"
+        },
+        {
           "const": "adapter",
           "description": "The provider adapter's account of the model's documented limit.",
           "type": "string"
@@ -4411,6 +4749,21 @@
         "expires_at"
       ],
       "type": "object"
+    },
+    "ParameterPlacement": {
+      "description": "Where a request field sits.",
+      "oneOf": [
+        {
+          "const": "body",
+          "description": "At the top level of the request body.",
+          "type": "string"
+        },
+        {
+          "const": "chat_template_kwargs",
+          "description": "Inside the body's `chat_template_kwargs` object, which a server\nrunning an open model's chat template passes to the template.",
+          "type": "string"
+        }
+      ]
     },
     "PermissionPreset": {
       "description": "How much a session asks before it acts, and how it is confined.",
@@ -5453,6 +5806,10 @@
           "$ref": "#/$defs/ProtocolDefault",
           "description": "Whether a model on the provider takes reasoning a plugin's step\nsupplies, where its row sets nothing."
         },
+        "carries_effort_parameters": {
+          "description": "Whether the provider's adapter can put a row's effort level and\non/off switch under fields of the row's choosing.",
+          "type": "boolean"
+        },
         "carries_images": {
           "description": "Whether the provider's adapter can carry images at all, and so\nwhether a row may be set to read them.",
           "type": "boolean"
@@ -5473,11 +5830,15 @@
         },
         "reads_images": {
           "$ref": "#/$defs/ProtocolDefault",
-          "description": "Whether a model on the provider reads images, where its row sets\nnothing."
+          "description": "Whether a model on the provider reads images, where neither its row\nnor the provider's model listing says."
         },
         "sends_earlier_reasoning": {
           "description": "Whether the provider can be sent a model's earlier reasoning, and so\nwhether a row's earlier-reasoning setting can be honoured.",
           "type": "boolean"
+        },
+        "supports_tools": {
+          "$ref": "#/$defs/ProtocolDefault",
+          "description": "Whether a model on the provider takes tools, where neither its row\nnor the provider's model listing says."
         }
       },
       "required": [
@@ -5486,7 +5847,9 @@
         "accepts_supplied_reasoning",
         "drops_earlier_reasoning",
         "carries_images",
-        "reads_images"
+        "reads_images",
+        "supports_tools",
+        "carries_effort_parameters"
       ],
       "type": "object"
     },
@@ -5838,6 +6201,17 @@
             "$ref": "#/$defs/ProviderResponseCapture"
           },
           "type": "array"
+        },
+        "tools_withheld": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the turn's model takes no tools: that answer, where it comes\nfrom and why. The turn was offered no tools."
         }
       },
       "type": "object"
@@ -6605,6 +6979,23 @@
       ],
       "type": "object"
     },
+    "RequestParameter": {
+      "additionalProperties": false,
+      "description": "One field of a request body, named by its key and where it sits.",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "placement": {
+          "$ref": "#/$defs/ParameterPlacement"
+        }
+      },
+      "required": [
+        "key",
+        "placement"
+      ],
+      "type": "object"
+    },
     "RequireApprovalEntry": {
       "anyOf": [
         {
@@ -6669,6 +7060,17 @@
             "string",
             "null"
           ]
+        },
+        "parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The fields the model names for its effort, where it names any; the\ncontrol decides which of them the request writes. Absent, the\nadapter's own field carried the control."
         },
         "requested": {
           "$ref": "#/$defs/Effort",

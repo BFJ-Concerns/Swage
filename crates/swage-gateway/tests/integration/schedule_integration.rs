@@ -141,6 +141,10 @@ fn config_with_gate_model() -> swage_config::ResolvedConfig {
             generation_preset: None,
             default_effort: None,
             capabilities: Default::default(),
+            listed: Default::default(),
+            missing_from_listing: false,
+            offered: true,
+            from_listing: false,
         },
     );
     config

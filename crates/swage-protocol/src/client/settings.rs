@@ -80,6 +80,10 @@ pub enum EffortCapability {
         max_tokens: u32,
         can_disable: bool,
     },
+    /// The control only switches reasoning on or off: the model takes no
+    /// level, so every level but `off` switches it on at the model's own
+    /// depth, and `off` switches it off.
+    Switch,
     /// The model has no effort control; every intent is omitted.
     None,
 }
@@ -92,6 +96,9 @@ impl EffortCapability {
     pub fn levels_served_as_asked(&self) -> Vec<Effort> {
         let (mut levels, can_disable) = match self {
             Self::None => return Vec::new(),
+            // Every level reaches the switch as asked: `off` turns
+            // reasoning off and any other turns it on.
+            Self::Switch => return Effort::ALL.to_vec(),
             Self::Levels {
                 levels,
                 can_disable,
@@ -153,9 +160,234 @@ impl EffortCapability {
                 }
                 Ok(())
             }
-            EffortCapability::None => Ok(()),
+            EffortCapability::Switch | EffortCapability::None => Ok(()),
         }
     }
+}
+
+/// Where a request puts a model's effort: the field its level goes in and
+/// the field that switches its reasoning on or off. A model that names
+/// neither takes its level in its adapter's own field (`reasoning_effort`
+/// on Chat Completions) and is switched off through that field's `none`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct EffortParameters {
+    /// The field the level's name is sent in; absent, the adapter's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub level: Option<RequestParameter>,
+    /// The field sent `true` when reasoning is on and `false` when it is
+    /// off; absent, nothing switches reasoning and `off` is sent as a level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub switch: Option<RequestParameter>,
+    /// With no switch, the name the level's field is sent to switch
+    /// reasoning off, as the model's listing spells it; absent, `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub off_level: Option<String>,
+}
+
+/// One field of a request body, named by its key and where it sits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RequestParameter {
+    pub key: String,
+    pub placement: ParameterPlacement,
+}
+
+/// Where a request field sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ParameterPlacement {
+    /// At the top level of the request body.
+    Body,
+    /// Inside the body's `chat_template_kwargs` object, which a server
+    /// running an open model's chat template passes to the template.
+    ChatTemplateKwargs,
+}
+
+impl RequestParameter {
+    /// A key that is empty, or that would overwrite a field the adapter
+    /// already writes at the top level, cannot be honoured.
+    pub fn validate(&self) -> Result<(), String> {
+        const ADAPTER_FIELDS: &[&str] = &[
+            "model",
+            "messages",
+            "max_tokens",
+            "temperature",
+            "stop",
+            "stream",
+            "stream_options",
+            "tools",
+            "tool_choice",
+            "chat_template_kwargs",
+        ];
+        if self.key.trim().is_empty() {
+            return Err("a request field needs a key".into());
+        }
+        if self.placement == ParameterPlacement::Body && ADAPTER_FIELDS.contains(&self.key.as_str())
+        {
+            return Err(format!(
+                "`{}` is a field the request already carries for itself",
+                self.key
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl EffortParameters {
+    /// The name the level's field is sent to switch reasoning off.
+    pub fn off_level(&self) -> &str {
+        self.off_level.as_deref().unwrap_or("none")
+    }
+
+    /// The field the level goes in: the one the model names, else Chat
+    /// Completions' own `reasoning_effort`.
+    pub fn level_field(&self) -> RequestParameter {
+        self.level.clone().unwrap_or_else(|| RequestParameter {
+            key: "reasoning_effort".to_owned(),
+            placement: ParameterPlacement::Body,
+        })
+    }
+
+    /// Each field must be one a request can carry, and the switch must not
+    /// be the field the level goes in, named or not, since writing one
+    /// would overwrite the other.
+    pub fn validate(&self) -> Result<(), String> {
+        for parameter in self.level.iter().chain(&self.switch) {
+            parameter.validate()?;
+        }
+        if self
+            .off_level
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err("the level that switches reasoning off needs a name".into());
+        }
+        if self
+            .switch
+            .as_ref()
+            .is_some_and(|switch| *switch == self.level_field())
+        {
+            return Err("the level and the switch need fields of their own".into());
+        }
+        Ok(())
+    }
+}
+
+/// What a provider's model listing declares about one model. Each value is
+/// unset where the listing says nothing of it; a value the model's own
+/// settings give overrides the listing's, and a value neither gives takes
+/// the default for its provider's protocol.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ListedCapabilities {
+    /// The name the listing shows the model under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub name: Option<String>,
+    /// The most tokens of context the model takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub context_window: Option<u32>,
+    /// The most output tokens one response may carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub output_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub reads_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub supports_tools: Option<bool>,
+    /// The model's reasoning control: its levels and whether it can be
+    /// switched off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort: Option<EffortCapability>,
+    /// The level the model reasons at when a request names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub default_effort: Option<Effort>,
+    /// Where a request puts the level and the on/off switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort_parameters: Option<EffortParameters>,
+    /// How far the model's earlier reasoning is sent back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub reasoning_replay: Option<ReasoningReplay>,
+}
+
+impl ListedCapabilities {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Fill each value this listing leaves unset from `other`.
+    pub fn fill_from(&mut self, other: Self) {
+        let Self {
+            name,
+            context_window,
+            output_limit,
+            reads_images,
+            supports_tools,
+            effort,
+            default_effort,
+            effort_parameters,
+            reasoning_replay,
+        } = other;
+        self.name = self.name.take().or(name);
+        self.context_window = self.context_window.or(context_window);
+        self.output_limit = self.output_limit.or(output_limit);
+        self.reads_images = self.reads_images.or(reads_images);
+        self.supports_tools = self.supports_tools.or(supports_tools);
+        self.effort = self.effort.take().or(effort);
+        self.default_effort = self.default_effort.or(default_effort);
+        self.effort_parameters = self.effort_parameters.take().or(effort_parameters);
+        self.reasoning_replay = self.reasoning_replay.or(reasoning_replay);
+    }
+
+    /// The listing as Swage can honour it: an effort control or request
+    /// field that could not be honoured as written is left unset, as a
+    /// default level the effort control does not serve.
+    pub fn validated(mut self) -> Self {
+        if self
+            .effort
+            .as_ref()
+            .is_some_and(|effort| effort.validate().is_err())
+        {
+            self.effort = None;
+        }
+        if self
+            .effort_parameters
+            .as_ref()
+            .is_some_and(|parameters| parameters.validate().is_err())
+        {
+            self.effort_parameters = None;
+        }
+        if let (Some(level), Some(effort)) = (self.default_effort, &self.effort)
+            && !effort.levels_served_as_asked().contains(&level)
+        {
+            self.default_effort = None;
+        }
+        self
+    }
+}
+
+/// Where the value a model is served with comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilitySource {
+    /// The model's own settings.
+    Model,
+    /// What the provider's model listing declares.
+    Listing,
+    /// The default for the provider's protocol, where neither says.
+    ProtocolDefault,
 }
 
 /// What a provider does with a request that would carry its credential over
@@ -285,6 +517,19 @@ pub struct ModelCapabilitiesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub reads_images: Option<bool>,
+    /// Whether the model takes tools. A model that takes none is offered
+    /// no tools, and its turns run without them. Absent, what the
+    /// provider's model listing declares applies, else yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub supports_tools: Option<bool>,
+    /// Where a request puts the model's effort level and its on/off
+    /// switch; absent, what the provider's model listing declares applies,
+    /// else the adapter's own field. Only Chat Completions adapters (the
+    /// `openai` and `openrouter` protocols) carry these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort_parameters: Option<EffortParameters>,
     /// Whether requests ask the model for short replies, in the form its
     /// provider's API takes that preference (OpenAI's low verbosity);
     /// absent, what is known of the model on its provider's endpoint
@@ -295,13 +540,7 @@ pub struct ModelCapabilitiesConfig {
 }
 impl ModelCapabilitiesConfig {
     pub fn is_empty(&self) -> bool {
-        self.reasoning_replay.is_none()
-            && self.effort.is_none()
-            && self.output_limit.is_none()
-            && self.accepts_supplied_reasoning.is_none()
-            && self.drops_earlier_reasoning.is_none()
-            && self.reads_images.is_none()
-            && self.short_replies.is_none()
+        *self == Self::default()
     }
 }
 
@@ -360,9 +599,40 @@ pub struct ModelSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub default_effort: Option<Effort>,
+    /// The model's own settings, each of which overrides what its
+    /// provider's model listing declares.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub capabilities: ModelCapabilitiesConfig,
+    /// Whether the model is offered wherever a model is chosen. A model
+    /// switched off is offered nowhere and keeps everything set on it.
+    #[serde(default = "model_offered_by_default")]
+    #[ts(optional, as = "Option<_>")]
+    pub offered: bool,
+    /// What the provider's model listing last declared about the model,
+    /// kept so a gateway that cannot reach the listing still knows it.
+    /// The gateway reads it from the listing; a save ignores it.
+    #[serde(default, skip_serializing_if = "ListedCapabilities::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub listed: ListedCapabilities,
+    /// Whether the provider's listing, when last read, did not name the
+    /// model. A model the owner set something on stays in the catalogue
+    /// with what was last listed; one the listing alone offered leaves it.
+    /// The gateway reports it; a save ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub missing_from_listing: bool,
+    /// Whether the provider's listing alone offers the model, with nothing
+    /// set on it of its own. Saved unchanged, such a model is not written
+    /// to the configuration, and it leaves the catalogue when the listing
+    /// drops it. The gateway reports it; a save ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub from_listing: bool,
+}
+
+fn model_offered_by_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -598,12 +868,15 @@ pub struct SaveSettingsRequest {
     pub runtime: RuntimeSettingsUpdate,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+/// One model a provider's listing names, by the provider's own id for it,
+/// with what the listing declares about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct DiscoveredModel {
     pub id: String,
-    pub name: String,
-    pub context_window: Option<u32>,
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub listed: ListedCapabilities,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
@@ -631,6 +904,17 @@ pub struct ModelCapabilitiesDraft {
     pub model_id: String,
     #[serde(default)]
     pub effort: Option<EffortCapability>,
+    /// The request fields the row names for its effort, if it names any.
+    #[serde(default)]
+    pub effort_parameters: Option<EffortParameters>,
+    /// The effort control the provider's model listing declares for the
+    /// row, which applies where the row declares none.
+    #[serde(default)]
+    pub listed_effort: Option<EffortCapability>,
+    /// The request fields the provider's model listing declares for the
+    /// row's effort, which apply where the row names none.
+    #[serde(default)]
+    pub listed_effort_parameters: Option<EffortParameters>,
 }
 
 /// What a turn on the provider does with each model row.
@@ -651,9 +935,15 @@ pub struct ProviderCapabilitiesResponse {
     /// Whether the provider's adapter can carry images at all, and so
     /// whether a row may be set to read them.
     pub carries_images: bool,
-    /// Whether a model on the provider reads images, where its row sets
-    /// nothing.
+    /// Whether a model on the provider reads images, where neither its row
+    /// nor the provider's model listing says.
     pub reads_images: ProtocolDefault,
+    /// Whether a model on the provider takes tools, where neither its row
+    /// nor the provider's model listing says.
+    pub supports_tools: ProtocolDefault,
+    /// Whether the provider's adapter can put a row's effort level and
+    /// on/off switch under fields of the row's choosing.
+    pub carries_effort_parameters: bool,
 }
 
 /// The answer a provider's protocol gives a model that sets nothing of its
@@ -674,6 +964,53 @@ pub struct RestartStatusResponse {
 
 #[cfg(test)]
 mod tests {
+    /// A switch may not share the field the level goes in, whether the
+    /// model names that field or the level takes Chat Completions' own.
+    #[test]
+    fn a_switch_in_the_level_field_is_refused() {
+        use super::{EffortParameters, ParameterPlacement, RequestParameter};
+        let field = |key: &str, placement| RequestParameter {
+            key: key.to_owned(),
+            placement,
+        };
+        let refused = |parameters: EffortParameters| {
+            parameters
+                .validate()
+                .expect_err("the switch would overwrite the level")
+        };
+        refused(EffortParameters {
+            level: None,
+            switch: Some(field("reasoning_effort", ParameterPlacement::Body)),
+            ..EffortParameters::default()
+        });
+        refused(EffortParameters {
+            level: Some(field("strength", ParameterPlacement::ChatTemplateKwargs)),
+            switch: Some(field("strength", ParameterPlacement::ChatTemplateKwargs)),
+            ..EffortParameters::default()
+        });
+        assert!(
+            EffortParameters {
+                level: None,
+                switch: Some(field(
+                    "reasoning_effort",
+                    ParameterPlacement::ChatTemplateKwargs
+                )),
+                ..EffortParameters::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            EffortParameters {
+                level: Some(field("strength", ParameterPlacement::ChatTemplateKwargs)),
+                switch: Some(field("reasoning_effort", ParameterPlacement::Body)),
+                ..EffortParameters::default()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
     #[test]
     fn delegation_depth_schema_requires_at_least_one() {
         let schema = serde_json::to_value(schemars::schema_for!(super::SessionsConfig)).unwrap();
