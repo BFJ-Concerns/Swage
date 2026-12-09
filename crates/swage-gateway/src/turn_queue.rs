@@ -390,6 +390,7 @@ async fn drain_claimed(
                 .map(|message| message.origin)
                 .unwrap_or(MessageOrigin::User),
             reply_request: None,
+            step_failure_plan: None,
         };
         Box::pin(crate::turn::process_turn_with_composition_and_focus(
             state,

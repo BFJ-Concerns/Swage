@@ -105,7 +105,7 @@ Three API routes support this:
 |---|---|---|
 | `/api/memory/pages?topic_id=` | GET | List every page in one scope (`MemoryPageListResponse`: `scope`, `pages[]` each with `reference` and `summary`) |
 | `/api/memory/page?reference=&topic_id=` | GET | Read one page whole (`MemoryPageResponse`: `reference`, `summary`, `body`) |
-| `/api/memory/instructions` | POST | Instruct the curator (`MemoryInstructionRequest`: `scope`, `instruction`) → `MemoryInstructionResponse`: `reply`, `pages_changed[]` (each a `MemoryPageResponse`), `curator_session_id`, `turn_id` |
+| `/api/memory/instructions` | POST | Instruct the curator (`MemoryInstructionRequest`: `scope`, `instruction`, optional `on_step_failure`) → `MemoryInstructionResponse`: `reply`, optional `step_failure_notices[]`, `pages_changed[]` (each a `MemoryPageResponse`), `curator_session_id`, `turn_id` |
 
 All three routes are in the client route manifest. The scope selector
 (`MemoryScopeSelector`) is `General` or `Topic { topic_id }`: absent
@@ -131,7 +131,20 @@ fragment's message into view on load and outlines it.
 
 The operator history pane reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
-(`GET /api/operator/audit-events`).
+(`GET /api/operator/audit-events`). The audit API returns complete JSON
+metadata, including inline data URLs. Every Rust audit writer goes through
+`insert_audit_event_at` (`crates/swage-storage/src/sqlite/audit.rs`),
+directly with the time of the change it records or through
+`insert_audit_event`, which stamps the current time. The writer masks registered secrets and then shares base64 data URL payloads of at
+least 4 KiB by SHA-256 digest (`audit_payloads`), recording each
+reference's position and masked media type (`audit_payload_refs`) in the
+same transaction. It keeps an event inline instead when taking a body out
+would leave text the column's masking trigger would change. The schema's
+triggers (tool-call settlement and delivery included) insert into
+`audit_events` directly and stay inline whatever their size; the column's
+masking trigger covers them. Deleting a session removes its events, and the
+store removes a payload when its last event reference is deleted.
+Archiving a session retains its events.
 
 A configuration change names each setting it altered (`changes`, a list of
 `SettingChange`: the setting's `path` in the entity's recorded state, its
@@ -1277,8 +1290,12 @@ A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. In `MessageView`,
 `tool_calls` appear on assistant messages, including a partial reply.
 If the turn has no assistant message, the last message carries the
-calls. The last message carries `failure_message` when present.
-A failed turn offers **Retry** in the web UI.
+calls. The last message carries `failure_message` when present, including
+the reason a required step failed. `step_failure_notices` carries reasons
+that were shown while taking the site's normal fallback. The last
+assistant reply carries them, or the last turn message if there is no
+assistant reply. The web UI renders both fields as text and offers
+**Retry** on a failed turn.
 
 Failed shell commands and workflow runs show as failed on their tool rows,
 both during the turn and after reload.
@@ -1379,14 +1396,33 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     failure fails the pass. `memory_curated` records `curator`
     `{filler, served, fallback}`.
 
+  `StepFailurePlan` binds the caller's choices to a captured graph
+  revision. It accepts the IDs of live added steps and rejects body and
+  unknown IDs. `TurnInput.step_failure_plan` carries it independently of
+  plugin invocation context. The fresh-reply and curator instruction
+  entry points accept those choices as `on_step_failure` with values
+  `report` (notice and ordinary fallback) or `stop` (notice and
+  `Failed`). A plan applies only to the reply it starts and only to
+  visited steps. The curator's before and after steps run on its own
+  pass. When an after step stops the pass, the record keeps the answer
+  that led to it and any memory writes.
+
   Each visit is recorded as a `turn_graph_step` audit event with the
-  revision, `site`, step, implementation, outcome and the input the step
-  received. A plugin step reads a secret its serving revision is granted
-  through `swage.readSecret`, as a slot body does, with each delivery
-  recorded; an ungranted secret is refused. After reading a secret, a
+  revision, `site`, step (with `placed_by` for a plugin's placement),
+  implementation, outcome, input and result. For failures the event records `failure_action`, `reported`,
+  `stopped` and `notice`; `reported` is true once the turn's storage
+  accepted the write under either action. The shared step recorder uses
+  `StepFailure::told` for public reasons, masks registered secret values,
+  and supplies a generic reason for a host failure. Under `report` the
+  turn appends the reason to `step_failure_notices`; under `stop` it
+  writes the reason to `failure_message` instead, unless the turn already
+  carries one, which stands; the visit's `notice` then holds the step's
+  reason while the turn keeps the earlier one.
+  A plugin step reads a secret its serving revision is granted through
+  `swage.readSecret`, as a slot body does, with each delivery recorded.
+  An ungranted secret is refused. After reading a secret, a
   step before `tool_dispatch` must return the call unchanged, and a step
-  after `model_call` must keep the reply's `tool_calls`. A slot filler's `swage.complete` with no model goes to the
-  serving turn's model, a delegated agent's included. Workers of a
+  after `model_call` must keep the reply's `tool_calls`. Workers of a
   workflow run that a session starts, and of the workflows it composes,
   run under that session's permission preset. Stopping the turn cancels a
   step's workflow run. That run records the step (`graph_step`), and its
@@ -1416,17 +1452,40 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
+- A plugin places itself through its manifest's `[graph]` table
+  (`swage_plugin::manifest::GraphDeclaration`): `[[graph.steps]]`
+  `{id, slot, position}`, `position` `before` or `after` and `id` one of its
+  `provides.slots`; `[[graph.hooks]]` `{point, mode}`, at a point it
+  provides a hook whose declared mode allows `mode`. Never a body. The
+  revision stays the owner's; `TurnGraphService::served(topic_id)` (in
+  `turn_graph/placement.rs`) is what a turn runs: the active revision with
+  every serving plugin's placements composed in, less those whose plugin
+  revision does not serve in that topic. The composition is remade when the
+  active revision or `PluginService::generation()` moves. Plugins compose in
+  name order, placements in manifest order; a placed step follows the
+  revision's own steps on its side, a placed hook the hooks at its point.
+  A live revision step with the declared ID and that plugin as filler, or a
+  revision hook attaching that plugin at the point, takes the placement
+  over (`taken_by_revision`); a step ID the revision uses otherwise,
+  including in a shadow branch, refuses it; `declined_placements` (plugin names) declines a plugin's placements.
+  Each placement is validated as the graph with it added, holding only
+  placed steps and hooks to what is installed; a failure refuses that one
+  placement with the reason. Placed elements carry `placed_by`
+  `{plugin, revision}`; a proposed revision carrying `placed_by` is
+  refused. Each change is one `turn_graph_placements_changed` audit event
+  (`placements`, `changed`, `withdrawn`), seeded from the last one at
+  load so a restart that changes nothing records nothing.
 
 See the [client schema](../crates/swage-protocol/schema/client.json)
 (`$defs.ProposeTurnGraphRequest`).
 
 | Request | Response and behaviour |
 |---|---|
-| `GET /api/turn-graph` | `TurnGraphResponse` with the active revision number and all recorded revisions. |
+| `GET /api/turn-graph` | `TurnGraphResponse` with the active revision number, all recorded revisions, `placements` (each `DeclaredPlacement`: `source`, `placement`, `outcome`, `since`) and `composed`, the active revision with the placements added. |
 | `POST /api/turn-graph/revisions` | Send `ProposeTurnGraphRequest` (`{graph}`). The gateway validates and records the candidate. A valid candidate becomes active. An invalid candidate returns a `TurnGraphRevision` with `activation: "failed"` and `failure`. |
 | `GET /api/turn-graph/revisions/{revision}` | Read one `TurnGraphRevision`. |
 | `POST /api/turn-graph/revisions/{revision}/activate` | Revalidate and activate a recorded revision. If validation fails, return a new failed revision and keep the active revision. |
-| `GET /api/turn-graph/diff/{from}/{to}` | Return a `TurnGraphDiff` of steps, hook attachments and branches. |
+| `GET /api/turn-graph/diff/{from}/{to}` | Return a `TurnGraphDiff` of steps, hook attachments, branches and declined placements. |
 
 Revision numbers are unsigned 32-bit integers. A malformed revision number
 returns 422 and an unknown revision returns 404. Wire types are defined in
@@ -1592,6 +1651,12 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 `session_permission_preset` and `plugin_settings`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
+### Plugins
+
+| Tool | Use |
+|---|---|
+| `plugin_package` | `tool/plugin_package/` — `list`; `install` with `source_path`; `enable` or `disable` with `plugin`; each change takes `scope` (`topic`, `install`, or `none` for an install that enables nothing) and `topic_id`, and with no `scope` applies to the session's topic, or the install for a session in the general scope. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+
 ### Session and memory
 
 | Tool | Use |
@@ -1668,13 +1733,55 @@ Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 `PluginTool` wrapper). A plugin is a package directory with a `plugin.toml`
 manifest and either a script or a `[process]`; the manifest declares the tools it provides, the host
 grants it needs, the secrets it holds and the function it is a variant of.
-Installing (`POST /api/plugins`, Settings → Plugins) copies the package under
-`<data root>/plugins/<name>/<revision>/`, records the revision and
-registers the tools beside the built-ins. A script plugin loads in a V8
-isolate during installation. A process plugin initialises a broker and
-starts its process on each session's first call. A scope that does not enable
-the plugin (`PUT /api/plugins/{name}/enablement`, per install or topic) has
-them withheld at the turn. The script's `swage.callTool` runs through the
+Installing (`POST /api/plugins`, Settings → Plugins, or the `plugin_package`
+tool, all through `plugin::installation`) uses the next number
+after the highest saved revision for the package's name. The gateway copies
+the package to a fresh directory under `<data root>/plugins/<name>/` before
+recording the revision and registering its tools. If the copy, load or
+revision write fails, the gateway tries to remove the attempted copy and never
+writes into an existing package. The `plugin_installed` audit event records
+both `installed_from` and the `install_dir` the revision runs from. The
+install then enables the plugin as the
+request's `enable` says (`PluginInstallEnablement`: `install`, the HTTP
+default; `topic` with `topic_id`; `unchanged`). A topic that does not exist
+refuses the request before the install; an enabling that fails after the
+install is `PluginServiceError::Incomplete`, the install standing.
+
+`GET /api/plugins` includes plugins with only inactive revisions. For those
+plugins, `service.state` is `inactive`, the top-level revision metadata
+describes the newest saved revision, and the plugin offers no capabilities.
+The gateway returns 409 for revision-specific requests while the plugin is
+inactive, including settings, secret bindings and reply control calls. An
+install of the same name activates a new revision using the saved enablement
+choices.
+
+A script plugin loads in a V8 isolate during installation. A process plugin
+initialises a broker and starts its process on each session's first call. A
+scope that does not enable the plugin (`PUT /api/plugins/{name}/enablement`,
+per install or topic) has them withheld at the turn. Every `PluginSummary`
+the routes and the tool return carries `placements`: the manifest's
+`[graph]` declarations in order, each with the `PlacementOutcome` the turn
+graph's composition reached for it (`installation::with_placements` pairs
+them in order), or none while the plugin is enabled nowhere or does not
+load.
+
+`plugin_package` installs and enablements are `CallEffect::Admit`: they
+bring in code the turn's sandbox cannot confine, so a session that reviews
+calls holds them for approval even in a sandboxed turn. A disablement is
+`CallEffect::Act`, reviewed like any other change. Unattended turns and
+sessions that skip questions hold none of them. `source_path` resolves
+through `resolve_context_path`, or through the root a remembered read answer
+opens (`question::remembered_location_root`); any other place is refused
+with `InvalidParameters`, naming no more of the filesystem than the request
+did, and the note says the install will be refused. The tool raises no
+`RequiresLocationApproval`: a place granted after the install's question
+would let the install read a package the question never showed.
+`Tool::approval_note` reads the package there (or the installed plugin,
+without composing the turn graph) and puts its name, version, profile,
+grants, tools, hooks, placements, secrets and target scope beneath an
+install or enable question. `ToolDispatcher::approval_prompt` builds that question for the
+agent loop and the nested tool runtime alike, through the execution
+strategy, so a gateway tool's note reads `AppState`. The script's `swage.callTool` runs through the
 turn's own dispatcher as a nested call, so a plugin's effects meet the same
 permission, approval and audit gates as the model's. A package whose tool
 takes a built-in tool's name (`PROTECTED_NAMES`, or any tool the dispatcher
@@ -1684,8 +1791,9 @@ registers as built in) is refused at install, the refusal naming the tool.
 
 `plugin.toml` (`swage_plugin::PluginManifest`, unknown fields refused):
 `name` (`[a-z0-9-]+`), `version`, `description`, exactly one of `script` or
-`[process]`, `grants`, `secrets`, `variant_of`, `[limits]` and
-`[provides]`. `[limits]`: `heap_mib` (default 64, at least 4) and
+`[process]`, `grants`, `secrets`, `variant_of`, `[limits]`, `[provides]`
+and `[graph]` (the steps and hooks it places in the turn graph; see the
+turn graph's placement rules). `[limits]`: `heap_mib` (default 64, at least 4) and
 `continuous_execution_secs` (default 5); an isolate crossing one is
 terminated, recorded as `plugin_terminated`, and restarts on its next call.
 `[process]`: `command` (relative to the package), `args`, `idle_secs`
@@ -1703,9 +1811,19 @@ whose grant is absent is not defined:
 Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
 when the plugin has the `tools` grant.
 
+`swage.complete` takes a catalogue key or unique alias in `model`. The
+gateway uses the named entry's provider, credential and upstream model ID.
+An unknown or ambiguous name is refused before any request is sent.
+Codex App Server entries have no completion adapter.
+Omitting `model` uses the model and provider serving the conversation.
+The succession slot receives the catalogue key in its request's `model`
+field. A completion's reply reports the provider-facing model ID, and its
+`plugin_completion` audit event records the resolved `model_key` and
+`provider_id`.
+
 `swage.model()` needs no grant: `PluginHost::model` answers a
 `SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
-in a slot, step or hook serving a turn (`ServingTurn::session_model`),
+in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
 host), and in a reply control or plugin tool (the conversation's
 `ResolvedConfig::session_model()`; a tool called with no conversation
@@ -1761,18 +1879,68 @@ and sends nothing. A translation that throws is a `ProviderAnomaly`. A
 completion a plugin requests through `swage.complete` cannot be served by
 that plugin's own adapter and is refused.
 
+### Plugin conversation position
+
+`PluginCallContext.conversation_position` projects to
+`context.conversationPosition` for script handlers and process tool invocations.
+The turn coordinator and delegated turn assembler capture it from the
+selected thread before invoking plugins. The position travels with the graph
+context and the bound tool registry. Provider translations and curation
+calls omit it.
+
+`priorAssistantReplies` counts stored assistant reply rows in replay history
+on the retained prefix. `priorCompactedTurns` counts the distinct earlier
+turns represented in that history whose context snapshots record removal
+of history messages. The storage transaction that writes the snapshot
+keeps the compaction fact with its turn. Branch creation carries it with
+every retained turn record, whether or not the turn's reply survives the
+cut. Edits, Ask again and `fresh_reply` count from the new branch's prefix.
+Retry on a failed turn resends on the same thread, so the failed turn's
+stored partial reply counts. A reply control reads the prefix before its
+target reply's turn, or before the reply for a row with no turn. Its own
+`swage.callTool` cannot name a plugin tool, but a plugin tool reached
+through a tool it calls, such as a `python_execute` program's nested call,
+sees the same position.
+
+The trail records the served counts in `conversation_position_recorded`
+for turns and `plugin_reply_control_started` for reply controls. The turn
+event is a reconstructive record: if it cannot be written, the turn
+records a `turn_record_degraded` gap naming `conversation_position` and
+goes on serving the position. If that gap cannot be written either, the
+turn fails, and its failure names the lost position record.
+
 ### Reply controls and plugin settings
 
 | Route | Body | Errors |
 |---|---|---|
-| `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
-| `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
+| `GET /api/plugins/{name}/settings/{section}` | Optional `?key=<catalogue-key>` → `PluginSettingsSectionValues` (`revision`, `values`, `overridden` for a key) | 404 unknown plugin, 422 unknown section or invalid target |
+| `PUT /api/plugins/{name}/settings/{section}` | Same query. `SavePluginSettingsSection` (`revision`, complete `values` object or null to clear an override) → `PluginSettingsSectionValues` | 409 stale plugin revision, 422 invalid target or values |
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
 
 A setting's type follows its `default` (`PluginSettingValue`: text,
-boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
-`{name}/{section}`. Every isolate handler receives the resolved values as
-`context.settings[section][field]`.
+boolean, `i32`). A section without `varies_by` has one shared value per
+field. A section with `varies_by = "model"` has defaults and can override
+them by exact key from the installation's model catalogue. An omitted
+`key` addresses the defaults. The HTTP handlers and `plugin_settings`
+tool share the same validation and save path. The tool's `list` names each
+section's dimension when declared and returns the configured model keys
+in `keys.model`.
+
+SQLite keys settings by plugin, section, dimension and catalogue key.
+A save or reset and its `configuration_change` event commit together.
+The audit entity is `plugin_settings` `{name}/{section}` for defaults or
+`{name}/{section}/{dimension}/{key}` for an override. Catalogue saves
+discard removed models' overrides. Startup also discards overrides for
+keys absent from the catalogue. Each discard has an audit event. A model
+re-added under the same key starts on the section defaults.
+
+`PluginRuntime` snapshots `context.settings[section][field]` on admission
+to the isolate queue. It resolves each field using the first compatible
+value from the override, saved section default and manifest default.
+Model overrides use the same catalogue key as the invocation host's
+`swage.model()` answer, including the selected key of a delegated turn.
+A host without a single catalogue model uses the section defaults.
+Provider adapter calls also use those defaults.
 
 `plugin::reply_control::invoke` runs the handler on a spawned task, so a
 dropped request does not end it. The handler receives `{ content, text }`
@@ -1784,7 +1952,7 @@ action's question (`approval_required` names `reply_action` with
 routes and remembered scopes.
 
 A handler returns `ReplyControlResult` (`message`, optional `fresh_reply`
-with `data`). With `fresh_reply`, once the handler has finished,
+with `data` and `on_step_failure`). With `fresh_reply`, once the handler has finished,
 `plugin/reply_control/fresh_reply.rs` branches just before the person's
 request the reply answered (`before: true`, as "Ask again") and starts an
 attended turn there that sends it again, its text as submitted. The turn's
@@ -1794,7 +1962,8 @@ attended turn there that sends it again, its text as submitted. The turn's
 `context.replyRequest`, only to that plugin's hooks, slots and steps. It is
 refused, leaving no branch, while the session's turn slot is claimed or
 queued input stands, and for a reply whose turn has no person-authored
-request; the control then fails (`runtime_error`) with the handler's
+request. An invalid step ID in `on_step_failure` also refuses the reply
+before a branch is opened. The control then fails (`runtime_error`) with the handler's
 message and the reason. The web client opens `started_reply.branch` through
 the conversation store's `openBranch`. Audit events, all with the session:
 

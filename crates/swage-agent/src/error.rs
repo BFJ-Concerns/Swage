@@ -23,6 +23,9 @@ pub enum AgentError {
     #[error("hook '{hook}' blocked: {reason}")]
     HookBlocked { hook: String, reason: String },
 
+    #[error("{0}")]
+    RequiredStepFailed(String),
+
     #[error("compaction failed: {0}")]
     CompactionFailed(String),
 
@@ -79,7 +82,7 @@ impl AgentError {
             AgentError::StorageFailed(e) => e.is_retriable(),
             AgentError::ToolFailed(e) => e.is_retriable(),
             AgentError::HookBlocked { .. } => false,
-            AgentError::CompactionFailed(_) => false,
+            AgentError::CompactionFailed(_) | AgentError::RequiredStepFailed(_) => false,
             AgentError::SessionNotFound(_) => false,
             AgentError::SessionAccessDenied { .. } => false,
             AgentError::ThreadNotFound(_) => false,

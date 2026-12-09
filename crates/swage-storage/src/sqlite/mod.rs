@@ -3,6 +3,7 @@ pub mod agent_message;
 pub mod approval;
 pub mod attachment;
 pub mod audit;
+mod audit_payloads;
 pub mod channel_link;
 pub mod channel_queue;
 pub mod citation;

@@ -82,6 +82,7 @@ async fn captured_direct_and_shared_hooks_keep_their_veto_until_disabled() {
             point: HookPoint::ToolCall,
             mode: HookMode::Veto,
             function,
+            placed_by: None,
         };
         let directory = root.path().join(name);
         install(&state, &directory, 1, &attachment,
@@ -194,6 +195,7 @@ async fn a_stopped_hook_settles_its_scoped_completion_against_the_turn() {
         point: HookPoint::TurnStart,
         mode: HookMode::Observe,
         function: None,
+        placed_by: None,
     };
     install(
         &state,
@@ -312,6 +314,7 @@ async fn a_hook_answer_of_the_wrong_shape_is_recorded_with_what_was_wrong() {
             point: HookPoint::ToolCall,
             mode: HookMode::Rewrite,
             function: None,
+            placed_by: None,
         };
         install(
             &state,

@@ -81,6 +81,18 @@ pub trait ToolExecutionStrategy: Send + Sync {
         Ok(())
     }
 
+    /// The tool's note for a person asked to allow a call
+    /// (`Tool::approval_note`), given the context the call would execute
+    /// under.
+    async fn approval_note(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Option<String> {
+        tool.approval_note(params, ctx).await
+    }
+
     /// Execute the tool with the given parameters and context.
     async fn execute(
         &self,
@@ -315,6 +327,35 @@ impl ToolDispatcher {
     ) -> Option<String> {
         let tool = self.registry.get(tool_name)?;
         crate::tool::display_summary(&tool.display_hints(), arguments)
+    }
+
+    /// The question a person is asked before a held call of `tool_name`
+    /// with `arguments` runs: the standard line, `qualifier` after the tool's
+    /// name where the call needs telling apart, and the tool's note on what
+    /// the call would act on (`Tool::approval_note`) beneath it.
+    pub async fn approval_prompt(
+        &self,
+        tool_name: &str,
+        qualifier: Option<&str>,
+        arguments: &Value,
+        ctx: &dyn ToolContext,
+    ) -> String {
+        let mut prompt = format!("Approval required to execute tool: {tool_name}");
+        if let Some(qualifier) = qualifier {
+            prompt.push_str(&format!(" ({qualifier})"));
+        }
+        let note = match self.registry.get(tool_name) {
+            Some(tool) => match &self.execution_strategy {
+                Some(strategy) => strategy.approval_note(tool.as_ref(), arguments, ctx).await,
+                None => tool.approval_note(arguments, ctx).await,
+            },
+            None => None,
+        };
+        if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
+            prompt.push_str("\n\n");
+            prompt.push_str(note.trim());
+        }
+        prompt
     }
 
     /// Decide each call under the session's preset, within the grants.
@@ -960,6 +1001,67 @@ mod tests {
     }
 
     // -- Permission gate -----------------------------------------------------
+
+    #[tokio::test]
+    async fn approval_prompt_carries_the_tool_s_note_beneath_the_question() {
+        /// Describes what a call would act on for the person asked.
+        struct NotingTool;
+
+        #[async_trait]
+        impl Tool for NotingTool {
+            fn name(&self) -> &str {
+                "noting"
+            }
+
+            fn description(&self) -> &str {
+                "Acts on a named thing."
+            }
+
+            fn parameters(&self) -> Value {
+                json!({"type": "object", "properties": {"thing": {"type": "string"}}})
+            }
+
+            async fn approval_note(
+                &self,
+                params: &Value,
+                _ctx: &dyn ToolContext,
+            ) -> Option<String> {
+                params["thing"]
+                    .as_str()
+                    .map(|thing| format!("It would act on {thing}."))
+            }
+
+            async fn execute(
+                &self,
+                params: Value,
+                _ctx: &dyn ToolContext,
+            ) -> Result<Value, ToolError> {
+                Ok(params)
+            }
+        }
+
+        let dispatcher =
+            ToolDispatcher::allow_all([Arc::new(NotingTool) as Arc<dyn Tool>, Arc::new(EchoTool)]);
+        assert_eq!(
+            dispatcher
+                .approval_prompt("noting", None, &json!({"thing": "the garden"}), &ctx())
+                .await,
+            "Approval required to execute tool: noting\n\nIt would act on the garden."
+        );
+        // No note: the question alone, with any qualifier after the name.
+        assert_eq!(
+            dispatcher
+                .approval_prompt("noting", Some("nested tool call"), &json!({}), &ctx())
+                .await,
+            "Approval required to execute tool: noting (nested tool call)"
+        );
+        assert_eq!(
+            dispatcher
+                .approval_prompt("echo", None, &json!({"text": "hi"}), &ctx())
+                .await,
+            "Approval required to execute tool: echo"
+        );
+    }
 
     #[tokio::test]
     async fn dispatch_ungranted_require_approval_tool_returns_not_allowed() {

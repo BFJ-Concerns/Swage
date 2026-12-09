@@ -62,6 +62,11 @@ pub struct FreshReply {
     #[serde(default)]
     #[ts(type = "unknown")]
     pub data: serde_json::Value,
+    /// How this reply handles failures of named added steps in its graph.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub on_step_failure:
+        std::collections::BTreeMap<String, crate::client::turn_graph::StepFailureAction>,
 }
 
 /// The roles a message written as text takes: in a request to
@@ -97,6 +102,7 @@ pub struct PluginCompletionMessage {
 #[ts(optional_fields = nullable)]
 pub struct PluginCompletionRequest {
     pub messages: Vec<PluginCompletionMessage>,
+    /// Catalogue key or unique alias. Omit to use the conversation's model.
     pub model: Option<String>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,

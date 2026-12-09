@@ -1,5 +1,5 @@
 import type { OfferedReplyControl } from "../protocol/OfferedReplyControl";
-import type { PluginSettingsSectionValues } from "../protocol/PluginSettingsSectionValues";
+import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
 import type { PluginSummary } from "../protocol/PluginSummary";
 import type { ReplyControlOutcome } from "../protocol/ReplyControlOutcome";
 import * as generated from "../protocol/client";
@@ -12,10 +12,11 @@ export async function listPlugins(): Promise<PluginSummary[]> {
 
 /**
  * Install the package at `sourcePath` (a directory on the gateway's host
- * holding `plugin.toml`); an installed name takes a new revision.
+ * holding `plugin.toml`) and enable it where `enable` says; an installed
+ * name takes a new revision.
  */
-export async function installPlugin(sourcePath: string): Promise<PluginSummary> {
-  return generated.installPlugin({ source_path: sourcePath });
+export async function installPlugin(sourcePath: string, enable: PluginInstallEnablement): Promise<PluginSummary> {
+  return generated.installPlugin({ source_path: sourcePath, enable });
 }
 
 /** Enable or disable a plugin for the install (`topicId` null) or one topic. */
@@ -30,25 +31,8 @@ export async function setPluginEnablement(
 export const setPluginSecretBinding = generated.setPluginSecretBinding;
 export const listPluginSecrets = generated.listSecrets;
 
-/** A plugin settings section's values, with the plugin revision serving. */
-export async function getPluginSettingsSection(
-  name: string,
-  section: string,
-): Promise<PluginSettingsSectionValues> {
-  return generated.getPluginSettingsSection(name, section);
-}
-
-/**
- * Replace a plugin settings section's values, edited against `values.revision`;
- * the gateway refuses a stale revision or a value outside the declaration.
- */
-export async function savePluginSettingsSection(
-  name: string,
-  section: string,
-  values: PluginSettingsSectionValues,
-): Promise<PluginSettingsSectionValues> {
-  return generated.savePluginSettingsSection(name, section, values);
-}
+export const getPluginSettingsSection = generated.getPluginSettingsSection;
+export const savePluginSettingsSection = generated.savePluginSettingsSection;
 
 export type AvailableReplyControl = OfferedReplyControl;
 

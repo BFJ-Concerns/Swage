@@ -216,6 +216,7 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
 /// plugin's grant, and no session tools — a slot runs before they exist.
 struct SlotHost {
     state: Arc<AppState>,
+    config: Arc<swage_config::ResolvedConfig>,
     lifetime: InvocationLifetime,
     caller: CompletionCaller,
     provider: Option<Arc<dyn LlmProvider>>,
@@ -235,11 +236,15 @@ impl PluginHost for SlotHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        let provider = self
-            .provider
-            .clone()
-            .unwrap_or_else(|| self.state.active_provider());
-        completion::complete(&self.state, &self.lifetime, &self.caller, provider, request).await
+        completion::complete(
+            &self.state,
+            Arc::clone(&self.config),
+            &self.lifetime,
+            &self.caller,
+            self.provider.clone(),
+            request,
+        )
+        .await
     }
 
     async fn model(&self) -> Result<SessionModel, HostCallFailure> {
@@ -283,9 +288,7 @@ struct TurnScope {
     location: Option<String>,
     topic_id: Option<Uuid>,
     turn_id: Option<Uuid>,
-    default_model: Option<String>,
-    /// What `swage.model()` answers for the turn.
-    session_model: Option<SessionModel>,
+    config: Arc<swage_config::ResolvedConfig>,
     graph_revision: u32,
     stop: Option<tokio_util::sync::CancellationToken>,
 }
@@ -310,10 +313,7 @@ pub(crate) struct ServingTurn {
     pub turn_id: Uuid,
     pub topic_id: Uuid,
     pub graph_revision: u32,
-    /// The provider-facing model a completion that names none is sent to.
-    pub default_model: Option<String>,
-    /// The turn's catalogue model, as `swage.model()` answers it.
-    pub session_model: Option<SessionModel>,
+    pub config: Arc<swage_config::ResolvedConfig>,
     pub stop: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -324,6 +324,35 @@ pub enum HookAction {
     Rewrite(Value),
     /// The event does not go on; the hook's reason, where it gave one.
     Veto(Option<String>),
+}
+
+use crate::turn_graph::steps::StepFailure;
+
+/// Why a summary step gave no usable notes: the plugin failed, or the
+/// model reply its notes rest on was cut, refused or filtered. The pass
+/// keeps the second as its own kind; a step around the pass reads both
+/// as the step's failure.
+enum SummaryStepFailure {
+    Plugin(StepFailure),
+    Unusable(SuccessionError),
+}
+
+impl From<SummaryStepFailure> for SuccessionError {
+    fn from(failure: SummaryStepFailure) -> Self {
+        match failure {
+            SummaryStepFailure::Plugin(failure) => Self::Summariser(failure.to_string()),
+            SummaryStepFailure::Unusable(unusable) => unusable,
+        }
+    }
+}
+
+impl From<SummaryStepFailure> for StepFailure {
+    fn from(failure: SummaryStepFailure) -> Self {
+        match failure {
+            SummaryStepFailure::Plugin(failure) => failure,
+            SummaryStepFailure::Unusable(unusable) => Self::host(unusable.to_string()),
+        }
+    }
 }
 
 impl PluginSlot {
@@ -394,6 +423,11 @@ impl PluginSlot {
             .map_err(|error| PluginError::Script(error.message))?;
         Ok(Arc::new(SlotHost {
             state: state.clone(),
+            config: self
+                .turn_scope
+                .as_ref()
+                .map(|scope| Arc::clone(&scope.config))
+                .unwrap_or_else(|| Arc::new(state.active_config())),
             lifetime,
             provider: provider.clone(),
             caller: CompletionCaller {
@@ -401,15 +435,11 @@ impl PluginSlot {
                 name: name.to_owned(),
                 turn_id,
                 parent_call_id: None,
-                default_model: self
-                    .turn_scope
-                    .as_ref()
-                    .and_then(|scope| scope.default_model.clone()),
             },
             session_model: self
                 .turn_scope
                 .as_ref()
-                .and_then(|scope| scope.session_model.clone()),
+                .and_then(|scope| scope.config.session_model()),
         }))
     }
 
@@ -419,8 +449,7 @@ impl PluginSlot {
             location: None,
             topic_id: Some(turn.topic_id),
             turn_id: Some(turn.turn_id),
-            default_model: turn.default_model.clone(),
-            session_model: turn.session_model.clone(),
+            config: Arc::clone(&turn.config),
             graph_revision: turn.graph_revision,
             stop: turn.stop.clone(),
         }));
@@ -442,18 +471,20 @@ impl PluginSlot {
         }
     }
 
-    /// The succession slot: the summariser's request — the completion the
-    /// provider would get, as `{ messages, model, max_tokens, temperature }`
-    /// — goes to the plugin, which answers `{ summary }`. Each completion
+    /// The succession slot takes the summary request as
+    /// `{ messages, model, max_tokens, temperature }`, with the catalogue
+    /// key in `model`, and answers `{ summary }`. Each completion
     /// the plugin asks for is appended to `calls` with its request and the
     /// text that came back, and a summary written while one was cut at its
     /// output limit, refused or filtered fails the pass with that reason.
     pub async fn summarise(
         &self,
         completion: CompletionRequest,
+        model_key: Option<&str>,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
-        let input = succession::summary_request_record(&completion);
+        let mut input = succession::summary_request_record(&completion);
+        input["model"] = json!(model_key);
         let output = self
             .invoke_summary_step(
                 "succession",
@@ -462,7 +493,8 @@ impl PluginSlot {
                 calls,
                 self.summary_host("succession")?,
             )
-            .await?;
+            .await
+            .map_err(SuccessionError::from)?;
         let summary: swage_protocol::plugin::isolate::SuccessionSummary =
             serde_json::from_value(output).map_err(|error| {
                 SuccessionError::Summariser(format!("{}: invalid summary: {error}", self.plugin))
@@ -482,10 +514,13 @@ impl PluginSlot {
         input: &Value,
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
-    ) -> Result<Value, SuccessionError> {
-        let host = self.summary_host(function)?;
+    ) -> Result<Value, StepFailure> {
+        let host = self
+            .summary_host(function)
+            .map_err(|error| StepFailure::host(error.to_string()))?;
         self.invoke_summary_step(function, input, model, calls, host)
             .await
+            .map_err(StepFailure::from)
     }
 
     /// An added step's transform at a site other than succession: the
@@ -500,7 +535,6 @@ impl PluginSlot {
         function: &str,
         input: &Value,
     ) -> Result<StepReturn, crate::turn_graph::steps::StepFailure> {
-        use crate::turn_graph::steps::StepFailure;
         let host = self
             .invocation_host("slot", function)
             .map_err(|error| StepFailure::host(format!("{}: {error}", self.plugin)))?;
@@ -513,22 +547,22 @@ impl PluginSlot {
             .runtime
             .invoke_slot(function, input, &self.context, host)
             .await
-            .map_err(|error| {
-                self.note_failure(function, &error);
-                let recorded = format!("{}: {error}", self.plugin);
-                match error {
-                    // What the script threw is its message, every line of
-                    // it; the stack beneath it stays in the record.
-                    swage_plugin::PluginError::Script(thrown) => {
-                        StepFailure::told(recorded, thrown_reason(&thrown))
-                    }
-                    _ => StepFailure::host(recorded),
-                }
-            })?;
+            .map_err(|error| self.step_failure(function, error))?;
         Ok(StepReturn {
             value,
             read_secret: read_secret.load(Ordering::SeqCst),
         })
+    }
+
+    fn step_failure(&self, function: &str, error: swage_plugin::PluginError) -> StepFailure {
+        self.note_failure(function, &error);
+        let recorded = format!("{}: {error}", self.plugin);
+        match error {
+            swage_plugin::PluginError::Script(thrown) => {
+                StepFailure::told(recorded, thrown_reason(&thrown))
+            }
+            _ => StepFailure::host(recorded),
+        }
     }
 
     fn summary_host(&self, function: &str) -> Result<Arc<dyn PluginHost>, SuccessionError> {
@@ -543,7 +577,7 @@ impl PluginSlot {
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
         host: Arc<dyn PluginHost>,
-    ) -> Result<Value, SuccessionError> {
+    ) -> Result<Value, SummaryStepFailure> {
         let recorder = Arc::new(CompletionRecorder {
             inner: host,
             completions: std::sync::Mutex::new(Vec::new()),
@@ -573,14 +607,12 @@ impl PluginSlot {
                     recorded.call
                 }),
         );
-        let output = output.map_err(|error| {
-            self.note_failure(function, &error);
-            SuccessionError::Summariser(format!("{}: {error}", self.plugin))
-        })?;
+        let output = output
+            .map_err(|error| SummaryStepFailure::Plugin(self.step_failure(function, error)))?;
         // Notes written from a reply cut, refused or filtered are not
         // whole: they are not handed on as though they were.
         if let Some(unusable) = fails_pass {
-            return Err(unusable);
+            return Err(SummaryStepFailure::Unusable(unusable));
         }
         Ok(output)
     }
@@ -1161,7 +1193,7 @@ pub(crate) async fn hooks_for_turn(
         provider,
         stop,
     } = *turn;
-    let default_model = config.default_model_id();
+    let config = Arc::new(config.clone());
     let mut hooks = TurnHooks::default();
     let session_id = context.session_id.parse().ok();
     let attribution = session_id.map(|session_id| CompletionAttribution {
@@ -1202,8 +1234,7 @@ pub(crate) async fn hooks_for_turn(
                 topic_id,
                 turn_id,
                 graph_revision: graph.revision,
-                default_model: (!default_model.is_empty()).then(|| default_model.to_owned()),
-                session_model: config.session_model(),
+                config: Arc::clone(&config),
                 stop: stop.cloned(),
             }));
             hooks.attached.push((attachment.mode, slot));
@@ -1417,6 +1448,7 @@ pub fn slot_context(
         agent_id: agent_id.to_owned(),
         call_id: None,
         working_directory: working_directory.display().to_string(),
+        conversation_position: None,
         reply_request: None,
     }
 }
@@ -1491,6 +1523,7 @@ mod tests {
             agent_id: "agent-a".into(),
             call_id: None,
             working_directory: "/work".into(),
+            conversation_position: None,
             reply_request: None,
         }
     }
@@ -1634,12 +1667,12 @@ mod tests {
         };
         let mut calls = Vec::new();
         let summary = slot
-            .summarise(completion.clone(), &mut calls)
+            .summarise(completion.clone(), Some("catalogue-model"), &mut calls)
             .await
             .expect("summarises");
         assert_eq!(summary, "Summary: the gist (2 messages)");
         let asked = host.completions.lock().unwrap().clone();
-        assert_eq!(asked[0]["model"], "m");
+        assert_eq!(asked[0]["model"], "catalogue-model");
         assert_eq!(asked[0]["messages"][1]["content"], "one");
         assert_eq!(
             calls,
@@ -1672,7 +1705,7 @@ mod tests {
         );
         let mut calls = Vec::new();
         let error = slot
-            .summarise(completion.clone(), &mut calls)
+            .summarise(completion.clone(), Some("catalogue-model"), &mut calls)
             .await
             .expect_err("cut");
         assert!(
@@ -1717,7 +1750,7 @@ mod tests {
             );
             let mut calls = Vec::new();
             let error = slot
-                .summarise(completion.clone(), &mut calls)
+                .summarise(completion.clone(), Some("catalogue-model"), &mut calls)
                 .await
                 .expect_err("a withheld summary fails the pass");
             assert_eq!(error.to_string(), expected.to_string());
@@ -1764,13 +1797,13 @@ mod tests {
             tool_definitions: Vec::new(),
         };
         let summary = slot
-            .summarise(completion.clone(), &mut Vec::new())
+            .summarise(completion.clone(), Some("catalogue-model"), &mut Vec::new())
             .await
             .expect("summarises");
         assert_eq!(summary, "the gist");
         let asked = host.completions.lock().unwrap().clone();
         assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0]["model"], "m");
+        assert_eq!(asked[0]["model"], "catalogue-model");
         assert_eq!(asked[0]["messages"][0]["content"], "Summarise.");
         assert_eq!(
             asked[0]["max_tokens"], 1024,
@@ -1809,13 +1842,18 @@ mod tests {
             COMPLETION_ATTRIBUTION
                 .scope(
                     attribution,
-                    failing_slot.summarise(completion.clone(), &mut calls),
+                    failing_slot.summarise(completion.clone(), Some("catalogue-model"), &mut calls),
                 )
                 .await
                 .expect_err("the completion yielded no summary");
             assert_eq!(*host.attribution.lock().unwrap(), Some(attribution));
             assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].model, "m");
+            let model = if failure == "the provider rejected the request" {
+                "catalogue-model"
+            } else {
+                "m"
+            };
+            assert_eq!(calls[0].model, model);
             assert_eq!(calls[0].failure_reason.as_deref(), Some(failure.as_str()));
         }
     }

@@ -44,6 +44,7 @@ it.each(["completed", "cancelled", "incomplete"] as const)(
         id: "reply-1", position: 0, thread_id: "thread-1", turn_id: "turn-1",
         role: "assistant", origin: "assistant", content: "Recorded child reply",
         timestamp: "2026-10-20T20:00:01Z", turn_state: ending, tool_calls: [],
+        ...(ending === "completed" ? { step_failure_notices: ["Preparation failed."] } : {}),
       },
     };
     streaming.handleServerEvent(reply, "child");
@@ -55,6 +56,9 @@ it.each(["completed", "cancelled", "incomplete"] as const)(
     await tick();
     expect(document.querySelectorAll(".assistant-content")).toHaveLength(1);
     expect(document.querySelector(".assistant-content")?.textContent).toContain("Recorded child reply");
+    if (ending === "completed") {
+      expect(document.querySelector(".interrupted-notice")?.textContent).toBe("Preparation failed.");
+    }
     expect(getConversation).toHaveBeenCalledTimes(1);
     await unmount(component);
     component = undefined;

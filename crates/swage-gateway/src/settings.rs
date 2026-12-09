@@ -697,7 +697,37 @@ pub async fn change_settings(
     runtime.apply(&mut runtime_config.runtime);
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
+    // Settle any earlier cleanup failure before admitting a key again.
+    if runtime_config
+        .models
+        .entries
+        .keys()
+        .any(|key| !previous_config.models.entries.contains_key(key))
+    {
+        state
+            .plugins
+            .prune_model_settings(&previous_config.models)
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!(
+                    "Could not discard settings for removed models: {error}"
+                ))
+            })?;
+    }
     write_config_atomically(&path, &body).await?;
+    let cleanup = if previous_config
+        .models
+        .entries
+        .keys()
+        .any(|key| !runtime_config.models.entries.contains_key(key))
+    {
+        state
+            .plugins
+            .prune_model_settings(&runtime_config.models)
+            .await
+    } else {
+        Ok(())
+    };
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
     let mut failed_credentials = Vec::new();
@@ -781,6 +811,9 @@ pub async fn change_settings(
             .broadcast
             .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     }
+    cleanup.map_err(|error| ApiError::internal(format!(
+        "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
+    )))?;
     if !failed_credentials.is_empty() {
         return Err(ApiError::new(
             swage_protocol::client::error::ErrorCode::InternalError,

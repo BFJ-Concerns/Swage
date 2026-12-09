@@ -59,6 +59,7 @@ const PROTECTED_NAMES: &[&str] = &[
     "delegate",
     "wake_me_later",
     "model_list",
+    "plugin_package",
 ];
 
 /// Every reserved name: the built-in tools above and each configuration

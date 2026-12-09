@@ -63,6 +63,7 @@ vi.mock("../api/workflows", () => ({
 
 vi.mock("../api/plugins", () => ({
   listPlugins: vi.fn(async () => []),
+  getPluginSettingsSection: vi.fn(async () => ({ revision: 1, values: { mode: "normal" }, overridden: false })),
 }));
 
 vi.mock("../api/operator", () => ({
@@ -81,8 +82,14 @@ async function flushUi(): Promise<void> {
   }
 }
 
+// Autosave runs on the page's own debounce, against the real clock. The wait
+// below bounds a save that never comes, not how quickly one comes: a loaded
+// machine can stall these tests for seconds, so the bound and the file's
+// test timeout are generous.
+vi.setConfig({ testTimeout: 30_000 });
+
 async function waitForSaveCall(): Promise<void> {
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     await flushUi();
     if (vi.mocked(settingsApi.saveSettings).mock.calls.length > 0) return;
@@ -117,6 +124,7 @@ function pluginWithProviders(name: string, providers: string[], sharedLocations:
     version: "1",
     revision: 1,
     provides: { tools: [], providers },
+    placements: [],
     grants: [],
     secrets: [],
     variant_of: sharedLocations,
@@ -589,6 +597,25 @@ describe("SettingsPage", () => {
       adapter: "providers.archive",
       base_url: "http://127.0.0.1:9000/v1",
     }));
+  });
+
+  it("offers a plugin's per-model settings for each saved catalogue key", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([{
+      ...pluginWithProviders("tuned", []),
+      provides: { tools: [], settings_sections: [{
+        name: "editing", label: "Editing", varies_by: "model",
+        fields: { mode: { label: "Mode", default: "normal" } },
+      }] },
+    }]);
+    const model = { provider_id: "local", model_id: "upstream", aliases: [] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({
+      ...emptySettings(), models: { "quick-route": model, "slow-route": model },
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "plugins" } });
+    await flushUi();
+    expect(document.querySelector('form[aria-label="quick-route"]')).not.toBeNull();
+    expect(document.querySelector('form[aria-label="slow-route"]')).not.toBeNull();
+    expect(pluginsApi.getPluginSettingsSection).toHaveBeenCalledWith("tuned", "editing", "slow-route");
   });
 
   it("offers no plugin kind while no installed plugin declares an adapter", async () => {
