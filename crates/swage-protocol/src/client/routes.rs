@@ -869,7 +869,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/plugins",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Install a plugin package from a directory on the gateway's host; an installed name takes a new revision.",
+            summary: "Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision.",
             request_optional: false,
 
             request: schema::<InstallPluginRequest>(),

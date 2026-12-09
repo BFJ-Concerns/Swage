@@ -336,7 +336,7 @@ export async function listPlugins(): Promise<PluginListResponse> {
   return request<PluginListResponse>("GET", `/api/plugins`);
 }
 
-/** Install a plugin package from a directory on the gateway's host; an installed name takes a new revision. */
+/** Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision. */
 export async function installPlugin(body: InstallPluginRequest): Promise<PluginSummary> {
   return request<PluginSummary>("POST", `/api/plugins`, body);
 }

@@ -7,7 +7,8 @@ pub(super) const DESCRIPTION: &str = "List, read or change installed plugins' se
      the effective values and, for a catalogue key, whether it has an override. \
      A save replaces the addressed values for this installation and is recorded against the calling session. \
      If the revision changed, read the same section and key again before saving. \
-     Keep credentials in the secret store.";
+     Keep credentials in the secret store. Installing, enabling and disabling plugins \
+     is plugin_package.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[
     IgnoredArguments {

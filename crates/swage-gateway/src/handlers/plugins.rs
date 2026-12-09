@@ -17,37 +17,38 @@ use uuid::Uuid;
 use crate::{
     config_change::ConfigChangeCaller,
     error::{ApiError, Json, Path},
+    plugin::installation,
     state::AppState,
 };
 
 /// `GET /api/plugins` — the installed plugins with what each provides,
-/// its grants, secrets, revisions and where it is enabled.
+/// its grants, secrets, revisions, where it is enabled and what became of
+/// the turn-graph placements it declares.
 pub async fn list_plugins(
     State(state): State<AppState>,
 ) -> Result<Json<PluginListResponse>, ApiError> {
-    state
-        .plugins
-        .list()
+    installation::list(&state)
         .await
         .map(Json)
         .map_err(plugin_service_error)
 }
 
 /// `POST /api/plugins` — install a package from a directory on this host as
-/// a new revision of its plugin, serving where the plugin is enabled.
+/// a new revision of its plugin and enable it where the request says: the
+/// whole install unless it names a topic or leaves enablement unchanged.
 pub async fn install_plugin(
     State(state): State<AppState>,
     Json(request): Json<InstallPluginRequest>,
 ) -> Result<Json<PluginSummary>, ApiError> {
-    let source = std::path::PathBuf::from(request.source_path.trim());
-    if source.as_os_str().is_empty() {
-        return Err(ApiError::validation(
-            "source_path must name the package directory".to_string(),
-        ));
-    }
-    let reserved = crate::plugin::built_in_tool_names(&state);
-    let outcome = state.plugins.install(&source, &reserved, None).await;
-    Ok(Json(outcome.map_err(plugin_service_error)?))
+    installation::install(
+        &state,
+        std::path::Path::new(request.source_path.trim()),
+        request.enable,
+        None,
+    )
+    .await
+    .map(Json)
+    .map_err(plugin_service_error)
 }
 
 /// `PUT /api/plugins/{name}/enablement` — enable or disable a plugin for the
@@ -58,20 +59,10 @@ pub async fn set_plugin_enablement(
     Path(name): Path<String>,
     Json(request): Json<PluginEnablementRequest>,
 ) -> Result<Json<PluginSummary>, ApiError> {
-    if let Some(topic_id) = request.topic_id {
-        state
-            .topic_store
-            .get(topic_id)
-            .await
-            .map_err(|e| ApiError::from(GatewayError::Storage(e)))?
-            .ok_or(ApiError::from(GatewayError::TopicNotFound { id: topic_id }))?;
-    }
-    let summary = state
-        .plugins
-        .set_enablement(&name, request.topic_id, request.enabled, None)
+    installation::set_enablement(&state, &name, request.topic_id, request.enabled, None)
         .await
-        .map_err(plugin_service_error)?;
-    Ok(Json(summary))
+        .map(Json)
+        .map_err(plugin_service_error)
 }
 
 /// Grant or revoke one declared secret on the revision shown in Settings.
@@ -80,12 +71,12 @@ pub async fn set_plugin_secret_binding(
     Path(name): Path<String>,
     Json(request): Json<SetPluginSecretBinding>,
 ) -> Result<Json<PluginSummary>, ApiError> {
-    state
+    let summary = state
         .plugins
         .set_secret_binding(&name, request)
         .await
-        .map(Json)
-        .map_err(plugin_service_error)
+        .map_err(plugin_service_error)?;
+    Ok(Json(installation::with_placements(&state, summary).await))
 }
 
 /// Read the section defaults or the effective values for a catalogue key.
@@ -183,5 +174,7 @@ fn plugin_service_error(error: crate::plugin::PluginServiceError) -> ApiError {
         PluginServiceError::Storage(error) => ApiError::from(GatewayError::Storage(error)),
         PluginServiceError::Unrecorded(message) => ApiError::internal(message),
         PluginServiceError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
+        PluginServiceError::TopicNotFound(id) => ApiError::from(GatewayError::TopicNotFound { id }),
+        PluginServiceError::Incomplete(message) => ApiError::internal(message),
     }
 }

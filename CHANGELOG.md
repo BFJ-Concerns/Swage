@@ -21,6 +21,40 @@ All notable changes to Swage are documented in this file.
   Plugins and the `plugin_settings` tool edit the section defaults and
   individual model overrides, and isolate handlers receive the values for
   the model serving their turn.
+
+- A plugin's `plugin.toml` can declare where it attaches in the turn graph: a
+  `[graph]` table lists added steps (`id`, `slot`, `position` before or after)
+  and hooks (`point`, `mode`). Wherever the plugin is enabled, each turn
+  serves the active revision with those placements composed in, so no
+  revision needs writing for it, and plugins compose in name order after the
+  revision's own steps. A revision keeps control: placing the step among its live steps or
+  attaching the hook itself takes the placement over, a step ID one of its
+  shadow branches holds refuses it, and
+  `declined_placements` declines a plugin's placements. A placement the graph
+  cannot take is refused with the reason. `GET /api/turn-graph` and Settings
+  → Turn graph list every placement with its outcome, placed steps and hooks
+  carry `placed_by`, and each change is a `turn_graph_placements_changed`
+  audit event. Installing a plugin enables it in the same act, so its
+  placements serve with no second step: `POST /api/plugins` takes `enable`
+  (the whole install by default, one topic, or `unchanged`), and Settings →
+  Plugins offers the same choice beside the install field. The install
+  response, `GET /api/plugins` and Settings → Plugins show each placement a
+  plugin declares with its outcome, refusals included with their reason.
+- Agents can install and enable plugins when asked: the `plugin_package`
+  tool lists the installed plugins with their enablement and placements,
+  installs a package from a path on the gateway host and enables it (by
+  default in the conversation's topic), and enables or disables a plugin for
+  the install or a topic. It shares the service the HTTP routes use, so each
+  change is the same audit event, attributed to the calling session. In a
+  session that reviews calls, an install or enablement waits for the
+  person's approval even inside the sandbox, since the plugin's code runs
+  outside it, and the question shows what the plugin would bring in: how it
+  runs, its grants, tools, hooks, placements and the secrets it asks for.
+  The tool installs only from a place the session may already read,
+  including one a remembered answer allows it to read, so the question
+  shows the package the install would read, or says why it will be refused.
+  Any tool can now put such a note beneath its approval question
+  (`Tool::approval_note`).
 - Plugins can choose a model by catalogue key or unique alias in
   `swage.complete`. Swage uses that entry's provider, credential and upstream
   model ID, and records the catalogue key and provider in the audit trail.

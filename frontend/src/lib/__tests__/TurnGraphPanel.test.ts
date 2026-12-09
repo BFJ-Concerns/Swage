@@ -16,37 +16,70 @@ const shipped: TurnGraph = {
   branches: [],
 };
 
+const serving: TurnGraph = {
+  steps: [
+    shipped.steps[0],
+    { id: "prepare_notes", slot: "succession", position: "before", filler: { kind: "plugin", name: "notes" } },
+    { id: "succession", slot: "succession", filler: { kind: "plugin", name: "summariser" } },
+    { id: "finish_notes", slot: "succession", position: "after", filler: { kind: "workflow", name: "finish-notes" } },
+  ],
+  hooks: [
+    { point: "tool_call", plugin: "guard", mode: "veto" },
+    { point: "message_inbound", function: "normalise", plugin: "basic-normaliser", mode: "rewrite" },
+  ],
+  branches: [{ id: "trial", from: "succession", steps: [{ id: "trial-succession", slot: "succession", filler: { kind: "builtin" } }] }],
+};
+
 const response: TurnGraphResponse = {
   active: 1,
   revisions: [
     { revision: 0, graph: shipped, activation: "superseded", failure: null, created_at: "2026-10-16T20:00:00Z" },
     {
       revision: 1,
-      graph: {
-        steps: [
-          shipped.steps[0],
-          { id: "prepare_notes", slot: "succession", position: "before", filler: { kind: "plugin", name: "notes" } },
-          { id: "succession", slot: "succession", filler: { kind: "plugin", name: "summariser" } },
-          { id: "finish_notes", slot: "succession", position: "after", filler: { kind: "workflow", name: "finish-notes" } },
-        ],
-        hooks: [
-          { point: "tool_call", plugin: "guard", mode: "veto" },
-          { point: "message_inbound", function: "normalise", plugin: "basic-normaliser", mode: "rewrite" },
-        ],
-        branches: [{ id: "trial", from: "succession", steps: [{ id: "trial-succession", slot: "succession", filler: { kind: "builtin" } }] }],
-      },
+      graph: serving,
       activation: "active",
       failure: null,
       created_at: "2026-10-16T20:01:00Z",
     },
     {
       revision: 2,
-      graph: { steps: [...shipped.steps, shipped.steps[1]], hooks: [], branches: [] },
+      graph: { steps: [...shipped.steps, shipped.steps[1]], hooks: [], branches: [], declined_placements: ["call-guard"] },
       activation: "failed",
       failure: "step 'succession' is used twice",
       created_at: "2026-10-16T20:02:00Z",
     },
   ],
+  placements: [
+    {
+      source: { plugin: "call-guard", revision: 3 },
+      placement: { kind: "step", id: "guard_calls", slot: "tool_dispatch", position: "before" },
+      outcome: { status: "placed" },
+      since: "2026-10-16T20:03:00Z",
+    },
+    {
+      source: { plugin: "turn-watch", revision: 1 },
+      placement: { kind: "hook", point: "turn_start", mode: "rewrite" },
+      outcome: { status: "refused", reason: "hook at 'turn_start' supports observe mode" },
+      since: "2026-10-16T20:03:00Z",
+    },
+  ],
+  composed: {
+    ...serving,
+    steps: [
+      ...serving.steps,
+      {
+        id: "guard_calls",
+        slot: "tool_dispatch",
+        position: "before",
+        filler: { kind: "plugin", name: "call-guard" },
+        placed_by: { plugin: "call-guard", revision: 3 },
+      },
+    ],
+    hooks: [
+      ...(serving.hooks ?? []),
+      { point: "turn_end", plugin: "turn-log", mode: "observe", placed_by: { plugin: "turn-log", revision: 2 } },
+    ],
+  },
 };
 
 function jsonResponse(body: unknown): Response {
@@ -73,10 +106,11 @@ describe("TurnGraphPanel", () => {
           steps_refilled: [{ id: "succession", before: { kind: "builtin" }, after: { kind: "plugin", name: "summariser" } }],
           hooks_attached: response.revisions[1].graph.hooks, hooks_detached: [], hooks_reordered: false,
           branches_added: [{ id: "trial", from: "succession", steps: [] }], branches_removed: [],
+          placements_declined: [], placements_readmitted: [],
         });
       }
       if (url.includes("/diff/1/2")) {
-        return jsonResponse({ from: 1, to: 2, steps_added: [], steps_removed: [], steps_reordered: [], steps_refilled: [], hooks_attached: [], hooks_detached: [], hooks_reordered: false, branches_added: [], branches_removed: [] });
+        return jsonResponse({ from: 1, to: 2, steps_added: [], steps_removed: [], steps_reordered: [], steps_refilled: [], hooks_attached: [], hooks_detached: [], hooks_reordered: false, branches_added: [], branches_removed: [], placements_declined: ["call-guard"], placements_readmitted: [] });
       }
       if (init?.method === "POST" && url.endsWith("/revisions/0/activate")) {
         return jsonResponse({ ...response.revisions[0], activation: "active" });
@@ -85,6 +119,11 @@ describe("TurnGraphPanel", () => {
     });
     component = mount(TurnGraphPanel, { target: document.body });
     await vi.waitFor(() => expect(document.body.textContent).toContain("Revision 2"));
+
+    const placed = document.querySelector('[aria-label="Placed by plugins"]')!;
+    expect(placed.textContent).toContain("call-guard revision 3: step guard_calls before tool_dispatch");
+    expect(placed.textContent).toContain("Placed · since 2026-10-16T20:03:00Z");
+    expect(placed.textContent).toContain("Refused: hook at 'turn_start' supports observe mode");
 
     const list = document.querySelector('[aria-label="Turn graph revisions"]')!;
     expect(list.textContent).toContain("Serving");
@@ -98,8 +137,11 @@ describe("TurnGraphPanel", () => {
     expect(detail.textContent).toContain("prepare_notes — before succession: plugin notes");
     expect(detail.textContent).toContain("succession: plugin summariser");
     expect(detail.textContent).toContain("finish_notes — after succession: workflow finish-notes");
+    // The serving revision shows the graph a turn runs, placements and all.
+    expect(detail.textContent).toContain("guard_calls — before tool_dispatch: plugin call-guard · placed by plugin call-guard");
     expect(detail.textContent).toContain("guard at tool_call — veto");
     expect(detail.textContent).toContain("normalise (default basic-normaliser) at message_inbound — rewrite");
+    expect(detail.textContent).toContain("turn-log at turn_end — observe · placed by plugin turn-log");
     expect(detail.textContent).toContain("a shadow, recorded and never served");
     expect(detail.querySelector("button.btn")).toBeNull();
 
@@ -108,6 +150,8 @@ describe("TurnGraphPanel", () => {
     flushSync(() => two.click());
     const twoDetail = document.querySelector('[aria-label="Revision 2 details"]')!;
     expect(twoDetail.querySelectorAll("ol.plain li")).toHaveLength(3);
+    expect(twoDetail.textContent).toContain("Declines placements from");
+    expect(list.textContent).toContain("declines call-guard's placements");
 
     const zero = Array.from(list.querySelectorAll("button")).find((button) => button.textContent?.includes("Revision 0"))!;
     flushSync(() => zero.click());

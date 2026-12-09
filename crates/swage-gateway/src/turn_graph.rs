@@ -12,9 +12,15 @@
 //! revision which filler serves each slot and which hooks are attached at
 //! each point; enforcement — grants, approvals, the audit at the effect
 //! boundary — never depends on a revision.
+//!
+//! A turn serves the active revision with the placements serving packages
+//! declare composed in ([`placement`]): the revision stays the owner's
+//! record, and what packages add is derived from it and from what serves in
+//! the turn's scope.
 
 pub mod execution;
 pub(crate) mod model_call;
+pub mod placement;
 pub(crate) mod steps;
 pub(crate) mod tool_dispatch;
 
@@ -22,8 +28,8 @@ use std::sync::{Arc, RwLock};
 
 use swage_core::StorageError;
 use swage_protocol::client::turn_graph::{
-    HookMode, HookPoint, RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnGraphDiff,
-    TurnGraphResponse, TurnGraphRevision, TurnSlot, TurnStep,
+    HookMode, HookPoint, PlacementSource, RevisionActivation, StepFiller, StepPosition, TurnGraph,
+    TurnGraphDiff, TurnGraphResponse, TurnGraphRevision, TurnSlot, TurnStep,
 };
 use swage_storage::model::{NewAuditEvent, NewTurnGraphRevision, TurnGraphRevisionRecord};
 use swage_storage::store::{Storage, TopicStore};
@@ -63,8 +69,12 @@ pub struct TurnGraphService {
     plugins: Arc<PluginService>,
     revisions: RwLock<Vec<TurnGraphRevisionRecord>>,
     active: RwLock<Arc<ActiveGraph>>,
-    /// Proposals and activations run one at a time: the revision number and
-    /// the activation swap are one decision.
+    /// The active revision with the placements packages declare composed
+    /// in, and what became of each.
+    composition: RwLock<Arc<placement::Composition>>,
+    /// Proposals, activations and compositions run one at a time: the
+    /// revision number and the activation swap are one decision, and a
+    /// composition is made against one active revision.
     change_lock: tokio::sync::Mutex<()>,
 }
 
@@ -85,6 +95,7 @@ impl TurnGraphService {
                 revision: 0,
                 graph: TurnGraph::shipped(),
             })),
+            composition: RwLock::new(Arc::new(placement::Composition::unmade())),
             change_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -128,6 +139,8 @@ impl TurnGraphService {
             });
         *self.write_revisions() = revisions;
         *self.write_active() = Arc::new(active);
+        self.seed_placements_from_record().await;
+        self.compose().await;
         Ok(())
     }
 
@@ -141,15 +154,19 @@ impl TurnGraphService {
         )
     }
 
-    /// The graph as it stands: the active revision and every one recorded.
-    pub fn list(&self) -> Result<TurnGraphResponse, TurnGraphError> {
+    /// The graph as it stands: the active revision, every one recorded, the
+    /// placements serving packages declare and the graph they compose.
+    pub async fn list(&self) -> Result<TurnGraphResponse, TurnGraphError> {
+        let composition = self.composition().await;
         Ok(TurnGraphResponse {
-            active: self.active().revision,
+            active: composition.graph.revision,
             revisions: self
                 .read_revisions()
                 .iter()
                 .map(revision_view)
                 .collect::<Result<Vec<_>, _>>()?,
+            placements: composition.placements.clone(),
+            composed: composition.graph.graph.clone(),
         })
     }
 
@@ -184,7 +201,7 @@ impl TurnGraphService {
     ) -> Result<TurnGraphRevision, TurnGraphError> {
         let _changing = self.change_lock.lock().await;
         let next = self.next_revision_number();
-        let verdict = self.validate(&graph).await;
+        let verdict = self.validate(&graph, Checking::Revision).await;
         let graph_json = serde_json::to_value(&graph)
             .map_err(|error| TurnGraphError::Refused(error.to_string()))?;
         let record = self
@@ -233,6 +250,7 @@ impl TurnGraphService {
                 .await;
             }
         }
+        self.compose().await;
         revision_view(&record)
     }
 
@@ -248,7 +266,7 @@ impl TurnGraphService {
     ) -> Result<TurnGraphRevision, TurnGraphError> {
         let _changing = self.change_lock.lock().await;
         let candidate = self.revision(revision)?;
-        if let Err(reason) = self.validate(&candidate.graph).await {
+        if let Err(reason) = self.validate(&candidate.graph, Checking::Revision).await {
             let next = self.next_revision_number();
             let record = self
                 .storage
@@ -298,6 +316,7 @@ impl TurnGraphService {
             serde_json::json!({ "revision": revision }),
         )
         .await;
+        self.compose().await;
         self.revision(revision)
     }
 
@@ -310,9 +329,15 @@ impl TurnGraphService {
     }
 
     /// Whether `graph` can serve now: every rule names what it refuses.
-    async fn validate(&self, graph: &TurnGraph) -> Result<(), String> {
+    /// `checking` says which of its steps and hooks are held to what is
+    /// installed now: all of a revision's, and only the placed ones of a
+    /// composition, whose revision was held to them when it activated.
+    async fn validate(&self, graph: &TurnGraph, checking: Checking) -> Result<(), String> {
         if graph.steps.is_empty() {
             return Err("the live path has no steps".into());
+        }
+        if checking == Checking::Revision {
+            validate_revision_authorship(graph)?;
         }
         let mut ids = std::collections::HashSet::new();
         let mut slots = std::collections::HashSet::new();
@@ -326,7 +351,10 @@ impl TurnGraphService {
                     step.slot.as_str()
                 ));
             }
-            self.validate_filler(step).await?;
+            validate_filler_kind(step)?;
+            if checking.installed(step.placed_by.as_ref()) {
+                self.validate_filler_installed(step).await?;
+            }
         }
         if let Some(missing) = TurnSlot::ALL
             .iter()
@@ -387,6 +415,9 @@ impl TurnGraphService {
                     "hook at '{}' supports observe mode",
                     hook.point.as_str()
                 ));
+            }
+            if !checking.installed(hook.placed_by.as_ref()) {
+                continue;
             }
             let declared = self
                 .plugins
@@ -461,41 +492,17 @@ impl TurnGraphService {
             if !ids.insert(step.id.as_str()) {
                 return Err(format!("step id '{}' is used twice", step.id));
             }
-            self.validate_filler(step).await?;
+            validate_filler_kind(step)?;
+            if checking.installed(step.placed_by.as_ref()) {
+                self.validate_filler_installed(step).await?;
+            }
         }
         Ok(())
     }
 
-    /// Whether `step`'s filler can serve: the kind its slot's kernel point
-    /// takes, and the plugin or workflow it names installed now.
-    async fn validate_filler(&self, step: &TurnStep) -> Result<(), String> {
-        if step.position != StepPosition::Body {
-            if !takes_added_step(step.slot, step.position) {
-                return Err(format!(
-                    "step '{}': the kernel has no added-step handler {} '{}'",
-                    step.id,
-                    match step.position {
-                        StepPosition::Before => "before",
-                        _ => "after",
-                    },
-                    step.slot.as_str()
-                ));
-            }
-            if matches!(step.filler, StepFiller::Builtin) {
-                return Err(format!(
-                    "step '{}': an added step takes a plugin or a saved workflow",
-                    step.id
-                ));
-            }
-        } else if !takes(step.slot, &step.filler) {
-            return Err(format!(
-                "step '{}': slot '{}' takes {} — the kernel's point there runs no {} filler",
-                step.id,
-                step.slot.as_str(),
-                takes_description(step.slot),
-                filler_kind(&step.filler)
-            ));
-        }
+    /// Whether the plugin or workflow `step`'s filler names is installed
+    /// now.
+    async fn validate_filler_installed(&self, step: &TurnStep) -> Result<(), String> {
         match &step.filler {
             StepFiller::Builtin => Ok(()),
             StepFiller::Plugin { name } => {
@@ -573,6 +580,88 @@ impl TurnGraphService {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// Whether `step`'s filler is a kind its slot's kernel point takes, at the
+/// step's position.
+fn validate_filler_kind(step: &TurnStep) -> Result<(), String> {
+    if step.position != StepPosition::Body {
+        if !takes_added_step(step.slot, step.position) {
+            return Err(format!(
+                "step '{}': the kernel has no added-step handler {} '{}'",
+                step.id,
+                match step.position {
+                    StepPosition::Before => "before",
+                    _ => "after",
+                },
+                step.slot.as_str()
+            ));
+        }
+        if matches!(step.filler, StepFiller::Builtin) {
+            return Err(format!(
+                "step '{}': an added step takes a plugin or a saved workflow",
+                step.id
+            ));
+        }
+    } else if !takes(step.slot, &step.filler) {
+        return Err(format!(
+            "step '{}': slot '{}' takes {} — the kernel's point there runs no {} filler",
+            step.id,
+            step.slot.as_str(),
+            takes_description(step.slot),
+            filler_kind(&step.filler)
+        ));
+    }
+    Ok(())
+}
+
+/// Which steps and hooks a validation holds to what is installed now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checking {
+    /// A revision being proposed or activated: every step and hook.
+    Revision,
+    /// A composition of a validated revision and the placements packages
+    /// declare: the placed steps and hooks alone.
+    Composition,
+}
+
+impl Checking {
+    fn installed(self, placed_by: Option<&PlacementSource>) -> bool {
+        self == Self::Revision || placed_by.is_some()
+    }
+}
+
+/// What only the gateway writes into a graph is refused in a revision: a
+/// step or hook marked as a package's placement. A revision may decline a
+/// package's placements, each package once.
+fn validate_revision_authorship(graph: &TurnGraph) -> Result<(), String> {
+    let branch_steps = graph.branches.iter().flat_map(|branch| &branch.steps);
+    if let Some(step) = graph
+        .steps
+        .iter()
+        .chain(branch_steps)
+        .find(|step| step.placed_by.is_some())
+    {
+        return Err(format!(
+            "step '{}' carries placed_by, which marks a package's declared placement; a revision places a step by declaring it",
+            step.id
+        ));
+    }
+    if let Some(hook) = graph.hooks.iter().find(|hook| hook.placed_by.is_some()) {
+        return Err(format!(
+            "hook at '{}' carries placed_by, which marks a package's declared placement; a revision attaches a hook by declaring it",
+            hook.point.as_str()
+        ));
+    }
+    let mut declined = std::collections::HashSet::new();
+    for name in &graph.declined_placements {
+        swage_plugin::manifest::validate_plugin_name(name)
+            .map_err(|error| format!("declined_placements: {error}"))?;
+        if !declined.insert(name.as_str()) {
+            return Err(format!("declined_placements names '{name}' twice"));
+        }
+    }
+    Ok(())
 }
 
 /// What the kernel's point for `slot` runs besides its own implementation:
@@ -734,6 +823,7 @@ mod tests {
             position: StepPosition::Body,
             slot,
             filler,
+            placed_by: None,
         }
     }
 
@@ -752,7 +842,7 @@ mod tests {
     async fn an_install_starts_on_the_shipped_graph_as_revision_zero() {
         let dir = tempfile::tempdir().unwrap();
         let (graph, storage, _) = service(dir.path()).await;
-        let listed = graph.list().unwrap();
+        let listed = graph.list().await.unwrap();
         assert_eq!(listed.active, 0);
         assert_eq!(listed.revisions.len(), 1);
         assert_eq!(listed.revisions[0].graph, TurnGraph::shipped());
@@ -780,7 +870,7 @@ mod tests {
             )),
         );
         again.load().await.unwrap();
-        assert_eq!(again.list().unwrap().revisions.len(), 1);
+        assert_eq!(again.list().await.unwrap().revisions.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -809,7 +899,7 @@ mod tests {
                 name: swage_protocol::client::turn_graph::SHIPPED_SUCCESSION_SUMMARISER.into()
             }
         );
-        let listed = graph.list().unwrap();
+        let listed = graph.list().await.unwrap();
         assert_eq!(listed.revisions[0].activation, RevisionActivation::Active);
         assert_eq!(listed.revisions[1].activation, RevisionActivation::Failed);
         let events = storage.list_audit_events().await.unwrap();
@@ -852,7 +942,7 @@ mod tests {
         assert!(refused.failure.as_deref().unwrap().contains("order"));
         let reactivated = graph.activate(refused.revision, None).await.unwrap();
         assert_eq!(reactivated.activation, RevisionActivation::Failed);
-        assert_eq!(graph.list().unwrap().active, original.revision);
+        assert_eq!(graph.list().await.unwrap().active, original.revision);
         assert_eq!(graph.active().graph, original.graph);
     }
 
@@ -886,6 +976,7 @@ mod tests {
                 point,
                 plugin: "boundary".into(),
                 mode: HookMode::Observe,
+                placed_by: None,
             })
             .to_vec();
         let serving = graph.propose(observed.clone(), None).await.unwrap();
@@ -991,6 +1082,7 @@ mod tests {
                     filler: StepFiller::Plugin {
                         name: "reply".into(),
                     },
+                    placed_by: None,
                 },
             );
             proposed
@@ -1163,6 +1255,7 @@ mod tests {
             point: HookPoint::ToolCall,
             plugin: "guard".into(),
             mode: HookMode::Rewrite,
+            placed_by: None,
         });
         proposed.branches.push(TurnBranch {
             id: "trial".into(),
@@ -1236,6 +1329,7 @@ mod tests {
                 point: HookPoint::ToolCall,
                 plugin: "guard".into(),
                 mode: HookMode::Observe,
+                placed_by: None,
             });
         }
         let refused = graph.propose(twice, None).await.unwrap();
@@ -1303,7 +1397,7 @@ mod tests {
             Err(TurnGraphError::Unreadable { revision: 99, .. })
         ));
         assert!(matches!(
-            graph.list(),
+            graph.list().await,
             Err(TurnGraphError::Unreadable { revision: 99, .. })
         ));
 
@@ -1313,6 +1407,7 @@ mod tests {
             point: HookPoint::ToolCall,
             plugin: "guard".into(),
             mode: HookMode::Veto,
+            placed_by: None,
         });
         let refused = graph.propose(too_strong, None).await.unwrap();
         assert!(

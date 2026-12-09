@@ -13,11 +13,17 @@ use crate::{
     state::AppState,
 };
 
-/// `GET /api/turn-graph` — the active revision and every revision recorded.
+/// `GET /api/turn-graph` — the active revision, every revision recorded,
+/// the placements serving packages declare and the graph they compose.
 pub async fn get_turn_graph(
     State(state): State<AppState>,
 ) -> Result<Json<TurnGraphResponse>, ApiError> {
-    state.turn_graph.list().map(Json).map_err(turn_graph_error)
+    state
+        .turn_graph
+        .list()
+        .await
+        .map(Json)
+        .map_err(turn_graph_error)
 }
 
 /// `POST /api/turn-graph/revisions` — propose a revision: validated against

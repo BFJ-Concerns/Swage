@@ -460,8 +460,47 @@ impl GatewayExecutionStrategy {
     }
 }
 
+impl GatewayExecutionStrategy {
+    /// The context a call under this strategy runs with in the gateway.
+    fn gateway_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
+        let mut gateway_ctx =
+            GatewayToolContext::new(ctx, self.ws_tx.clone(), Arc::clone(&self.storage))
+                .with_app_state(self.app_state.clone())
+                .with_session_dispatcher(self.session_dispatcher.clone())
+                .with_process_placement(self.process_placement.clone())
+                .with_call_policy(self.call_policy);
+        gateway_ctx.admission = self.admission.clone();
+        gateway_ctx.python_execution = self.python_execution.clone();
+        gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
+        gateway_ctx
+    }
+}
+
 #[async_trait]
 impl ToolExecutionStrategy for GatewayExecutionStrategy {
+    async fn approval_note(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Option<String> {
+        // A context the gateway already built — a nested call's — carries
+        // what the note reads as it is.
+        if ctx.as_any().is::<GatewayToolContext>() {
+            return tool.approval_note(params, ctx).await;
+        }
+        // The note reads the places the call would run with, folders
+        // attached during the turn included, as `execute` does.
+        let mut gateway_ctx = self.gateway_context(ctx);
+        crate::turn::refresh_attachment_roots(
+            &self.storage,
+            ctx.session_id(),
+            &mut gateway_ctx.base.allowed_paths,
+        )
+        .await;
+        tool.approval_note(params, &gateway_ctx).await
+    }
+
     fn check_admission(&self, tool_name: &str) -> Result<(), ToolError> {
         if self
             .admission
@@ -498,16 +537,8 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             .await?
         };
         self.check_admission(tool_name)?;
-        let mut gateway_ctx =
-            GatewayToolContext::new(ctx, self.ws_tx.clone(), Arc::clone(&self.storage))
-                .with_app_state(self.app_state.clone())
-                .with_session_dispatcher(self.session_dispatcher.clone())
-                .with_process_placement(self.process_placement.clone())
-                .with_call_policy(self.call_policy);
-        gateway_ctx.admission = self.admission.clone();
+        let mut gateway_ctx = self.gateway_context(ctx);
         gateway_ctx.resolved_secrets = resolved_secrets;
-        gateway_ctx.python_execution = self.python_execution.clone();
-        gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
         crate::turn::refresh_attachment_roots(
             &self.storage,
             ctx.session_id(),

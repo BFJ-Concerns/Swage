@@ -118,6 +118,7 @@ function pluginWithProviders(name: string, providers: string[], sharedLocations:
     version: "1",
     revision: 1,
     provides: { tools: [], providers },
+    placements: [],
     grants: [],
     secrets: [],
     variant_of: sharedLocations,

@@ -151,6 +151,7 @@ async fn conversation_with_rounds(rounds: Vec<Vec<swage_core::StreamChunk>>) -> 
         plugin: "redo".into(),
         mode: HookMode::Rewrite,
         function: None,
+        placed_by: None,
     });
     let body = graph
         .steps
@@ -165,6 +166,7 @@ async fn conversation_with_rounds(rounds: Vec<Vec<swage_core::StreamChunk>>) -> 
                 slot: TurnSlot::ModelCall,
                 position: StepPosition::Before,
                 filler: StepFiller::Plugin { name: name.into() },
+                placed_by: None,
             },
         );
     }

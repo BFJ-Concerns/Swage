@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+use super::turn_graph::{GraphPlacement, PlacementOutcome};
+
 /// A tool a plugin provides, as the model sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct ProvidedTool {
@@ -333,6 +335,9 @@ pub struct PluginSummary {
     /// The active revision number, or the highest saved revision number.
     pub revision: u32,
     pub provides: PluginProvides,
+    /// Where the serving revision's manifest attaches in the turn graph,
+    /// in the order it declares them, each with what became of it.
+    pub placements: Vec<PluginPlacement>,
     /// The host grants the plugin asks for.
     pub grants: Vec<String>,
     pub secrets: Vec<PluginSecret>,
@@ -363,12 +368,44 @@ pub struct PluginListResponse {
     pub plugins: Vec<PluginSummary>,
 }
 
+/// A turn-graph placement a plugin's manifest declares (its `[graph]`
+/// table), and what the gateway made of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct PluginPlacement {
+    pub placement: GraphPlacement,
+    /// What became of it against the serving turn-graph revision. Absent
+    /// while the plugin is enabled nowhere or does not load: the gateway
+    /// composes only the placements of a plugin that serves somewhere.
+    pub outcome: Option<PlacementOutcome>,
+}
+
 /// Install a plugin package from a directory on the gateway's host. A
 /// package already installed under its name becomes a new revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct InstallPluginRequest {
     /// The package directory: the one holding `plugin.toml`.
     pub source_path: String,
+    /// Where the install enables the plugin, in the same act. Absent: the
+    /// whole install.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub enable: PluginInstallEnablement,
+}
+
+/// Where an install enables the plugin it installs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum PluginInstallEnablement {
+    /// The whole install: every topic that has not switched the plugin off.
+    #[default]
+    Install,
+    /// One topic.
+    Topic { topic_id: Uuid },
+    /// Enablement stays as it is: a plugin installed for the first time is
+    /// enabled nowhere, and a new revision serves wherever the plugin is
+    /// enabled already.
+    Unchanged,
 }
 
 /// Enable or disable a plugin for the install, or for one topic.

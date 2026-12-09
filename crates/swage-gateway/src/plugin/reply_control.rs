@@ -69,7 +69,10 @@ impl From<PluginServiceError> for ReplyControlError {
             PluginServiceError::Refused(message) => Self::Refused(message),
             PluginServiceError::Stale(message) => Self::Stale(message),
             PluginServiceError::Storage(error) => Self::Internal(error.to_string()),
-            PluginServiceError::Unrecorded(message) => Self::Internal(message),
+            PluginServiceError::TopicNotFound(topic) => Self::NotFound("topic", topic.to_string()),
+            PluginServiceError::Unrecorded(message) | PluginServiceError::Incomplete(message) => {
+                Self::Internal(message)
+            }
         }
     }
 }

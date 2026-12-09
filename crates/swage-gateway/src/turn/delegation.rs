@@ -258,7 +258,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     .map_err(|_| AgentError::InvalidConfig("invalid gateway turn admission".into()))
             })
             .transpose()?;
-        let active_graph = self.state.turn_graph.active();
+        let active_graph = self.state.turn_graph.served(Some(session.topic_id)).await;
         let turn = self.state.storage.get_turn(turn_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
         })?;

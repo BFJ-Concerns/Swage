@@ -7,4 +7,9 @@ import type { TurnStep } from "./TurnStep";
  * The declaration: the live path in order, the hooks attached, and the
  * branches that shadow it.
  */
-export type TurnGraph = { steps: Array<TurnStep>, hooks?: Array<HookAttachment>, branches?: Array<TurnBranch>, };
+export type TurnGraph = { steps: Array<TurnStep>, hooks?: Array<HookAttachment>, branches?: Array<TurnBranch>,
+/**
+ * Packages whose declared placements this revision does not take:
+ * their steps and hooks run only where the revision places them itself.
+ */
+declined_placements?: Array<string>, };

@@ -789,6 +789,17 @@
           "$ref": "#/$defs/HookMode",
           "description": "The most the selected hook may do at this position."
         },
+        "placed_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacementSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The package whose manifest placed this hook, in the graph a turn\nserves. The gateway sets it; a proposed revision never carries it."
+        },
         "plugin": {
           "description": "The package to run for a direct attachment, or the default for a shared function.",
           "type": "string"
@@ -938,6 +949,24 @@
           "type": "string"
         }
       ]
+    },
+    "PlacementSource": {
+      "description": "The installed package revision whose manifest declared a placement.",
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "plugin",
+        "revision"
+      ],
+      "type": "object"
     },
     "PluginHostCallError": {
       "description": "A host call's refusal or failure, by name and message.",

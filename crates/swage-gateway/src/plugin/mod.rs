@@ -20,6 +20,8 @@ pub(crate) mod context_contract;
 pub(crate) mod conversation_position;
 pub(crate) mod curation;
 pub(crate) mod function;
+mod graph_placement;
+pub mod installation;
 pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
@@ -39,9 +41,9 @@ use swage_plugin::{
     ProcessPlugin, ProcessSpec, Profile, install_dir, install_package, read_package,
 };
 use swage_protocol::client::plugin::{
-    PluginListResponse, PluginProvenance, PluginProvides, PluginReplyControl, PluginRevision,
-    PluginSecret, PluginServiceState, PluginSettingsSection, PluginSummary, ProvidedHook,
-    ProvidedTool,
+    PluginListResponse, PluginPlacement, PluginProvenance, PluginProvides, PluginReplyControl,
+    PluginRevision, PluginSecret, PluginServiceState, PluginSettingsSection, PluginSummary,
+    ProvidedHook, ProvidedTool,
 };
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_storage::model::{NewAuditEvent, NewPluginRevision, PluginRevisionRecord};
@@ -75,6 +77,12 @@ pub enum PluginServiceError {
     /// serves.
     #[error("{0}")]
     Stale(String),
+    #[error("no topic with id {0} exists")]
+    TopicNotFound(Uuid),
+    /// Part of the request was applied and the rest failed; the message
+    /// says which part stands.
+    #[error("{0}")]
+    Incomplete(String),
 }
 
 /// A reply control resolved against the serving revision: what runs it and
@@ -220,6 +228,19 @@ impl InstalledPlugin {
                         .collect(),
                 })
                 .unwrap_or_default(),
+            placements: manifest
+                .map(|manifest| {
+                    manifest
+                        .graph
+                        .placements()
+                        .into_iter()
+                        .map(|placement| PluginPlacement {
+                            placement,
+                            outcome: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             grants: manifest
                 .map(|manifest| {
                     manifest
@@ -339,6 +360,9 @@ pub struct PluginService {
     reply_binding_key: [u8; 32],
     /// Records every process start, stop and exit; flushed at shutdown.
     observer: Arc<process::AuditingObserver>,
+    /// Moves on every change to the installed set, so the turn graph knows
+    /// when the placements packages declare must be composed again.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl PluginService {
@@ -354,6 +378,7 @@ impl PluginService {
             function_selection: tokio::sync::Mutex::new(()),
             reply_binding_key: rand::random(),
             observer,
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -744,6 +769,7 @@ impl PluginService {
                 "grants": manifest_json["grants"],
                 "secrets": manifest_json["secrets"],
                 "variant_of": manifest_json["variant_of"],
+                "graph": manifest_json["graph"],
             }),
         )
         .await?;
@@ -1010,10 +1036,17 @@ impl PluginService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The installed set to change. Taking it moves the generation: a
+    /// reader of the new generation waits on this guard, so it sees the
+    /// change.
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<String, InstalledPlugin>> {
-        self.installed
+        let guard = self
+            .installed
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        guard
     }
 }
 

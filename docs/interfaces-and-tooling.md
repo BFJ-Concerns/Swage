@@ -1319,6 +1319,13 @@ the conversational route and its grant.
 install's settings from a conversation; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
+**Plugins** — `plugin_package` lists the installed plugins with where each
+is enabled and where it places itself in the turn, installs a package from
+a path on the gateway host and enables it, and enables or disables an
+installed plugin. A session that reviews actions asks the person before
+each install or enablement, with what the plugin would bring in. See
+[Installing from a conversation](#installing-from-a-conversation).
+
 **Session and memory** — `session_values`, `tool_result_read`,
 `material_read` and `memory_read`. `memory_read` reads a memory entry by
 its reference, from the general memory or the session's topic. Only the
@@ -1381,12 +1388,16 @@ working directory at `.swage/tool-output/` and reports relative paths.
 
 A plugin is a package directory with a `plugin.toml` manifest and either a
 script or a process command. Install it by its path on the gateway host
-under **Settings → Plugins** or through `POST /api/plugins`. The manifest declares the
+under **Settings → Plugins**, through `POST /api/plugins`, or by asking an
+agent in a conversation to install it (see
+[Installing from a conversation](#installing-from-a-conversation)). The manifest declares the
 tools the plugin provides, the host grants it needs (`tools`, to call the
 session's tools; `model`, to ask for a model completion with
 `swage.complete`; `context`, to compose a turn's context; `run_turn`, for a
 plugin that provides a slot, to run one agent turn with `swage.runTurn`), the secrets it
-holds and, optionally, the function it is a variant of. The host for slot
+holds, optionally the function it is a variant of, and optionally where it
+attaches in the turn graph (see
+[Placements a plugin declares](#placements-a-plugin-declares)). The host for slot
 and hook handlers refuses `swage.callTool` even with the `tools` grant.
 
 Each install takes the next revision number after the highest saved revision
@@ -1458,12 +1469,79 @@ description = "Open a page in the session's browser."
 parameters = { type = "object", properties = { url = { type = "string" } }, required = ["url"] }
 ```
 
-A plugin is enabled for the whole install or for one topic (`PUT
-/api/plugins/{name}/enablement`); in a scope that does not enable it the
-plugin serves nothing — a session there does not see its tools, and a turn
-there runs none of its slots or hooks. A package whose tool takes the name
-of a built-in tool is refused when it is installed, and the refusal names
-the tool.
+A plugin is enabled for the whole install or for one topic; in a scope that
+does not enable it the plugin serves nothing — a session there does not see
+its tools, and a turn there runs none of its slots, hooks or placements. A
+topic's own answer overrides the install's for that topic. A package whose
+tool takes the name of a built-in tool is refused when it is installed, and
+the refusal names the tool.
+
+An install enables the plugin in the same act, so a package installed to be
+used needs no second step. `POST /api/plugins` takes `source_path` and
+`enable`, where the plugin is enabled once installed:
+
+| `enable` | Enables the plugin for |
+|---|---|
+| `{"scope": "install"}`, or omitted | The whole install |
+| `{"scope": "topic", "topic_id": "…"}` | That topic |
+| `{"scope": "unchanged"}` | Nowhere new: a plugin installed for the first time is enabled nowhere, and a new revision serves wherever the plugin is enabled already |
+
+The default is the scope the install is made from, since a person who
+installs a package means to use it there. Settings → Plugins and the HTTP
+route stand outside any topic, so they enable for the whole install; the
+install form offers the topic selected in Settings, or leaving enablement
+as it is, beside it.
+A request naming a topic that does not exist is refused before anything is
+installed. An install whose enabling fails stands; the error says the
+plugin is installed and that enabling it failed. The install and the
+enablement are each an audit event (`plugin_installed`, then
+`plugin_enabled`). `PUT /api/plugins/{name}/enablement` changes one scope's
+answer afterwards, and Settings → Plugins has a switch for the install and
+one for the selected topic.
+
+The install response, each enablement change and `GET /api/plugins` give
+each plugin's `placements`: every placement its manifest declares (see
+[Placements a plugin declares](#placements-a-plugin-declares)), each with
+the `outcome` it has against the serving turn graph — `placed`,
+`taken_by_revision`, `declined`, or `refused` with a `reason` — or no
+outcome while the plugin is enabled nowhere or does not load. Settings →
+Plugins shows them under *Places in the turn*, so what a package places is
+visible where it is installed.
+
+#### Installing from a conversation
+
+An agent installs and enables plugins through the `plugin_package` tool,
+when the person asks it to. It has four actions:
+
+| Action | Arguments | Does |
+|---|---|---|
+| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
+| `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
+| `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
+
+`scope` is `topic`, `install`, or for `install` only `none`, which installs
+without enabling. `topic_id` names a topic other than the conversation's.
+With no `scope`, a change applies where the conversation is: its topic, or
+the whole install for a conversation outside any topic. Each change returns
+the plugin as `list` shows it, with a sentence saying what changed.
+
+The tool calls the service the HTTP routes call, so its installs meet the
+same checks and leave the same `plugin_installed`, `plugin_enabled` and
+`plugin_disabled` audit events, attributed to the calling session. `list`
+is an observation. `install` and `enable` bring in code that runs outside
+the sandbox, so in a session that reviews actions the person is asked
+before each one runs, even in a sandboxed turn; `disable` is reviewed like
+any other action. An unattended turn, or a session that skips questions,
+asks nothing. The question names what the call would bring in, read from
+the package or the installed plugin at that moment: the plugin's name,
+version and description, whether it is new or replaces a serving
+revision, how it runs, its grants, tools and hooks, the steps and hooks it
+places in the turn, the secrets it asks for, and the scope it would be
+enabled for. A disable question names the scope, and says so where topics
+that enable the plugin themselves keep it. A
+person who rejects the call leaves nothing changed. The tool is outside
+the `configuration` bundle, so an agent granted that bundle does not
+receive it.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at
@@ -1902,12 +1980,14 @@ plugin, the point and what was wrong.
   filler rules. Its step ID must be unique across the graph. A succession
   body with before or after steps cannot have a shadow.
 
-**Settings → Turn graph** shows the active revision and revision history.
+**Settings → Turn graph** shows the active revision and revision history,
+and above them the steps and hooks installed plugins place themselves, with
+what became of each.
 The API offers these operations:
 
 | Request | Operation |
 |---|---|
-| `GET /api/turn-graph` | List the active revision and revision history. |
+| `GET /api/turn-graph` | List the active revision, the revision history, the placements serving plugins declare (`placements`) and the graph they compose with the active revision (`composed`). |
 | `GET /api/turn-graph/revisions/{n}` | Read one revision. |
 | `POST /api/turn-graph/revisions` | Propose a revision. A valid revision becomes active. A failed proposal is recorded with its reason. |
 | `GET /api/turn-graph/diff/{from}/{to}` | Compare revisions, including step and hook order. |
@@ -2052,7 +2132,9 @@ that has read a secret cannot change which tool calls run: before
 `model_call` it must keep the reply's calls. The value it returns is
 masked like any plugin result. The `turn_graph_step` audit events
 identify the captured graph revision, turn, site, step, implementation,
-outcome, the input the step received and its result for every site.
+outcome, the input the step received and its result for every site. A
+step a plugin placed carries `placed_by`, the plugin and revision that
+declared it.
 Ordinary and delegated turns use these steps; succession steps run only
 when the turn's history is eligible.
 
@@ -2140,3 +2222,81 @@ swage.provide.slot("succession", async (input) => {
 swage.provide.hook("tool_call", (event) =>
   event.name === "shell" ? { action: "veto", reason: "no shells here" } : { action: "continue" });
 ```
+
+#### Placements a plugin declares
+
+A plugin's manifest can say where the plugin attaches in the turn graph, so
+it runs once installed and enabled, with no revision written for it. The
+`[graph]` table lists added steps, each with its step ID, slot and
+position, and hooks, each with its point and mode:
+
+```toml
+[[provides.slots]]
+name = "guard_calls"
+
+[[provides.hooks]]
+point = "tool_call"
+mode = "rewrite"
+
+[[graph.steps]]
+id = "guard_calls"
+slot = "tool_dispatch"
+position = "before"
+
+[[graph.hooks]]
+point = "tool_call"
+mode = "observe"
+```
+
+A step's `id` is both its graph step ID and the name the script registers
+with `swage.provide.slot`, so the plugin must also provide a slot of that
+name. Its `position` is `before` or `after`. A hook needs a
+`[[provides.hooks]]` entry at its point whose declared mode allows the mode
+asked for. A manifest that breaks either rule is refused at install. A
+manifest cannot choose a slot's body. The active revision names each
+body's filler. To let a plugin serve a body in some scopes only, have it
+declare `variant_of = ["slot.<slot>"]` and pin it through the
+experimentation seam (see [Plugins](#plugins)).
+
+The active revision stays as you wrote it. Each turn serves that revision
+with the placements of every plugin enabled in the turn's topic composed
+in. A plugin enabled for one topic adds its steps and hooks to that topic's
+turns only, as it does its tools. The gateway composes the placements again
+whenever the active revision or the installed plugins change. A placement
+comes out when its plugin is disabled, when a new plugin revision drops
+the declaration, and when the plugin stops serving.
+
+Placements compose by fixed rules, so two plugins need not know of each
+other:
+
+- **Order.** Plugins are taken in name order, and each plugin's
+  placements in manifest order. A placed step runs after the revision's own
+  steps on the same side of its slot, and after any steps placed before it.
+  A placed hook runs after the hooks already attached at its point.
+- **The revision decides.** A revision that places a step with the
+  declared ID and that plugin as filler takes the step over: the
+  revision's position and order serve, and the declaration adds nothing.
+  The same holds for a revision that attaches the plugin at the declared
+  point. This is also how you change the order of placed steps. A step ID
+  the revision uses for anything else, a shadow branch's step included,
+  refuses the declaration.
+  `declined_placements` in a revision lists plugins whose placements that
+  revision does not take, so their steps and hooks run only where the
+  revision places them itself.
+- **Validation.** Each placement must pass the rules a proposed revision
+  does. The graph with the placement added must validate, or the placement
+  is refused with the validator's reason and the others compose without
+  it. A step around a slot the revision has removed is refused, and so is
+  a step whose ID another plugin's placement already took.
+
+`GET /api/turn-graph` lists each placement in `placements`: the plugin and
+revision that declared it (`source`), what it places, its outcome
+(`placed`, `taken_by_revision`, `declined`, or `refused` with a `reason`)
+and when that outcome was first reached (`since`). `composed` is the active
+revision with every placed step and hook added, each marked `placed_by`. A
+revision that carries `placed_by` itself is refused, because only the
+gateway marks placements. Each change to the placements is one
+`turn_graph_placements_changed` audit event. The event records every
+placement with its source and outcome, those that changed, and those
+withdrawn. The diff between two revisions lists the plugins one declines
+and the other takes (`placements_declined`, `placements_readmitted`).

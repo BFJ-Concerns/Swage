@@ -701,7 +701,7 @@ impl CuratorPassTurn {
                 })?
                 .topic_id;
             if let Some(reason) =
-                crate::plugin::curation::turn_would_reenter(state, plugin, topic_id)
+                crate::plugin::curation::turn_would_reenter(state, plugin, topic_id).await
             {
                 return Err(GatewayError::ValidationError(format!(
                     "the pass's turn cannot run for this plugin: {reason}"
@@ -821,7 +821,12 @@ impl CuratorSteps {
         turn_id: Uuid,
     ) -> Result<Option<Self>, GatewayError> {
         use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
-        let graph = state.turn_graph.active();
+        let session = state.storage.get_session(curator_session_id).await?.ok_or(
+            GatewayError::ConversationNotFound {
+                id: curator_session_id,
+            },
+        )?;
+        let graph = state.turn_graph.served(Some(session.topic_id)).await;
         if !graph
             .graph
             .steps
@@ -830,11 +835,6 @@ impl CuratorSteps {
         {
             return Ok(None);
         }
-        let session = state.storage.get_session(curator_session_id).await?.ok_or(
-            GatewayError::ConversationNotFound {
-                id: curator_session_id,
-            },
-        )?;
         let config = curator_session_config(state, curator_session_id).await?;
         let provider = crate::startup::conversation_completion_provider(state, &config).await;
         let context = crate::plugin::slot::slot_context(
@@ -1946,6 +1946,7 @@ mod tests {
             filler: StepFiller::Plugin {
                 name: "curation-steps".into(),
             },
+            placed_by: None,
         };
         graph
             .steps
@@ -2144,6 +2145,7 @@ mod tests {
                     filler: StepFiller::Workflow {
                         name: "frame".into(),
                     },
+                    placed_by: None,
                 },
             );
             let revision = state.turn_graph.propose(graph, None).await.unwrap();
