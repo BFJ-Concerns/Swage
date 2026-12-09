@@ -1299,6 +1299,7 @@ async fn replay_completes_a_fallback_wind_down_on_the_fallback_ledger() {
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
         ..Default::default()
     };
