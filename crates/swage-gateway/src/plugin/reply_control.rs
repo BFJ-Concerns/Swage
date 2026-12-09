@@ -544,9 +544,9 @@ async fn invoke_control(
                     result.message
                 ))),
             },
-            Err(PluginError::Terminated(termination)) => Err(ReplyControlError::Failed(format!(
-                "{termination}; the plugin starts afresh on its next call"
-            ))),
+            Err(PluginError::Terminated(termination)) => Err(ReplyControlError::Failed(
+                super::call_interruption::terminated(termination),
+            )),
             Err(error) => Err(ReplyControlError::Failed(error.to_string())),
         }
     })

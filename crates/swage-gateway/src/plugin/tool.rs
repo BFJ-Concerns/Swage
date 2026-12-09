@@ -23,6 +23,7 @@ use swage_python::NestedToolHost;
 use swage_tool::context::{ToolContext, serialise_tool_context};
 use uuid::Uuid;
 
+use super::call_interruption;
 use super::completion::{self, CompletionCaller};
 use super::invocation::InvocationLifetime;
 use crate::tool::Tool;
@@ -245,9 +246,7 @@ impl Tool for PluginTool {
                     serde_json::json!({ "tool": self.name(), "call_id": call_id }),
                 )
                 .await;
-                Err(failed(format!(
-                    "{termination}; the plugin starts afresh on its next call"
-                )))
+                Err(failed(call_interruption::terminated(termination)))
             }
             Err(error) => Err(failed(error.to_string())),
         }

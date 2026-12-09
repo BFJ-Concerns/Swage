@@ -13,6 +13,7 @@
 //! enable the plugin — as a platform agent's held tool is withheld from
 //! other agents.
 
+mod call_interruption;
 mod completion;
 mod composition;
 #[cfg(test)]
