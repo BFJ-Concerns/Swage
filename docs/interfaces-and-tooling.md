@@ -1387,9 +1387,19 @@ session's tools; `model`, to ask for a model completion with
 `swage.complete`; `context`, to compose a turn's context; `run_turn`, for a
 plugin that provides a slot, to run one agent turn with `swage.runTurn`), the secrets it
 holds and, optionally, the function it is a variant of. The host for slot
-and hook handlers refuses `swage.callTool` even with the `tools` grant. Each install is a new revision under the data root's `plugins/`
-directory; the revision serving now, every earlier one, and the install and
-enablement events are in the audit trail.
+and hook handlers refuses `swage.callTool` even with the `tools` grant.
+
+Each install takes the next revision number after the highest saved revision
+for that plugin name. The gateway copies the package to a fresh directory
+under the data root's `plugins/` directory. If the copy, load or revision
+write fails, the gateway tries to remove the attempted copy and never writes
+into an existing package. Install and enablement events are in the audit
+trail, and an install event names the directory the revision runs from.
+
+**Settings → Plugins** and `GET /api/plugins` list each plugin's saved
+history. A plugin with no active revision is marked **No active revision**.
+It serves nothing, and its enablement choices still apply when you install a
+package with the same name.
 
 A script plugin runs in a V8 isolate of its own inside the gateway,
 with its own heap and execution-time limits and no ambient access: it
@@ -1457,9 +1467,11 @@ the tool.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at
-startup once per shipped version. Startup keeps a custom active revision
-when that shipped version is already installed. Installing a new shipped
-version makes it active and preserves the existing enablement choice. A shipped plugin is governed,
+startup once per shipped version. Any saved revision of that shipped
+version counts as installed, including an inactive one. Startup keeps the
+custom active revision when that shipped version is already recorded. A
+new shipped version becomes active and preserves the existing enablement
+choice. A shipped plugin is governed,
 presented and invoked exactly as an installed one; its `provenance`
 (`shipped` rather than `installed`, on the plugin and on each revision) is
 the one thing that tells them apart in Settings → Plugins. Three ship now:

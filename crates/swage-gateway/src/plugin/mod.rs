@@ -34,8 +34,8 @@ use std::sync::{Arc, RwLock};
 
 use swage_core::StorageError;
 use swage_plugin::{
-    HostGrant, PluginManifest, PluginPackage, PluginRuntime, PluginRuntimeState, ProcessPlugin,
-    ProcessSpec, Profile, install_dir, install_package, read_package,
+    HostGrant, PackageError, PluginManifest, PluginPackage, PluginRuntime, PluginRuntimeState,
+    ProcessPlugin, ProcessSpec, Profile, install_dir, install_package, read_package,
 };
 use swage_protocol::client::plugin::{
     PluginListResponse, PluginProvenance, PluginProvides, PluginReplyControl, PluginRevision,
@@ -101,13 +101,26 @@ pub enum Execution {
     Process(Arc<ProcessPlugin>),
 }
 
-/// A plugin as the gateway holds it: its active revision, the manifest that
-/// revision declares, how it runs (or why it could not be loaded), every
-/// revision recorded, and where it is enabled.
-struct InstalledPlugin {
-    active: PluginRevisionRecord,
+/// The package selected to serve, with its execution or load failure.
+struct ActivePlugin {
+    record: PluginRevisionRecord,
     manifest: PluginManifest,
     execution: Result<Execution, String>,
+}
+
+impl ActivePlugin {
+    fn settings_section(&self, section: &str) -> Option<&PluginSettingsSection> {
+        self.manifest
+            .provides
+            .settings_sections
+            .iter()
+            .find(|declared| declared.name == section)
+    }
+}
+
+/// Saved revisions, the active package if any, and where it is enabled.
+struct InstalledPlugin {
+    active: Option<ActivePlugin>,
     revisions: Vec<PluginRevisionRecord>,
     enabled_for_install: bool,
     enabled_topics: HashSet<Uuid>,
@@ -149,17 +162,19 @@ fn settings_state(
 
 impl InstalledPlugin {
     fn publish_settings(&self) {
-        if let Ok(Execution::Isolate(runtime)) = &self.execution {
+        if let Some(ActivePlugin {
+            execution: Ok(Execution::Isolate(runtime)),
+            ..
+        }) = &self.active
+        {
             runtime.set_saved_settings(&self.saved_settings);
         }
     }
 
-    fn settings_section(&self, section: &str) -> Option<&PluginSettingsSection> {
-        self.manifest
-            .provides
-            .settings_sections
-            .iter()
-            .find(|declared| declared.name == section)
+    fn require_active(&self) -> Result<&ActivePlugin, PluginServiceError> {
+        self.active
+            .as_ref()
+            .ok_or_else(|| PluginServiceError::Stale("The plugin has no active revision.".into()))
     }
 
     /// Whether a session in `topic_id` (none: the general scope) may use
@@ -173,9 +188,10 @@ impl InstalledPlugin {
         }
     }
 
-    fn eligible_execution(&self, topic_id: Option<Uuid>) -> Option<&Execution> {
+    fn eligible_execution(&self, topic_id: Option<Uuid>) -> Option<(&ActivePlugin, &Execution)> {
+        let active = self.active.as_ref()?;
         if self.enabled_for(topic_id) {
-            self.execution.as_ref().ok()
+            Some((active, active.execution.as_ref().ok()?))
         } else {
             None
         }
@@ -186,67 +202,87 @@ impl InstalledPlugin {
         enabled_topics.sort();
         let mut disabled_topics: Vec<Uuid> = self.disabled_topics.iter().copied().collect();
         disabled_topics.sort();
-        PluginSummary {
-            name: self.manifest.name.clone(),
-            description: self.manifest.description.clone(),
-            version: self.manifest.version.clone(),
-            revision: self.active.revision,
-            provides: PluginProvides {
-                reply_controls: self.manifest.provides.reply_controls.clone(),
-                settings_sections: self.manifest.provides.settings_sections.clone(),
-                tools: self
-                    .manifest
-                    .provides
-                    .tools
-                    .iter()
-                    .map(|tool| ProvidedTool {
-                        name: tool.name.clone(),
-                        description: tool.description.clone(),
-                    })
-                    .collect(),
-                providers: self
-                    .manifest
-                    .provides
-                    .providers
-                    .iter()
-                    .map(|p| p.name.clone())
-                    .collect(),
-                slots: self
-                    .manifest
-                    .provides
-                    .slots
-                    .iter()
-                    .map(|slot| slot.name.clone())
-                    .collect(),
-                hooks: self
-                    .manifest
-                    .provides
-                    .hooks
-                    .iter()
-                    .map(|hook| ProvidedHook {
-                        point: hook.point.clone(),
-                        mode: hook.mode.clone(),
-                    })
-                    .collect(),
+        let record = self.active.as_ref().map_or_else(
+            || {
+                self.revisions
+                    .last()
+                    .expect("installed plugins have saved revisions")
             },
-            grants: self
-                .manifest
-                .grants
-                .iter()
-                .map(|grant| grant.as_str().to_owned())
-                .collect(),
-            secrets: self
-                .manifest
-                .secrets
-                .iter()
-                .map(|secret| PluginSecret {
-                    name: secret.name.clone(),
-                    description: secret.description.clone(),
-                    secret_id: None,
+            |active| &active.record,
+        );
+        let manifest = self.active.as_ref().map(|active| &active.manifest);
+        let execution = self.active.as_ref().map(|active| &active.execution);
+        PluginSummary {
+            name: record.plugin_name.clone(),
+            description: manifest
+                .map_or(&record.description, |manifest| &manifest.description)
+                .clone(),
+            version: manifest
+                .map_or(&record.version, |manifest| &manifest.version)
+                .clone(),
+            revision: record.revision,
+            provides: manifest
+                .map(|manifest| PluginProvides {
+                    reply_controls: manifest.provides.reply_controls.clone(),
+                    settings_sections: manifest.provides.settings_sections.clone(),
+                    tools: manifest
+                        .provides
+                        .tools
+                        .iter()
+                        .map(|tool| ProvidedTool {
+                            name: tool.name.clone(),
+                            description: tool.description.clone(),
+                        })
+                        .collect(),
+                    providers: manifest
+                        .provides
+                        .providers
+                        .iter()
+                        .map(|provider| provider.name.clone())
+                        .collect(),
+                    slots: manifest
+                        .provides
+                        .slots
+                        .iter()
+                        .map(|slot| slot.name.clone())
+                        .collect(),
+                    hooks: manifest
+                        .provides
+                        .hooks
+                        .iter()
+                        .map(|hook| ProvidedHook {
+                            point: hook.point.clone(),
+                            mode: hook.mode.clone(),
+                        })
+                        .collect(),
                 })
-                .collect(),
-            variant_of: self.manifest.variant_of.clone(),
-            provenance: provenance_of(&self.active.provenance),
+                .unwrap_or_default(),
+            grants: manifest
+                .map(|manifest| {
+                    manifest
+                        .grants
+                        .iter()
+                        .map(|grant| grant.as_str().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            secrets: manifest
+                .map(|manifest| {
+                    manifest
+                        .secrets
+                        .iter()
+                        .map(|secret| PluginSecret {
+                            name: secret.name.clone(),
+                            description: secret.description.clone(),
+                            secret_id: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            variant_of: manifest
+                .map(|manifest| manifest.variant_of.clone())
+                .unwrap_or_default(),
+            provenance: provenance_of(&record.provenance),
             revisions: self
                 .revisions
                 .iter()
@@ -262,23 +298,39 @@ impl InstalledPlugin {
             enabled_for_install: self.enabled_for_install,
             enabled_topics,
             disabled_topics,
-            service: match &self.execution {
-                Ok(Execution::Isolate(runtime)) => match runtime.state() {
+            service: match execution {
+                None => PluginServiceState::Inactive,
+                Some(Ok(Execution::Isolate(runtime))) => match runtime.state() {
                     PluginRuntimeState::Serving => PluginServiceState::Serving,
                     PluginRuntimeState::Terminated(termination) => PluginServiceState::Terminated {
                         reason: termination.reason().to_owned(),
                     },
                 },
-                Ok(Execution::Process(_)) => PluginServiceState::Serving,
-                Err(reason) => PluginServiceState::Failed {
+                Some(Ok(Execution::Process(_))) => PluginServiceState::Serving,
+                Some(Err(reason)) => PluginServiceState::Failed {
                     reason: reason.clone(),
                 },
             },
-            profile: self.manifest.profile().as_str().to_owned(),
-            sessions: match &self.execution {
-                Ok(Execution::Process(plugin)) => plugin.serving_sessions(),
+            profile: manifest.map(|manifest| manifest.profile().as_str().to_owned()),
+            sessions: match execution {
+                Some(Ok(Execution::Process(plugin))) => plugin.serving_sessions(),
                 _ => Vec::new(),
             },
+        }
+    }
+}
+
+/// Try to remove a fresh copy on refusal or cancellation before its revision
+/// is recorded; a removal that fails is logged and the copy stays.
+struct PendingPackage(Option<PathBuf>);
+
+impl Drop for PendingPackage {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0
+            && let Err(error) = std::fs::remove_dir_all(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::error!(path = %path.display(), %error, "could not remove an unrecorded plugin package");
         }
     }
 }
@@ -300,12 +352,13 @@ impl PluginService {
     pub fn variants_of(&self, function: &str, topic_id: Option<Uuid>) -> Vec<String> {
         self.read()
             .values()
-            .filter(|plugin| {
-                plugin.execution.is_ok()
-                    && plugin.enabled_for(topic_id)
-                    && plugin.manifest.shares_location(function)
+            .filter_map(|plugin| {
+                let (active, _) = plugin.eligible_execution(topic_id)?;
+                active
+                    .manifest
+                    .shares_location(function)
+                    .then(|| active.manifest.name.clone())
             })
-            .map(|plugin| plugin.manifest.name.clone())
             .collect()
     }
 }
@@ -399,18 +452,18 @@ impl PluginService {
     fn process_plugins(&self) -> Vec<Arc<ProcessPlugin>> {
         self.read()
             .values()
-            .filter_map(|plugin| match &plugin.execution {
+            .filter_map(|plugin| match &plugin.active.as_ref()?.execution {
                 Ok(Execution::Process(process)) => Some(Arc::clone(process)),
                 _ => None,
             })
             .collect()
     }
 
-    /// Bring every recorded plugin up from its active revision's install
-    /// directory. A plugin whose package no longer reads or whose script no
-    /// longer loads stays listed as failed, with the reason, and serves no
-    /// tool; the others are unaffected.
+    /// Load saved plugin history, enablement and settings, and start each
+    /// active package. A package that fails to load stays listed with the
+    /// reason. A plugin without an active revision serves nothing.
     pub async fn load(&self) -> Result<(), StorageError> {
+        let _installing = self.install_lock.lock().await;
         let revisions = self.storage.list_plugin_revisions().await?;
         let enablement = self.storage.list_plugin_enablement().await?;
         let saved_settings = self.storage.list_plugin_settings().await?;
@@ -423,35 +476,38 @@ impl PluginService {
                 .push(revision);
         }
         for (name, revisions) in by_name {
-            let Some(active) = revisions.iter().find(|revision| revision.active).cloned() else {
-                tracing::warn!(plugin = %name, "plugin has revisions recorded but none active; it serves nothing");
-                continue;
-            };
-            let (manifest, execution) = match read_package(Path::new(&active.install_dir)) {
-                Ok(package) => {
-                    let execution = self.start_execution(&package).await;
-                    (package.manifest, execution)
+            let active = if let Some(revision) = revisions.iter().find(|revision| revision.active) {
+                let (manifest, execution) = match read_package(Path::new(&revision.install_dir)) {
+                    Ok(package) => {
+                        let execution = self.start_execution(&package).await;
+                        (package.manifest, execution)
+                    }
+                    Err(error) => {
+                        let manifest = match serde_json::from_value::<PluginManifest>(
+                            revision.manifest.clone(),
+                        ) {
+                            Ok(manifest) => manifest,
+                            Err(error) => {
+                                tracing::warn!(plugin = %name, %error, "plugin's recorded manifest does not read; it serves nothing");
+                                continue;
+                            }
+                        };
+                        (manifest, Err(error.to_string()))
+                    }
+                };
+                if let Err(reason) = &execution {
+                    tracing::warn!(plugin = %name, reason, "plugin failed to load; it serves nothing until a revision that loads is installed");
                 }
-                Err(error) => {
-                    let manifest = match serde_json::from_value::<PluginManifest>(
-                        active.manifest.clone(),
-                    ) {
-                        Ok(manifest) => manifest,
-                        Err(error) => {
-                            tracing::warn!(plugin = %name, %error, "plugin's recorded manifest does not read; it serves nothing");
-                            continue;
-                        }
-                    };
-                    (manifest, Err(error.to_string()))
-                }
+                Some(ActivePlugin {
+                    record: revision.clone(),
+                    manifest,
+                    execution,
+                })
+            } else {
+                None
             };
-            if let Err(reason) = &execution {
-                tracing::warn!(plugin = %name, reason, "plugin failed to load; it serves nothing until a revision that loads is installed");
-            }
             let mut plugin = InstalledPlugin {
                 active,
-                manifest,
-                execution,
                 revisions,
                 enabled_for_install: false,
                 enabled_topics: HashSet::new(),
@@ -499,6 +555,7 @@ impl PluginService {
         reserved_tool_names: &[String],
         session_id: Option<Uuid>,
     ) -> Result<PluginSummary, PluginServiceError> {
+        let _installing = self.install_lock.lock().await;
         self.install_from(
             source,
             reserved_tool_names,
@@ -526,6 +583,7 @@ impl PluginService {
         names: &[&str],
         reserved_tool_names: &[String],
     ) -> Vec<PluginSummary> {
+        let _installing = self.install_lock.lock().await;
         // The install-scope decisions on the record; unreadable, every
         // plugin is treated as decided and the next boot decides.
         let decided: Option<HashSet<String>> = match self.storage.list_plugin_enablement().await {
@@ -554,11 +612,17 @@ impl PluginService {
             let undecided = decided
                 .as_ref()
                 .is_some_and(|decided| !decided.contains(name));
-            let shipped_at_version = self.read().get(name).is_some_and(|plugin| {
-                plugin.revisions.iter().any(|revision| {
-                    revision.provenance == PluginProvenance::Shipped.as_str()
-                        && revision.version == package.manifest.version
-                })
+            let history = match self.storage.list_plugin_revisions().await {
+                Ok(history) => history,
+                Err(error) => {
+                    tracing::error!(plugin = name, %error, "plugin revision history could not be read; shipped install is skipped");
+                    continue;
+                }
+            };
+            let shipped_at_version = history.iter().any(|revision| {
+                revision.plugin_name == name
+                    && revision.provenance == PluginProvenance::Shipped.as_str()
+                    && revision.version == package.manifest.version
             });
             if shipped_at_version {
                 if undecided {
@@ -610,7 +674,6 @@ impl PluginService {
         session_id: Option<Uuid>,
         provenance: PluginProvenance,
     ) -> Result<PluginSummary, PluginServiceError> {
-        let _installing = self.install_lock.lock().await;
         let package =
             read_package(source).map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let name = package.manifest.name.clone();
@@ -624,48 +687,45 @@ impl PluginService {
                 )));
             }
         }
-        let next_revision = {
-            let installed = self.read();
-            function::validate_functions(&package.manifest, &installed, reserved_tool_names)?;
-            installed
-                .get(&name)
-                .and_then(|plugin| {
-                    plugin
-                        .revisions
-                        .iter()
-                        .map(|revision| revision.revision)
-                        .max()
-                })
-                .map_or(1, |last| last + 1)
-        };
-        // The records number the revisions; a directory at the next number
-        // with no record is residue — a copy whose record never landed, or
-        // a database rebuilt beneath an install root — and this install
-        // takes its place.
-        let target = install_dir(&self.plugins_root, &name, next_revision);
-        if target.exists() {
-            tracing::warn!(plugin = %name, revision = next_revision, path = %target.display(), "an install directory with no record is replaced");
-            std::fs::remove_dir_all(&target).map_err(|error| {
+        function::validate_functions(&package.manifest, &self.read(), reserved_tool_names)?;
+        let history: Vec<_> = self
+            .storage
+            .list_plugin_revisions()
+            .await?
+            .into_iter()
+            .filter(|revision| revision.plugin_name == name)
+            .collect();
+        let next_revision = history
+            .last()
+            .map_or(0, |record| record.revision)
+            .checked_add(1)
+            .ok_or_else(|| {
                 PluginServiceError::Refused(format!(
-                    "the unrecorded install directory {} could not be removed: {error}",
-                    target.display()
+                    "plugin '{name}' has reached the maximum revision number"
                 ))
             })?;
-        }
-        let installed_package = install_package(&package, &self.plugins_root, next_revision)
-            .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
-        let execution = match self.start_execution(&installed_package).await {
-            Ok(execution) => execution,
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&target);
-                return Err(PluginServiceError::Refused(format!(
-                    "the plugin failed to load: {error}"
-                )));
+
+        let target = install_dir(&self.plugins_root, &name, next_revision);
+        let installed_package = match install_package(&package, &target) {
+            Err(PackageError::AlreadyInstalled { .. }) => {
+                // An occupied path may belong to another install attempt.
+                // Use a fresh sibling and record its exact path.
+                let fresh = target.with_file_name(format!("{next_revision}-{}", Uuid::new_v4()));
+                install_package(&package, &fresh)
             }
-        };
+            result => result,
+        }
+        .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
+        let mut pending = PendingPackage(Some(installed_package.root.clone()));
         let manifest_json = serde_json::to_value(&installed_package.manifest)
             .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
-        let record = match self
+        let execution = self
+            .start_execution(&installed_package)
+            .await
+            .map_err(|error| {
+                PluginServiceError::Refused(format!("the plugin failed to load: {error}"))
+            })?;
+        let record = self
             .storage
             .record_plugin_revision(NewPluginRevision {
                 plugin_name: name.clone(),
@@ -675,44 +735,42 @@ impl PluginService {
                 manifest: manifest_json.clone(),
                 installed_from: source.display().to_string(),
                 provenance: provenance.as_str().to_owned(),
-                install_dir: target.display().to_string(),
+                install_dir: installed_package.root.display().to_string(),
             })
-            .await
-        {
-            Ok(record) => record,
-            Err(error) => {
-                drop(execution);
-                let _ = std::fs::remove_dir_all(&target);
-                return Err(PluginServiceError::Storage(error));
-            }
-        };
+            .await?;
+        pending.0 = None;
         let (summary, superseded) = {
             let mut installed = self.write();
             let plugin = installed
                 .entry(name.clone())
                 .or_insert_with(|| InstalledPlugin {
-                    active: record.clone(),
-                    manifest: installed_package.manifest.clone(),
-                    execution: Err(String::new()),
+                    active: None,
                     revisions: Vec::new(),
                     enabled_for_install: false,
                     enabled_topics: HashSet::new(),
                     disabled_topics: HashSet::new(),
                     saved_settings: BTreeMap::new(),
                 });
+            plugin.revisions = history;
             for earlier in &mut plugin.revisions {
                 earlier.active = false;
             }
             plugin.revisions.push(record.clone());
-            plugin.active = record.clone();
-            plugin.manifest = installed_package.manifest.clone();
-            let superseded = std::mem::replace(&mut plugin.execution, Ok(execution));
+            let superseded = plugin.active.replace(ActivePlugin {
+                record,
+                manifest: installed_package.manifest.clone(),
+                execution: Ok(execution),
+            });
             plugin.publish_settings();
             (plugin.summary(), superseded)
         };
         // The earlier revision's processes are told a newer one took over;
         // an earlier isolate simply goes when its last reference does.
-        if let Ok(Execution::Process(earlier)) = superseded {
+        if let Some(ActivePlugin {
+            execution: Ok(Execution::Process(earlier)),
+            ..
+        }) = superseded
+        {
             earlier.stop_all(PluginProcessStopReason::Superseded).await;
         }
         self.record_event(
@@ -724,6 +782,7 @@ impl PluginService {
                 "revision": next_revision,
                 "version": installed_package.manifest.version,
                 "installed_from": source.display().to_string(),
+                "install_dir": installed_package.root.display().to_string(),
                 "provenance": provenance,
                 "provides": manifest_json["provides"],
                 "grants": manifest_json["grants"],
@@ -803,11 +862,12 @@ impl PluginService {
             let plugin = installed
                 .get(name)
                 .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-            let declared = plugin
+            let active = plugin.require_active()?;
+            let declared = active
                 .settings_section(section)
                 .ok_or_else(|| undeclared_section(name, section))?;
             PluginSettingsSectionValues {
-                revision: plugin.active.revision,
+                revision: active.record.revision,
                 values: declared.resolved_values(plugin.saved_settings.get(section)),
             }
         };
@@ -855,13 +915,14 @@ impl PluginService {
             let plugin = installed
                 .get(name)
                 .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-            if values.revision != plugin.active.revision {
+            let active = plugin.require_active()?;
+            if values.revision != active.record.revision {
                 return Err(PluginServiceError::Stale(format!(
                     "plugin '{name}' is now at revision {}; these settings were edited for revision {}. Reload them and save again",
-                    plugin.active.revision, values.revision
+                    active.record.revision, values.revision
                 )));
             }
-            let declared = plugin
+            let declared = active
                 .settings_section(section)
                 .ok_or_else(|| undeclared_section(name, section))?;
             declared
@@ -929,8 +990,9 @@ impl PluginService {
         let plugin = installed
             .get(name)
             .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+        let active = plugin.require_active()?;
         let shared_location = function::FunctionKind::ReplyControl.location(control);
-        if plugin.manifest.shares_location(&shared_location) {
+        if active.manifest.shares_location(&shared_location) {
             return Err(PluginServiceError::Refused(format!(
                 "Use the offered control '{control}' in this conversation"
             )));
@@ -940,13 +1002,13 @@ impl PluginService {
                 "plugin '{name}' is not enabled for this conversation's topic"
             )));
         }
-        if revision != plugin.active.revision {
+        if revision != active.record.revision {
             return Err(PluginServiceError::Stale(format!(
                 "plugin '{name}' is now at revision {}; the control shown was revision {revision}'s. Reload the conversation and try again",
-                plugin.active.revision
+                active.record.revision
             )));
         }
-        let declaration = plugin
+        let declaration = active
             .manifest
             .provides
             .reply_controls
@@ -958,7 +1020,7 @@ impl PluginService {
                     "plugin '{name}' revision {revision} declares no reply control '{control}'"
                 ))
             })?;
-        let runtime = match &plugin.execution {
+        let runtime = match &active.execution {
             Ok(Execution::Isolate(runtime)) => Arc::clone(runtime),
             // The manifest refuses reply controls on a process plugin.
             Ok(Execution::Process(_)) => {
@@ -976,7 +1038,7 @@ impl PluginService {
             revision,
             declaration,
             runtime,
-            calls_tools: plugin.manifest.grants(HostGrant::Tools),
+            calls_tools: active.manifest.grants(HostGrant::Tools),
         })
     }
 
@@ -1007,24 +1069,21 @@ impl PluginService {
         self.read()
             .values()
             .filter_map(|plugin| {
-                plugin
-                    .execution
-                    .as_ref()
-                    .ok()
-                    .map(|execution| (plugin, execution))
+                let active = plugin.active.as_ref()?;
+                Some((active, active.execution.as_ref().ok()?))
             })
-            .flat_map(|(plugin, execution)| {
-                plugin
+            .flat_map(|(active, execution)| {
+                active
                     .manifest
                     .provides
                     .tools
                     .iter()
                     .map(move |declaration| {
                         Arc::new(tool::PluginTool::new(
-                            plugin.manifest.name.clone(),
-                            plugin.active.revision,
+                            active.manifest.name.clone(),
+                            active.record.revision,
                             declaration.clone(),
-                            plugin.manifest.grants(HostGrant::Tools),
+                            active.manifest.grants(HostGrant::Tools),
                             execution.clone(),
                         )) as Arc<dyn Tool>
                     })
@@ -1034,15 +1093,18 @@ impl PluginService {
 
     /// Whether `plugin` is installed, serving, and provides the slot `slot`.
     pub fn provides_slot(&self, plugin: &str, slot: &str) -> bool {
-        self.read().get(plugin).is_some_and(|installed| {
-            installed.execution.is_ok()
-                && installed
-                    .manifest
-                    .provides
-                    .slots
-                    .iter()
-                    .any(|declared| declared.name == slot)
-        })
+        self.read()
+            .get(plugin)
+            .and_then(|installed| installed.active.as_ref())
+            .is_some_and(|active| {
+                active.execution.is_ok()
+                    && active
+                        .manifest
+                        .provides
+                        .slots
+                        .iter()
+                        .any(|declared| declared.name == slot)
+            })
     }
 
     /// How `plugin` runs for a session in `topic_id` (none: the general
@@ -1052,10 +1114,8 @@ impl PluginService {
     pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<(u32, Execution)> {
         let installed = self.read();
         let plugin = installed.get(plugin)?;
-        Some((
-            plugin.active.revision,
-            plugin.eligible_execution(topic_id)?.clone(),
-        ))
+        let (active, execution) = plugin.eligible_execution(topic_id)?;
+        Some((active.record.revision, execution.clone()))
     }
 
     /// Whether `plugin` is installed and switched off for a session in
@@ -1069,14 +1129,17 @@ impl PluginService {
 
     /// Whether `tool_name` is provided by an installed plugin.
     pub fn provides_tool(&self, tool_name: &str) -> bool {
-        self.read().values().any(|plugin| {
-            plugin
-                .manifest
-                .provides
-                .tools
-                .iter()
-                .any(|tool| tool.name == tool_name)
-        })
+        self.read()
+            .values()
+            .filter_map(|plugin| plugin.active.as_ref())
+            .any(|active| {
+                active
+                    .manifest
+                    .provides
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == tool_name)
+            })
     }
 
     /// Record a plugin event in the audit trail, attributed to the session
@@ -1504,10 +1567,8 @@ mod tests {
         assert!(summary.enabled_for_install);
     }
 
-    /// A database rebuilt beneath an install root leaves revision
-    /// directories no record knows; the next install takes their numbers.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_install_directory_the_records_do_not_know_is_replaced_by_the_next_install() {
+    async fn a_shipped_install_preserves_an_occupied_directory_and_uses_a_fresh_one() {
         let dir = tempfile::tempdir().unwrap();
         crate::shipped_plugins::regenerate(dir.path())
             .await
@@ -1521,13 +1582,318 @@ mod tests {
                 1
             );
         }
-        assert!(dir.path().join("plugins/succession-summariser/1").is_dir());
+        let old = dir.path().join("plugins/succession-summariser/1");
+        std::fs::write(old.join("marker"), "existing contents").unwrap();
+        std::fs::write(old.join("plugin.toml"), "existing manifest").unwrap();
+        let old_files = std::fs::read_dir(&old).unwrap().count();
 
-        let (service, _storage) = service(dir.path());
+        let (service, storage) = service(dir.path());
         let installed = service.install_shipped(&packages, &names, &[]).await;
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].revision, 1);
         assert!(installed[0].enabled_for_install);
+        assert_eq!(
+            std::fs::read_to_string(old.join("marker")).unwrap(),
+            "existing contents"
+        );
+        assert_eq!(
+            std::fs::read_to_string(old.join("plugin.toml")).unwrap(),
+            "existing manifest"
+        );
+        assert_eq!(std::fs::read_dir(&old).unwrap().count(), old_files);
+        let records = storage.list_plugin_revisions().await.unwrap();
+        let fresh = Path::new(&records[0].install_dir);
+        assert_ne!(fresh, old);
+        assert_eq!(fresh.parent(), old.parent());
+        assert!(fresh.join("plugin.toml").is_file());
+        service.load().await.unwrap();
+        assert_eq!(
+            service.summary("succession-summariser").unwrap().service,
+            PluginServiceState::Serving
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reinstall_over_inactive_history_preserves_the_saved_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("plugins.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let root = dir.path().join(PLUGINS_DIR);
+        let source = dir.path().join("src");
+        let original = r#"swage.provide.tool("echo", (p) => p);"#;
+        write_package(&source, original);
+        let first = PluginService::new(storage.clone(), root.clone());
+        first.install(&source, &[], None).await.unwrap();
+        std::fs::write(
+            source.join("plugin.toml"),
+            MANIFEST.replace("1.0.0", "1.1.0"),
+        )
+        .unwrap();
+        first.install(&source, &[], None).await.unwrap();
+        first
+            .set_enablement("echo", None, true, None)
+            .await
+            .unwrap();
+        drop(first);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE plugin_revisions SET active = 0", [])
+            .unwrap();
+
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(Vec::new()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let service = &state.plugins;
+        service.load().await.unwrap();
+        let listed = crate::handlers::plugins::list_plugins(axum::extract::State(state.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(listed.plugins.len(), 1);
+        let inactive = &listed.plugins[0];
+        assert_eq!(inactive.name, "echo");
+        assert_eq!(inactive.service, PluginServiceState::Inactive);
+        assert_eq!(inactive.revision, 2);
+        assert_eq!(inactive.version, "1.1.0");
+        assert_eq!(inactive.revisions.len(), 2);
+        assert!(inactive.revisions.iter().all(|revision| !revision.active));
+        assert!(inactive.enabled_for_install);
+        assert!(inactive.provides.tools.is_empty());
+        assert!(inactive.profile.is_none());
+        assert!(!service.provides_tool("echo"));
+
+        let enabled = service
+            .set_enablement("echo", None, true, None)
+            .await
+            .unwrap();
+        assert!(enabled.enabled_for_install);
+        assert_eq!(enabled.service, PluginServiceState::Inactive);
+        assert!(service.execution_of("echo", None).is_none());
+        assert!(matches!(
+            service.reply_control("echo", "control", 1, None),
+            Err(PluginServiceError::Stale(_))
+        ));
+        assert!(matches!(
+            service.settings_section_values("echo", "settings").await,
+            Err(PluginServiceError::Stale(_))
+        ));
+        assert!(matches!(
+            service
+                .save_settings_section(
+                    "echo",
+                    "settings",
+                    PluginSettingsSectionValues {
+                        revision: 1,
+                        values: BTreeMap::new()
+                    },
+                    ConfigChangeCaller::OPERATOR_HTTP,
+                )
+                .await,
+            Err(PluginServiceError::Stale(_))
+        ));
+        assert!(matches!(
+            service
+                .set_secret_binding(
+                    "echo",
+                    swage_protocol::client::plugin::SetPluginSecretBinding::Revoke {
+                        revision: 1,
+                        name: "key".into(),
+                    }
+                )
+                .await,
+            Err(PluginServiceError::Stale(_))
+        ));
+        write_package(&source, r#"swage.provide.tool("echo", () => "new");"#);
+        let reinstalled = service.install(&source, &[], None).await;
+        assert_eq!(
+            std::fs::read_to_string(root.join("echo/1/plugin.js"))
+                .ok()
+                .as_deref(),
+            Some(original),
+            "the saved package must survive the reinstall attempt: {reinstalled:?}"
+        );
+        let summary = reinstalled.unwrap();
+        assert_eq!(summary.revision, 3);
+        assert_eq!(summary.revisions.len(), 3);
+        assert!(!summary.revisions[1].active);
+        assert!(summary.revisions[2].active);
+        assert!(summary.enabled_for_install);
+        assert_eq!(service.execution_of("echo", None).unwrap().0, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shipped_installs_use_saved_history_without_loading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("plugins.db");
+        let storage = Arc::new(SqliteStorage::open(&db).unwrap());
+        let root = dir.path().join(PLUGINS_DIR);
+        let names = ["echo"];
+        let source = dir.path().join("shipped/echo");
+        let script = r#"swage.provide.tool("echo", (p) => p);"#;
+        write_package(&source, script);
+        let service = PluginService::new(storage.clone(), root.clone());
+        assert_eq!(
+            service
+                .install_shipped(source.parent().unwrap(), &names, &[])
+                .await[0]
+                .revision,
+            1
+        );
+        storage
+            .with_conn(|conn| {
+                conn.execute("UPDATE plugin_revisions SET revision = 4, active = 0", [])
+            })
+            .await
+            .unwrap();
+
+        let fresh = PluginService::new(storage.clone(), root.clone());
+        assert!(
+            fresh
+                .install_shipped(source.parent().unwrap(), &names, &[])
+                .await
+                .is_empty()
+        );
+        std::fs::write(
+            source.join("plugin.toml"),
+            MANIFEST.replace("1.0.0", "2.0.0"),
+        )
+        .unwrap();
+        let installed = fresh
+            .install_shipped(source.parent().unwrap(), &names, &[])
+            .await;
+        assert_eq!(installed[0].revision, 5);
+        assert_eq!(
+            installed[0]
+                .revisions
+                .iter()
+                .map(|row| row.revision)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("echo/1/plugin.js")).unwrap(),
+            script
+        );
+        assert!(root.join("echo/5/plugin.js").is_file());
+
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE plugin_revisions SET revision = 4294967295 WHERE active = 1",
+                    [],
+                )
+            })
+            .await
+            .unwrap();
+        let error = fresh.install(&source, &[], None).await.unwrap_err();
+        assert!(
+            matches!(error, PluginServiceError::Refused(reason) if reason.contains("maximum revision number"))
+        );
+        assert_eq!(std::fs::read_dir(root.join("echo")).unwrap().count(), 2);
+    }
+
+    /// Only a shipped revision of the same plugin at the same version counts
+    /// as already shipped: another plugin's shipped row, or a revision the
+    /// person installed at that version, does not suppress the install.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shipped_install_is_suppressed_only_by_its_own_shipped_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let shipped = dir.path().join("shipped");
+        let echo = shipped.join("echo");
+        write_package(&echo, r#"swage.provide.tool("echo", (p) => p);"#);
+        let other = shipped.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("plugin.toml"),
+            MANIFEST
+                .replacen("name = \"echo\"", "name = \"other\"", 1)
+                .replace("name = \"echo\"", "name = \"other_tool\""),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("plugin.js"),
+            r#"swage.provide.tool("other_tool", (p) => p);"#,
+        )
+        .unwrap();
+        let (service, storage) = service(dir.path());
+        assert_eq!(
+            service
+                .install_shipped(&shipped, &["other"], &[])
+                .await
+                .len(),
+            1
+        );
+        service.install(&echo, &[], None).await.unwrap();
+
+        let installed = service.install_shipped(&shipped, &["echo"], &[]).await;
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].revision, 2);
+        assert_eq!(installed[0].provenance, PluginProvenance::Shipped);
+        assert!(
+            service
+                .install_shipped(&shipped, &["echo"], &[])
+                .await
+                .is_empty()
+        );
+        assert_eq!(storage.list_plugin_revisions().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_revision_write_discards_only_the_attempted_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("src");
+        let original = r#"swage.provide.tool("echo", (p) => p);"#;
+        write_package(&source, original);
+        let (service, storage) = service(dir.path());
+        service.install(&source, &[], None).await.unwrap();
+        let root = service.plugins_root().join("echo");
+        // Exercise cleanup after choosing a fresh directory beside an occupied path.
+        std::fs::create_dir(root.join("2")).unwrap();
+        std::fs::write(root.join("2/marker"), "occupied").unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_install BEFORE INSERT ON plugin_revisions
+             BEGIN SELECT RAISE(ABORT, 'refuse install'); END;",
+                )
+            })
+            .await
+            .unwrap();
+
+        write_package(&source, r#"swage.provide.tool("echo", () => "new");"#);
+        let error = service.install(&source, &[], None).await.unwrap_err();
+        assert!(
+            matches!(error, PluginServiceError::Storage(error) if error.to_string().contains("refuse install"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("1/plugin.js")).unwrap(),
+            original
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("2/marker")).unwrap(),
+            "occupied"
+        );
+        assert_eq!(std::fs::read_dir(root.join("2")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        let stored = storage.list_plugin_revisions().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].active);
+        assert_eq!(service.summary("echo").unwrap().revision, 1);
+
+        storage
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_install"))
+            .await
+            .unwrap();
+        assert_eq!(
+            service.install(&source, &[], None).await.unwrap().revision,
+            2
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1561,6 +1927,10 @@ mod tests {
         assert_eq!(events[0].event_kind, "plugin_installed");
         assert_eq!(events[0].entity_id, "echo");
         assert_eq!(events[0].metadata["revision"], 1);
+        assert_eq!(
+            events[0].metadata["install_dir"],
+            dir.path().join("plugins/echo/1").display().to_string()
+        );
         assert_eq!(events[0].metadata["grants"][0], "tools");
 
         let again = service
@@ -1845,7 +2215,7 @@ for line in stream:
             .install(&source, &[], None)
             .await
             .expect("installs without starting a process");
-        assert_eq!(summary.profile, "process");
+        assert_eq!(summary.profile.as_deref(), Some("process"));
         assert!(summary.sessions.is_empty());
         assert_eq!(summary.service, PluginServiceState::Serving);
 

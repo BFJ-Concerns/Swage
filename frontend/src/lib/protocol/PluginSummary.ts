@@ -10,9 +10,13 @@ import type { PluginServiceState } from "./PluginServiceState";
  */
 export type PluginSummary = { name: string, description: string,
 /**
- * The active revision's version.
+ * The version of the active revision, or the latest saved revision.
  */
-version: string, revision: number, provides: PluginProvides,
+version: string,
+/**
+ * The active revision number, or the highest saved revision number.
+ */
+revision: number, provides: PluginProvides,
 /**
  * The host grants the plugin asks for.
  */
@@ -23,7 +27,7 @@ grants: Array<string>, secrets: Array<PluginSecret>,
  */
 variant_of: Array<string>,
 /**
- * The active revision's provenance.
+ * The provenance of the revision described by `revision`.
  */
 provenance: PluginProvenance,
 /**
@@ -45,8 +49,9 @@ disabled_topics: Array<string>, service: PluginServiceState,
 /**
  * How the plugin runs: `isolate` (a script in a V8 isolate the kernel
  * builds) or `process` (a process the gateway brokers per session).
+ * Null when no revision is active.
  */
-profile: string,
+profile?: string | null,
 /**
  * For a process plugin, the sessions with a process serving now.
  */
