@@ -2,6 +2,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { createClassComponent } from "svelte/legacy";
+import { compile } from "svelte/compiler";
+import messageInputSource from "../components/MessageInput.svelte?raw";
 
 import MessageInput from "../components/MessageInput.svelte";
 import { createStreamingStore } from "../stores/streaming";
@@ -258,6 +260,15 @@ describe("MessageInput", () => {
     expect(effort.closest("label")?.textContent).not.toContain("provider/model-a");
     expect(model.closest("label")?.textContent).toContain("Model");
     expect(effort.options[0].textContent).toBe("Model's default");
+  });
+
+  it("lets the named menus shrink and wrap within the field rather than run under Send", () => {
+    const css = compile(messageInputSource, { generate: "client", css: "external" }).css!.code;
+    const rule = (selector: string) => css.match(new RegExp(`${selector.replace(/\./g, "\\.")}(?:\\.svelte-[a-z0-9]+)?\\s*\\{([^}]+)\\}`))![1];
+    expect(rule(".field-toolbar")).toMatch(/flex-wrap:\s*wrap/);
+    expect(rule(".toolbar-choice")).toMatch(/min-width:\s*0/);
+    expect(rule(".toolbar-select")).toMatch(/min-width:\s*0/);
+    expect(rule(".toolbar-select")).toMatch(/max-width:\s*100%/);
   });
 
   it("forwards the rendered effort selection when starting a conversation", () => {

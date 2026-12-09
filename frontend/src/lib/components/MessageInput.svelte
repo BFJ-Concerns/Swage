@@ -617,12 +617,16 @@
     min-width: 0;
   }
 
+  /* The menus shrink to the field before any of them leaves it, and wrap
+     onto another line where even that is too narrow. */
   .field-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     padding: 6px 14px;
     border-top: 1px dotted var(--rule-soft);
-    gap: 1rem;
+    gap: 6px 1rem;
+    min-width: 0;
   }
 
   /* Each menu is named beside it, so effort and model read apart. */
@@ -630,21 +634,27 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    flex: 0 1 auto;
+    min-width: 0;
   }
 
+  /* Named as the agent picker beside them names itself. */
   .toolbar-choice-name {
+    flex: none;
     color: var(--ink-soft);
     font-family: var(--font-mono);
-    font-size: 0.68rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    font-size: 0.72rem;
   }
 
-  .model-select {
-    max-width: min(34vw, 18rem);
+  .toolbar-select.model-select {
+    max-width: min(34vw, 18rem, 100%);
   }
 
   .toolbar-select {
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 auto;
+    text-overflow: ellipsis;
     border: 1px solid var(--rule-soft);
     background: var(--paper);
     color: var(--ink-soft);
