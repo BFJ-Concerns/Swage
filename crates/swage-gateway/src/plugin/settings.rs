@@ -347,11 +347,12 @@ impl PluginService {
     ) -> Result<(), StorageError> {
         let _saving = self.install_lock.lock().await;
         let dimension = PluginSettingsDimension::Model;
+        let kept = models.keys_with_settings();
         // Never serve removed keys, even if durable cleanup needs a retry.
         for plugin in self.write().values_mut() {
             if let Some(overrides) = plugin.saved_settings.overrides.get_mut(&dimension) {
                 let before = overrides.len();
-                overrides.retain(|key, _| models.entries.contains_key(key));
+                overrides.retain(|key, _| kept.contains(key));
                 if overrides.len() != before {
                     plugin.publish_settings();
                 }
@@ -363,7 +364,7 @@ impl PluginService {
         let manager = crate::secret::SecretManager::new(std::sync::Arc::clone(&self.storage));
         crate::turn::registered_secret_values(&manager).await?;
         self.storage
-            .prune_plugin_settings(dimension.as_str(), models.entries.keys().cloned().collect())
+            .prune_plugin_settings(dimension.as_str(), kept.into_iter().collect())
             .await
     }
 }

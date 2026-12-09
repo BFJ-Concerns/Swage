@@ -549,6 +549,36 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         action: "save_settings",
         summary: "Edit catalogue".into(),
     };
+    // A model switched off keeps its overrides, served again once it is
+    // switched back on.
+    let stored = fixture.storage.list_plugin_settings().await.unwrap();
+    for offered in [false, true] {
+        change_settings(
+            state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |request| {
+                request.models.get_mut("fast-route").unwrap().offered = offered;
+                Ok(edit())
+            },
+        )
+        .await
+        .unwrap();
+        // As the gateway prunes at start-up, over whatever the catalogue holds.
+        state
+            .plugins
+            .prune_model_settings(&state.active_config().models)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.storage.list_plugin_settings().await.unwrap(),
+            stored
+        );
+    }
+    assert_eq!(
+        request("GET", addressed, Value::Null).await.1,
+        json!({"revision": 1, "values": markdown(false), "overridden": true})
+    );
     let mut removed = None;
     change_settings(
         state,

@@ -237,6 +237,28 @@ impl ModelCatalogConfig {
         self.entries.iter().chain(self.withheld.iter())
     }
 
+    /// The keys whose per-model settings are kept: every row, offered or
+    /// switched off, and every model a saved listing has named, including
+    /// one it no longer names, which comes back under the same key when the
+    /// listing names it again. A key leaves only when the owner removes its
+    /// row or the listing that named it is gone.
+    pub fn keys_with_settings(&self) -> HashSet<String> {
+        let listed = self
+            .listings
+            .providers
+            .iter()
+            .flat_map(|(provider_id, listing)| {
+                listing
+                    .models
+                    .keys()
+                    .map(move |model_id| listing_key(provider_id, model_id))
+            });
+        self.every_row()
+            .map(|(key, _)| key.clone())
+            .chain(listed)
+            .collect()
+    }
+
     /// Combine the owner's rows with what each provider's listing offers.
     ///
     /// The owner's rows are every row the catalogue holds, offered or
@@ -424,6 +446,31 @@ mod tests {
         );
         models.serve(&reached);
         assert!(models.entries.contains_key("local/beta"));
+    }
+
+    #[test]
+    fn settings_are_kept_for_a_switched_off_model_and_one_a_listing_dropped() {
+        let off = ModelEndpointConfig {
+            offered: false,
+            ..row("beta")
+        };
+        let mut models = catalogue(
+            &[("mine", row("alpha")), ("off", off)],
+            listed(&["beta", "gamma"]),
+        );
+        let reached = providers("http://a/v1");
+        models.serve(&reached);
+        models
+            .listings
+            .follow("local", &provider("http://a/v1"), []);
+        models.serve(&reached);
+
+        assert!(models.entries.keys().all(|key| key == "mine"));
+        assert_eq!(
+            models.keys_with_settings(),
+            HashSet::from(["mine", "off", "local/beta", "local/gamma"].map(str::to_owned)),
+            "the withheld row and every model the listing named keep their settings"
+        );
     }
 
     #[test]

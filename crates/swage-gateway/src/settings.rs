@@ -754,11 +754,12 @@ pub(crate) async fn change_catalogue(
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     // Settle any earlier cleanup failure before admitting a key again.
+    let previous_keys = previous_config.models.keys_with_settings();
     if runtime_config
         .models
-        .entries
-        .keys()
-        .any(|key| !previous_config.models.entries.contains_key(key))
+        .keys_with_settings()
+        .iter()
+        .any(|key| !previous_keys.contains(key))
     {
         state
             .plugins
@@ -778,11 +779,9 @@ pub(crate) async fn change_catalogue(
         )
         .await?;
     }
-    let cleanup = if previous_config
-        .models
-        .entries
-        .keys()
-        .any(|key| !runtime_config.models.entries.contains_key(key))
+    let cleanup = if previous_keys
+        .iter()
+        .any(|key| !runtime_config.models.keys_with_settings().contains(key))
     {
         state
             .plugins
@@ -1500,9 +1499,7 @@ async fn discover_openai_compatible_models(
         .map_err(|reason| {
             ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
         })?;
-    let mut request = client
-        .get(url)
-        .timeout(std::time::Duration::from_secs(30));
+    let mut request = client.get(url).timeout(std::time::Duration::from_secs(30));
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
