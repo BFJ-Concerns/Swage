@@ -517,6 +517,31 @@ describe("SettingsPage", () => {
     expect(document.querySelector('input[aria-label="Offer proxy/listed-model"]')?.closest(".model-row")?.classList.contains("withheld")).toBe(true);
   });
 
+  it("adds no second row for a model switched off under its listing's key", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy/listed-model"] = {
+      provider_id: "proxy",
+      model_id: "listed-model",
+      aliases: [],
+      context_window: null,
+      generation_preset: null,
+      offered: false,
+    };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+
+    const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
+    input.value = "listed-model";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushUi();
+    buttonNamed("+Add model").click();
+    await flushUi();
+
+    expect(document.querySelector('input[aria-label="Offer proxy:listed-model"]')).toBeNull();
+    expect(document.body.textContent).toContain("is already here as 'proxy/listed-model', switched off");
+  });
+
   it("filters a provider's models by a search without asking the gateway", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy/listed-model"] = {

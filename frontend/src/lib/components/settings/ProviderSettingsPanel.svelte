@@ -382,6 +382,16 @@
       error = `Model '${id}' already exists.`;
       return error;
     }
+    // The model may already be here under its listing's key, or switched
+    // off: a second row would offer it again beside that one.
+    const existing = Object.keys(settings.models).sort().find((key) =>
+      settings.models[key].provider_id === providerId && settings.models[key].model_id === modelId);
+    if (existing) {
+      error = settings.models[existing].offered === false
+        ? `Model '${modelId}' is already here as '${existing}', switched off. Switch it on to offer it.`
+        : `Model '${modelId}' is already here as '${existing}'.`;
+      return error;
+    }
     settings.models[id] = {
       provider_id: providerId,
       model_id: modelId,
