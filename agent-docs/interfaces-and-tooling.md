@@ -390,9 +390,34 @@ Settings discovery and a plugin adapter's `models()` both return.
   `context_length`/`context_window`/`max_model_len`; earlier readers win
   (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
   what cannot be honoured. A new format is a new entry in `READERS`.
-- Storage: `ModelEndpointConfig.listed` and `.missing_from_listing`
-  (`models.entries.<id>.listed`, in `config.toml`), mirrored on `ModelSettings`.
-  `ModelSettings` ↔ `ModelEndpointConfig` convert with `From`.
+- Storage: `ModelListings` (`swage-config/src/model_listing.rs`), saved by
+  the gateway alone in `model-listings.json` beside the global `config.toml`:
+  per provider, the `ListingEndpoint` it was read from (protocol, base URL,
+  adapter, credential reference) and each model id's `ListedModel`
+  (`listed`, `missing`). `config.toml` rows hold only what the owner
+  decided, `offered` (default true, written only as `offered = false`)
+  included; `listed`, `missing_from_listing` and `from_listing` on
+  `ModelEndpointConfig` are `#[serde(skip)]` and filled when the catalogue
+  is served. All are mirrored on `ModelSettings`, where a save ignores the
+  three served fields. `ModelSettings` ↔ `ModelEndpointConfig` convert with
+  `From`.
+- Catalogue: `ModelCatalogConfig::serve` (run by `merge::resolve`, so by
+  every load and overlay; idempotent) combines owner rows with the listings
+  that still match their provider's endpoint. Owner rows take `listed` by
+  `(provider_id, model_id)`; offered ones go to `entries`, switched-off ones
+  to `withheld`. Each non-missing listed model no row names is added to
+  `entries` as `listing_key(provider, model)` = `<provider>/<model>` with
+  `from_listing = true`; a missing one is dropped. `every_row()` is
+  `entries` then `withheld`. Everything that chooses or resolves a model
+  reads `entries`, so a withheld model is offered nowhere. Validation
+  judges every row and refuses a withheld default by name.
+- Writing: `settings::change_catalogue` (behind `change_settings`) edits the
+  Settings document and the listings together, writes `config.toml` then
+  `model-listings.json`, applies and records them. A row served
+  `from_listing` that `sets_nothing_of_its_own` and is not named as the
+  default or a diagnosis model is not written; every written row is the
+  owner's. `ModelListings::retain_current` drops a listing whose provider
+  is gone or reaches another endpoint.
 - Precedence: `ModelEndpointConfig` resolves each value as own setting →
   `listed` → protocol default and reports the source (`Sourced<T>`,
   `CapabilitySource` `model`/`listing`/`protocol_default`; `ModelAnswer`
@@ -402,15 +427,19 @@ Settings discovery and a plugin adapter's `models()` both return.
   session variant), `reads_images`, `supports_tools`. Validation checks
   only owner-written contradictions: the `default_effort` check skips a
   model whose listing declares its effort.
-- Refresh: `settings/listing_refresh.rs`. `follow_listing` rewrites `listed`
-  and `missing_from_listing` of a provider's rows through
-  `change_settings` (`ConfigChangeCaller::MODEL_LISTING`, action
-  `follow_model_listing`, `SettingsEntity::ModelProvider`), and writes
-  nothing when they already match. Triggers: `discover_models` for a saved
-  endpoint (no draft, or a draft naming the saved endpoint and credential),
-  and `spawn_periodic_refresh` (at start, then hourly, every non-Codex,
-  non-Google provider with a row; started in `startup.rs`, aborted at
-  shutdown). A failed read logs and changes nothing.
+- Refresh: `settings/listing_refresh.rs`. `follow_listing` takes a read
+  listing through `ModelListings::follow` (models it no longer names are
+  marked `missing`; another endpoint's listing is replaced) inside
+  `change_catalogue` (`ConfigChangeCaller::MODEL_LISTING`, action
+  `follow_model_listing`, `SettingsEntity::ModelProvider`), writes nothing
+  when nothing changed, and gives an install with an empty `default_model`
+  the first listed model as a written row. Triggers: `discover_models` for
+  a saved endpoint (no draft, or a draft naming the saved endpoint and
+  credential), and `spawn_periodic_refresh` (at start, then hourly, every
+  non-Codex provider; started in `startup.rs`, aborted at shutdown). A
+  failed read logs and changes nothing. Google reads `GET /v1beta/models`
+  (`settings/google_discovery.rs`), paged, keeping models whose
+  `supportedGenerationMethods` include `generateContent`.
 - Tools: `supports_tools` false → `runtime_launch::tools_offered` swaps the
   turn's dispatcher for an empty one and records `tools_withheld` (the
   `ModelAnswer`) in the provider-visible snapshot.
@@ -485,12 +514,14 @@ Anthropic and Google base URLs precede the protocol paths the adapter adds
 (`/v1/messages` and `/v1beta/models/...`, respectively). **OpenAI compatible** selects Chat Completions; it does
 not select Responses. Native OpenAI kinds default to `https://api.openai.com/v1`.
 
-After the credential is stored, use **Discover → Refresh** and add a model,
-or enter the upstream model ID beside **Add model**. Use **Use** on its row
-(or the **Default model** selector) to choose the default; wait for autosave
-confirmation. OpenAI-family discovery with a custom base URL uses saved
-credentials for an existing provider. Other kinds may return built-in lists
-or use a public catalogue; discovery does not prove a credential works.
+After the provider is saved, every model its listing names is offered
+without being added (key `<provider>/<model>`); **Read listing** reads it
+again now, and a model the listing does not name can be entered by its
+upstream ID beside **Add model**. Each row's **Offered** switch withholds a
+model everywhere a model is chosen while keeping what is set on it. Use
+**Use** on a row (or the **Default model** selector) to choose the default;
+wait for autosave confirmation. Discovery reads the saved credential;
+an endpoint that lists without one does not prove a credential works.
 Successful Settings saves apply provider/model changes to new turns without
 a gateway restart. Restart the gateway after hand-editing `config.toml`.
 

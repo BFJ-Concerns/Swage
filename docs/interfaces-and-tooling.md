@@ -387,15 +387,17 @@ append; do not copy an OpenAI `/v1` suffix into those routes.
 Paste your key into **API key** and wait for the saved notice and stored
 credential indicator. Settings autosaves the key into an encrypted managed
 secret and puts its reference in `api_key_secret_ref`; no shell export is
-needed. Once it is stored, choose **Refresh** under **Discover** and add a
-model, or enter an upstream model ID beside **Add model**. A model added
-from **Discover** arrives with what the provider's listing declares about it
-(see [What a model listing declares](#what-a-model-listing-declares)). OpenAI-family
-discovery with a custom base URL reads the saved credential. Other kinds may
-show a built-in list or a public catalogue, so discovery does not prove your
-key works. Choose **Use** beside the model you want (or select it
-under **Default model**), then wait for autosave confirmation. These changes
-apply to new turns without restarting the gateway.
+needed. Once the provider is saved, Swage reads its model listing and offers
+every model the listing names, with what the listing declares about each
+(see [Models a provider offers](#models-a-provider-offers) and
+[What a model listing declares](#what-a-model-listing-declares)); nobody adds
+them one by one. **Read listing** beside the provider's models reads it again
+now. A model the listing does not name can still be entered by its upstream ID
+beside **Add model**. Discovery reads the saved credential, but some
+endpoints list their models without one, so a listing does not prove your key
+works. Choose **Use** beside the model you want (or select it under **Default
+model**), then wait for autosave confirmation. These changes apply to new
+turns without restarting the gateway.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or
@@ -604,34 +606,66 @@ each value beside its source (`model`, `listing` or `protocol_default`),
 `swage.model()` gives a plugin each answer's `source`, and a turn's record
 names an output limit taken from the listing with the source `listing`.
 
-What a listing declares is kept on the model's row in `config.toml`, under
-`[models.entries.<model>.listed]`, so a gateway that starts without network
-access still serves the model with it. Swage writes it; settings of your own
-belong under `capabilities` and on the row itself, where they override it.
+What a listing declares is kept apart from `config.toml`, in
+`model-listings.json` beside it, so a gateway that starts without network
+access still serves each model with what was last listed. Swage writes that
+file; settings of your own belong on the model's row in `config.toml`, under
+`capabilities` and on the row itself, where they override it.
+
+### Models a provider offers
+
+The models Swage offers are two things combined:
+
+- **What each provider's listing offers.** Every model a listing names is
+  offered, under the key `<provider>/<model>` (for example
+  `openrouter/anthropic/claude-sonnet-4`), without anyone adding it. Such a
+  model is marked **From the listing** in Settings.
+- **What you decided about a model.** A row under `[models.entries.<key>]`
+  in `config.toml` names a provider and a model and holds what you set on
+  it: aliases, overrides of what the listing declares, a generation preset,
+  a default effort, and whether it is offered. A row takes what its model's
+  listing declares, matched by provider and model ID, whatever its key.
+
+Every model has an **Offered** switch in Settings. A model switched off
+(`offered = false` on its row) is offered nowhere a model is chosen: not in
+the composer's model menu, not as a default, not to an agent or workflow
+that names it. Everything set on it is kept, and switching it on again
+brings it back as it was. The default model cannot be switched off.
+
+A model the listing alone supplies is not written to `config.toml` until
+you set something on it or make it the default; switching it off, giving it
+an alias or choosing an effort writes its row. A model with a row is yours:
+it stays when the listing drops it, marked **Not in the provider's listing**
+(`missing_from_listing`), with what was last listed. A model with no row
+leaves the catalogue when the listing drops it, and comes back when the
+listing names it again. **Remove** on a row deletes what you set on it; a
+model the listing still names is then offered from the listing again.
+
+A listing describes the endpoint it was read from. Pointing a provider at
+another address, adapter or credential sets its last listing aside until
+the new endpoint's listing is read. An install with no default model takes
+the first model the first listing offers.
 
 #### When the listing is read again
 
 Swage follows each listing as it changes. It reads a provider's listing
 again:
 
-- when **Discover** in Settings lists a saved provider's models;
+- when Settings opens a saved provider's models, and on **Read listing**;
 - when the gateway starts, in the background, and every hour after that,
-  for every provider a configured model belongs to.
+  for every provider.
 
-A Codex provider's listing is read only by **Discover**, which starts its
-App Server; a Google provider's discovery lists only the models already
-configured, so it has no listing to follow.
+A Codex provider's listing is read only from Settings, which starts its App
+Server. A Google provider reads the Gemini API's listing
+(`GET /v1beta/models`) and offers the models that serve `generateContent`,
+with their display name and input and output token limits.
 
-A listing that declares something new for a model rewrites the model's
-listed values and nothing else: the model's own settings stay as they are,
-and go on overriding the listing. Each change is written to the audit trail
-as a change to the provider's configuration by `model_listing`, with the
-provider's models before and after. A listing that cannot be read changes
-nothing; its models keep what was last listed, and the gateway logs a
-warning. A model the listing no longer names stays configured with what was
-last listed, and is marked **Not in the provider's listing** on its row
-(`missing_from_listing = true`) until the listing names it again or you
-remove it.
+A listing that names a new model, or declares something new about one,
+changes only the saved listing: what you set stays as it is, and goes on
+overriding it. Each change is written to the audit trail as a change to the
+provider's configuration by `model_listing`, with the provider's models
+before and after. A listing that cannot be read changes nothing; its models
+keep what was last listed, and the gateway logs a warning.
 
 ### Models that take no tools
 

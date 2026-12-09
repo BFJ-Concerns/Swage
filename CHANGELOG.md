@@ -15,11 +15,19 @@ All notable changes to Swage are documented in this file.
   ones, and a plugin adapter's `models()` declares the same answers. Each
   value comes from the model's own setting, else the listing, else the
   protocol's default; Settings, the `model_provider` tool and
-  `swage.model()` say which. What a listing declares is kept on the
-  model's row in `config.toml` and followed as it changes: on **Discover**,
-  at gateway start and hourly, with each change recorded in the audit trail.
-  A model the listing no longer names stays configured, marked as missing
-  from it. Media cost tables are not read.
+  `swage.model()` say which. What a listing declares is kept in
+  `model-listings.json` beside `config.toml` and followed as it changes:
+  from Settings, at gateway start and hourly, with each change recorded in
+  the audit trail. Media cost tables are not read.
+- Every model a provider's listing names is offered without anyone adding
+  it, under the key `<provider>/<model>`, and leaves when the listing drops
+  it unless something is set on it. Each model has an **Offered** switch in
+  Settings: a model switched off (`offered = false`) is offered nowhere a
+  model is chosen and keeps everything set on it. A model with a row in
+  `config.toml` stays when the listing drops it, marked as missing from it.
+  A Google provider reads the Gemini API's model listing. The Discover
+  section's add step is gone; **Read listing** reads a listing again now.
+- The composer names its effort and model menus beside them.
 - A model says whether it takes tools (`supports_tools`, also from its
   listing); a turn on a model that takes none runs with no tools offered,
   and its record says the tools were withheld and why.
