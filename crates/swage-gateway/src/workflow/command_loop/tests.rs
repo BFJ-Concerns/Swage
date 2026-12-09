@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::extract::State;
@@ -162,7 +162,7 @@ async fn a_long_timer_parks_after_a_completion_handoff() {
         },
         vec![],
         Arc::new(AtomicU32::new(0)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         park.clone(),
         50,
@@ -259,7 +259,7 @@ async fn a_long_timer_with_nothing_in_flight_parks_the_run() {
         },
         vec![],
         Arc::new(AtomicU32::new(0)),
-        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         park.clone(),
         50,
@@ -477,12 +477,11 @@ async fn a_command_arriving_during_hold_parking_is_not_dispatched() {
     let park = CancellationToken::new();
     let (tx, rx) = mpsc::unbounded_channel();
     let admission = Arc::new(StdMutex::new(HostCommandAdmission::default()));
-    let spent_tokens = Arc::new(AtomicU64::new(0));
+    let live_budget = Arc::default();
     let host = Arc::new(ChannelWorkflowHost {
         tx,
         admission: Arc::clone(&admission),
-        spent_tokens: Arc::clone(&spent_tokens),
-        max_total_tokens: None,
+        live_budget: Arc::clone(&live_budget),
     });
     let task = tokio::spawn(run_host_commands_with_budget(
         state,
@@ -495,7 +494,7 @@ async fn a_command_arriving_during_hold_parking_is_not_dispatched() {
         WorkflowBudget::default(),
         vec![],
         Arc::new(AtomicU32::new(0)),
-        spent_tokens,
+        live_budget,
         Arc::new(Mutex::new(RouteTokenBudgetState::default())),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         park.clone(),
@@ -611,12 +610,11 @@ async fn a_hold_does_not_park_over_commands_a_failed_park_handed_back() {
     let park = CancellationToken::new();
     let (tx, rx) = mpsc::unbounded_channel();
     let admission = Arc::new(StdMutex::new(HostCommandAdmission::default()));
-    let spent_tokens = Arc::new(AtomicU64::new(0));
+    let live_budget = Arc::default();
     let host = Arc::new(ChannelWorkflowHost {
         tx,
         admission: Arc::clone(&admission),
-        spent_tokens: Arc::clone(&spent_tokens),
-        max_total_tokens: None,
+        live_budget: Arc::clone(&live_budget),
     });
     let task = tokio::spawn(run_host_commands_with_budget(
         state.clone(),
@@ -629,7 +627,7 @@ async fn a_hold_does_not_park_over_commands_a_failed_park_handed_back() {
         WorkflowBudget::default(),
         vec![],
         Arc::new(AtomicU32::new(0)),
-        spent_tokens,
+        live_budget,
         Arc::new(Mutex::new(RouteTokenBudgetState::default())),
         Arc::new(Mutex::new(std::collections::HashMap::new())),
         park.clone(),

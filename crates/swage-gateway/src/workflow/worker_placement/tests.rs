@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::AtomicU32;
 
 use axum::extract::State;
 use serde_json::Value;
@@ -249,7 +249,7 @@ async fn worktree_provisioning_journal_replays_lists_and_rejects_changed_argumen
             WorkflowBudget::default(),
             replay,
             Arc::new(AtomicU32::new(0)),
-            Arc::new(AtomicU64::new(0)),
+            Arc::default(),
             Arc::new(Mutex::new(std::collections::HashMap::new())),
             CancellationToken::new(),
             PARK_TIMER_THRESHOLD_MS,

@@ -315,7 +315,6 @@ pub(super) mod completion_handoff_test_support {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU64;
 
     use super::*;
     use crate::workflow::host::ChannelWorkflowHost;
@@ -344,8 +343,7 @@ mod tests {
             ChannelWorkflowHost {
                 tx,
                 admission: Arc::clone(admission),
-                spent_tokens: Arc::new(AtomicU64::new(0)),
-                max_total_tokens: None,
+                live_budget: Arc::default(),
             },
             rx,
         )

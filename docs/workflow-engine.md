@@ -404,9 +404,17 @@ accumulated replay credit.
 per_route, usage_unavailable_calls}` — and is the only budget function safe
 for branching, because replay returns the recorded reading. The `per_route`
 map is empty when there are no explicit route budgets. The synchronous
-`budget.spent()` and `budget.remaining()` read live counters that reflect
-end-state values during replay, so branching on them would produce
-non-deterministic results.
+`budget.spent()` adds the reported spend of the fallback and all configured
+route ledgers. `budget.remaining()` is the fallback ledger's unused
+allowance, the same figure as the snapshot's top-level `remaining`: route
+ceilings are separate allowances and are never added into it, so a route's
+headroom is read from its entry in `per_route`. It is undefined when the run
+has no top-level `max_total_tokens` or the fallback ledger has unavailable
+usage. These reads reflect end-state values during replay, so
+branching on them can produce non-deterministic results.
+
+A completed wind-down journal entry identifies its ledger as
+`{"kind":"fallback"}` or `{"kind":"provider_route","provider_route":"…"}`.
 
 ## Durable run parking
 
@@ -452,7 +460,9 @@ resume, not four.
 A workflow script appends to its run's pending queue with
 `postEvent(kind, payload)`. An agent worker with the `run_event_post` tool
 sends `action: "post"`, the target run UUID in `run_id`, a `kind` and a JSON
-`payload`.
+`payload`. The run must be in the topic of the session that calls the tool: a
+run in another topic is answered as not found, as a run that does not exist
+is.
 
 Event kinds are namespaced. Use two or more non-empty segments of ASCII
 letters, digits, `_` and `-`, joined by `.`, `:` or `/` (for example,
