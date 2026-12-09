@@ -2199,10 +2199,23 @@ mod tests {
                 .unwrap()
                 .remove(0);
             let reason = "Error: The requested memory check failed.";
+            let visit = storage
+                .list_audit_events_by_session(session_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|event| {
+                    event.event_kind == "turn_graph_step"
+                        && event.metadata["step"]["id"] == "review_memory"
+                })
+                .expect("the step's visit");
             if !fails {
                 assert_eq!(pass.unwrap().reply, "Curator reply");
                 assert!(turn.step_failure_notices.is_empty());
                 assert_eq!(turn.state, swage_storage::TurnState::Completed);
+                assert_eq!(visit.metadata["outcome"], "completed");
+                assert!(visit.metadata["failure_action"].is_null());
+                assert_eq!(visit.metadata["stopped"], false);
                 continue;
             }
             if action == StepFailureAction::Report {
@@ -2211,7 +2224,13 @@ mod tests {
                     assert_eq!(pass.unwrap().reply, "Curator reply");
                     assert_eq!(turn.state, swage_storage::TurnState::Completed);
                 } else {
-                    assert!(pass.unwrap_err().to_string().ends_with(reason));
+                    // A reported failure is the brief's to answer, never a
+                    // stop: the pass fails as a validation error.
+                    let error = pass.unwrap_err();
+                    assert!(
+                        matches!(&error, GatewayError::ValidationError(message) if message.ends_with(reason)),
+                        "{error:?}"
+                    );
                     assert_eq!(turn.state, swage_storage::TurnState::Failed);
                     assert!(turn.assistant_response.is_none());
                 }
@@ -2224,13 +2243,9 @@ mod tests {
                     (position == StepPosition::After).then_some("Curator reply")
                 );
             }
-            let visit = storage
-                .list_audit_events_by_session(session_id)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|event| event.event_kind == "turn_graph_step")
-                .unwrap();
+            assert_eq!(visit.metadata["outcome"], "failed");
+            assert_eq!(visit.metadata["failure_action"], json!(action));
+            assert_eq!(visit.metadata["stopped"], action == StepFailureAction::Stop);
             assert_eq!(visit.metadata["reported"], true);
             assert_eq!(visit.metadata["notice"], reason);
         }
