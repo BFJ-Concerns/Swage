@@ -99,28 +99,9 @@ pub(crate) async fn follow_listing(
                 })
                 .collect();
             changed = !changes.is_empty();
-            // An install with no default model takes the first model a
-            // listing offers, as it would the first one added by hand.
-            if document.default_model.is_empty()
-                && let Some(model) = listings
-                    .providers
-                    .get(provider_id)
-                    .and_then(|listing| listing.models.iter().find(|(_, model)| !model.missing))
-                    .map(|(model_id, _)| model_id.clone())
-            {
-                let key = swage_config::listing_key(provider_id, &model);
-                document.models.insert(
-                    key.clone(),
-                    swage_config::ModelEndpointConfig {
-                        provider_id: provider_id.to_owned(),
-                        model_id: model,
-                        ..swage_config::ModelEndpointConfig::default()
-                    }
-                    .into(),
-                );
-                document.default_model = key;
-                document.default_provider = provider_id.to_owned();
-            }
+            // An install with no default model takes the first model the
+            // listing offers as the save settles its default, which passes
+            // over a switched-off model and keeps the owner's rows as they are.
             Ok(SettingsEdit {
                 action: "follow_model_listing",
                 summary: format!(
@@ -572,6 +553,113 @@ mod tests {
         assert_eq!(config.models.default, "local/a");
         assert!(config.models.entries.contains_key("local/b"));
         assert!(read_config_file(&home).contains("[models.entries.\"local/a\"]"));
+        server.abort();
+    }
+
+    /// A listing that changes while every model it names is switched off
+    /// offers none of them again and leaves what is set on each as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_listing_leaves_switched_off_models_off_and_their_settings_kept() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [
+            {"id": "alpha", "name": "Alpha"}, {"id": "beta"}
+        ]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, _home) = configured(&base_url).await;
+        save_edit(&state, |document| {
+            document.models.clear();
+            document.default_model.clear();
+        })
+        .await
+        .unwrap();
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        save_edit(&state, |document| {
+            let alpha = document.models.get_mut("local/alpha").unwrap();
+            alpha.capabilities.supports_tools = Some(false);
+            alpha.offered = false;
+            document.models.get_mut("local/beta").unwrap().offered = false;
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.active_config().models.default, "");
+
+        *listing.lock().unwrap() = Some(json!({"data": [
+            {"id": "alpha", "name": "Alpha renamed"}, {"id": "beta"}
+        ]}));
+        let changed = crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        assert!(!changed.models.is_empty());
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "");
+        assert!(config.models.entries.is_empty());
+        let alpha = &config.models.withheld["local/alpha"];
+        assert_eq!(alpha.capabilities.supports_tools, Some(false));
+        assert_eq!(alpha.listed.name.as_deref(), Some("Alpha renamed"));
+        assert!(config.models.withheld.contains_key("local/beta"));
+        server.abort();
+    }
+
+    /// Switching off a default the listing alone offers moves the default to
+    /// another model the listing offers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_off_a_default_the_listing_alone_offers_moves_the_default() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [
+            {"id": "alpha"}, {"id": "beta"}
+        ]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, _home) = configured(&base_url).await;
+        save_edit(&state, |document| {
+            document.models.clear();
+            document.default_model.clear();
+        })
+        .await
+        .unwrap();
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(state.active_config().models.default, "local/alpha");
+
+        save_edit(&state, |document| {
+            document.models.get_mut("local/alpha").unwrap().offered = false;
+        })
+        .await
+        .expect("switching the default off is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local/beta");
+        assert!(config.models.withheld.contains_key("local/alpha"));
+        server.abort();
+    }
+
+    /// A listing that names a model the owner added by hand and switched off
+    /// offers it under no second key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_naming_a_switched_off_row_added_by_hand_offers_no_second_row() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [{"id": "manual"}]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        save_edit(&state, |document| {
+            document.models.clear();
+            document.default_model.clear();
+            let mut manual = second_row(false);
+            manual.model_id = "manual".into();
+            document.models.insert("local:manual".into(), manual);
+            document.providers.get_mut("local").unwrap().base_url = Some(base_url.clone());
+        })
+        .await
+        .unwrap();
+
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "");
+        assert!(config.models.entries.is_empty());
+        assert!(config.models.withheld.contains_key("local:manual"));
         server.abort();
     }
 

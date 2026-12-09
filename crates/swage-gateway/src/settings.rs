@@ -449,13 +449,15 @@ fn settle_default_model(
 ) -> (String, String) {
     let mut offered = swage_config::ModelCatalogConfig {
         default: String::new(),
+        // The rows as the save writes them: one that sets anything of its
+        // own, being switched off included, is the owner's, so the listing
+        // does not offer its model again under the row's key.
         entries: requested_models
             .iter()
             .map(|(id, model)| {
-                (
-                    id.clone(),
-                    swage_config::ModelEndpointConfig::from(model.clone()),
-                )
+                let mut row = swage_config::ModelEndpointConfig::from(model.clone());
+                row.from_listing &= row.sets_nothing_of_its_own();
+                (id.clone(), row)
             })
             .collect(),
         withheld: HashMap::new(),
