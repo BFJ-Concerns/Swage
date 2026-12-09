@@ -413,6 +413,28 @@
       ],
       "type": "object"
     },
+    "ConversationPosition": {
+      "description": "The selected branch at the start of the turn a plugin serves.",
+      "properties": {
+        "priorAssistantReplies": {
+          "description": "Earlier assistant replies retained on the branch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "priorCompactedTurns": {
+          "description": "Earlier retained turns whose recorded history compaction removed messages.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "priorAssistantReplies",
+        "priorCompactedTurns"
+      ],
+      "type": "object"
+    },
     "CuratorInput": {
       "additionalProperties": false,
       "description": "What a curation pass starts from, handed to each step before the pass\nand to the slot's body. The host composes the brief from an attended\nconversation or an operator instruction.\n\nThe body runs the pass as one turn of the curator, which reads the brief\nas its message (`swage.runTurn`), and returns a [`CuratorOutput`]. The\ncurator's definition supplies the turn's tools, and its instructions\nunless the body names its own.",
@@ -1104,6 +1126,17 @@
                 "string",
                 "null"
               ]
+            },
+            "conversationPosition": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConversationPosition"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The stored branch position, present for conversation calls."
             },
             "replyRequest": {
               "anyOf": [

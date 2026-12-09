@@ -1524,6 +1524,43 @@ swage.provide.tool("echo", async (params, context) => {
 });
 ```
 
+#### Conversation position
+
+A conversation's tools, slot bodies, graph steps and hooks receive
+`context.conversationPosition` in their handler context. Process tools read
+the same field in the `invoke` message's `context`. It needs no host grant.
+The gateway reads the selected branch's stored history once at turn start.
+Every handler in that turn sees the same counts, including after a hook,
+step or context program rewrites messages, or a compaction changes what
+the model sees.
+
+- `priorAssistantReplies` counts earlier assistant messages retained as
+  replies on the branch, including replies represented by a summary in
+  model context. Zero means this turn is attempting the branch's first
+  reply. A stored partial reply or an empty assistant row that holds a
+  turn's tool effects counts as a reply. Individual tool rounds, delivered
+  material and messages kept only for the transcript do not count.
+- `priorCompactedTurns` counts earlier turns retained in the branch history
+  whose recorded history compaction removed at least one message. A turn
+  counts once even if it compacted several times. Zero means there is no
+  recorded history compaction on the retained prefix. The count describes
+  earlier turns, so compaction during the current turn leaves it unchanged.
+
+Editing a request or using **Ask again** starts a turn on a branch cut just
+before that request. The counts follow the copied prefix, including its
+compactions. The old reply and its turn's compaction, along with any later
+turns on the source thread, are outside the prefix. **Retry** on a failed
+turn resends on the same branch, so any stored partial reply stays in the
+count. A reply control sees the position before the turn that wrote its
+target reply, even if later
+replies exist. If the reply has no associated turn, the control counts
+history before the reply itself. A control that requests `fresh_reply`
+starts a turn that takes its own snapshot from the new branch before
+answering the request again.
+
+The field is absent for provider adapters, curation passes and other calls
+outside a conversation turn or reply control.
+
 #### Declared secrets
 
 Declare each secret the isolate needs by its local name in `plugin.toml`.

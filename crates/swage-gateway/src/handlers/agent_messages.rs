@@ -276,6 +276,7 @@ async fn execute_external_delegate_message(
             session_id: None,
             turn_id: sender_turn_id,
             call_hook: None,
+            conversation_position: None,
         },
         "external delegated turn",
         // The child executes without a session; its build's audit belongs to

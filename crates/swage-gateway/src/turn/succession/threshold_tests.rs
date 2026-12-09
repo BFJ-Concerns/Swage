@@ -8,7 +8,7 @@ use std::time::Duration;
 use swage_core::ChatMessage;
 use swage_provider::LlmProvider;
 use swage_storage::model::TurnState;
-use swage_storage::store::{AuditStore, ThreadStore, TurnStore};
+use swage_storage::store::{AuditStore, MessageStore, ThreadStore, TurnStore};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
@@ -205,6 +205,17 @@ async fn an_over_threshold_context_runs_on_a_successor_assembled_from_its_elemen
         .last()
         .expect("the turn")
         .id;
+    assert_eq!(
+        storage
+            .conversation_position(thread_id, None, None)
+            .await
+            .unwrap(),
+        swage_protocol::plugin::ConversationPosition {
+            prior_assistant_replies: 51,
+            prior_compacted_turns: 1,
+        },
+        "the next turn counts every earlier reply and the recorded compaction"
+    );
     let draws = summary_instruction_draws(&storage, session_id).await;
     assert_eq!(draws.len(), 1, "one selection for the session: {draws:?}");
     assert_eq!(draws[0].event_kind, "variant_selected");

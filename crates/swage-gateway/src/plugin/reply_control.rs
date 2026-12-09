@@ -306,6 +306,20 @@ async fn invoke_control(
         )));
     }
 
+    let conversation_position = if matches!(
+        session.origin,
+        swage_storage::SessionOrigin::MemoryCuration { .. }
+    ) {
+        None
+    } else {
+        Some(
+            state
+                .storage
+                .conversation_position(message.thread_id, message.turn_id, Some(message.position))
+                .await
+                .map_err(internal)?,
+        )
+    };
     let action = Arc::new(ReplyAction::new(
         state
             .plugin_invocations
@@ -322,6 +336,7 @@ async fn invoke_control(
         agent_id: session.agent_id.clone(),
         call_id: Some(invocation_id.to_string()),
         working_directory: scope.agent_config.working_directory.display().to_string(),
+        conversation_position,
         reply_request: None,
     };
     let host = Arc::new(ReplyControlHost {
@@ -336,6 +351,7 @@ async fn invoke_control(
         session: session.clone(),
         scope,
         action: Arc::clone(&action),
+        conversation_position,
         session_tools: tokio::sync::Mutex::new(None),
     });
     let input = ReplyControlInput {
@@ -373,6 +389,7 @@ async fn invoke_control(
                     "message_id": action.reference.message_id,
                     "thread_id": action.thread_id,
                     "reply_turn_id": action.reply_turn_id,
+                    "conversation_position": conversation_position,
                     "text": text,
                 }),
             })
@@ -643,6 +660,10 @@ struct ReplyControlHost {
     session: swage_storage::model::Session,
     scope: SessionScope,
     action: Arc<ReplyAction>,
+    /// The target reply's position, which a plugin tool reached through a
+    /// tool the control calls (a `python_execute` program's nested call)
+    /// sees as well.
+    conversation_position: Option<swage_protocol::plugin::ConversationPosition>,
     session_tools: tokio::sync::Mutex<Option<SessionTools>>,
 }
 
@@ -679,6 +700,7 @@ impl ReplyControlHost {
                 // turn. Call ownership travels on the gateway tool context.
                 turn_id: None,
                 call_hook: None,
+                conversation_position: self.conversation_position,
             },
         )
         .await

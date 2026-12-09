@@ -6,6 +6,10 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Conversation plugins can read `context.conversationPosition` in tools,
+  slots, graph steps, hooks and reply controls. It counts earlier assistant
+  replies and turns with recorded history compaction on the selected branch.
+
 - The local audit store keeps one copy of each large inline base64 payload
   in the events Swage's services record, such as each step of a turn (events
   the database records on a state change keep theirs whole, as does an event

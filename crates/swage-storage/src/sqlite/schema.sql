@@ -226,6 +226,7 @@ CREATE TABLE turns (
     structured_output TEXT,
     parent_turn_id TEXT,
     inbound_audit TEXT,
+    history_compacted INTEGER NOT NULL DEFAULT 0,
     delegated_input_tokens INTEGER,
     delegated_output_tokens INTEGER,
     isolation_kind TEXT,
