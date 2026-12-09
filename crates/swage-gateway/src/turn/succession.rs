@@ -49,7 +49,7 @@ use uuid::Uuid;
 
 use crate::experimentation::VariantSelectionError;
 
-use swage_agent::compaction::exceeds_threshold_with_model;
+use swage_agent::compaction::{SuppliedReasoning, exceeds_threshold_with_model};
 use swage_agent::config::CompactionThreshold;
 use swage_context::assembly::default_assembly_carries;
 use swage_context::element::ContextElement;
@@ -515,6 +515,7 @@ pub(super) async fn succeed_over_threshold(
         site.threshold,
         site.provider,
         site.model,
+        SuppliedReasoning::for_model(site.tokeniser.counts_supplied_reasoning()),
         false,
     )
     .await;

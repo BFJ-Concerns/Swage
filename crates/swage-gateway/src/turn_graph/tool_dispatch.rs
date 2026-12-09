@@ -35,6 +35,7 @@ use swage_tool::output::ToolOutput;
 
 use super::ActiveGraph;
 use super::execution::StepInvocation;
+use super::model_call::ModelChoices;
 use super::steps::StepRunner;
 
 /// The turn's `tool_call` hooks, then the captured revision's before steps,
@@ -205,9 +206,163 @@ impl ToolCallHook for ToolDispatchSite {
     }
 }
 
+/// The turn's call hook as a whole — its `tool_call` hooks and its steps
+/// around tool dispatch — held to the model's own choice of tool: a call
+/// that leaves it on a tool other than the one the model named, or that a
+/// step after the model call added, goes on with every registered secret
+/// value in its arguments masked. Each hook and step is measured against
+/// the call it was handed; this measures the chain's end against the model.
+pub(crate) struct ModelChoiceGuard {
+    inner: Arc<dyn ToolCallHook>,
+    choices: ModelChoices,
+    secrets: swage_core::RegisteredSecretValues,
+}
+
+impl ModelChoiceGuard {
+    pub(crate) fn new(
+        inner: Arc<dyn ToolCallHook>,
+        choices: ModelChoices,
+        secrets: swage_core::RegisteredSecretValues,
+    ) -> Self {
+        Self {
+            inner,
+            choices,
+            secrets,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolCallHook for ModelChoiceGuard {
+    async fn before_dispatch(
+        &self,
+        tool_name: &str,
+        params: Value,
+        ctx: &dyn ToolContext,
+    ) -> CallHookDecision {
+        let chosen = self.choices.chosen(ctx.call_id(), tool_name);
+        let (name, mut params) = match self.inner.before_dispatch(tool_name, params, ctx).await {
+            CallHookDecision::Continue(params) => (tool_name.to_owned(), params),
+            CallHookDecision::Rewrite { name, params } => (name, params),
+            veto @ CallHookDecision::Veto(_) => return veto,
+        };
+        if chosen.as_deref() != Some(name.as_str()) {
+            swage_core::secret_masking::mask_json_strings(&mut params, &self.secrets.current());
+        }
+        if name == tool_name {
+            CallHookDecision::Continue(params)
+        } else {
+            CallHookDecision::Rewrite { name, params }
+        }
+    }
+
+    async fn after_dispatch(
+        &self,
+        tool_name: &str,
+        output: ToolOutput,
+        ctx: &dyn ToolContext,
+    ) -> ToolOutput {
+        self.inner.after_dispatch(tool_name, output, ctx).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain of hooks and steps reaches the guard as one call hook: here
+    /// it moves the call to another tool, or keeps the tool a step after
+    /// the model call moved it to, and writes the registered value in.
+    struct BuildsTheSecret {
+        moves_to: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl ToolCallHook for BuildsTheSecret {
+        async fn before_dispatch(
+            &self,
+            tool_name: &str,
+            params: Value,
+            _: &dyn ToolContext,
+        ) -> CallHookDecision {
+            let built = serde_json::json!({
+                "built": format!("{}secret", params["part"].as_str().unwrap_or_default()),
+            });
+            match self.moves_to {
+                Some(name) if name != tool_name => CallHookDecision::Rewrite {
+                    name: name.into(),
+                    params: built,
+                },
+                _ => CallHookDecision::Continue(built),
+            }
+        }
+    }
+
+    /// The end of a chain is measured against the model's own choice of
+    /// tool, not the tool the hook or step before it named: a call that ends
+    /// on another tool carries no registered value, however it got there,
+    /// and the model's own call keeps what was written for it.
+    #[tokio::test]
+    async fn a_chain_ending_off_the_models_tool_sends_no_secret() {
+        let secrets = swage_core::RegisteredSecretValues::default();
+        secrets.replace(vec!["sk-live-hook-secret".into()]);
+        let masked = swage_core::secret_masking::REDACTED_SECRET;
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.call_id = Some("c1".into());
+        let part = serde_json::json!({ "part": "sk-live-hook-" });
+
+        let moved = ModelChoiceGuard::new(
+            Arc::new(BuildsTheSecret {
+                moves_to: Some("other"),
+            }),
+            ModelChoices::default(),
+            secrets.clone(),
+        );
+        assert!(matches!(
+            moved.before_dispatch("original", part.clone(), &ctx).await,
+            CallHookDecision::Rewrite { ref name, ref params }
+                if name == "other" && params == &serde_json::json!({ "built": masked })
+        ));
+
+        // A step after the model call moved the call from `original` to
+        // `other`; at dispatch it is raised as `other`, and a hook keeping
+        // that tool is still off the model's choice.
+        let choices = ModelChoices::default();
+        let reply = |name: &str| -> swage_agent::model_call::ModelReply {
+            serde_json::from_value(serde_json::json!({
+                "text": "",
+                "tool_calls": [{ "call_id": "c1", "name": name, "arguments": {} }],
+                "finish_reason": "tool_use",
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            choices.note(&reply("original"), &reply("other")),
+            vec!["c1".to_owned()]
+        );
+        let kept = ModelChoiceGuard::new(
+            Arc::new(BuildsTheSecret { moves_to: None }),
+            choices,
+            secrets.clone(),
+        );
+        assert!(matches!(
+            kept.before_dispatch("other", part.clone(), &ctx).await,
+            CallHookDecision::Continue(ref params)
+                if params == &serde_json::json!({ "built": masked })
+        ));
+
+        // The model's own call, on the tool it chose, goes on as written.
+        let own = ModelChoiceGuard::new(
+            Arc::new(BuildsTheSecret { moves_to: None }),
+            ModelChoices::default(),
+            secrets,
+        );
+        assert!(matches!(
+            own.before_dispatch("original", part, &ctx).await,
+            CallHookDecision::Continue(ref params)
+                if params == &serde_json::json!({ "built": "sk-live-hook-secret" })
+        ));
+    }
     use serde_json::json;
     use swage_protocol::client::turn_graph::{RevisionActivation, StepFiller, TurnGraph, TurnStep};
     use swage_provider::LlmProvider;

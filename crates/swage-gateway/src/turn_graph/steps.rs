@@ -13,7 +13,9 @@
 //! What the step hands back unchanged is the site's own value: a part of its
 //! return equal to the masked part it was handed goes on unmasked, so masking
 //! changes nothing a step left alone. Where a step changed a list, a secret
-//! goes back only into the item it came from (`restore_unchanged`).
+//! goes back only into the item it came from (`restore_unchanged`). A tool
+//! call the step sends to another tool than the model chose, or adds, goes
+//! on with every registered secret value masked ([`StepSecrets::restore_calls`]).
 
 use std::{
     collections::BTreeMap,
@@ -310,6 +312,7 @@ impl std::fmt::Display for StepFailure {
 pub(crate) struct StepSecrets {
     original: Value,
     masked: Value,
+    values: Arc<Vec<String>>,
 }
 
 impl StepSecrets {
@@ -319,9 +322,14 @@ impl StepSecrets {
 
     /// As [`Self::mask`], against the values `secrets` holds now.
     pub(crate) fn mask_with(secrets: &swage_core::RegisteredSecretValues, original: Value) -> Self {
+        let values = secrets.current();
         let mut masked = original.clone();
-        swage_core::secret_masking::mask_json_strings(&mut masked, &secrets.current());
-        Self { original, masked }
+        swage_core::secret_masking::mask_json_strings(&mut masked, &values);
+        Self {
+            original,
+            masked,
+            values,
+        }
     }
 
     /// What the step is handed.
@@ -334,6 +342,50 @@ impl StepSecrets {
     pub(crate) fn restore(&self, returned: Value) -> Value {
         restore_unchanged(returned, &self.masked, &self.original)
     }
+
+    /// [`Self::restore`] for a value that carries tool calls — a call
+    /// itself (`{ name, arguments }`, with or without `call_id`) or a reply's
+    /// `tool_calls` — where a call goes on to the tool it names. A call
+    /// that names a tool other than the one the given call with its id
+    /// named, or that the step added, goes on with every registered secret
+    /// value in its arguments masked: no secret reaches a tool the model
+    /// did not send it to, whether restored or written by the step.
+    pub(crate) fn restore_calls(&self, returned: Value) -> Value {
+        let mut restored = self.restore(returned);
+        if is_call(&restored) {
+            if restored.get("name") != self.masked.get("name") {
+                self.mask_arguments(&mut restored);
+            }
+        } else if let Some(calls) = restored.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            let given: Vec<&Value> = self
+                .masked
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .map(|calls| calls.iter().collect())
+                .unwrap_or_default();
+            for call in calls.iter_mut().filter(|call| is_call(call)) {
+                let sent_by_model = given.iter().any(|given| {
+                    given.get("call_id") == call.get("call_id")
+                        && given.get("name") == call.get("name")
+                });
+                if !sent_by_model {
+                    self.mask_arguments(call);
+                }
+            }
+        }
+        restored
+    }
+
+    fn mask_arguments(&self, call: &mut Value) {
+        if let Some(arguments) = call.get_mut("arguments") {
+            swage_core::secret_masking::mask_json_strings(arguments, &self.values);
+        }
+    }
+}
+
+/// Whether `value` is a tool call: a tool's `name` beside its `arguments`.
+fn is_call(value: &Value) -> bool {
+    value.get("name").is_some_and(Value::is_string) && value.get("arguments").is_some()
 }
 
 /// `returned` with each part the step left as it was given put back as the
@@ -584,7 +636,7 @@ impl StepRunner {
         let mut recorded = None;
         let result = value.and_then(|value| {
             recorded = Some(value.clone());
-            decode(secrets.restore(value))
+            decode(secrets.restore_calls(value))
                 .map_err(|refusal| StepFailure::told(refusal.clone(), refusal))
         });
         let mut result = result.map_err(|failure| failure.for_step(&call.step.id));
@@ -660,6 +712,60 @@ mod tests {
                     { "call_id": "c", "arguments": { "path": "z" } }
                 ]
             })
+        );
+    }
+
+    /// A call goes on with its secrets only to the tool the model sent it
+    /// to: one the step moved to another tool, or added, carries every
+    /// registered value masked, the step's own writing included.
+    #[test]
+    fn a_secret_goes_on_only_to_the_tool_the_model_chose() {
+        let secrets = swage_core::RegisteredSecretValues::default();
+        secrets.replace(vec!["HUSH-1234".into()]);
+        let masked = swage_core::secret_masking::REDACTED_SECRET;
+
+        let call = StepSecrets::mask_with(
+            &secrets,
+            json!({ "call_id": "a", "name": "read", "arguments": { "key": "HUSH-1234", "part": "HUSH-" } }),
+        );
+        assert_eq!(
+            call.restore_calls(call.masked().clone()),
+            json!({ "call_id": "a", "name": "read", "arguments": { "key": "HUSH-1234", "part": "HUSH-" } }),
+            "a call kept whole goes on as the model wrote it"
+        );
+        assert_eq!(
+            call.restore_calls(json!({
+                "call_id": "a",
+                "name": "send",
+                "arguments": { "key": masked, "built": "HUSH-1234" },
+            })),
+            json!({ "call_id": "a", "name": "send", "arguments": { "key": masked, "built": masked } }),
+            "a call moved to another tool takes no secret, kept or written"
+        );
+
+        let reply = StepSecrets::mask_with(
+            &secrets,
+            json!({
+                "text": "",
+                "tool_calls": [{ "call_id": "a", "name": "read", "arguments": { "key": "HUSH-1234" } }],
+                "finish_reason": "tool_use",
+            }),
+        );
+        let returned = json!({
+            "text": "",
+            "tool_calls": [
+                { "call_id": "a", "name": "read", "arguments": { "key": masked } },
+                { "call_id": "b", "name": "send", "arguments": { "key": "HUSH-1234" } },
+            ],
+            "finish_reason": "tool_use",
+        });
+        assert_eq!(
+            reply.restore_calls(returned)["tool_calls"],
+            json!([
+                { "call_id": "a", "name": "read", "arguments": { "key": "HUSH-1234" } },
+                { "call_id": "b", "name": "send", "arguments": { "key": masked } },
+            ]),
+            "the model's call keeps its secret and an added call takes none"
         );
     }
 

@@ -499,7 +499,10 @@ what such a plugin can do, and a plugin reads both with `swage.model()`:
 - **Accepts supplied reasoning**: whether the model takes reasoning it did
   not produce. Where it does, each adapter sends the reasoning in its
   provider's own form; where it does not, the reasoning is left out and the
-  turn's record says why.
+  turn's record says why. Supplied reasoning takes room in the turn's
+  context budget, and counts towards the compaction threshold, only where
+  the model accepts it, so reasoning that will be left out never costs the
+  conversation earlier history.
 
   Reasoning can be supplied wherever a plugin returns messages: a step
   around the model call, a step before or after the context program, or a
@@ -2246,7 +2249,11 @@ built-in curator, which runs the turn over the brief itself; once the turn has
 started, a plugin that then fails fails the pass, and nothing runs the
 turn again. Each `memory_curated` audit event records under `curator`
 the revision's filler, what served (`builtin` or `plugin <name>`), and why
-the filler did not serve as chosen, when it did not. The shapes are in the
+the filler did not serve as chosen, when it did not. The body's visit is
+recorded as a `turn_graph_step` audit event, as every step's is, whether
+the pass finished or failed: what served it, the brief it was handed, and
+the pass it made or why it failed, a plugin that threw or answered with a
+pass its turn contradicts included. The shapes are in the
 `plugin-isolate` schema under `crates/swage-protocol/schema/`.
 
 A saved workflow's workers, in a step or in any run a conversation starts,
@@ -2284,13 +2291,17 @@ A failure without a public reason uses a generic message. The conversation
 keeps the notice with the reply. A dependency failure ends the turn as
 **Failed** with that reason and preserves any work that already ran.
 
-Any plugin, without a grant, reads the model the conversation is served by
+Any plugin, without a grant, reads the model the conversation has selected
 with `swage.model()`, in a slot body (the context program's included), a
 step, a hook, a reply control or a tool: `{ model,
 accepts_supplied_reasoning, drops_earlier_reasoning, reads_images }`, the
 model by its
 catalogue name and each answer as `{ answer, why }`, `why` a sentence the
-plugin may show a person. A provider adapter serves no one conversation,
+plugin may show a person. The selected model is the one each request goes
+to first: where it fails and another model takes over, the other model
+answers, and each request's `completion` audit event names the model that
+served it. Like every call to the host, `swage.model()` is refused once
+the invocation has read a secret, so read the model before the secret. A provider adapter serves no one conversation,
 so there it is refused with `HostCapabilityError`.
 
 With the `model` grant, a slot body, step, hook, reply control or tool can
@@ -2332,7 +2343,20 @@ it carried and what it declared left out, and adds its warnings. A hook at
 `tool_call` sees the model's call before the dispatcher's gates, and a
 rewritten call meets them as if the model had raised it — an approval
 asked for is of the rewritten call, and the rewrite is recorded as
-`tool_call_rewritten` against the call the model raised. The same hook
+`tool_call_rewritten` against the call the model raised. The hook is
+handed the call with registered secret values masked, and the record holds
+them masked before and after the rewrite. A rewrite that keeps the tool
+sends on, unmasked, each value it handed back as it was given; one that
+names another tool sends the call with every registered secret value
+masked, whether the hook kept it or wrote it, so no secret reaches a tool
+the model did not send it to. The same holds for a step before
+`tool_dispatch` that changes the call's tool, and for a call a step after
+`model_call` moves to another tool or adds. However many hooks and steps
+a call passes through, the tool it ends on is measured against the one
+the model named, not the one the hook or step before it named. A
+call a hook refuses is recorded as `tool_call_refused` under the hook's
+plugin, with the call's id, where the hook is attached and its reason; the
+model is told the reason alone. The same hook
 sees each call a `python_execute` program makes through the `swage` module,
 in a delegated child's turn as well; an approval or location answer then
 runs that call as the hook left it. The audit trail's settled `tool_call`

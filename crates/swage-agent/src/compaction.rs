@@ -34,6 +34,40 @@ use crate::error::AgentError;
 /// keeping clearly small contexts off the counting endpoint.
 const PER_MESSAGE_TOKEN_OVERHEAD_BYTES: u64 = 16;
 
+/// Whether the model a context is measured for is sent the reasoning a step
+/// supplied on its messages. A model that does not accept supplied
+/// reasoning is sent none, so it takes no room in what is measured and
+/// never costs the conversation history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuppliedReasoning {
+    Sent,
+    LeftOut,
+}
+
+impl SuppliedReasoning {
+    /// As the model's own answer to whether it accepts supplied reasoning.
+    pub fn for_model(accepts: bool) -> Self {
+        if accepts { Self::Sent } else { Self::LeftOut }
+    }
+
+    /// `messages` as the model receives them.
+    fn as_sent(self, messages: &[ChatMessage]) -> std::borrow::Cow<'_, [ChatMessage]> {
+        if self == Self::Sent
+            || messages
+                .iter()
+                .all(|message| message.supplied_reasoning().is_none())
+        {
+            return std::borrow::Cow::Borrowed(messages);
+        }
+        std::borrow::Cow::Owned(
+            messages
+                .iter()
+                .map(|message| message.clone().with_supplied_reasoning(None))
+                .collect(),
+        )
+    }
+}
+
 /// What writes the summary the first tier stands in for older messages, when
 /// the embedder serves summaries through its own step rather than the
 /// runtime's provider call. It answers the request the runtime would have
@@ -69,7 +103,8 @@ pub struct ThresholdEvaluation {
 }
 
 /// Check whether the message history exceeds the compaction threshold for the
-/// model that will receive the completion.
+/// model that will receive the completion, measured as that model receives
+/// it (`supplied`).
 ///
 /// `threshold_known_exceeded` preserves a previously established native-token
 /// breach if a later provider count is unavailable, unless the current
@@ -80,8 +115,11 @@ pub async fn exceeds_threshold_with_model(
     threshold: &CompactionThreshold,
     provider: &dyn LlmProvider,
     model: Option<&str>,
+    supplied: SuppliedReasoning,
     threshold_known_exceeded: bool,
 ) -> ThresholdEvaluation {
+    let messages = supplied.as_sent(messages);
+    let messages = messages.as_ref();
     match threshold {
         CompactionThreshold::TokenCount(max_tokens) => {
             if token_count_byte_upper_bound(messages).is_some_and(|bound| bound <= *max_tokens) {
@@ -122,7 +160,8 @@ pub async fn exceeds_threshold_with_model(
 /// Set `threshold_known_exceeded` when the caller has just established that
 /// the prompt exceeds its native tokenizer threshold. This preserves that
 /// breach if a later count is transiently unavailable. `summariser`, when
-/// given, writes the first tier's summary in place of `provider`.
+/// given, writes the first tier's summary in place of `provider`. Each tier
+/// is measured as the model receives the messages (`supplied`).
 pub async fn compact_with_model(
     messages: Vec<ChatMessage>,
     threshold: &CompactionThreshold,
@@ -131,20 +170,27 @@ pub async fn compact_with_model(
     _thread_id: Uuid,
     focus: Option<&str>,
     model: Option<&str>,
+    supplied: SuppliedReasoning,
     threshold_known_exceeded: bool,
     summariser: Option<&dyn CompactionSummariser>,
 ) -> Result<(Vec<ChatMessage>, Option<CompactionRecord>), AgentError> {
     let mut native_breach = threshold_known_exceeded;
     if !native_breach {
-        let evaluation =
-            exceeds_threshold_with_model(messages.as_slice(), threshold, provider, model, false)
-                .await;
+        let evaluation = exceeds_threshold_with_model(
+            messages.as_slice(),
+            threshold,
+            provider,
+            model,
+            supplied,
+            false,
+        )
+        .await;
         native_breach |= evaluation.native_breach;
         if !evaluation.exceeds {
             return Ok((messages, None));
         }
     }
-    let tokens_before = estimated_tokens(&messages);
+    let tokens_before = estimated_tokens(&supplied.as_sent(&messages));
 
     // Tier 1 — Summarise: condense the older half of the conversation via an
     // LLM call on the turn's model. Falls back gracefully if the provider
@@ -159,11 +205,18 @@ pub async fn compact_with_model(
         return Err(AgentError::RequiredStepFailed(reason.to_owned()));
     }
     let failure_reason = failure_reason.as_deref();
-    let evaluation =
-        exceeds_threshold_with_model(&messages, threshold, provider, model, native_breach).await;
+    let evaluation = exceeds_threshold_with_model(
+        &messages,
+        threshold,
+        provider,
+        model,
+        supplied,
+        native_breach,
+    )
+    .await;
     native_breach |= evaluation.native_breach;
     if !evaluation.exceeds {
-        let tokens_after = estimated_tokens(&messages);
+        let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
         return Ok((
             messages,
             Some(compaction_record(
@@ -182,11 +235,18 @@ pub async fn compact_with_model(
     let messages_before_tier = messages.len();
     let messages = truncate(messages, threshold);
     messages_removed += messages_before_tier.saturating_sub(messages.len());
-    let evaluation =
-        exceeds_threshold_with_model(&messages, threshold, provider, model, native_breach).await;
+    let evaluation = exceeds_threshold_with_model(
+        &messages,
+        threshold,
+        provider,
+        model,
+        supplied,
+        native_breach,
+    )
+    .await;
     native_breach |= evaluation.native_breach;
     if !evaluation.exceeds {
-        let tokens_after = estimated_tokens(&messages);
+        let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
         return Ok((
             messages,
             Some(compaction_record(
@@ -206,10 +266,17 @@ pub async fn compact_with_model(
     let messages_before_tier = messages.len();
     let messages = aggressive_truncate(messages);
     messages_removed += messages_before_tier.saturating_sub(messages.len());
-    let evaluation =
-        exceeds_threshold_with_model(&messages, threshold, provider, model, native_breach).await;
+    let evaluation = exceeds_threshold_with_model(
+        &messages,
+        threshold,
+        provider,
+        model,
+        supplied,
+        native_breach,
+    )
+    .await;
     if !evaluation.exceeds {
-        let tokens_after = estimated_tokens(&messages);
+        let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
         return Ok((
             messages,
             Some(compaction_record(
@@ -485,7 +552,9 @@ fn estimated_tokens(messages: &[ChatMessage]) -> usize {
         .sum();
     let reasoning: usize = messages
         .iter()
-        .map(ChatMessage::reasoning_token_estimate)
+        .map(|message| {
+            message.reasoning_token_estimate() + message.supplied_reasoning_token_estimate()
+        })
         .sum();
     let images: usize = messages.iter().map(ChatMessage::image_token_estimate).sum();
 
@@ -994,6 +1063,81 @@ mod tests {
         assert_eq!(token_count_byte_upper_bound(&[supplied]), None);
     }
 
+    /// Reasoning a step supplied for a model that does not accept it is left
+    /// out of the request, so it neither crosses the threshold nor compacts
+    /// history; where the model accepts it, it counts.
+    #[tokio::test]
+    async fn supplied_reasoning_the_model_is_not_sent_compacts_nothing() {
+        let messages = vec![
+            text_msg(Role::User, "one"),
+            text_msg(Role::Assistant, "two").with_supplied_reasoning(Some("x".repeat(16_000))),
+            text_msg(Role::User, "three"),
+            text_msg(Role::Assistant, "four"),
+            text_msg(Role::User, "five"),
+        ];
+        let threshold = CompactionThreshold::TokenCount(1000);
+        let storage = SqliteStorage::in_memory().unwrap();
+
+        let estimated = CapturingCountProvider::new(CountOutcome::Unavailable);
+        for (supplied, exceeds) in [
+            (SuppliedReasoning::LeftOut, false),
+            (SuppliedReasoning::Sent, true),
+        ] {
+            assert_eq!(
+                exceeds_threshold_with_model(
+                    &messages,
+                    &threshold,
+                    estimated.as_ref(),
+                    None,
+                    supplied,
+                    false,
+                )
+                .await
+                .exceeds,
+                exceeds,
+                "{supplied:?}"
+            );
+        }
+        let (kept, record) = compact_with_model(
+            messages.clone(),
+            &threshold,
+            estimated.as_ref(),
+            &storage,
+            Uuid::new_v4(),
+            None,
+            None,
+            SuppliedReasoning::LeftOut,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept, messages, "the history stands, reasoning and all");
+        assert!(record.is_none());
+
+        // A provider's own count is asked of the request as it is sent; a
+        // threshold below the text's byte bound makes it ask.
+        let counted = CapturingCountProvider::new(CountOutcome::Count(10));
+        exceeds_threshold_with_model(
+            &messages,
+            &CompactionThreshold::TokenCount(50),
+            counted.as_ref(),
+            None,
+            SuppliedReasoning::LeftOut,
+            false,
+        )
+        .await;
+        let counted = counted.count_requests.lock().unwrap();
+        assert_eq!(counted.len(), 1);
+        assert!(
+            counted.iter().all(|request| request
+                .messages
+                .iter()
+                .all(|message| message.supplied_reasoning().is_none())),
+            "the count was asked with the reasoning left out"
+        );
+    }
+
     #[tokio::test]
     async fn below_message_count_threshold_returns_false() {
         let messages = vec![
@@ -1008,6 +1152,7 @@ mod tests {
                 &CompactionThreshold::MessageCount(5),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1031,6 +1176,7 @@ mod tests {
                 &CompactionThreshold::MessageCount(3),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1054,6 +1200,7 @@ mod tests {
                 &CompactionThreshold::MessageCount(3),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1074,6 +1221,7 @@ mod tests {
                 &CompactionThreshold::TokenCount(1),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1085,6 +1233,7 @@ mod tests {
                 &CompactionThreshold::TokenCount(10),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1105,6 +1254,7 @@ mod tests {
                 &CompactionThreshold::TokenCount(1),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1126,6 +1276,7 @@ mod tests {
                 &CompactionThreshold::MessageCount(1),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1151,6 +1302,7 @@ mod tests {
                 &CompactionThreshold::TokenCount(100),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1178,6 +1330,7 @@ mod tests {
                 &CompactionThreshold::TokenCount(4),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1208,6 +1361,7 @@ mod tests {
                 &CompactionThreshold::TokenCount(1),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1234,6 +1388,7 @@ mod tests {
                 &CompactionThreshold::TokenCount(1),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1260,6 +1415,7 @@ mod tests {
                 &CompactionThreshold::TokenCount(1),
                 provider.as_ref(),
                 Some("selected-completion-model"),
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1320,6 +1476,7 @@ mod tests {
                     Uuid::new_v4(),
                     None,
                     None,
+                    SuppliedReasoning::Sent,
                     false,
                     None,
                 )
@@ -1439,6 +1596,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             None,
         )
@@ -1506,6 +1664,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             Some(&refusal),
         )
@@ -1539,6 +1698,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             Some(&written),
         )
@@ -1572,6 +1732,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             Some(&refused),
         )
@@ -1611,6 +1772,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             None,
         )
@@ -1666,6 +1828,7 @@ mod tests {
             Uuid::new_v4(),
             Some("Preserve dates and named decisions"),
             None,
+            SuppliedReasoning::Sent,
             false,
             None,
         )
@@ -1734,6 +1897,7 @@ mod tests {
                 Uuid::new_v4(),
                 None,
                 None,
+                SuppliedReasoning::Sent,
                 false,
                 None,
             )
@@ -1779,6 +1943,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             Some("selected-model"),
+            SuppliedReasoning::Sent,
             false,
             None,
         )
@@ -1832,6 +1997,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             None,
         )
@@ -1856,6 +2022,7 @@ mod tests {
                 &CompactionThreshold::MessageCount(3),
                 provider.as_ref(),
                 None,
+                SuppliedReasoning::Sent,
                 false,
             )
             .await
@@ -1887,6 +2054,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             true,
             None,
         )
@@ -1914,6 +2082,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             None,
         )
@@ -1942,6 +2111,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             true,
             None,
         )
@@ -1976,6 +2146,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             None,
         )
@@ -2011,6 +2182,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             None,
         )

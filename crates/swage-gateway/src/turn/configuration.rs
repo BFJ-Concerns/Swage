@@ -179,6 +179,7 @@ pub(crate) fn build_agent_config_with_workspace(
     let mut agent_config =
         AgentConfig::new(agent_id).with_tool_root(&tool_root.path, allowed_paths, tool_root.source);
     agent_config.compaction_threshold = compaction_threshold(config);
+    agent_config.accepts_supplied_reasoning = super::accepts_supplied_reasoning(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
     agent_config.max_identical_tool_failures = config.runtime.tools.max_identical_failures;
     agent_config.message_lifetime_secs = config.runtime.communication.message_ttl_secs;

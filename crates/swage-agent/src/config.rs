@@ -54,6 +54,11 @@ pub struct AgentConfig {
     /// either way.
     #[serde(default = "reasoning_replayed_on_every_request")]
     pub reasoning_replay: ReasoningReplay,
+    /// Whether the turn's model accepts reasoning a step supplied on an
+    /// assistant message. Where it does not, the adapter leaves that
+    /// reasoning out, so compaction does not count it.
+    #[serde(default = "supplied_reasoning_accepted")]
+    pub accepts_supplied_reasoning: bool,
     /// Configured model key or provider model identifier for this turn.
     ///
     /// When unset, providers use their own default model. Gateway-created
@@ -122,6 +127,10 @@ const fn approval_prompts_enabled_by_default() -> bool {
     true
 }
 
+const fn supplied_reasoning_accepted() -> bool {
+    true
+}
+
 const fn reasoning_replayed_on_every_request() -> ReasoningReplay {
     ReasoningReplay::EveryRequest
 }
@@ -160,6 +169,7 @@ impl AgentConfig {
             stop_sequences: None,
             generation_metadata: None,
             reasoning_replay: reasoning_replayed_on_every_request(),
+            accepts_supplied_reasoning: supplied_reasoning_accepted(),
             model_id: None,
             skip_permissions: false,
             permission_preset: Default::default(),

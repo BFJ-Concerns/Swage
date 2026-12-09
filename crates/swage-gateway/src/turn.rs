@@ -712,6 +712,9 @@ async fn coordinate_turn(
     let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
     let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
+    // What the steps after the turn's model calls change of the calls, read
+    // where the calls are dispatched.
+    let model_choices = crate::turn_graph::model_call::ModelChoices::default();
     let call_hook = dispatcher::call_hook_for(
         state,
         call_hooks,
@@ -728,6 +731,7 @@ async fn coordinate_turn(
             stop: Some(&cancel_token),
             failures: step_failures.as_ref(),
         }),
+        &model_choices,
     );
 
     // Step 6: Canonicalise inbound content before persisting any thread message.
@@ -1196,7 +1200,7 @@ async fn coordinate_turn(
         &hierarchy,
         composition.elements.as_deref(),
     );
-    let tokeniser = TiktokenTokeniser::new(config.default_model_id());
+    let tokeniser = assembly_tokeniser(&config);
 
     let mut context_program = ContextProgram::select(
         state,
@@ -1406,6 +1410,7 @@ async fn coordinate_turn(
             stop: Some(&cancel_token),
             failures: step_failures.as_ref(),
         },
+        &model_choices,
     );
     let agent_handle = launch_turn_runtime(
         state,
@@ -2051,6 +2056,25 @@ async fn succession_shadows(
         });
     }
     shadows
+}
+
+/// The tokeniser a turn's context is assembled and budgeted with, for the
+/// model `config` serves the turn with. Reasoning a step supplies is sent
+/// only to a model that accepts it, so only there does it take room in the
+/// budget.
+pub(crate) fn assembly_tokeniser(config: &swage_config::ResolvedConfig) -> TiktokenTokeniser {
+    TiktokenTokeniser::new(config.default_model_id())
+        .for_supplied_reasoning(accepts_supplied_reasoning(config))
+}
+
+/// Whether the model `config` serves a turn with accepts reasoning a step
+/// supplies: the one answer every measure of the turn's context reads. A
+/// model not in the catalogue is taken to accept it, which errs towards
+/// compacting early rather than overflowing.
+pub(crate) fn accepts_supplied_reasoning(config: &swage_config::ResolvedConfig) -> bool {
+    config
+        .session_model()
+        .is_none_or(|model| model.accepts_supplied_reasoning.answer)
 }
 
 #[cfg(test)]
