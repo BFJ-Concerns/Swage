@@ -430,6 +430,68 @@ fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
     }
 }
 
+/// The default model and provider a save leaves. A save that names no
+/// default while the providers' listings still offer models — the owner
+/// removing their own row for the default, which the listing then offers
+/// again — keeps the default on the model it named, where it is still
+/// offered, else takes the first model offered, as an install's first
+/// listing does. A default the listing alone offers joins the document, to
+/// be written as the row it names.
+fn settle_default_model(
+    default_model: String,
+    default_provider: String,
+    requested_models: &mut HashMap<String, swage_protocol::client::settings::ModelSettings>,
+    providers: &HashMap<String, swage_config::ProviderEndpointConfig>,
+    listings: &swage_config::ModelListings,
+    previous: &swage_config::ModelCatalogConfig,
+) -> (String, String) {
+    if !default_model.is_empty() {
+        return (default_model, default_provider);
+    }
+    let mut offered = swage_config::ModelCatalogConfig {
+        default: String::new(),
+        entries: requested_models
+            .iter()
+            .map(|(id, model)| {
+                (
+                    id.clone(),
+                    swage_config::ModelEndpointConfig::from(model.clone()),
+                )
+            })
+            .collect(),
+        withheld: HashMap::new(),
+        listings: listings.clone(),
+    };
+    offered.serve(&swage_config::ProviderCatalogConfig {
+        default: default_provider.clone(),
+        entries: providers.clone(),
+    });
+    let earlier = previous.entries.get(&previous.default);
+    let mut keys: Vec<&String> = offered.entries.keys().collect();
+    keys.sort();
+    let chosen = keys
+        .iter()
+        .find(|key| {
+            let model = &offered.entries[key.as_str()];
+            earlier.is_some_and(|earlier| {
+                earlier.provider_id == model.provider_id && earlier.model_id == model.model_id
+            })
+        })
+        .or(keys.first());
+    let Some(key) = chosen.map(|key| (*key).clone()) else {
+        return (default_model, default_provider);
+    };
+    let row = offered
+        .entries
+        .remove(&key)
+        .expect("the chosen key is offered");
+    let provider_id = row.provider_id.clone();
+    requested_models
+        .entry(key.clone())
+        .or_insert_with(|| row.into());
+    (key, provider_id)
+}
+
 /// A default effort this save sets or changes on a model that is served no
 /// effort control as the catalogue now stands. Loading the configuration
 /// judges only what a row's own effort setting contradicts, since a listing
@@ -624,7 +686,7 @@ pub(crate) async fn change_catalogue(
         default_provider,
         providers: requested_providers,
         default_model,
-        models: requested_models,
+        models: mut requested_models,
         generation_presets,
         runtime,
     } = request;
@@ -662,6 +724,15 @@ pub(crate) async fn change_catalogue(
     // A listing describes the endpoint it was read from: one whose
     // provider is gone or now reaches another endpoint is read afresh.
     listings.retain_current(&providers);
+
+    let (default_model, default_provider) = settle_default_model(
+        default_model,
+        default_provider,
+        &mut requested_models,
+        &providers,
+        &listings,
+        &previous_config.models,
+    );
 
     // A row the listing alone offers, saved as it was served, is the
     // listing's and not written; the owner's rows, and any row the

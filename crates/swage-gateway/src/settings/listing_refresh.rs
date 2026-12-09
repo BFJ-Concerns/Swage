@@ -575,6 +575,74 @@ mod tests {
         server.abort();
     }
 
+    /// Remove on the owner's row for the default clears what the owner set
+    /// on it, and the model its provider still lists is offered again and
+    /// stays the default, as Settings does when it leaves no default.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_the_default_a_listing_still_offers_keeps_it_offered_and_default() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [{"id": "only"}]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, home) = configured(&base_url).await;
+        let emptied = |document: &mut swage_protocol::client::settings::SaveSettingsRequest| {
+            document.models.clear();
+            document.default_model.clear();
+            Ok(super::super::SettingsEdit {
+                action: "save_settings",
+                summary: "emptied".into(),
+            })
+        };
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            emptied,
+        )
+        .await
+        .unwrap();
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                document.models.get_mut("local/only").unwrap().aliases = vec!["o".into()];
+                Ok(super::super::SettingsEdit {
+                    action: "update_model",
+                    summary: "alias".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        // What the page sends on Remove: the row gone and no default left.
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                document.models.remove("local/only");
+                document.default_model.clear();
+                document.default_provider.clear();
+                Ok(super::super::SettingsEdit {
+                    action: "save_settings",
+                    summary: "removed".into(),
+                })
+            },
+        )
+        .await
+        .expect("the removal is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local/only");
+        assert_eq!(config.providers.default, "local");
+        assert!(config.models.entries["local/only"].aliases.is_empty());
+        assert!(!read_config_file(&home).contains("aliases"));
+        server.abort();
+    }
+
     /// Discovery for a draft naming another endpoint reads that endpoint
     /// but saves nothing for the provider.
     #[tokio::test(flavor = "multi_thread")]
