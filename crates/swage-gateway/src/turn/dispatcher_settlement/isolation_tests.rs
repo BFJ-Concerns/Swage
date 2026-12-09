@@ -644,7 +644,7 @@ async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
     assert_eq!(request.turn_id, Some(turn_id));
     assert_eq!(
         request.turn_state,
-        Some(crate::service::turn_state_to_wire(&turn.state))
+        crate::service::turn_state_to_wire(&turn.state)
     );
     assert_eq!(
         request.failure_message.as_deref(),

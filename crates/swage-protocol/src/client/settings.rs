@@ -277,6 +277,14 @@ pub struct ModelCapabilitiesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub drops_earlier_reasoning: Option<bool>,
+    /// Whether the model reads images: those a person attaches, and those a
+    /// tool returns with its result. Absent, the default for the provider's
+    /// protocol applies, which is whether its adapter can carry images at
+    /// all; a model cannot be set to read images over an adapter that
+    /// cannot carry them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub reads_images: Option<bool>,
     /// Whether requests ask the model for short replies, in the form its
     /// provider's API takes that preference (OpenAI's low verbosity);
     /// absent, what is known of the model on its provider's endpoint
@@ -292,6 +300,7 @@ impl ModelCapabilitiesConfig {
             && self.output_limit.is_none()
             && self.accepts_supplied_reasoning.is_none()
             && self.drops_earlier_reasoning.is_none()
+            && self.reads_images.is_none()
             && self.short_replies.is_none()
     }
 }
@@ -639,6 +648,12 @@ pub struct ProviderCapabilitiesResponse {
     /// Whether the provider drops reasoning from replies before the latest
     /// user message, where a row sets nothing.
     pub drops_earlier_reasoning: ProtocolDefault,
+    /// Whether the provider's adapter can carry images at all, and so
+    /// whether a row may be set to read them.
+    pub carries_images: bool,
+    /// Whether a model on the provider reads images, where its row sets
+    /// nothing.
+    pub reads_images: ProtocolDefault,
 }
 
 /// The answer a provider's protocol gives a model that sets nothing of its

@@ -167,6 +167,7 @@ async fn operation_outcome_shell_failure_is_recorded_and_streamed_without_losing
                 call_id,
                 content,
                 is_error,
+                ..
             } if call_id == "failed-shell" => Some((content, is_error)),
             _ => None,
         })
@@ -440,7 +441,7 @@ async fn settlement_preflight_refusal_agrees_in_record_event_and_model_result() 
     );
     assert!(requests.last().unwrap().messages.iter()
         .flat_map(|message| message.tool_replay().unwrap_or_default())
-        .any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, is_error: true }
+        .any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, is_error: true, .. }
             if call_id == "ambiguous-workflow" && content.contains("provide exactly one of name or source"))),
         "the next provider request must carry the tool's actionable message");
 }
@@ -488,7 +489,7 @@ async fn settlement_post_read_rejection_agrees_in_record_event_and_model_result(
     );
     assert!(requests.last().unwrap().messages.iter()
         .flat_map(|message| message.tool_replay().unwrap_or_default())
-        .any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, is_error: true }
+        .any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, is_error: true, .. }
             if call_id == "reject-offset" && content.contains(refusal))),
         "the next provider request must carry the file reader's rejection");
 }

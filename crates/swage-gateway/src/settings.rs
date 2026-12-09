@@ -996,6 +996,8 @@ pub fn describe_provider_capabilities(
         effort_levels,
         accepts_supplied_reasoning: protocol_default(protocol.accepts_supplied_reasoning()),
         drops_earlier_reasoning: protocol_default(protocol.drops_earlier_reasoning()),
+        carries_images: protocol.carries_images(),
+        reads_images: protocol_default(protocol.reads_images()),
     })
 }
 
@@ -1597,6 +1599,15 @@ mod tests {
         .unwrap();
         assert!(chat.accepts_supplied_reasoning.answer);
         assert!(!anthropic.accepts_supplied_reasoning.answer);
+
+        // Whether a row may read images is bounded by the adapter, and a row
+        // that sets nothing takes the protocol's answer.
+        assert!(chat.carries_images && chat.reads_images.answer);
+        assert!(!plugin.carries_images && !plugin.reads_images.answer);
+        assert_eq!(
+            plugin.reads_images.grounds,
+            swage_config::Protocol::Plugin.reads_images().1
+        );
     }
 
     #[tokio::test]
@@ -2211,6 +2222,7 @@ mod tests {
             swage_protocol::client::settings::ModelCapabilitiesConfig {
                 accepts_supplied_reasoning: Some(true),
                 drops_earlier_reasoning: Some(false),
+                reads_images: Some(false),
                 ..Default::default()
             };
         let initial = save_settings(&state, request).await.unwrap();
@@ -2222,6 +2234,7 @@ mod tests {
         let capabilities = &saved.models["kept"].capabilities;
         assert_eq!(capabilities.accepts_supplied_reasoning, Some(true));
         assert_eq!(capabilities.drops_earlier_reasoning, Some(false));
+        assert_eq!(capabilities.reads_images, Some(false));
         let reloaded = swage_config::load_resolved_config_from(
             home.path(),
             &ScopeLocation::General,
@@ -2231,6 +2244,7 @@ mod tests {
         let kept = &reloaded.models.entries["kept"].capabilities;
         assert_eq!(kept.accepts_supplied_reasoning, Some(true));
         assert_eq!(kept.drops_earlier_reasoning, Some(false));
+        assert_eq!(kept.reads_images, Some(false));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3349,6 +3363,7 @@ mod tests {
                     output_limit: None,
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
+                    reads_images: None,
                     short_replies: None,
                 },
             },
@@ -3404,6 +3419,7 @@ mod tests {
                         output_limit: None,
                         accepts_supplied_reasoning: None,
                         drops_earlier_reasoning: None,
+                        reads_images: None,
                         short_replies: None,
                     },
                 },
@@ -4343,6 +4359,7 @@ mod tests {
                 output_limit: None,
                 accepts_supplied_reasoning: None,
                 drops_earlier_reasoning: None,
+                reads_images: None,
                 short_replies: None,
             },
         };

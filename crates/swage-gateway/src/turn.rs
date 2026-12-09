@@ -565,6 +565,31 @@ async fn coordinate_turn(
             return Err(GatewayError::ConfigError(error.to_string()));
         }
     };
+    // A session draws its image count only where the count is still open:
+    // its model reads images and the configuration sets no count. Only the
+    // authored count is registered, so the draw is the seam an alternative
+    // count is added at.
+    let drawn_recent_result_images = if configuration::recent_result_images_drawn(&config) {
+        match crate::experimentation::select_session_value(
+            state,
+            &config.experimentation,
+            crate::experimentation::LOCATION_RECENT_RESULT_IMAGES,
+            &[("authored", None)],
+            session_id,
+            Some(prepared_turn_id),
+        )
+        .await
+        {
+            Ok(drawn) => drawn,
+            Err(error) => {
+                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
+                    .await?;
+                return Err(GatewayError::ConfigError(error.to_string()));
+            }
+        }
+    } else {
+        None
+    };
     // The authored default is what is known of each model on its endpoint;
     // a registered alternative names an answer for a model that sets none.
     let drawn_short_replies = match crate::experimentation::select_session_value(
@@ -1071,6 +1096,9 @@ async fn coordinate_turn(
         agent_config.reasoning_replay =
             configuration::turn_reasoning_replay(&config, model, drawn_reasoning_replay);
     }
+    agent_config.recent_result_images =
+        configuration::turn_recent_result_images(&config, drawn_recent_result_images);
+    agent_config.reads_images = configuration::turn_reads_images(&config);
     agent_config.delivered_material_frame = delivered_material_frame.clone();
     agent_config.tool_output_directory = Some(output_directory);
     if !task_defines_output_retries && let Some(max_retries) = max_output_retries_override {

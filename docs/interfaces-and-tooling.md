@@ -312,18 +312,22 @@ The gateway checks three things before anything is persisted. First, every
 image's URL scheme must be one the install accepts: `accepted_schemes` under
 `[attachments]` in `config.toml`, `https` and `data` by default. A reference
 with any other scheme is refused with a message naming the accepted ones, and
-the refusal is recorded in the audit trail. Then it asks whether the
-provider of the model the turn will run on supports vision at all, and
-whether it can resolve the specific URL form the client submitted. A provider that does not support
-vision refuses the turn outright. A provider that supports vision but
-cannot resolve the reference — for example, a web URL sent to a Google
-provider that only accepts inline data or Google File API URIs — is also
-refused, with a message advising a base64 `data:` URL instead. Each check
-returns a 422 validation error before the turn reaches the database.
+the refusal is recorded in the audit trail. Then it asks whether the model
+the turn will run on reads images (see
+[Models that read images](#models-that-read-images)), and whether its
+provider can resolve the specific URL form the client submitted. A model
+that reads no images refuses the turn outright with "the selected model does
+not read images", so a text-only model behind a provider that carries
+images refuses an image at intake rather than failing the turn at the model
+call. A provider that reads images but cannot resolve the reference — for
+example, a web URL sent to a Google provider that only accepts inline data
+or Google File API URIs — is also refused, with a message advising a base64
+`data:` URL instead. Each check returns a 422 validation error before the
+turn reaches the database.
 
-Which protocols accept images, and which URL forms they accept:
+Which protocols' adapters carry images, and which URL forms they accept:
 
-| Protocol | Vision | Accepted references |
+| Protocol | Carries images | Accepted references |
 |---|---|---|
 | Chat Completions (OpenAI) | Yes | Any `https` or `data:` URL |
 | OpenRouter | Yes | Any `https` or `data:` URL (same adapter) |
@@ -537,6 +541,35 @@ on other than a chat-tuned one; no other model is. Set `short_replies =
 true` or `false` under `[models.entries.<model>.capabilities]` where a
 model's endpoint answers otherwise, such as a gateway in front of OpenAI
 that takes the preference, or a new model that refuses it.
+
+### Models that read images
+
+Whether a model reads images is one answer per model, and everything that
+sends a model an image asks it: the intake check on
+[image attachments](#image-attachments), the images a
+[tool's result carries](#images-in-tool-results), and `swage.model()` for a
+plugin. A model that sets nothing takes its protocol's default, which is
+whether the protocol's adapter can carry an image at all:
+
+| Protocol | Reads images by default | Why |
+|---|---|---|
+| `openai` | Yes | The adapter carries `image_url` parts |
+| `openai-responses` | Yes | The adapter carries `input_image` parts |
+| `anthropic` | Yes | The adapter carries `image` blocks |
+| `google` | Yes | The adapter carries inline data |
+| `openrouter` | Yes | The adapter carries `image_url` parts |
+| `codex`, `plugin` | No | The adapter carries no images |
+
+A text-only model behind an endpoint that carries images, the common case
+behind a Chat Completions server, says so on its row in **Settings →
+Providers**: **Reads images** (Reads images or Text only). Its first choice,
+**Protocol default**, names the protocol's answer and what it rests on. The
+control appears only for a provider whose adapter carries images: the
+adapter is the ceiling, so a model on a `codex` or `plugin` provider reads
+none whatever its setting says, and configuration validation refuses
+`reads_images = true` for one. In `config.toml` the setting is
+`reads_images` under `[models.entries.<model>.capabilities]`, and an agent
+granted `model_provider` can read and change it too.
 
 ## Provider credentials
 
@@ -1298,7 +1331,9 @@ as a file (see [Workspace tool output](#workspace-tool-output)). Prose
 sections collapse first, then sections holding links or controls, and
 sections holding headings or navigation last, so the model keeps an outline
 of the page. The opening paragraph of the page's main content is never
-collapsed.
+collapsed. An action tool's screenshot, where the browser keeps one, is the
+result's image (see [Images in tool results](#images-in-tool-results)), so a
+model that reads images sees the page it is driving.
 
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
 `knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.
@@ -1389,7 +1424,8 @@ fits inline.
 The tool result reports the full path to an artefact in managed scratch.
 `file_read` can open text
 artefacts directly, but it refuses binary content — so a screenshot written
-by a browser action tool is not readable through `file_read`. The
+by a browser action tool is not readable through `file_read`; it reaches a
+model that reads images as the result's image instead. The
 `<turn_id>/<call_id>` structure keeps repeated calls from overwriting each
 other.
 
@@ -1398,6 +1434,74 @@ The first time a tool writes output, the gateway creates
 Local gateway tool output does not create files or directories in an attached
 workspace. Paired-device execution still stores artefacts relative to its
 working directory at `.swage/tool-output/` and reports relative paths.
+
+### Images in tool results
+
+Any tool can return images with its result — a built-in tool, a plugin's
+script tool or a plugin's process tool — through its ordinary JSON result:
+an object whose `images` field lists them. Each entry is one of
+
+- `{ "path": "<file>" }`, an image the tool saved, relative to the call's
+  working directory or absolute; or
+- `{ "data": "<base64>", "media_type": "image/png" }`, an image the tool
+  holds in memory.
+
+When the call returns, the gateway saves a copy of each image among the
+call's [tool output](#workspace-tool-output) as `image-<n>.<ext>` and puts
+that copy's path in the entry, so the bytes never enter the result's text.
+
+An image is PNG, JPEG, GIF or WebP, judged by its own bytes whatever its
+name or `media_type` says, and at most 5 MiB. A named file is read once, as
+the call returns, wherever that call could read it with `file_read` — its
+working directory, tool output and granted paths, a folder attached while
+the turn runs among them, and never a private place it could not read. A
+tool that ran on a paired device names a file on that device, which the
+gateway does not read. Once the call returns, each entry names its copy's
+absolute path, with its `media_type`, and its `width` and `height` where
+the image's header gives them; an entry whose image cannot be taken says
+why under `not_attached`, and the call still stands.
+
+Images reach the model from tool calls the main agent loop makes; a
+turn-graph tool step or a plugin's slot call returns its result as text.
+The model reads the images with the tool's result only where it reads images
+(see [Models that read images](#models-that-read-images)). Elsewhere the
+result reaches it as text, still naming where each image is saved, and
+nothing fails. Each adapter carries the images in its provider's own form:
+
+| Protocol | Where the images go |
+|---|---|
+| `anthropic` | `image` blocks inside the `tool_result` block, after its text |
+| `openai-responses` | `input_image` parts in the function call's `output`, after an `input_text` part |
+| `google` | `inlineData` parts inside the `functionResponse` (a multimodal function response) |
+| `openai`, `openrouter` | A Chat Completions tool message carries text only, so the images follow the round's tool messages in one user message: for each result, a text part naming the call (`Images returned by tool call <id>, in the order its result lists them:`), then its `image_url` parts |
+
+Screenshots are large and accumulate, so each request carries only the most
+recent tool-result images as images, three by default; every older one is
+read as the text naming where it is saved. A model that reads no images is
+sent none. `recent_result_images` under `[tools]` sets the count (`0` sends
+none). Where it is unset, a session draws the count at the
+`turn.recent_result_images` experiment location, whose authored variant is
+three; a configured count always wins over a draw. The count applies on
+every request of a turn and on later turns alike, counted on the messages
+the request actually sends: a later turn's history names each earlier image
+by its path, and the most recent are read again for the request from
+their copies, so a model is shown the image the tool returned, whatever has
+since happened to the file it came from. A copy that is gone, or that is
+no longer an image, is read as its path alone.
+
+The context budget counts each image carried by its size, the images a
+turn's first request carries included: scaled to the
+providers' limits (at most 1568 pixels on its longest edge and about 1.15
+megapixels), then one token per 750 pixels, about 1600 at most. An image of
+unknown size, and an attached image, counts as that most. An image read as
+its reference counts only as that text.
+
+The stored record keeps every image by its path: the call's record holds
+the result with each entry naming its copy, the copy stays among the
+session's tool output, and the conversation view shows the result's text,
+paths included. The view does not show the images themselves. The entries are text,
+so registered secret masking applies to them as to the rest of the result;
+the image bytes themselves are not text and are not scanned.
 
 ### Plugins
 
@@ -1638,6 +1742,10 @@ swage.provide.tool("echo", async (params, context) => {
   return { echoed: params.text };
 });
 ```
+
+A handler's return value is the tool's result. To hand the model an image,
+return it under `images`, as a file the call saved or as base64 `data` with
+its `media_type` (see [Images in tool results](#images-in-tool-results)).
 
 #### Conversation position
 
@@ -2196,7 +2304,8 @@ keeps the notice with the reply. A dependency failure ends the turn as
 Any plugin, without a grant, reads the model the conversation has selected
 with `swage.model()`, in a slot body (the context program's included), a
 step, a hook, a reply control or a tool: `{ model,
-accepts_supplied_reasoning, drops_earlier_reasoning }`, the model by its
+accepts_supplied_reasoning, drops_earlier_reasoning, reads_images }`, the
+model by its
 catalogue name and each answer as `{ answer, why }`, `why` a sentence the
 plugin may show a person. The selected model is the one each request goes
 to first: where it fails and another model takes over, the other model

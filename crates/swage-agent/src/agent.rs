@@ -1427,7 +1427,12 @@ mod compaction_caller_tests {
     use super::*;
     use crate::config::CompactionThreshold;
 
-    struct NoNativeCountingProvider;
+    /// A provider with no native token count, keeping each request it is
+    /// streamed.
+    #[derive(Default)]
+    struct NoNativeCountingProvider {
+        streamed: std::sync::Mutex<Vec<CompletionRequest>>,
+    }
 
     #[async_trait]
     impl LlmProvider for NoNativeCountingProvider {
@@ -1467,8 +1472,9 @@ mod compaction_caller_tests {
 
         fn stream(
             &self,
-            _request: CompletionRequest,
+            request: CompletionRequest,
         ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            self.streamed.lock().unwrap().push(request);
             Box::pin(stream::iter([
                 StreamChunk::Delta {
                     content: "completed".into(),
@@ -1480,8 +1486,14 @@ mod compaction_caller_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provider_without_native_counting_can_still_compact() {
+    /// Whether a turn of an agent configured by `configure`, over
+    /// `messages`, compacts its context before the first request.
+    /// Whether a turn over `messages` compacts, and the requests it
+    /// streamed to its provider.
+    async fn turn_compacts(
+        configure: impl FnOnce(&mut AgentConfig),
+        messages: Vec<ChatMessage>,
+    ) -> (bool, Vec<CompletionRequest>) {
         let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
         let topic = storage.general_scope().await.expect("default topic");
         let session = storage
@@ -1501,10 +1513,11 @@ mod compaction_caller_tests {
         .await
         .expect("thread");
         let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
-        config.compaction_threshold = CompactionThreshold::TokenCount(25);
+        configure(&mut config);
+        let provider = Arc::new(NoNativeCountingProvider::default());
         let agent = Agent {
             config,
-            provider: Arc::new(NoNativeCountingProvider),
+            provider: provider.clone(),
             storage: Arc::clone(&storage) as Arc<dyn Storage>,
             tool_dispatcher: None,
             hook_registry: None,
@@ -1518,10 +1531,6 @@ mod compaction_caller_tests {
             compaction_summariser: None,
             records_failure_explanation: false,
         };
-        let messages = ["a", "b", "c", "d"]
-            .into_iter()
-            .map(|prefix| ChatMessage::new(Role::User, format!("{prefix}{}", "x".repeat(39))))
-            .collect();
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let outbound = agent
@@ -1544,13 +1553,79 @@ mod compaction_caller_tests {
                 event_tx,
             )
             .await
-            .expect("estimate-only threshold breach must compact successfully");
+            .expect("the turn completes");
 
         assert_eq!(outbound.response, "completed");
+        let compacted = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .any(|event| matches!(event, AgentEvent::CompactionApplied { .. }));
+        let streamed = std::mem::take(&mut *provider.streamed.lock().unwrap());
+        (compacted, streamed)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_without_native_counting_can_still_compact() {
+        let messages = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|prefix| ChatMessage::new(Role::User, format!("{prefix}{}", "x".repeat(39))))
+            .collect();
+
         assert!(
-            std::iter::from_fn(|| event_rx.try_recv().ok())
-                .any(|event| matches!(event, AgentEvent::CompactionApplied { .. })),
+            turn_compacts(
+                |config| config.compaction_threshold = CompactionThreshold::TokenCount(25),
+                messages,
+            )
+            .await
+            .0,
             "the production caller must take the compaction path"
+        );
+    }
+
+    /// A turn whose model reads no images measures and sends its context
+    /// with a note in place of each attachment, so an attachment it never
+    /// sends does not push it into compaction; a model that reads images
+    /// counts it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_text_only_turn_measures_attachments_as_their_notes() {
+        let messages = || {
+            let mut messages: Vec<ChatMessage> = ["a", "b", "c"]
+                .into_iter()
+                .map(|text| ChatMessage::new(Role::User, text))
+                .collect();
+            messages.insert(
+                0,
+                ChatMessage::new_parts(
+                    Role::User,
+                    vec![
+                        swage_core::ContentPart::Text {
+                            text: "look".into(),
+                        },
+                        swage_core::ContentPart::ImageUrl {
+                            url: "data:image/png;base64,AAAA".into(),
+                        },
+                    ],
+                ),
+            );
+            messages
+        };
+        let threshold = |reads_images| {
+            move |config: &mut AgentConfig| {
+                config.compaction_threshold = CompactionThreshold::TokenCount(200);
+                config.reads_images = reads_images;
+            }
+        };
+
+        assert!(turn_compacts(threshold(true), messages()).await.0);
+        let (compacted, streamed) = turn_compacts(threshold(false), messages()).await;
+        assert!(!compacted);
+        let sent = streamed[0].messages[0].content();
+        assert!(
+            sent.iter().any(|part| matches!(
+                part,
+                swage_core::ContentPart::Text { text } if text == swage_core::model_images::IMAGE_NOT_SENT
+            )) && !sent
+                .iter()
+                .any(|part| matches!(part, swage_core::ContentPart::ImageUrl { .. })),
+            "{sent:?}"
         );
     }
 }
@@ -1786,7 +1861,7 @@ impl Agent {
 
     async fn run_turn_streaming(
         &self,
-        request: TurnRequest,
+        mut request: TurnRequest,
         event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<OutboundMessage, AgentError> {
         let execution = request.execution;
@@ -1872,6 +1947,17 @@ impl Agent {
             self.config.approval_prompts_enabled,
         );
 
+        // The images the first request will carry are loaded before the
+        // context is measured, so their size counts towards its budget; a
+        // model that reads none is measured with the notes it is sent.
+        if self.config.reads_images {
+            self.carry_recent_result_images(&mut request.assembled_context);
+        } else {
+            request.assembled_context = std::mem::take(&mut request.assembled_context)
+                .into_iter()
+                .map(ChatMessage::without_images)
+                .collect();
+        }
         let supplied_reasoning =
             crate::compaction::SuppliedReasoning::for_model(self.config.accepts_supplied_reasoning);
         let threshold_evaluation = crate::compaction::exceeds_threshold_with_model(
@@ -2065,6 +2151,7 @@ impl Agent {
             }
 
             // --- Tool dispatch cycle ---
+            let mut round_result_images = Vec::new();
             let tool_dispatch_result: Result<Vec<ToolResult>, AgentError> = async {
                 let mut tool_results = Vec::with_capacity(round_tool_calls.len());
 
@@ -2287,7 +2374,9 @@ impl Agent {
                     };
 
                     let duration_ms = start.elapsed().as_millis() as u64;
-                    let result_content = &dispatch_result.content;
+                    let (result_content, mut result_images) =
+                        self.take_result_images(&dispatch_result.content);
+                    let result_content = &result_content;
                     let mut is_error = dispatch_result.is_error;
                     let status = &dispatch_result.status;
 
@@ -2368,6 +2457,7 @@ impl Agent {
                         });
                         safe_result = reason;
                         is_error = true;
+                        result_images.clear();
                         end_result = Value::String(safe_result.clone());
                         end_status = "error".to_string();
                     }
@@ -2402,6 +2492,9 @@ impl Agent {
                         }
                     }
 
+                    if !result_images.is_empty() {
+                        round_result_images.push((call.call_id.clone(), result_images));
+                    }
                     tool_results.push(ToolResult {
                         call_id: call.call_id.clone(),
                         content: safe_result,
@@ -2486,12 +2579,17 @@ impl Agent {
             } else {
                 round_native_reasoning.as_slice()
             };
-            let tool_messages = build_tool_round_messages_with_reasoning(
+            let mut tool_messages = build_tool_round_messages_with_reasoning(
                 &round_tool_calls,
                 &tool_results,
                 &round_text,
                 native_replay,
             );
+            if let Some(results) = tool_messages.last_mut() {
+                for (call_id, images) in round_result_images {
+                    *results = results.clone().with_result_images(&call_id, images);
+                }
+            }
             let mut updated_messages = llm_request.messages.clone();
             updated_messages.extend(tool_messages);
             llm_request = CompletionRequest {
@@ -2808,6 +2906,9 @@ impl Agent {
                 messages = steps.before(round, messages) => messages,
             };
         }
+        // The most recent tool-result images in what is sent travel as
+        // images; older ones are read as the text naming where each is saved.
+        self.carry_recent_result_images(&mut request.messages);
 
         self.check_required_step(execution, accumulated_prefix, reply_events)
             .await?;
@@ -4024,6 +4125,48 @@ impl Agent {
         self.tool_dispatcher
             .as_ref()?
             .display_summary(&call.name, &call.arguments)
+    }
+
+    /// A tool's result with the images it returns taken out for the model
+    /// (`swage_tool::result_images`): the result as text, each image entry
+    /// naming the copy its image was saved at, and the images. A result
+    /// naming none is returned as it came.
+    fn take_result_images(&self, content: &str) -> (String, Vec<swage_core::ToolResultImage>) {
+        let Ok(mut result) = serde_json::from_str::<Value>(content) else {
+            return (content.to_owned(), Vec::new());
+        };
+        if result
+            .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
+            .is_none_or(|images| !images.is_array())
+        {
+            return (content.to_owned(), Vec::new());
+        }
+        let images = swage_tool::result_images::settled_result_images(&mut result);
+        (
+            serde_json::to_string(&result).unwrap_or_else(|_| content.to_owned()),
+            images,
+        )
+    }
+
+    /// Carry the most recent tool-result images in `messages` as images,
+    /// each read from the copy saved among this turn's tool output, and the
+    /// rest as the text naming where each is saved. A model that reads no
+    /// images is carried none, whatever the count.
+    fn carry_recent_result_images(&self, messages: &mut [ChatMessage]) {
+        let tool_output_root = self
+            .config
+            .tool_output_directory
+            .as_deref()
+            .unwrap_or(&self.config.working_directory)
+            .join(swage_tool::context::TOOL_OUTPUT_ROOT);
+        let count = if self.config.reads_images {
+            self.config.recent_result_images as usize
+        } else {
+            0
+        };
+        swage_core::carry_recent_result_images(messages, count, &mut |image| {
+            swage_tool::result_images::load_saved_result_image(image, &tool_output_root)
+        });
     }
 
     /// Dispatch a single tool call through the dispatcher, handling the

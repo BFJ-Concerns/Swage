@@ -1579,6 +1579,7 @@ mod tests {
                     call_id: "call-1".into(),
                     content: "readable".into(),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             ),
         ];
@@ -2214,6 +2215,10 @@ mod tests {
             drops_earlier_reasoning: ModelAnswer {
                 answer: false,
                 why: "This model's settings say so.".into(),
+            },
+            reads_images: ModelAnswer {
+                answer: true,
+                why: "The default for its provider's protocol.".into(),
             },
         };
         let read = runtime

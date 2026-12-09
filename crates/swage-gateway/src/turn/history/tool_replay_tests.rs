@@ -123,6 +123,244 @@ async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
     assert_eq!(envelope.is_error, Some(false));
 }
 
+/// A tool that returns a screenshot held in memory, after a field long
+/// enough that the stored preview of its result ends before the image.
+struct ScreenshotMockTool;
+
+#[async_trait]
+impl crate::tool::Tool for ScreenshotMockTool {
+    fn name(&self) -> &str {
+        "screenshot"
+    }
+    fn description(&self) -> &str {
+        "Take a screenshot"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}})
+    }
+    async fn execute(
+        &self,
+        _arguments: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        use base64::Engine as _;
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03".to_vec();
+        png.extend([0; 8]);
+        Ok(serde_json::json!({
+            "log": "page loaded ".repeat(400),
+            "images": [{
+                "data": base64::engine::general_purpose::STANDARD.encode(png),
+                "media_type": "image/png",
+            }],
+        }))
+    }
+}
+
+/// An image a tool saved on one turn reaches the first request of the next
+/// turn as an image, for a model that reads images, and the replayed result
+/// names where it is saved even though its stored preview ends before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_tool_image_reaches_the_first_request_of_a_later_turn() {
+    let (state, session_id) = start_result_turn("first".into(), Arc::new(ScreenshotMockTool)).await;
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.entries.insert(
+        "openai".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            ..Default::default()
+        },
+    );
+    config.models.default = "gpt".into();
+    config.models.entries.insert(
+        "gpt".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "openai".into(),
+            model_id: "gpt-4o".into(),
+            ..Default::default()
+        },
+    );
+    let (second_provider, captured) = CapturingProvider::new(vec![
+        StreamChunk::Delta {
+            content: "second complete".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    state.replace_runtime(
+        config,
+        Arc::new(second_provider) as Arc<dyn LlmProvider>,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(ScreenshotMockTool) as Arc<dyn crate::tool::Tool>
+        ]),
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Continue".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("second turn should complete");
+
+    let captured = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("second provider request should be captured");
+    let (content, images) = captured
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_replay())
+        .flatten()
+        .find_map(|part| match part {
+            ToolReplayPart::ToolResult {
+                content, images, ..
+            } => Some((content.clone(), images.clone())),
+            _ => None,
+        })
+        .expect("the later turn replays the tool result");
+    assert_eq!(images.len(), 1, "{images:?}");
+    assert!(
+        images[0].path.ends_with("/c1/image-0.png"),
+        "{}",
+        images[0].path
+    );
+    assert_eq!(images[0].media_type, "image/png");
+    assert!(images[0].data.is_some(), "the image is sent with its bytes");
+    assert!(
+        content.starts_with(&format!("Images this result saved: {}\n", images[0].path)),
+        "{content}"
+    );
+}
+
+/// `text` as the preview string of a replay envelope.
+fn json_preview(text: &str) -> serde_json::Value {
+    serde_json::json!({ "preview": text })
+}
+
+/// Every saved image the replayed text leaves out is named, including one
+/// whose path the text holds only within a longer path; one the text quotes
+/// whole, plainly or within a replay's preview, is not named again.
+#[test]
+fn a_replay_names_each_saved_path_its_text_leaves_out() {
+    let image = |path: &str| swage_core::ToolResultImage {
+        path: path.into(),
+        media_type: "image/png".into(),
+        width: None,
+        height: None,
+        data: None,
+    };
+    let images = [
+        image("/out/shot.png"),
+        image("/out/second.png"),
+        image("/out/kept.png"),
+    ];
+    let text = r#"{"images":[{"path":"/out/shot.png.backup"},{"path":"/out/kept.png"}"#;
+
+    assert_eq!(
+        with_image_paths(text.into(), &images),
+        format!("Images this result saved: /out/shot.png, /out/second.png\n{text}")
+    );
+    assert_eq!(with_image_paths(text.into(), &images[2..]), text);
+
+    let envelope =
+        serde_json::to_string(&json_preview(r#"{"images":[{"path":"/out/shot.png"}]}"#)).unwrap();
+    assert_eq!(
+        with_image_paths(envelope.clone(), &images[..1]),
+        envelope,
+        "a path quoted inside a replay's preview is named"
+    );
+
+    for longer in [
+        "/cache/out/shot.png",
+        "/out/shot.png+copy",
+        "/out/shot.png (copy)",
+        "backup/out/shot.png",
+    ] {
+        let text = format!(r#"{{"images":[{{"path":"{longer}"}}]}}"#);
+        assert_eq!(
+            with_image_paths(text.clone(), &images[..1]),
+            format!("Images this result saved: /out/shot.png\n{text}"),
+            "{longer} is not /out/shot.png"
+        );
+    }
+}
+
+/// A replayed result carries its saved images by reference, except where
+/// the result itself is withheld for want of secret redaction or of a
+/// verified complete text, and leaves
+/// out an image whose path now holds a registered secret.
+#[test]
+fn a_replay_withholds_images_a_secret_would_expose() {
+    let secret = "registered-fixture-secret-directory-name";
+    let mut record = complete_replay_record("shot");
+    record.tool = "browser".into();
+    record.result = Some(
+        serde_json::json!({"images": [
+            {"path": "/out/kept.png", "media_type": "image/png"},
+            {"path": format!("/out/{secret}/shot.png"), "media_type": "image/png"},
+        ]})
+        .to_string(),
+    );
+    let replay_of = |record: &ToolCallRecord, secret_values: Option<&[String]>| {
+        let messages = compact_tool_replay_messages_with_retrieval(
+            std::slice::from_ref(record),
+            None,
+            secret_values,
+            &swage_core::DeliveredMaterialFrame::authored(),
+            RoundReplies {
+                reasoning: &std::collections::BTreeMap::new(),
+                text: &std::collections::BTreeMap::new(),
+                reply: None,
+            },
+        )
+        .unwrap();
+        let paths: Vec<String> = messages
+            .iter()
+            .flat_map(|message| message.result_images())
+            .map(|image| image.path.clone())
+            .collect();
+        let text = format!("{messages:?}");
+        (paths, text)
+    };
+    let replay = |secret_values: Option<&[String]>| replay_of(&record, secret_values);
+
+    let (paths, _) = replay(Some(&[]));
+    assert_eq!(paths.len(), 2, "{paths:?}");
+
+    let (paths, text) = replay(Some(&[secret.to_owned()]));
+    assert_eq!(paths, ["/out/kept.png"]);
+    assert!(!text.contains(secret), "{text}");
+
+    let (paths, _) = replay(None);
+    assert!(
+        paths.is_empty(),
+        "a withheld result carries no images: {paths:?}"
+    );
+
+    // A cut-off result whose complete text cannot be verified is withheld
+    // even where the secrets are known, and carries no images either.
+    let mut unverifiable = record.clone();
+    let mut envelope: swage_core::CompactToolReplay =
+        serde_json::from_str(unverifiable.model_result.as_deref().unwrap()).unwrap();
+    envelope.truncated = true;
+    envelope.sha256 = "0".repeat(64);
+    unverifiable.model_result = Some(serde_json::to_string(&envelope).unwrap());
+    let (paths, text) = replay_of(&unverifiable, Some(&[secret.to_owned()]));
+    assert!(text.contains(REDACTED_SECRET), "{text}");
+    assert!(
+        paths.is_empty(),
+        "a withheld result carries no images: {paths:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() {
     let _guard = crate::secret::tests::with_secret_env().await;
@@ -741,6 +979,7 @@ async fn later_turn_rebuilds_failed_tool_replay_as_error() {
                         call_id,
                         content,
                         is_error,
+                        ..
                     } if call_id == "call_fail" => Some((content, *is_error)),
                     _ => None,
                 })

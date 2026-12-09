@@ -351,6 +351,7 @@ pub fn build_tool_round_messages_with_reasoning(
             call_id: result.call_id.clone(),
             content: result.content.clone(),
             is_error: result.is_error,
+            images: Vec::new(),
         })
         .collect();
 
@@ -705,6 +706,7 @@ mod tests {
                 call_id: "call_1".into(),
                 content: "failed".into(),
                 is_error: true,
+                images: Vec::new(),
             }]
         );
     }
@@ -730,6 +732,7 @@ mod tests {
                 call_id: "call_err".into(),
                 content: "command not found".into(),
                 is_error: true,
+                images: Vec::new(),
             }]
         );
     }

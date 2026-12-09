@@ -104,6 +104,7 @@ async fn attended_turn_prompts_and_records_rejected_granted_tool_call() {
                 call_id,
                 content,
                 is_error,
+                ..
             } if call_id == "attended-rejection" => Some((content.as_str(), *is_error)),
             _ => None,
         })

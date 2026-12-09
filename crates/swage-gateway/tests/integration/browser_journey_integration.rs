@@ -1943,7 +1943,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     let scroll_result = serde_json::from_str::<Value>(scroll_call.result.as_deref().unwrap())
         .expect("scroll result JSON");
     assert!(
-        scroll_result["screenshot"].is_null(),
+        scroll_result.get("images").is_none(),
         "a screenshot was written while the page held the typed secret: {scroll_result}"
     );
     let type_call = calls
@@ -1978,7 +1978,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     let type_result = type_call.result.as_deref().expect("browser_type result");
     let parsed_type_result = serde_json::from_str::<Value>(type_result).expect("type result JSON");
     assert!(
-        parsed_type_result["screenshot"].is_null(),
+        parsed_type_result.get("images").is_none(),
         "browser_type must not capture post-type screenshots under the default actions policy: {type_result}"
     );
     let snapshot_path = parsed_type_result["full_snapshot"]

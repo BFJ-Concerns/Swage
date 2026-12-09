@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { startIsolatedStack } from "./isolated-stack";
+import type { ConversationThreadDetail } from "../src/lib/protocol/ConversationThreadDetail";
 import type { TurnGraphResponse } from "../src/lib/protocol/TurnGraphResponse";
 
 const frontendDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -696,6 +697,123 @@ test("keeps concurrent browser-suite stacks isolated during teardown", async ({ 
     if (first) await rm(first.root, { recursive: true, force: true });
     if (second) await rm(second.root, { recursive: true, force: true });
   }
+});
+
+test("a branch at a failed request keeps the request and its address", async ({ page }) => {
+  const prompt = "controlled provider failure";
+  await send(page, prompt);
+  await expect(page.getByRole("alert")).toContainText("Controlled provider failure");
+  await page.reload();
+
+  const mainAddress = page.url();
+  const request = page.getByLabel("Your message").filter({ hasText: prompt });
+  await expect(request).toContainText("Controlled provider failure");
+  await request.getByRole("button", { name: "Branch from this message" }).click();
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  await expect(threads).not.toHaveValue("");
+  const branchId = await threads.inputValue();
+  const branchAddress = `${mainAddress}?branch=${branchId}`;
+  await expect(page).toHaveURL(branchAddress);
+  await expect(request).toBeVisible();
+  await expect(request).not.toContainText("Controlled provider failure");
+  await expect(page.getByLabel("Assistant message")).toHaveCount(0);
+  const branchResponse = await page.request.get(`/api/threads/${branchId}`);
+  expect(branchResponse.ok()).toBe(true);
+  const branch: ConversationThreadDetail = await branchResponse.json();
+  expect(branch.messages).toHaveLength(1);
+  expect(branch.messages[0]?.turn_state).toBeNull();
+  expect(branch.messages[0]?.failure_message).toBeUndefined();
+
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("button", { name: "Close settings" }).click();
+  await expect(page).toHaveURL(branchAddress);
+  await expect(threads).toHaveValue(branchId);
+  await page.reload();
+  await expect(request).toBeVisible();
+  await expect(threads).toHaveValue(branchId);
+  await expect(request).not.toContainText("Controlled provider failure");
+
+  await threads.selectOption({ label: "Main thread" });
+  await expect(page).toHaveURL(mainAddress);
+  await expect(request).toContainText("Controlled provider failure");
+});
+
+test("keeps the selected thread in surface addresses", async ({ page, context }) => {
+  await send(page, "render code and links");
+  await expect(page.getByLabel("Assistant message")).toBeVisible();
+  await page.reload();
+  const conversationAddress = page.url();
+  const request = page.getByLabel("Your message").filter({ hasText: "render code and links" });
+  await request.getByRole("button", { name: "Branch from this message" }).click();
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  await expect(threads).not.toHaveValue("");
+  const branchId = await threads.inputValue();
+  const branchQuery = `?branch=${branchId}`;
+  const navigation = page.getByRole("navigation", { name: "Surface" });
+  await navigation.getByRole("button", { name: "Surfaces", exact: true }).click();
+  const surfaces = page.getByRole("complementary", { name: "Surfaces" });
+
+  async function createSurface(title: string): Promise<string> {
+    await surfaces.getByLabel("New surface title").fill(title);
+    await surfaces.getByRole("button", { name: "Create", exact: true }).click();
+    await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/\/surfaces\/[^/?]+\?branch=/);
+    expect(new URL(page.url()).search).toBe(branchQuery);
+    return page.url();
+  }
+
+  const first = await createSurface("Branch notes");
+  await page.goBack();
+  await expect(page).toHaveURL(conversationAddress + branchQuery);
+  await expect(surfaces).toBeHidden();
+  await expect(threads).toHaveValue(branchId);
+  await page.goForward();
+  await expect(page).toHaveURL(first);
+  await expect(page.getByRole("heading", { name: "Branch notes", exact: true })).toBeVisible();
+  const second = await createSurface("Branch draft");
+  await surfaces.getByRole("button", { name: "Branch notes", exact: true }).click();
+  await expect(page).toHaveURL(first);
+  await page.goBack();
+  await expect(page).toHaveURL(second);
+  await expect(page.getByRole("heading", { name: "Branch draft", exact: true })).toBeVisible();
+  await expect(threads).toHaveValue(branchId);
+
+  const copied = await context.newPage();
+  try {
+    await copied.goto(second);
+    await expect(copied.getByRole("heading", { name: "Branch draft", exact: true })).toBeVisible();
+    await expect(copied.getByRole("combobox", { name: "Active thread" })).toHaveValue(branchId);
+    await expect(copied.getByLabel("Assistant message")).toHaveCount(0);
+  } finally {
+    await copied.close();
+  }
+
+  await threads.selectOption({ label: "Main thread" });
+  await expect(page).toHaveURL(second.replace(branchQuery, ""));
+  await expect(page.getByLabel("Assistant message")).toBeVisible();
+  await threads.selectOption(branchId);
+  await expect(page).toHaveURL(second);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Branch draft", exact: true })).toBeVisible();
+  await expect(threads).toHaveValue(branchId);
+  await expect(page.getByLabel("Assistant message")).toHaveCount(0);
+
+  await navigation.getByRole("button", { name: "Conversation", exact: true }).click();
+  await expect(page).toHaveURL(conversationAddress + branchQuery);
+  await expect(threads).toHaveValue(branchId);
+  await navigation.getByRole("button", { name: "Library", exact: true }).click();
+  await page.getByRole("button", { name: "Close library" }).click();
+  await expect(page).toHaveURL(conversationAddress + branchQuery);
+  await expect(threads).toHaveValue(branchId);
+
+  await threads.selectOption({ label: "Main thread" });
+  await navigation.getByRole("button", { name: "Surfaces", exact: true }).click();
+  await surfaces.getByRole("button", { name: "Branch notes", exact: true }).click();
+  await expect(page).toHaveURL(first.replace(branchQuery, ""));
+  await page.goBack();
+  await expect(page).toHaveURL(conversationAddress);
+  await expect(surfaces).toBeHidden();
+  await expect(threads).toHaveValue("");
 });
 
 test("branches from a running request without inheriting its activity", async ({ page, context }) => {
