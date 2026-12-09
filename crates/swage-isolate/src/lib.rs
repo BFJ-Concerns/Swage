@@ -398,10 +398,19 @@ impl Watch {
 
     fn watch(&self, limits: IsolateLimits, cancellation: Option<&CancellationToken>) {
         while !self.stopped.load(Ordering::Acquire) {
-            if cancellation.is_some_and(CancellationToken::is_cancelled)
-                || self.entry().is_some_and(|entry| entry.is_cancelled())
+            // The entry's stop is read and acted on under its lock, so a stop
+            // seen here belongs to the entry still running. Read apart from
+            // the lock, a watchdog that lost the processor in between could
+            // act on the stop of an entry that has since ended — its caller
+            // cancels that stop as it lets go — and terminate the program the
+            // next entry is handed.
             {
-                self.terminate(Termination::Cancelled);
+                let entry = self.entry.lock().expect("entry lock");
+                if cancellation.is_some_and(CancellationToken::is_cancelled)
+                    || entry.as_ref().is_some_and(CancellationToken::is_cancelled)
+                {
+                    self.terminate(Termination::Cancelled);
+                }
             }
             let busy_since = *self.busy_since.lock().expect("busy lock");
             if busy_since.is_some_and(|since| since.elapsed() > limits.continuous_execution) {
@@ -1391,6 +1400,29 @@ mod tests {
             matches!(error, IsolateError::Terminated(Termination::Cancelled)),
             "{error:?}"
         );
+    }
+
+    /// An entry's caller cancels its stop as it lets go, once the entry has
+    /// ended. That stop belongs to no entry the program is running, so it
+    /// terminates nothing: the next entry runs, however the watchdog's turns
+    /// fall between them.
+    #[tokio::test]
+    async fn a_stop_fired_after_its_entry_ended_leaves_the_next_entry_running() {
+        let mut program = Program::new(limits(), Some(Arc::new(Echo)), None).expect("isolate");
+        for entry in 0..50 {
+            let stop = CancellationToken::new();
+            program.set_entry_cancellation(Some(stop.clone()));
+            let pending = program
+                .execute("test", format!("Promise.resolve('entry {entry}')"))
+                .expect("starts");
+            let settled = program.settle_to_string(pending).await;
+            assert_eq!(settled.expect("the entry runs"), format!("entry {entry}"));
+            program.set_entry_cancellation(None);
+            stop.cancel();
+            // Give the watchdog turns in which to see the fired stop.
+            tokio::time::sleep(WATCH_TICK * 2).await;
+            assert_eq!(program.termination(), None, "entry {entry}");
+        }
     }
 
     #[tokio::test]

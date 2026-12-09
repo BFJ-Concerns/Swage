@@ -17,4 +17,14 @@ steps_reordered: Array<string>, hooks_attached: Array<HookAttachment>, hooks_det
  * order is executable, since each hook at a point sees the event as
  * the one before left it.
  */
-hooks_reordered: boolean, branches_added: Array<TurnBranch>, branches_removed: Array<TurnBranch>, };
+hooks_reordered: boolean, branches_added: Array<TurnBranch>, branches_removed: Array<TurnBranch>,
+/**
+ * Packages whose declared placements the later revision declines and
+ * the earlier one took.
+ */
+placements_declined: Array<string>,
+/**
+ * Packages whose declared placements the earlier revision declined and
+ * the later one takes.
+ */
+placements_readmitted: Array<string>, };

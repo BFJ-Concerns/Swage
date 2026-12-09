@@ -753,6 +753,23 @@ pub(crate) async fn change_catalogue(
     runtime_config.runtime = next_runtime;
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
+    // Settle any earlier cleanup failure before admitting a key again.
+    if runtime_config
+        .models
+        .entries
+        .keys()
+        .any(|key| !previous_config.models.entries.contains_key(key))
+    {
+        state
+            .plugins
+            .prune_model_settings(&previous_config.models)
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!(
+                    "Could not discard settings for removed models: {error}"
+                ))
+            })?;
+    }
     write_config_atomically(&path, &body).await?;
     if listings_changed {
         write_config_atomically(
@@ -761,6 +778,19 @@ pub(crate) async fn change_catalogue(
         )
         .await?;
     }
+    let cleanup = if previous_config
+        .models
+        .entries
+        .keys()
+        .any(|key| !runtime_config.models.entries.contains_key(key))
+    {
+        state
+            .plugins
+            .prune_model_settings(&runtime_config.models)
+            .await
+    } else {
+        Ok(())
+    };
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
     let mut failed_credentials = Vec::new();
@@ -844,6 +874,9 @@ pub(crate) async fn change_catalogue(
             .broadcast
             .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     }
+    cleanup.map_err(|error| ApiError::internal(format!(
+        "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
+    )))?;
     if !failed_credentials.is_empty() {
         return Err(ApiError::new(
             swage_protocol::client::error::ErrorCode::InternalError,
@@ -1463,7 +1496,11 @@ async fn discover_openai_compatible_models(
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
     let endpoint = endpoint_origin(&url);
-    let mut request = reqwest::Client::new()
+    let client = swage_provider::http::build_client_for(url.as_str(), reqwest::Client::builder)
+        .map_err(|reason| {
+            ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
+        })?;
+    let mut request = client
         .get(url)
         .timeout(std::time::Duration::from_secs(30));
     if let Some(api_key) = api_key {
@@ -3372,6 +3409,7 @@ mod tests {
                     reads_images: None,
                     effort_parameters: None,
                     supports_tools: None,
+                    short_replies: None,
                 },
                 listed: Default::default(),
                 missing_from_listing: false,
@@ -3433,6 +3471,7 @@ mod tests {
                         reads_images: None,
                         effort_parameters: None,
                         supports_tools: None,
+                        short_replies: None,
                     },
                     listed: Default::default(),
                     missing_from_listing: false,
@@ -4390,6 +4429,7 @@ mod tests {
                 reads_images: None,
                 effort_parameters: None,
                 supports_tools: None,
+                short_replies: None,
             },
             listed: Default::default(),
             missing_from_listing: false,

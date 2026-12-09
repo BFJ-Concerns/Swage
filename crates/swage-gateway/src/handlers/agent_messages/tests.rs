@@ -1327,24 +1327,28 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
             point: HookPoint::ToolCall,
             plugin: "marker-context".into(),
             mode: HookMode::Rewrite,
+            placed_by: None,
         },
         HookAttachment {
             function: None,
             point: HookPoint::ToolCall,
             plugin: "marker-a".into(),
             mode: HookMode::Rewrite,
+            placed_by: None,
         },
         HookAttachment {
             function: Some("start".into()),
             point: HookPoint::TurnStart,
             plugin: "marker-context".into(),
             mode: HookMode::Observe,
+            placed_by: None,
         },
         HookAttachment {
             function: Some("end".into()),
             point: HookPoint::TurnEnd,
             plugin: "marker-context".into(),
             mode: HookMode::Observe,
+            placed_by: None,
         },
     ];
     state.turn_graph.load().await.unwrap();

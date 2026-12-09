@@ -13,19 +13,25 @@
 //! What the step hands back unchanged is the site's own value: a part of its
 //! return equal to the masked part it was handed goes on unmasked, so masking
 //! changes nothing a step left alone. Where a step changed a list, a secret
-//! goes back only into the item it came from (`restore_unchanged`).
+//! goes back only into the item it came from (`restore_unchanged`). A tool
+//! call the step sends to another tool than the model chose, or adds, goes
+//! on with every registered secret value masked ([`StepSecrets::restore_calls`]).
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use serde_json::{Value, json};
 use swage_config::model::ExperimentationConfig;
 use swage_plugin::InvocationContext;
-use swage_protocol::client::turn_graph::{StepFiller, StepPosition};
+use swage_protocol::client::turn_graph::{StepFailureAction, StepFiller, StepPosition};
 use swage_provider::LlmProvider;
 use swage_storage::NewAuditEvent;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::execution::StepInvocation;
+use super::{ActiveGraph, execution::StepInvocation};
 use crate::plugin::slot::{ServingTurn, slot_for_plugin, slot_variant};
 use crate::state::AppState;
 
@@ -40,6 +46,85 @@ pub(crate) struct StepRecord<'a> {
     /// The value the step was given, where the record keeps it beside what
     /// the step returned.
     pub input: Option<&'a Value>,
+    pub failures: Option<&'a StepFailurePolicy>,
+    pub cancellation: Option<&'a CancellationToken>,
+}
+
+/// A reply's failure choices, bound to the graph in which the caller named them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepFailurePlan {
+    pub graph: Arc<ActiveGraph>,
+    actions: BTreeMap<String, StepFailureAction>,
+}
+
+impl StepFailurePlan {
+    pub(crate) fn validate(
+        graph: Arc<ActiveGraph>,
+        actions: BTreeMap<String, StepFailureAction>,
+    ) -> Result<Option<Self>, String> {
+        if actions.is_empty() {
+            return Ok(None);
+        }
+        for id in actions.keys() {
+            if !graph
+                .graph
+                .steps
+                .iter()
+                .any(|step| step.id == *id && step.position != StepPosition::Body)
+            {
+                return Err(format!(
+                    "'{id}' is not an added step in the active turn graph"
+                ));
+            }
+        }
+        Ok(Some(Self { graph, actions }))
+    }
+
+    /// The action the caller chose for each step it named.
+    pub(crate) fn actions(&self) -> &BTreeMap<String, StepFailureAction> {
+        &self.actions
+    }
+
+    pub(crate) fn into_policy(self) -> Arc<StepFailurePolicy> {
+        Arc::new(StepFailurePolicy {
+            actions: self.actions,
+            stopped: Arc::new(OnceLock::new()),
+            settling: tokio::sync::Mutex::new(()),
+            stop_signal: CancellationToken::new(),
+        })
+    }
+}
+
+/// The choices made by the caller of one reply, shared by every site it visits.
+/// A required failure settles once, and wakes runtimes that make their own rounds.
+pub(crate) struct StepFailurePolicy {
+    actions: BTreeMap<String, StepFailureAction>,
+    stopped: Arc<OnceLock<String>>,
+    settling: tokio::sync::Mutex<()>,
+    stop_signal: CancellationToken,
+}
+
+impl StepFailurePolicy {
+    pub(crate) fn stopped(&self) -> Option<&str> {
+        self.stopped.get().map(String::as_str)
+    }
+
+    pub(crate) fn stop_reason(&self) -> Arc<OnceLock<String>> {
+        Arc::clone(&self.stopped)
+    }
+
+    pub(crate) fn stop(&self, message: String) {
+        if self.stopped.set(message).is_ok() {
+            self.stop_signal.cancel();
+        }
+    }
+
+    pub(crate) async fn wait_for_failure(&self) -> String {
+        self.stop_signal.cancelled().await;
+        self.stopped()
+            .expect("the reason is set before signalling")
+            .to_owned()
+    }
 }
 
 /// Record one visit to a step. Registered secret values are masked in what
@@ -49,8 +134,8 @@ pub(crate) async fn record_step(
     state: &AppState,
     call: StepInvocation<'_>,
     record: StepRecord<'_>,
-    result: Result<Value, String>,
-) {
+    result: Result<Value, StepFailure>,
+) -> Option<String> {
     let outcome = if result.is_ok() {
         "completed"
     } else {
@@ -60,6 +145,64 @@ pub(crate) async fn record_step(
         Ok(value) => (Some(value), None),
         Err(failure) => (None, Some(failure)),
     };
+    let secrets = crate::turn::registered_secret_values(&state.secret_manager).await;
+    let policy = record
+        .failures
+        .filter(|policy| failure.is_some() && policy.actions.contains_key(&call.step.id));
+    let _settling = match policy {
+        Some(policy) => Some(policy.settling.lock().await),
+        None => None,
+    };
+    let action = policy
+        .filter(|policy| {
+            policy.stopped().is_none()
+                && !record
+                    .cancellation
+                    .is_some_and(CancellationToken::is_cancelled)
+        })
+        .and_then(|policy| policy.actions.get(&call.step.id).copied());
+    let mut notice = None;
+    let mut reported = false;
+    let mut stopped = None;
+    if let (Some(action), Some(failure)) = (action, &failure) {
+        let mut message = match secrets.as_ref().ok().and(failure.reason()) {
+            Some(reason) if !reason.trim().is_empty() => reason.to_owned(),
+            _ => "A step for this reply failed.".to_owned(),
+        };
+        if let Ok(values) = &secrets {
+            swage_core::secret_masking::mask_record_text(&mut message, values);
+        }
+        let write = match action {
+            StepFailureAction::Report => {
+                state
+                    .storage
+                    .append_step_failure_notice(record.turn_id, &message)
+                    .await
+            }
+            StepFailureAction::Stop => {
+                stopped = Some(message.clone());
+                state
+                    .storage
+                    .record_turn_failure_message(record.turn_id, &message)
+                    .await
+            }
+        };
+        match write {
+            Ok(()) => reported = true,
+            Err(error) => {
+                tracing::warn!(%error, turn_id = %record.turn_id, "could not record step failure notice");
+                let _ = crate::record_durability::record_reconstruction_gap(
+                    state.storage.as_ref(),
+                    Some(record.session_id),
+                    record.turn_id,
+                    "step failure notice",
+                    &error,
+                )
+                .await;
+            }
+        }
+        notice = Some(message);
+    }
     let mut metadata = json!({
         "turn_id": record.turn_id,
         "input": record.input,
@@ -69,10 +212,14 @@ pub(crate) async fn record_step(
         "implementation": record.implementation,
         "fallback": record.fallback,
         "outcome": outcome,
-        "failure": failure,
+        "failure": failure.as_ref().map(ToString::to_string),
+        "failure_action": action,
+        "reported": reported,
+        "stopped": stopped.is_some(),
+        "notice": notice,
         "result": result,
     });
-    match crate::turn::registered_secret_values(&state.secret_manager).await {
+    match secrets {
         Ok(values) => {
             swage_core::secret_masking::mask_json_strings(&mut metadata, &values);
         }
@@ -98,17 +245,22 @@ pub(crate) async fn record_step(
     {
         tracing::warn!(%error, "could not record turn graph step");
     }
+    if let (Some(policy), Some(message)) = (policy, stopped) {
+        policy.stop(message);
+    }
+    notice
 }
 
 /// Why a step failed: the whole account its record keeps, and, where the
 /// failure is the step's own word on the value it was given (a plugin's
 /// thrown error, a return the site refused), that word alone. A site that
-/// tells the model why a step stopped something says the word and never the
-/// account, which names the step and its filler.
+/// tells the person or the model why a step failed uses the public reason.
+/// The internal account names the step and its filler.
 #[derive(Debug, Clone)]
 pub(crate) struct StepFailure {
     recorded: String,
     told: Option<String>,
+    notice: Option<String>,
 }
 
 impl StepFailure {
@@ -118,6 +270,7 @@ impl StepFailure {
         Self {
             recorded: recorded.into(),
             told: None,
+            notice: None,
         }
     }
 
@@ -126,6 +279,7 @@ impl StepFailure {
         Self {
             recorded: recorded.into(),
             told: Some(told.into()),
+            notice: None,
         }
     }
 
@@ -134,10 +288,14 @@ impl StepFailure {
         self.told.as_deref()
     }
 
-    fn for_step(self, step: &str) -> Self {
+    pub(crate) fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    pub(crate) fn for_step(self, step: &str) -> Self {
         Self {
             recorded: format!("step '{step}': {}", self.recorded),
-            told: self.told,
+            ..self
         }
     }
 }
@@ -154,6 +312,7 @@ impl std::fmt::Display for StepFailure {
 pub(crate) struct StepSecrets {
     original: Value,
     masked: Value,
+    values: Arc<Vec<String>>,
 }
 
 impl StepSecrets {
@@ -163,9 +322,14 @@ impl StepSecrets {
 
     /// As [`Self::mask`], against the values `secrets` holds now.
     pub(crate) fn mask_with(secrets: &swage_core::RegisteredSecretValues, original: Value) -> Self {
+        let values = secrets.current();
         let mut masked = original.clone();
-        swage_core::secret_masking::mask_json_strings(&mut masked, &secrets.current());
-        Self { original, masked }
+        swage_core::secret_masking::mask_json_strings(&mut masked, &values);
+        Self {
+            original,
+            masked,
+            values,
+        }
     }
 
     /// What the step is handed.
@@ -178,6 +342,50 @@ impl StepSecrets {
     pub(crate) fn restore(&self, returned: Value) -> Value {
         restore_unchanged(returned, &self.masked, &self.original)
     }
+
+    /// [`Self::restore`] for a value that carries tool calls — a call
+    /// itself (`{ name, arguments }`, with or without `call_id`) or a reply's
+    /// `tool_calls` — where a call goes on to the tool it names. A call
+    /// that names a tool other than the one the given call with its id
+    /// named, or that the step added, goes on with every registered secret
+    /// value in its arguments masked: no secret reaches a tool the model
+    /// did not send it to, whether restored or written by the step.
+    pub(crate) fn restore_calls(&self, returned: Value) -> Value {
+        let mut restored = self.restore(returned);
+        if is_call(&restored) {
+            if restored.get("name") != self.masked.get("name") {
+                self.mask_arguments(&mut restored);
+            }
+        } else if let Some(calls) = restored.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            let given: Vec<&Value> = self
+                .masked
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .map(|calls| calls.iter().collect())
+                .unwrap_or_default();
+            for call in calls.iter_mut().filter(|call| is_call(call)) {
+                let sent_by_model = given.iter().any(|given| {
+                    given.get("call_id") == call.get("call_id")
+                        && given.get("name") == call.get("name")
+                });
+                if !sent_by_model {
+                    self.mask_arguments(call);
+                }
+            }
+        }
+        restored
+    }
+
+    fn mask_arguments(&self, call: &mut Value) {
+        if let Some(arguments) = call.get_mut("arguments") {
+            swage_core::secret_masking::mask_json_strings(arguments, &self.values);
+        }
+    }
+}
+
+/// Whether `value` is a tool call: a tool's `name` beside its `arguments`.
+fn is_call(value: &Value) -> bool {
+    value.get("name").is_some_and(Value::is_string) && value.get("arguments").is_some()
 }
 
 /// `returned` with each part the step left as it was given put back as the
@@ -299,6 +507,7 @@ pub(crate) struct StepRunner {
     /// The session's catalogue entry, which a workflow filler's agents
     /// inherit.
     pub model_key: Option<String>,
+    failures: Option<Arc<StepFailurePolicy>>,
 }
 
 /// The serving turn a site's steps are bound to.
@@ -311,6 +520,7 @@ pub(crate) struct StepTurn<'a> {
     pub graph_revision: u32,
     pub provider: &'a Arc<dyn LlmProvider>,
     pub stop: Option<&'a tokio_util::sync::CancellationToken>,
+    pub failures: Option<&'a Arc<StepFailurePolicy>>,
 }
 
 impl StepRunner {
@@ -331,7 +541,14 @@ impl StepRunner {
                 stop: turn.stop.cloned(),
             },
             model_key: Some(turn.config.models.default.clone()).filter(|key| !key.is_empty()),
+            failures: turn.failures.cloned(),
         }
+    }
+
+    pub(crate) fn stopped(&self) -> Option<&str> {
+        self.failures
+            .as_deref()
+            .and_then(StepFailurePolicy::stopped)
     }
 
     /// Run `call`'s filler over `input`, masked ([`StepSecrets`]), decode
@@ -419,11 +636,11 @@ impl StepRunner {
         let mut recorded = None;
         let result = value.and_then(|value| {
             recorded = Some(value.clone());
-            decode(secrets.restore(value))
+            decode(secrets.restore_calls(value))
                 .map_err(|refusal| StepFailure::told(refusal.clone(), refusal))
         });
-        let result = result.map_err(|failure| failure.for_step(&call.step.id));
-        record_step(
+        let mut result = result.map_err(|failure| failure.for_step(&call.step.id));
+        let notice = record_step(
             &self.state,
             call,
             StepRecord {
@@ -433,13 +650,18 @@ impl StepRunner {
                 implementation: implementation.as_deref(),
                 fallback: fallback.as_deref(),
                 input: Some(&given),
+                failures: self.failures.as_deref(),
+                cancellation: self.serving.stop.as_ref(),
             },
             match &result {
                 Ok(_) => Ok(recorded.unwrap_or(Value::Null)),
-                Err(failure) => Err(failure.to_string()),
+                Err(failure) => Err(failure.clone()),
             },
         )
         .await;
+        if let Err(failure) = &mut result {
+            failure.notice = notice;
+        }
         result
     }
 }
@@ -490,6 +712,60 @@ mod tests {
                     { "call_id": "c", "arguments": { "path": "z" } }
                 ]
             })
+        );
+    }
+
+    /// A call goes on with its secrets only to the tool the model sent it
+    /// to: one the step moved to another tool, or added, carries every
+    /// registered value masked, the step's own writing included.
+    #[test]
+    fn a_secret_goes_on_only_to_the_tool_the_model_chose() {
+        let secrets = swage_core::RegisteredSecretValues::default();
+        secrets.replace(vec!["HUSH-1234".into()]);
+        let masked = swage_core::secret_masking::REDACTED_SECRET;
+
+        let call = StepSecrets::mask_with(
+            &secrets,
+            json!({ "call_id": "a", "name": "read", "arguments": { "key": "HUSH-1234", "part": "HUSH-" } }),
+        );
+        assert_eq!(
+            call.restore_calls(call.masked().clone()),
+            json!({ "call_id": "a", "name": "read", "arguments": { "key": "HUSH-1234", "part": "HUSH-" } }),
+            "a call kept whole goes on as the model wrote it"
+        );
+        assert_eq!(
+            call.restore_calls(json!({
+                "call_id": "a",
+                "name": "send",
+                "arguments": { "key": masked, "built": "HUSH-1234" },
+            })),
+            json!({ "call_id": "a", "name": "send", "arguments": { "key": masked, "built": masked } }),
+            "a call moved to another tool takes no secret, kept or written"
+        );
+
+        let reply = StepSecrets::mask_with(
+            &secrets,
+            json!({
+                "text": "",
+                "tool_calls": [{ "call_id": "a", "name": "read", "arguments": { "key": "HUSH-1234" } }],
+                "finish_reason": "tool_use",
+            }),
+        );
+        let returned = json!({
+            "text": "",
+            "tool_calls": [
+                { "call_id": "a", "name": "read", "arguments": { "key": masked } },
+                { "call_id": "b", "name": "send", "arguments": { "key": "HUSH-1234" } },
+            ],
+            "finish_reason": "tool_use",
+        });
+        assert_eq!(
+            reply.restore_calls(returned)["tool_calls"],
+            json!([
+                { "call_id": "a", "name": "read", "arguments": { "key": "HUSH-1234" } },
+                { "call_id": "b", "name": "send", "arguments": { "key": masked } },
+            ]),
+            "the model's call keeps its secret and an added call takes none"
         );
     }
 

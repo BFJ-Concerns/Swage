@@ -53,4 +53,11 @@ supports_tools?: boolean | null,
  * else the adapter's own field. Only Chat Completions adapters (the
  * `openai` and `openrouter` protocols) carry these.
  */
-effort_parameters?: EffortParameters | null, };
+effort_parameters?: EffortParameters | null,
+/**
+ * Whether requests ask the model for short replies, in the form its
+ * provider's API takes that preference (OpenAI's low verbosity);
+ * absent, what is known of the model on its provider's endpoint
+ * applies.
+ */
+short_replies?: boolean | null, };

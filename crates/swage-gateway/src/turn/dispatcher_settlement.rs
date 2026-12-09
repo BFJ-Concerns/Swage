@@ -89,6 +89,7 @@ pub(super) async fn settle_turn_dispatcher(
             session_id: Some(session_id),
             turn_id: Some(prepared_turn_id),
             call_hook: call_hook.clone(),
+            conversation_position: None,
         },
     )
     .await
@@ -241,6 +242,7 @@ pub(super) async fn settle_turn_dispatcher(
                         session_id: Some(session_id),
                         turn_id: Some(prepared_turn_id),
                         call_hook: call_hook.clone(),
+                        conversation_position: None,
                     },
                 )
                 .await

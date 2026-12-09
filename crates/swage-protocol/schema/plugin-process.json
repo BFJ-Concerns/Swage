@@ -510,6 +510,28 @@
       ],
       "type": "object"
     },
+    "ConversationPosition": {
+      "description": "The selected branch at the start of the turn a plugin serves.",
+      "properties": {
+        "priorAssistantReplies": {
+          "description": "Earlier assistant replies retained on the branch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "priorCompactedTurns": {
+          "description": "Earlier retained turns whose recorded history compaction removed messages.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "priorAssistantReplies",
+        "priorCompactedTurns"
+      ],
+      "type": "object"
+    },
     "DeclaredOmission": {
       "description": "One baseline element the assembly deliberately left out of the context.",
       "properties": {
@@ -829,6 +851,17 @@
           "$ref": "#/$defs/HookMode",
           "description": "The most the selected hook may do at this position."
         },
+        "placed_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacementSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The package whose manifest placed this hook, in the graph a turn\nserves. The gateway sets it; a proposed revision never carries it."
+        },
         "plugin": {
           "description": "The package to run for a direct attachment, or the default for a shared function.",
           "type": "string"
@@ -1021,6 +1054,24 @@
         }
       ]
     },
+    "PlacementSource": {
+      "description": "The installed package revision whose manifest declared a placement.",
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "plugin",
+        "revision"
+      ],
+      "type": "object"
+    },
     "PluginHostCallError": {
       "description": "A host call's refusal or failure, by name and message.",
       "properties": {
@@ -1071,6 +1122,17 @@
             "string",
             "null"
           ]
+        },
+        "conversationPosition": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConversationPosition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The stored branch position, present for conversation calls."
         },
         "sessionId": {
           "type": "string"
@@ -1273,6 +1335,11 @@
         {
           "const": "superseded",
           "description": "A newer revision of the plugin was installed.",
+          "type": "string"
+        },
+        {
+          "const": "removed",
+          "description": "The plugin was removed from the installation.",
           "type": "string"
         },
         {

@@ -74,11 +74,14 @@ pub(super) async fn discover_models(
     };
 
     // A redirect can carry the credential header to another origin.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(discovery_error)?;
+    let client = swage_provider::http::build_client_for(url.as_str(), || {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+    })
+    .map_err(|reason| {
+        ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
+    })?;
     let mut models = Vec::new();
     let mut page_token: Option<String> = None;
     let mut visited = HashSet::new();

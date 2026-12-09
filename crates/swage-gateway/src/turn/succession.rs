@@ -49,7 +49,7 @@ use uuid::Uuid;
 
 use crate::experimentation::VariantSelectionError;
 
-use swage_agent::compaction::exceeds_threshold_with_model;
+use swage_agent::compaction::{SuppliedReasoning, exceeds_threshold_with_model};
 use swage_agent::config::CompactionThreshold;
 use swage_context::assembly::default_assembly_carries;
 use swage_context::element::ContextElement;
@@ -430,7 +430,7 @@ pub(super) async fn succeed_over_threshold(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn super::context_selection::TurnAssembler,
-) -> AssemblyOutput {
+) -> Result<AssemblyOutput, String> {
     let mut output = output;
 
     if let Some(degradation) = &site.degradation
@@ -515,14 +515,15 @@ pub(super) async fn succeed_over_threshold(
         site.threshold,
         site.provider,
         site.model,
+        SuppliedReasoning::for_model(site.tokeniser.counts_supplied_reasoning()),
         false,
     )
     .await;
     if !evaluation.exceeds {
-        return output;
+        return Ok(output);
     }
     let Some(history) = history_of(&elements) else {
-        return output;
+        return Ok(output);
     };
 
     let carried = carried_context(&elements, &output, site.variables);
@@ -611,6 +612,12 @@ pub(super) async fn succeed_over_threshold(
             .await
         }
         Err(error) => {
+            if let Some(reason) = site
+                .graph_visit
+                .and_then(swage_agent::compaction::CompactionSummariser::required_step_failure)
+            {
+                return Err(reason.to_owned());
+            }
             tracing::warn!(%error, "succession did not run; the agent runtime compacts this turn instead");
             let mut record = succession::failure_record(
                 &history,
@@ -621,7 +628,7 @@ pub(super) async fn succeed_over_threshold(
             );
             record.calls = calls;
             output.report.compaction_applied.push(record);
-            output
+            Ok(output)
         }
     }
 }
@@ -658,21 +665,21 @@ async fn reassemble(
     succession: succession::Succession,
     assembler: &mut dyn super::context_selection::TurnAssembler,
     prior_records: Vec<CompactionRecord>,
-) -> AssemblyOutput {
+) -> Result<AssemblyOutput, String> {
     let mut successor: Vec<Box<dyn ContextElement>> = elements
         .into_iter()
         .filter(|element| element.name() != HISTORY_ELEMENT)
         .collect();
     successor.push(Box::new(succession.element));
     successor.push(Box::new(HistoryElement::new(succession.retained_history)));
-    let mut output = assembler.assemble(&successor).await;
+    let mut output = assembler.assemble(&successor).await?;
     let mut records = prior_records;
     // This record separates the first assembly's decisions from those made
     // while assembling the successor, even when their names are identical.
     records.push(succession.record);
     records.append(&mut output.report.compaction_applied);
     output.report.compaction_applied = records;
-    output
+    Ok(output)
 }
 
 fn history_of(elements: &[Box<dyn ContextElement>]) -> Option<Vec<ChatMessage>> {
@@ -1324,8 +1331,11 @@ mod tests {
     where
         F: FnMut(&[Box<dyn ContextElement>]) -> AssemblyOutput + Send,
     {
-        async fn assemble(&mut self, elements: &[Box<dyn ContextElement>]) -> AssemblyOutput {
-            self(elements)
+        async fn assemble(
+            &mut self,
+            elements: &[Box<dyn ContextElement>],
+        ) -> Result<AssemblyOutput, String> {
+            Ok(self(elements))
         }
     }
 
@@ -1727,6 +1737,7 @@ mod tests {
             &mut assemble,
         )
         .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -2209,7 +2220,8 @@ mod tests {
             output,
             &mut assemble,
         )
-        .await;
+        .await
+        .unwrap();
         let records = &result.report.compaction_applied;
         assert_eq!(
             records.len(),
@@ -2283,7 +2295,8 @@ mod tests {
                 output,
                 &mut assemble,
             )
-            .await;
+            .await
+            .unwrap();
             let records = &result.report.compaction_applied;
             assert_eq!(
                 records.len(),
@@ -2376,7 +2389,8 @@ mod tests {
                 output,
                 &mut assemble,
             )
-            .await;
+            .await
+            .unwrap();
             let records = &result.report.compaction_applied;
             assert_eq!(records.len(), 1, "{mode}");
             let record = &records[0];
@@ -2596,6 +2610,7 @@ mod tests {
                 agent_id: "agent-a".into(),
                 call_id: None,
                 working_directory: "/work".into(),
+                conversation_position: None,
                 reply_request: None,
             },
         );
@@ -2646,7 +2661,8 @@ mod tests {
             output,
             &mut assemble,
         )
-        .await;
+        .await
+        .unwrap();
         let summary = result
             .messages
             .iter()

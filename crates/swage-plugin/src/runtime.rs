@@ -33,7 +33,7 @@ pub mod reply_control;
 mod settings;
 
 use settings::InvocationSettings;
-pub use settings::PluginSettings;
+pub use settings::SavedPluginSettings;
 
 /// Where a tool call comes from, as the handler sees it (`sessionId`,
 /// `agentId`, `callId`, `workingDirectory`): the plugin-process contract's
@@ -225,10 +225,11 @@ pub struct PluginRuntime {
     name: String,
     invocations: mpsc::UnboundedSender<QueuedInvocation>,
     state: Arc<Mutex<PluginRuntimeState>>,
-    /// Cancelled when the last owner drops: an invocation waiting on a host
+    /// Cancelled on removal or when the last owner drops. An invocation waiting on a host
     /// that has not answered ends, the isolate goes with it, and the host
     /// work it was waiting on is abandoned.
     cancellation: CancellationToken,
+    stopped: CancellationToken,
 }
 
 impl Drop for PluginRuntime {
@@ -257,11 +258,14 @@ impl PluginRuntime {
         let thread_state = Arc::clone(&state);
         let cancellation = CancellationToken::new();
         let thread_cancellation = cancellation.clone();
+        let stopped = CancellationToken::new();
+        let on_exit = stopped.clone().drop_guard();
         let name = manifest.name.clone();
         let settings = InvocationSettings::new(manifest.provides.settings_sections.clone());
         std::thread::Builder::new()
             .name(format!("plugin-{name}"))
             .spawn(move || {
+                let _on_exit = on_exit;
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -285,12 +289,25 @@ impl PluginRuntime {
                                 return;
                             }
                         };
-                    while let Some(queued) = queue.recv().await {
+                    loop {
+                        let queued = tokio::select! {
+                            biased;
+                            () = thread_cancellation.cancelled() => break,
+                            queued = queue.recv() => match queued {
+                                Some(queued) => queued,
+                                None => break,
+                            },
+                        };
                         if queued.ready.send(()).is_err() {
                             continue;
                         }
-                        let Ok(invocation) = queued.invocation.await else {
-                            continue;
+                        let invocation = tokio::select! {
+                            biased;
+                            () = thread_cancellation.cancelled() => break,
+                            invocation = queued.invocation => match invocation {
+                                Ok(invocation) => invocation,
+                                Err(_) => continue,
+                            },
                         };
                         let stop = invocation.stop;
                         if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
@@ -341,6 +358,13 @@ impl PluginRuntime {
                         }
                         if let Some(live) = program.as_mut() {
                             live.set_entry_cancellation(None);
+                            // A stop that reached the entry as it finished
+                            // terminated the program after its result was
+                            // taken; the next entry gets a fresh isolate
+                            // rather than one that ends as it starts.
+                            if live.termination().is_some() {
+                                program = None;
+                            }
                         }
                         if let Err(error) = &result {
                             if let PluginError::Terminated(termination) = error {
@@ -365,11 +389,18 @@ impl PluginRuntime {
             invocations,
             state,
             cancellation,
+            stopped,
         }))
     }
 
+    /// Retire this isolate, including outstanding calls and references.
+    pub async fn stop(&self) {
+        self.cancellation.cancel();
+        self.stopped.cancelled().await;
+    }
+
     /// Publish the saved values to subsequent invocations of this revision.
-    pub fn set_saved_settings(&self, saved: &PluginSettings) {
+    pub fn set_saved_settings(&self, saved: &SavedPluginSettings) {
         self.settings.replace(saved);
     }
 
@@ -444,6 +475,9 @@ impl PluginRuntime {
         context: Option<&InvocationContext>,
         host: Option<Arc<dyn PluginHost>>,
     ) -> Result<T, PluginError> {
+        if self.cancellation.is_cancelled() {
+            return Err(PluginError::Stopped);
+        }
         let (reply, response) = oneshot::channel();
         let (ready, wait_for_isolate) = oneshot::channel();
         let (handoff, invocation) = oneshot::channel();
@@ -452,12 +486,20 @@ impl PluginRuntime {
             .and_then(|host| host.invocation_stop())
             .map(|stop| stop.child_token());
         let _stop_on_drop = stop.clone().map(CancellationToken::drop_guard);
+        let model = match &host {
+            Some(host) if context.is_some() && self.settings.varies_by_model() => {
+                host.model().await.ok()
+            }
+            _ => None,
+        };
         let request = Invocation {
             kind,
             name: name.to_owned(),
             params_json: serde_json::to_string(input)
                 .map_err(|error| PluginError::Engine(error.to_string()))?,
-            context_json: self.settings.context_json(context),
+            context_json: self
+                .settings
+                .context_json(context, model.as_ref().map(|model| model.model.as_str())),
             serving: host.map(|host| Serving {
                 host,
                 caller: tokio::runtime::Handle::current(),
@@ -1074,6 +1116,7 @@ mod tests {
             agent_id: "agent-1".into(),
             call_id: Some("call-1".into()),
             working_directory: "/work".into(),
+            conversation_position: None,
             reply_request: None,
         }
     }
@@ -1398,6 +1441,7 @@ mod tests {
             [[provides.settings_sections]]
             name = "greeting"
             label = "Greeting"
+            varies_by = "model"
             [provides.settings_sections.fields.word]
             label = "Word"
             default = "hello"
@@ -1425,13 +1469,16 @@ mod tests {
             read(Arc::clone(&runtime), Arc::clone(&host)).await,
             json!({ "word": "hello", "loud": false })
         );
-        runtime.set_saved_settings(&PluginSettings::from([(
-            "greeting".to_owned(),
-            std::collections::BTreeMap::from([(
-                "word".to_owned(),
-                swage_protocol::client::plugin::PluginSettingValue::Text("hi".to_owned()),
+        runtime.set_saved_settings(&SavedPluginSettings {
+            defaults: std::collections::BTreeMap::from([(
+                "greeting".to_owned(),
+                std::collections::BTreeMap::from([(
+                    "word".to_owned(),
+                    swage_protocol::client::plugin::PluginSettingValue::Text("hi".to_owned()),
+                )]),
             )]),
-        )]));
+            ..Default::default()
+        });
         assert_eq!(
             read(runtime, host).await,
             json!({ "word": "hi", "loud": false })
@@ -1455,6 +1502,7 @@ mod tests {
             [[provides.settings_sections]]
             name = "catalogue"
             label = "Catalogue"
+            varies_by = "model"
             [provides.settings_sections.fields.suffix]
             label = "Suffix"
             default = "-default"
@@ -1474,13 +1522,30 @@ mod tests {
         )
         .await
         .expect("starts");
-        runtime.set_saved_settings(&PluginSettings::from([(
-            "catalogue".to_owned(),
-            std::collections::BTreeMap::from([(
-                "suffix".to_owned(),
-                swage_protocol::client::plugin::PluginSettingValue::Text("-saved".to_owned()),
+        runtime.set_saved_settings(&SavedPluginSettings {
+            defaults: std::collections::BTreeMap::from([(
+                "catalogue".to_owned(),
+                std::collections::BTreeMap::from([(
+                    "suffix".to_owned(),
+                    swage_protocol::client::plugin::PluginSettingValue::Text("-saved".to_owned()),
+                )]),
             )]),
-        )]));
+            overrides: std::collections::BTreeMap::from([(
+                swage_protocol::client::plugin::PluginSettingsDimension::Model,
+                std::collections::BTreeMap::from([(
+                    "m1".into(),
+                    std::collections::BTreeMap::from([(
+                        "catalogue".into(),
+                        std::collections::BTreeMap::from([(
+                            "suffix".into(),
+                            swage_protocol::client::plugin::PluginSettingValue::Text(
+                                "-override".into(),
+                            ),
+                        )]),
+                    )]),
+                )]),
+            )]),
+        });
         let models = runtime
             .provider_models("probe", &json!({ "ids": ["m1"] }), None)
             .await
@@ -1841,6 +1906,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(third, 2, "only the first and third handlers ran");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_runtime_ends_an_in_flight_call_and_refuses_later_calls() {
+        #[derive(Default)]
+        struct WaitingHost(tokio::sync::Notify);
+
+        #[async_trait]
+        impl PluginHost for WaitingHost {
+            async fn call_tool(&self, _: &str, _: Value) -> Result<Value, HostCallFailure> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+
+            fn log(&self, _: &str) {}
+        }
+
+        let (runtime, _) = probe(
+            "\"tools\"",
+            r#"swage.provide.tool("probe", () => swage.callTool("hold", {}));"#,
+        )
+        .await;
+        let host = Arc::new(WaitingHost::default());
+        let call = tokio::spawn({
+            let runtime = runtime.clone();
+            let host = host.clone();
+            async move {
+                runtime
+                    .invoke_tool("probe", &json!({}), &context(), host)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), host.0.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), runtime.stop())
+            .await
+            .unwrap();
+        assert!(matches!(
+            call.await.unwrap(),
+            Err(PluginError::Terminated(Termination::Cancelled))
+        ));
+        assert!(matches!(
+            runtime
+                .invoke_tool("probe", &json!({}), &context(), host)
+                .await,
+            Err(PluginError::Stopped)
+        ));
     }
 
     #[tokio::test]

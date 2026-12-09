@@ -179,6 +179,7 @@ pub(crate) fn build_agent_config_with_workspace(
     let mut agent_config =
         AgentConfig::new(agent_id).with_tool_root(&tool_root.path, allowed_paths, tool_root.source);
     agent_config.compaction_threshold = compaction_threshold(config);
+    agent_config.accepts_supplied_reasoning = super::accepts_supplied_reasoning(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
     agent_config.max_identical_tool_failures = config.runtime.tools.max_identical_failures;
     agent_config.message_lifetime_secs = config.runtime.communication.message_ttl_secs;
@@ -269,6 +270,22 @@ pub(crate) fn turn_recent_result_images(
         .unwrap_or(swage_core::AUTHORED_RECENT_RESULT_IMAGES)
 }
 
+/// `config` with the short-replies answer a session drew given to every
+/// model that sets none of its own, so the turn's provider asks as the draw
+/// says. A model's own setting is the person's choice and wins over a draw;
+/// `None`, the authored default, leaves `config` as it is.
+pub(crate) fn with_drawn_short_replies(
+    mut config: swage_config::ResolvedConfig,
+    drawn: Option<bool>,
+) -> swage_config::ResolvedConfig {
+    if let Some(drawn) = drawn {
+        for model in config.models.entries.values_mut() {
+            model.capabilities.short_replies.get_or_insert(drawn);
+        }
+    }
+    config
+}
+
 pub(crate) async fn build_agent_config_for_topic_workspace(
     state: &AppState,
     agent_id: String,
@@ -299,7 +316,6 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
         allowed_paths,
     );
     agent_config.remembered_answers = answers.subjects();
-    agent_config.private_places = crate::tool::workspace::private_place_paths(state);
     agent_config.tool_output_directory = Some(managed_scratch_workspace(
         &state.config_root,
         &topic.location(),
@@ -1041,6 +1057,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A session's short-replies draw answers for every model that sets
+    /// nothing of its own, never for one that does; the authored default
+    /// leaves the configuration as it is.
+    #[test]
+    fn a_short_replies_draw_answers_only_for_models_that_set_none() {
+        let mut config = swage_config::ResolvedConfig::default();
+        for (key, own) in [("unset", None), ("set", Some(false))] {
+            config.models.entries.insert(
+                key.into(),
+                swage_config::ModelEndpointConfig {
+                    capabilities: swage_config::ModelCapabilitiesConfig {
+                        short_replies: own,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+
+        assert_eq!(with_drawn_short_replies(config.clone(), None), config);
+        let drawn = with_drawn_short_replies(config, Some(true));
+        assert_eq!(
+            drawn.models.entries["unset"].capabilities.short_replies,
+            Some(true)
+        );
+        assert_eq!(
+            drawn.models.entries["set"].capabilities.short_replies,
+            Some(false)
+        );
     }
 
     #[test]

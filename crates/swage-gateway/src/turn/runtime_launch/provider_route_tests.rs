@@ -274,6 +274,7 @@ async fn boundary_hooks_and_turn_steps_route_named_and_implicit_completions() {
             filler: StepFiller::Plugin {
                 name: "boundary-hooks".into(),
             },
+            placed_by: None,
         },
     );
     graph.hooks = [HookPoint::TurnStart, HookPoint::TurnEnd]
@@ -282,6 +283,7 @@ async fn boundary_hooks_and_turn_steps_route_named_and_implicit_completions() {
             point,
             mode: HookMode::Observe,
             function: None,
+            placed_by: None,
         })
         .into();
     let revision = state.turn_graph.propose(graph, None).await.unwrap();

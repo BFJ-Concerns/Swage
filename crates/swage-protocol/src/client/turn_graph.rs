@@ -166,6 +166,11 @@ pub struct TurnStep {
     #[ts(optional, as = "Option<_>")]
     pub position: StepPosition,
     pub filler: StepFiller,
+    /// The package whose manifest placed this step, in the graph a turn
+    /// serves. The gateway sets it; a proposed revision never carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub placed_by: Option<PlacementSource>,
 }
 
 impl TurnStep {
@@ -240,6 +245,18 @@ pub struct HookAttachment {
     /// Omit it to attach the named plugin directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
+    /// The package whose manifest placed this hook, in the graph a turn
+    /// serves. The gateway sets it; a proposed revision never carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub placed_by: Option<PlacementSource>,
+}
+
+/// The installed package revision whose manifest declared a placement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct PlacementSource {
+    pub plugin: String,
+    pub revision: u32,
 }
 
 impl HookAttachment {
@@ -297,6 +314,11 @@ pub struct TurnGraph {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub branches: Vec<TurnBranch>,
+    /// Packages whose declared placements this revision does not take:
+    /// their steps and hooks run only where the revision places them itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub declined_placements: Vec<String>,
 }
 
 /// The plugin the gateway ships for the succession step; installed by the
@@ -333,10 +355,12 @@ impl TurnGraph {
                         },
                         _ => StepFiller::Builtin,
                     },
+                    placed_by: None,
                 })
                 .collect(),
             hooks: Vec::new(),
             branches: Vec::new(),
+            declined_placements: Vec::new(),
         }
     }
 }
@@ -406,12 +430,61 @@ pub struct TurnGraphRevision {
     pub created_at: String,
 }
 
-/// The graph as it stands: the active revision and every revision recorded.
+/// Where a package's manifest asks to attach in the turn graph (its
+/// `[graph]` table): an added step around a slot, or a hook at a point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GraphPlacement {
+    /// An added step, its ID also the function the package registers with
+    /// `swage.provide.slot`.
+    Step {
+        id: String,
+        slot: TurnSlot,
+        position: StepPosition,
+    },
+    /// A direct hook attachment at `point`.
+    Hook { point: HookPoint, mode: HookMode },
+}
+
+/// What became of one declared placement against the active revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PlacementOutcome {
+    /// Composed into the graph: turns run it wherever the package serves.
+    Placed,
+    /// The active revision places this step or attaches this hook itself,
+    /// so the revision's placement serves and the declaration adds nothing.
+    TakenByRevision,
+    /// The active revision declines this package's placements.
+    Declined,
+    /// The placement cannot serve; `reason` says why.
+    Refused { reason: String },
+}
+
+/// One placement a serving package declares, as the gateway composed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct DeclaredPlacement {
+    /// The package revision that declares it.
+    pub source: PlacementSource,
+    pub placement: GraphPlacement,
+    pub outcome: PlacementOutcome,
+    /// When the gateway first reached this outcome for this declaration.
+    pub since: String,
+}
+
+/// The graph as it stands: the active revision, every revision recorded,
+/// the placements serving packages declare, and the graph they compose.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct TurnGraphResponse {
     pub active: u32,
     pub revisions: Vec<TurnGraphRevision>,
+    /// Every placement declared by a package serving in some scope, in the
+    /// order the gateway composes them.
+    pub placements: Vec<DeclaredPlacement>,
+    /// The active revision with every placed declaration composed in. A
+    /// turn runs a placed step or hook only where its package serves.
+    pub composed: TurnGraph,
 }
 
 /// Propose a new revision: validated, recorded, and activated if valid.
@@ -449,6 +522,12 @@ pub struct TurnGraphDiff {
     pub hooks_reordered: bool,
     pub branches_added: Vec<TurnBranch>,
     pub branches_removed: Vec<TurnBranch>,
+    /// Packages whose declared placements the later revision declines and
+    /// the earlier one took.
+    pub placements_declined: Vec<String>,
+    /// Packages whose declared placements the earlier revision declined and
+    /// the later one takes.
+    pub placements_readmitted: Vec<String>,
 }
 
 impl TurnGraphDiff {
@@ -549,6 +628,27 @@ impl TurnGraphDiff {
                 .filter(|branch| !after.branches.contains(branch))
                 .cloned()
                 .collect(),
+            placements_declined: after
+                .declined_placements
+                .iter()
+                .filter(|name| !before.declined_placements.contains(name))
+                .cloned()
+                .collect(),
+            placements_readmitted: before
+                .declined_placements
+                .iter()
+                .filter(|name| !after.declined_placements.contains(name))
+                .cloned()
+                .collect(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum StepFailureAction {
+    /// Show the failure and take the site's usual fallback.
+    Report,
+    /// Show the failure and end the reply as failed.
+    Stop,
 }

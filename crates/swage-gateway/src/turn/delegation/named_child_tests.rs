@@ -982,3 +982,167 @@ async fn named_child_continues_under_an_invalid_new_prompt_pin() {
 async fn credential_matching_child_effort_preserves_creation_and_continuation() {
     continue_child_after_selection_change(false, Some("low")).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
+    use serde_json::json;
+    use swage_protocol::client::plugin::SavePluginSettingsSection;
+
+    let _home = SwageHomeGuard::isolate();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config
+        .providers
+        .entries
+        .insert("local".into(), Default::default());
+    config.models.default = "parent-route".into();
+    for key in ["parent-route", "child-route"] {
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: "same-upstream-model".into(),
+                capabilities: swage_config::ModelCapabilitiesConfig {
+                    accepts_supplied_reasoning: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    let DelegationBoundsFixture {
+        state,
+        storage,
+        topic,
+        parent_turn,
+        captured,
+    } = delegation_bounds_state(
+        vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "read-prefs".into(),
+                    name: "read_prefs".into(),
+                    arguments: json!({}),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            delegation_answer(),
+        ],
+        config,
+    )
+    .await;
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "a".into(),
+            topic_id: Some(topic),
+            display_name: "Worker".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: Some("child-route".into()),
+            tool_permissions: Some(json!({
+                "allow": ["read_prefs"], "deny": [], "bundles": {}, "require_approval": []
+            })),
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+    let source = _home.path().join("prefs-source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("plugin.toml"),
+        r#"
+        name = "prefs"
+        version = "1"
+        description = "Editing preferences."
+        script = "plugin.js"
+        [[provides.tools]]
+        name = "read_prefs"
+        description = "Read preferences."
+        parameters = { type = "object" }
+        [[provides.settings_sections]]
+        name = "editing"
+        label = "Editing"
+        varies_by = "model"
+        [provides.settings_sections.fields.mode]
+        label = "Mode"
+        default = "manifest-default"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("plugin.js"),
+        r#"
+        swage.provide.tool("read_prefs", async (_, { settings }) => {
+            const { model } = await swage.model();
+            return model + ":" + settings.editing.mode;
+        });
+    "#,
+    )
+    .unwrap();
+    state.plugins.install(&source, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("prefs", None, true, None)
+        .await
+        .unwrap();
+    for (key, mode) in [
+        (None, "saved-default"),
+        (Some("parent-route"), "parent"),
+        (Some("child-route"), "child"),
+    ] {
+        let request: SavePluginSettingsSection = serde_json::from_value(json!({
+            "revision": 1, "values": { "mode": mode }
+        }))
+        .unwrap();
+        crate::plugin::settings::save(
+            &state,
+            "prefs",
+            "editing",
+            key,
+            request,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+    }
+    let outcome = GatewayDelegationHandler::new(state)
+        .handle_delegation(
+            "a",
+            "Read my preferences",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("prefs"),
+            DispatchContextComposition::default(),
+            "delegate-prefs",
+            "root",
+            parent_turn,
+            topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .filter_map(ChatMessage::tool_replay)
+            .flatten()
+            .any(|part| matches!(
+                part, swage_core::ToolReplayPart::ToolResult { content, is_error: false, .. }
+                    if content.contains("child-route:child")
+            )),
+        "{:?}",
+        requests[1].messages
+    );
+}

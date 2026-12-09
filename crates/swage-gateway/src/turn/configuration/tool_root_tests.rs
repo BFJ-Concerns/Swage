@@ -290,38 +290,3 @@ fn general_session_fallback_uses_general_scratch_without_a_topics_segment() {
     assert_eq!(allowed, vec![expected]);
     assert!(!workspace.to_string_lossy().contains("/topics/"));
 }
-
-/// A topic worker, as a delegated child or a plugin's reply runs, reads its
-/// tool-result images short of the gateway's private places, as a turn
-/// launched for a session does.
-#[tokio::test]
-async fn a_topic_worker_keeps_the_private_places_from_its_image_reach() {
-    let root = tempfile::tempdir().expect("root");
-    let storage = Arc::new(MockStorage::new());
-    let (state, session_id) =
-        make_state_with_storage_and_root(vec![], Arc::clone(&storage), Some(root.path().into()))
-            .await;
-    let topic = storage.general_scope().await.expect("general scope");
-
-    let (config, _) = build_agent_config_for_topic_workspace(
-        &state,
-        "worker".into(),
-        &state.active_config(),
-        None,
-        &topic,
-        session_id,
-        None,
-    )
-    .await;
-
-    let data_root = root.path().canonicalize().expect("data root");
-    assert!(
-        config.private_places.contains(&data_root),
-        "{:?}",
-        config.private_places
-    );
-    assert_eq!(
-        config.private_places,
-        crate::tool::workspace::private_place_paths(&state)
-    );
-}

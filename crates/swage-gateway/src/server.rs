@@ -281,10 +281,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Skills listing — resolved hierarchy for a topic/agent combination.
         .route("/api/skills", get(handlers::skills::list_skills))
-        // Installed plugins: list, install, and enable per install or topic.
+        // Installed plugins: list, install, remove and enable per install or topic.
         .route(
             "/api/plugins",
             get(handlers::plugins::list_plugins).post(handlers::plugins::install_plugin),
+        )
+        .route(
+            "/api/plugins/{name}",
+            delete(handlers::plugins::remove_plugin),
         )
         .route(
             "/api/plugins/{name}/enablement",

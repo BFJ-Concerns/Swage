@@ -204,6 +204,7 @@ pub(super) struct RuntimeLaunch<'a> {
     /// The steps after each model call, when the turn's captured graph
     /// adds any.
     pub(super) model_call_steps: Option<Arc<dyn swage_agent::model_call::ModelCallSteps>>,
+    pub(super) step_failures: Option<Arc<crate::turn_graph::steps::StepFailurePolicy>>,
     pub(super) agent_config: AgentConfig,
     pub(super) dispatcher: ToolDispatcher,
     pub(super) compaction_focus: Option<String>,
@@ -238,6 +239,7 @@ pub(super) async fn launch_turn_runtime(
         assembled_messages,
         compaction_summariser,
         model_call_steps,
+        step_failures,
         agent_config,
         dispatcher,
         compaction_focus,
@@ -289,6 +291,7 @@ pub(super) async fn launch_turn_runtime(
             event_tx,
             cancellation: cancel_token,
             model_call_steps,
+            step_failures,
         };
         let codex_state = state.clone();
         tokio::spawn(async move {
@@ -302,7 +305,6 @@ pub(super) async fn launch_turn_runtime(
         // the adapter sends it and the per-round request record shows it,
         // and the source is written into the turn's audit snapshot.
         let mut agent_config = agent_config;
-        agent_config.private_places = crate::tool::workspace::private_place_paths(state);
         if let Some(resolved) = output_limit_for_model(
             agent_config.max_tokens,
             config,
@@ -331,6 +333,9 @@ pub(super) async fn launch_turn_runtime(
         }
         if let Some(steps) = model_call_steps.clone() {
             agent_builder = agent_builder.model_call_steps(steps);
+        }
+        if let Some(policy) = step_failures {
+            agent_builder = agent_builder.required_step_failure(policy.stop_reason());
         }
         let agent = match agent_builder.build() {
             Ok(agent) => agent,
@@ -388,6 +393,7 @@ pub(super) async fn launch_turn_runtime(
             model: Some(model_name.to_owned()),
             effort: effort
                 .as_ref()
+                .filter(|resolved| resolved.control != swage_core::EffortControl::Omitted)
                 .map(|resolved| resolved.clamped_to.unwrap_or(resolved.requested)),
             session_id: Some(session_id),
             thread_id: Some(thread_id),

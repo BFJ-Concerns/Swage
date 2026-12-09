@@ -226,11 +226,13 @@ CREATE TABLE turns (
     structured_output TEXT,
     parent_turn_id TEXT,
     inbound_audit TEXT,
+    history_compacted INTEGER NOT NULL DEFAULT 0,
     delegated_input_tokens INTEGER,
     delegated_output_tokens INTEGER,
     isolation_kind TEXT,
     isolation_detail TEXT,
-    failure_message TEXT
+    failure_message TEXT,
+    step_failure_notices TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX idx_turns_thread_id ON turns(thread_id);
@@ -307,6 +309,31 @@ CREATE INDEX idx_audit_events_entity
 
 CREATE INDEX idx_audit_events_created_at
         ON audit_events(created_at);
+
+CREATE TABLE audit_payloads (
+    digest TEXT NOT NULL PRIMARY KEY,
+    base64 TEXT NOT NULL,
+    size   INTEGER NOT NULL CHECK (size >= 0)
+);
+
+CREATE TABLE audit_payload_refs (
+    event_id    TEXT NOT NULL REFERENCES audit_events(id) ON DELETE CASCADE,
+    pointer     TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
+    digest      TEXT NOT NULL REFERENCES audit_payloads(digest),
+    media_type  TEXT NOT NULL,
+    padding     INTEGER NOT NULL CHECK (padding BETWEEN 0 AND 2),
+    PRIMARY KEY (event_id, pointer, byte_offset)
+);
+
+CREATE INDEX idx_audit_payload_refs_digest ON audit_payload_refs(digest);
+
+CREATE TRIGGER trg_audit_payload_released
+    AFTER DELETE ON audit_payload_refs
+    BEGIN
+        DELETE FROM audit_payloads WHERE digest = OLD.digest
+            AND NOT EXISTS (SELECT 1 FROM audit_payload_refs WHERE digest = OLD.digest);
+    END;
 
 CREATE TABLE messages (
     id           TEXT    NOT NULL PRIMARY KEY,
@@ -1447,6 +1474,7 @@ CREATE TABLE plugin_revisions (
     install_dir    TEXT    NOT NULL,
     installed_at   TEXT    NOT NULL,
     active         INTEGER NOT NULL CHECK (active IN (0, 1)),
+    removed        INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1) AND (removed = 0 OR active = 0)),
     UNIQUE (plugin_name, revision)
 );
 
@@ -1475,10 +1503,13 @@ CREATE TABLE plugin_secret_grants (
 CREATE TABLE plugin_settings (
     plugin_name    TEXT    NOT NULL,
     section        TEXT    NOT NULL,
+    dimension      TEXT    NOT NULL,
+    target_key     TEXT    NOT NULL,
     revision       INTEGER NOT NULL,
     setting_values TEXT    NOT NULL,
     changed_at     TEXT    NOT NULL,
-    PRIMARY KEY (plugin_name, section)
+    CHECK ((dimension = '') = (target_key = '')),
+    PRIMARY KEY (plugin_name, section, dimension, target_key)
 );
 
 CREATE TABLE turn_graph_revisions (

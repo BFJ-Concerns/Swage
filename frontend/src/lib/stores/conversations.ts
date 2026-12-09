@@ -107,6 +107,7 @@ export interface ConversationStore {
       /** The client id the request was sent with, while no row names its turn. */
       client_id?: string;
       failure_message?: string;
+      step_failure_notices?: MessageView["step_failure_notices"];
     },
     conversationId?: string | null,
   ): void;
@@ -163,6 +164,7 @@ const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "a
 export function createConversationStore(
   onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: ReadonlySet<string>) => void,
   waitingSendsToCheck?: (id: string, threadId: string | null) => ReadonlySet<string>,
+  onThreadSwitch?: (conversationId: string, threadId: string | null) => void,
 ): ConversationStore & {
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
@@ -243,6 +245,7 @@ export function createConversationStore(
     if (get(activeThreadIdStore) !== threadId) {
       activeThreadIdStore.set(threadId);
       activeConversationStore.set({ ...active, messages: [] });
+      onThreadSwitch?.(active.id, threadId);
     }
     await refreshConversationRecord(active.id, threadId, {
       isCurrent: () => selectionRequest === conversation && threadSelection === selection &&
@@ -322,6 +325,7 @@ export function createConversationStore(
         turn_state: current.turn_state,
         tool_calls: current.tool_calls ?? incoming.tool_calls,
         failure_message: current.failure_message ?? incoming.failure_message,
+        step_failure_notices: current.step_failure_notices ?? incoming.step_failure_notices,
       };
     }
     return incoming;
@@ -432,6 +436,7 @@ export function createConversationStore(
       turn_id?: string;
       tool_calls?: MessageView["tool_calls"];
       failure_message?: string;
+      step_failure_notices?: MessageView["step_failure_notices"];
     },
     conversationId?: string | null,
     queuedId?: string,
@@ -470,6 +475,7 @@ export function createConversationStore(
       ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
       ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
       ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
+      ...(message.step_failure_notices?.length ? { step_failure_notices: message.step_failure_notices } : {}),
     };
 
     const clientId = message.client_id;
@@ -530,6 +536,7 @@ export function createConversationStore(
         ? {}
         : { turn_id: message.turn_id }),
       ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
+      step_failure_notices: message.step_failure_notices,
       // The wire tool-call view narrows to the display view the same way
       // the conversation API's fetch does.
       ...(message.tool_calls.length === 0
@@ -790,6 +797,7 @@ export function createConversationStore(
         ...(message.attachments?.length ? { attachments: message.attachments } : {}),
         ...(message.turn_id == null ? {} : { turn_id: message.turn_id }),
         ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
+        step_failure_notices: message.step_failure_notices,
         // The wire tool-call view narrows to the display view the same way
         // the conversation API's fetch does.
         ...(ended
@@ -881,13 +889,15 @@ export function createConversationStore(
     async abandonActiveBranch() {
       const activeThreadId = get(activeThreadIdStore);
       if (activeThreadId === null) return;
+      const conversation = selectionRequest;
       const thread = await api.abandonThread(activeThreadId);
+      if (selectionRequest !== conversation) return;
       branchesStore.update((branches) =>
         branches.map((branch) =>
           branch.child_thread_id === activeThreadId ? { ...branch, state: thread.state } : branch,
         ),
       );
-      await showThread(null);
+      if (get(activeThreadIdStore) === activeThreadId) await showThread(null);
     },
   };
 }

@@ -160,6 +160,7 @@ pub struct CodexTurnRequest {
     /// context the thread is handed, and after each completed round, whose
     /// text is held while any step is served there.
     pub model_call_steps: Option<Arc<dyn ModelCallSteps>>,
+    pub(crate) step_failures: Option<Arc<crate::turn_graph::steps::StepFailurePolicy>>,
 }
 
 fn codex_effort(control: EffortControl) -> Option<String> {
@@ -177,6 +178,26 @@ fn codex_effort(control: EffortControl) -> Option<String> {
 fn add_codex_effort(provider_request: &mut Value, effort: Option<&ResolvedEffort>) {
     if let Some(effort) = effort.and_then(|effort| codex_effort(effort.control)) {
         provider_request["effort"] = Value::String(effort);
+    }
+}
+
+impl CodexTurnRequest {
+    fn required_step_error(&self) -> Result<(), AgentError> {
+        match self
+            .step_failures
+            .as_deref()
+            .and_then(crate::turn_graph::steps::StepFailurePolicy::stopped)
+        {
+            Some(reason) => Err(AgentError::RequiredStepFailed(reason.to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    async fn wait_for_required_step_failure(&self) -> String {
+        match &self.step_failures {
+            Some(policy) => policy.wait_for_failure().await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -291,6 +312,7 @@ async fn run_turn_inner(
         },
         None => request.assembled_context.clone(),
     };
+    request.required_step_error()?;
     let developer_instructions = render_context(&context);
     let stored_thread_id = state.storage.get_codex_thread_id(request.thread_id).await?;
     let stored_tools_json = state
@@ -454,6 +476,7 @@ async fn run_turn_inner(
             .map(ToString::to_string);
         let mut active_items = HashMap::<String, Value>::new();
         let mut tool_tasks = JoinSet::new();
+        let mut step_failure = None;
         loop {
             tokio::select! {
                 // Drain buffered requests and notifications before reporting
@@ -472,6 +495,14 @@ async fn run_turn_inner(
                         swage_agent::ProviderRoundOutcome::Interrupted,
                     );
                     return Err(AgentError::Cancelled);
+                }
+                reason = request.wait_for_required_step_failure() => {
+                    if let Some(turn_id) = codex_turn_id.as_deref() {
+                        let _ = client.request("turn/interrupt", json!({"threadId":codex_thread_id,"turnId":turn_id})).await;
+                    }
+                    settle_provider_round(&request, round, swage_agent::ProviderRoundOutcome::Interrupted);
+                    step_failure = Some(AgentError::RequiredStepFailed(reason));
+                    break;
                 }
                 incoming = server_requests.recv() => {
                     let incoming = match incoming {
@@ -624,6 +655,13 @@ async fn run_turn_inner(
             }
         }
 
+        if let Some(error) = step_failure {
+            if !holds_round_text && !response_text.trim().is_empty() {
+                record_reply(&state, &request, &response_text).await?;
+            }
+            return Err(error);
+        }
+        request.required_step_error()?;
         if let Some(steps) = request
             .model_call_steps
             .as_ref()
@@ -646,6 +684,7 @@ async fn run_turn_inner(
                     response_text = reply.text;
                 }
             }
+            request.required_step_error()?;
             if !response_text.is_empty() {
                 let _ = request.event_tx.send(AgentEvent::Token {
                     content: response_text.clone(),
@@ -727,10 +766,7 @@ async fn run_turn_inner(
             }],
         });
     }
-    state
-        .storage
-        .update_response(request.turn_id, &response_text)
-        .await?;
+    record_reply(&state, &request, &response_text).await?;
     if usage_complete {
         state
             .storage
@@ -741,20 +777,6 @@ async fn run_turn_inner(
             )
             .await?;
     }
-    state
-        .storage
-        .append_message(AppendMessage {
-            client_id: None,
-            thread_id: request.thread_id,
-            attachments: Vec::new(),
-            turn_id: Some(request.turn_id),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: response_text.clone(),
-            agent_id: request.agent_id.clone(),
-        })
-        .await?;
     state
         .storage
         .update_turn_state(request.turn_id, TurnState::Completed)
@@ -781,6 +803,29 @@ async fn run_turn_inner(
         tool_calls_count: tool_count,
         structured_output,
     })
+}
+
+async fn record_reply(
+    state: &AppState,
+    request: &CodexTurnRequest,
+    text: &str,
+) -> Result<(), AgentError> {
+    state.storage.update_response(request.turn_id, text).await?;
+    state
+        .storage
+        .append_message(AppendMessage {
+            client_id: None,
+            thread_id: request.thread_id,
+            attachments: Vec::new(),
+            turn_id: Some(request.turn_id),
+            role: Role::Assistant,
+            origin: swage_storage::MessageOrigin::Assistant,
+            delivered: false,
+            content: text.into(),
+            agent_id: request.agent_id.clone(),
+        })
+        .await?;
+    Ok(())
 }
 
 fn dynamic_tools(
@@ -962,12 +1007,16 @@ async fn handle_tool_call(
         status: status.to_string(),
         duration_ms: u64::try_from(duration_ms).ok(),
     });
-    let _ = client
-        .respond(
-            incoming.id,
-            serde_json::to_value(response).unwrap_or(Value::Null),
-        )
-        .await;
+    // The runtime interrupts the turn when a required step fails. Giving it
+    // the fallback tool result here could start another provider round.
+    if request.required_step_error().is_ok() {
+        let _ = client
+            .respond(
+                incoming.id,
+                serde_json::to_value(response).unwrap_or(Value::Null),
+            )
+            .await;
+    }
 }
 
 async fn handle_approval(
@@ -1202,6 +1251,7 @@ mod tests {
             AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
             CancellationToken::new(),
             None,
+            None,
         )
         .await
     }
@@ -1248,6 +1298,7 @@ mod tests {
             agent_config,
             CancellationToken::new(),
             None,
+            None,
         )
         .await
     }
@@ -1278,6 +1329,7 @@ mod tests {
         agent_config: AgentConfig,
         cancellation: CancellationToken,
         model_call_steps: Option<Arc<dyn ModelCallSteps>>,
+        step_failures: Option<Arc<crate::turn_graph::steps::StepFailurePolicy>>,
     ) -> (
         Result<OutboundMessage, AgentError>,
         Vec<Value>,
@@ -1342,6 +1394,7 @@ mod tests {
             event_tx,
             cancellation,
             model_call_steps,
+            step_failures,
         };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -1379,6 +1432,7 @@ mod tests {
             false,
             AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
             cancellation,
+            None,
             None,
         )
         .await;
@@ -1474,6 +1528,7 @@ mod tests {
             AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
             CancellationToken::new(),
             Some(steps.clone() as Arc<dyn ModelCallSteps>),
+            None,
         )
         .await;
         assert_eq!(result.expect("the turn completes").response, "done");
@@ -1549,6 +1604,7 @@ mod tests {
                 ),
             CancellationToken::new(),
             Some(steps.clone() as Arc<dyn ModelCallSteps>),
+            None,
         )
         .await;
         let result = result.expect("the edited reply satisfies the schema");
@@ -2091,6 +2147,100 @@ mod tests {
         let output = result.expect("scripted tool turn succeeds");
         assert_eq!(output.response, "done");
         assert_eq!(output.tool_calls_count, 1);
+    }
+
+    struct StopOnTool(Arc<crate::turn_graph::steps::StepFailurePolicy>);
+
+    #[async_trait::async_trait]
+    impl swage_tool::dispatch::ToolCallHook for StopOnTool {
+        async fn before_dispatch(
+            &self,
+            _: &str,
+            _: Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> swage_tool::dispatch::CallHookDecision {
+            self.0.stop("The prerequisite for this call failed.".into());
+            swage_tool::dispatch::CallHookDecision::Veto(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn step_failure_interrupts_a_codex_round_without_sending_the_fallback() {
+        use swage_protocol::client::turn_graph::{
+            StepFailureAction, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+        };
+        let mut graph = TurnGraph::shipped();
+        let body = graph
+            .steps
+            .iter()
+            .position(|step| step.slot == TurnSlot::ToolDispatch)
+            .unwrap();
+        graph.steps.insert(
+            body,
+            TurnStep {
+                id: "prepare_call".into(),
+                slot: TurnSlot::ToolDispatch,
+                position: StepPosition::Before,
+                filler: StepFiller::Plugin {
+                    name: "prepare".into(),
+                },
+                placed_by: None,
+            },
+        );
+        let policy = crate::turn_graph::steps::StepFailurePlan::validate(
+            Arc::new(crate::turn_graph::ActiveGraph { revision: 1, graph }),
+            [("prepare_call".into(), StepFailureAction::Stop)].into(),
+        )
+        .unwrap()
+        .unwrap()
+        .into_policy();
+        let dispatcher =
+            ToolDispatcher::allow_all([Arc::new(NamedTool::echoing("file_read")) as Arc<dyn Tool>])
+                .with_call_hook(Arc::new(StopOnTool(policy.clone())));
+        let scenario = json!({"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                    {"jsonrpc":"2.0","id":"tool-request","method":"item/tool/call","params":{"tool":"file_read","callId":"call-1","arguments":{}}}
+                ]
+            },
+            {
+                "receive":{"method":"turn/interrupt","params":{"threadId":"fake-thread","turnId":"fake-turn"}},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+            }
+        ]});
+        let (result, _, storage, events) = run_scripted_turn_inner(
+            scenario,
+            dispatcher,
+            permissions(&["file_read"], &[]),
+            None,
+            false,
+            AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
+            CancellationToken::new(),
+            None,
+            Some(policy),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AgentError::RequiredStepFailed(message)) if message == "The prerequisite for this call failed.")
+        );
+        let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
+        let threads = storage.list_by_session(sessions[0].id).await.unwrap();
+        let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
+        assert_eq!(turns[0].state, TurnState::Failed);
+        assert!(events.iter().any(
+            |event| matches!(event, AgentEvent::ToolEnd { call_id, .. } if call_id == "call-1")
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnCompleted { .. }))
+        );
     }
 
     #[tokio::test]

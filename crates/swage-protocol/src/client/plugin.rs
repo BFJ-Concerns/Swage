@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+use super::turn_graph::{GraphPlacement, PlacementOutcome};
+
 /// A tool a plugin provides, as the model sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct ProvidedTool {
@@ -52,31 +54,55 @@ pub struct PluginSettingField {
     pub default: PluginSettingValue,
 }
 
+/// A catalogue whose keys can each have their own section values.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSettingsDimension {
+    Model,
+}
+
+impl PluginSettingsDimension {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+        }
+    }
+}
+
 /// A section in this plugin's settings, with fields keyed by stable name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
 pub struct PluginSettingsSection {
     pub name: String,
     pub label: String,
+    /// Omit for a single shared section. Otherwise, values can vary by catalogue key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varies_by: Option<PluginSettingsDimension>,
     pub fields: BTreeMap<String, PluginSettingField>,
 }
 
 impl PluginSettingsSection {
     /// Each declared field takes its matching saved value or its current default.
-    pub fn resolved_values(
+    pub fn resolved_values<'a>(
         &self,
-        saved: Option<&BTreeMap<String, PluginSettingValue>>,
+        layers: impl IntoIterator<Item = &'a BTreeMap<String, PluginSettingValue>>,
     ) -> BTreeMap<String, PluginSettingValue> {
-        self.fields
+        let mut values: BTreeMap<_, _> = self
+            .fields
             .iter()
-            .map(|(name, field)| {
-                let value = saved
-                    .and_then(|saved| saved.get(name))
-                    .filter(|value| value.kind() == field.default.kind())
-                    .unwrap_or(&field.default);
-                (name.clone(), value.clone())
-            })
-            .collect()
+            .map(|(name, field)| (name.clone(), field.default.clone()))
+            .collect();
+        for layer in layers {
+            for (name, value) in &mut values {
+                if let Some(saved) = layer.get(name).filter(|saved| saved.kind() == value.kind()) {
+                    *value = saved.clone();
+                }
+            }
+        }
+        values
     }
 
     /// Check a whole section before saving it. A missing saved section uses
@@ -105,13 +131,41 @@ impl PluginSettingsSection {
     }
 }
 
-/// The complete values read or written for a named section. Writes apply to
-/// the revision the person edited.
+/// The key within the section's declared dimension. Omit to address the default.
+#[derive(Debug, Default, Deserialize, Serialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct PluginSettingsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// The effective values for the addressed section and the revision serving.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
 pub struct PluginSettingsSectionValues {
     pub revision: u32,
     pub values: BTreeMap<String, PluginSettingValue>,
+    /// For a catalogue key, whether it has saved values of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overridden: Option<bool>,
+}
+
+/// All declared fields, or null to return a catalogue key to its default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(untagged)]
+pub enum PluginSettingsEdit {
+    Set(BTreeMap<String, PluginSettingValue>),
+    Inherit(()),
+}
+
+/// Change the addressed section's values against the named revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SavePluginSettingsSection {
+    pub revision: u32,
+    pub values: PluginSettingsEdit,
 }
 
 /// A reply control offered to a conversation, with an opaque binding to its serving revision.
@@ -162,7 +216,7 @@ pub struct StartedReply {
 }
 
 /// What a plugin provides, by kind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS, JsonSchema)]
 pub struct PluginProvides {
     pub tools: Vec<ProvidedTool>,
     /// Model provider adapters, by the name declared in the package.
@@ -254,10 +308,12 @@ pub struct PluginRevision {
     pub active: bool,
 }
 
-/// Whether the plugin's isolate is up.
+/// Whether an installed plugin has a revision available to serve calls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum PluginServiceState {
+    /// The plugin has saved revisions but none is active.
+    Inactive,
     /// The isolate serves calls — or, for a process plugin, the gateway
     /// starts a session's process on its first call.
     Serving,
@@ -274,17 +330,21 @@ pub enum PluginServiceState {
 pub struct PluginSummary {
     pub name: String,
     pub description: String,
-    /// The active revision's version.
+    /// The version of the active revision, or the latest saved revision.
     pub version: String,
+    /// The active revision number, or the highest saved revision number.
     pub revision: u32,
     pub provides: PluginProvides,
+    /// Where the serving revision's manifest attaches in the turn graph,
+    /// in the order it declares them, each with what became of it.
+    pub placements: Vec<PluginPlacement>,
     /// The host grants the plugin asks for.
     pub grants: Vec<String>,
     pub secrets: Vec<PluginSecret>,
     /// Experimentation locations for the functions this package shares.
     /// Each entry names one independently selected function.
     pub variant_of: Vec<String>,
-    /// The active revision's provenance.
+    /// The provenance of the revision described by `revision`.
     pub provenance: PluginProvenance,
     /// Every recorded revision, oldest first.
     pub revisions: Vec<PluginRevision>,
@@ -297,7 +357,8 @@ pub struct PluginSummary {
     pub service: PluginServiceState,
     /// How the plugin runs: `isolate` (a script in a V8 isolate the kernel
     /// builds) or `process` (a process the gateway brokers per session).
-    pub profile: String,
+    /// Null when no revision is active.
+    pub profile: Option<String>,
     /// For a process plugin, the sessions with a process serving now.
     pub sessions: Vec<String>,
 }
@@ -307,12 +368,44 @@ pub struct PluginListResponse {
     pub plugins: Vec<PluginSummary>,
 }
 
+/// A turn-graph placement a plugin's manifest declares (its `[graph]`
+/// table), and what the gateway made of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct PluginPlacement {
+    pub placement: GraphPlacement,
+    /// What became of it against the serving turn-graph revision. Absent
+    /// while the plugin is enabled nowhere or does not load: the gateway
+    /// composes only the placements of a plugin that serves somewhere.
+    pub outcome: Option<PlacementOutcome>,
+}
+
 /// Install a plugin package from a directory on the gateway's host. A
 /// package already installed under its name becomes a new revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct InstallPluginRequest {
     /// The package directory: the one holding `plugin.toml`.
     pub source_path: String,
+    /// Where the install enables the plugin, in the same act. Absent: the
+    /// whole install.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub enable: PluginInstallEnablement,
+}
+
+/// Where an install enables the plugin it installs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum PluginInstallEnablement {
+    /// The whole install: every topic that has not switched the plugin off.
+    #[default]
+    Install,
+    /// One topic.
+    Topic { topic_id: Uuid },
+    /// Enablement stays as it is: a plugin installed for the first time is
+    /// enabled nowhere, and a new revision serves wherever the plugin is
+    /// enabled already.
+    Unchanged,
 }
 
 /// Enable or disable a plugin for the install, or for one topic.

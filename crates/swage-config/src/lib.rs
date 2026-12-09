@@ -37,7 +37,7 @@ pub use model::{
     PlaintextCredentialPolicy, PricingConfig, Protocol, ProviderCatalogConfig,
     ProviderEndpointConfig, ProviderRoute, PythonExecuteToolConfig, PythonRuntimePolicy,
     QuestionTimers, ReasoningReplay, RequireApprovalEntry, ResolvedConfig, SandboxConfig,
-    SandboxNetwork, SearchProviderConfig, ServerConfig, SessionsConfig, Sourced,
+    SandboxNetwork, SearchProviderConfig, ServerConfig, SessionsConfig, SettledAnswer, Sourced,
     TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig, resolve_provider_route,
 };
 

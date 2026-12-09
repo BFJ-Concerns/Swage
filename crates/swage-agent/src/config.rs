@@ -54,6 +54,11 @@ pub struct AgentConfig {
     /// either way.
     #[serde(default = "reasoning_replayed_on_every_request")]
     pub reasoning_replay: ReasoningReplay,
+    /// Whether the turn's model accepts reasoning a step supplied on an
+    /// assistant message. Where it does not, the adapter leaves that
+    /// reasoning out, so compaction does not count it.
+    #[serde(default = "supplied_reasoning_accepted")]
+    pub accepts_supplied_reasoning: bool,
     /// Configured model key or provider model identifier for this turn.
     ///
     /// When unset, providers use their own default model. Gateway-created
@@ -112,12 +117,6 @@ pub struct AgentConfig {
     /// context is measured that way too.
     #[serde(default = "images_read_by_default")]
     pub reads_images: bool,
-    /// Places a tool's result images are read from only through a root at
-    /// or beneath them, never through a broader workspace or grant that
-    /// contains them: the gateway's data root and the operator's stores of
-    /// keys and credentials.
-    #[serde(default)]
-    pub private_places: Vec<PathBuf>,
 }
 
 const fn default_identical_failure_bound() -> u32 {
@@ -125,6 +124,10 @@ const fn default_identical_failure_bound() -> u32 {
 }
 
 const fn approval_prompts_enabled_by_default() -> bool {
+    true
+}
+
+const fn supplied_reasoning_accepted() -> bool {
     true
 }
 
@@ -161,12 +164,12 @@ impl AgentConfig {
             working_directory: PathBuf::new(),
             allowed_paths: Vec::new(),
             tool_output_directory: None,
-            private_places: Vec::new(),
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
             generation_metadata: None,
             reasoning_replay: reasoning_replayed_on_every_request(),
+            accepts_supplied_reasoning: supplied_reasoning_accepted(),
             model_id: None,
             skip_permissions: false,
             permission_preset: Default::default(),

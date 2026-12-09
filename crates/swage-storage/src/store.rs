@@ -744,6 +744,9 @@ pub trait TurnStore: Send + Sync {
         id: Uuid,
         message: &str,
     ) -> Result<(), StorageError>;
+    /// Append a failure reported on a reply that took its site's fallback.
+    async fn append_step_failure_notice(&self, id: Uuid, message: &str)
+    -> Result<(), StorageError>;
     /// Persist the validated structured output for a completed turn.
     ///
     /// Called when output schema validation succeeds. The `output` value is
@@ -807,6 +810,16 @@ pub trait MessageStore: Send + Sync {
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
+
+    /// Count the retained history before a turn on this thread. For a
+    /// historical reply, cut before the first message of its turn (or the
+    /// reply itself if it has no turn).
+    async fn conversation_position(
+        &self,
+        thread_id: Uuid,
+        current_turn_id: Option<Uuid>,
+        reply_position: Option<i32>,
+    ) -> Result<swage_protocol::plugin::ConversationPosition, StorageError>;
 
     /// Fetch the most recent message in a session, across all its threads.
     ///
@@ -1106,6 +1119,10 @@ pub trait PluginStore: Send + Sync {
     /// Every recorded revision of every plugin, by name then revision.
     async fn list_plugin_revisions(&self) -> Result<Vec<PluginRevisionRecord>, StorageError>;
 
+    /// Archive the installed package at its latest revision and clear its
+    /// live configuration in the same transaction as the removal event.
+    async fn remove_plugin(&self, name: &str, revision: u32) -> Result<(), StorageError>;
+
     /// Set whether `plugin_name` is enabled for the install (`topic_id`
     /// absent) or for one topic, replacing that scope's earlier answer.
     async fn set_plugin_enablement(
@@ -1144,15 +1161,24 @@ pub trait PluginStore: Send + Sync {
         event: NewAuditEvent,
     ) -> Result<bool, StorageError>;
 
-    /// Replace the saved values of `plugin_name`'s settings section
-    /// `section`, checked against `revision`'s declaration.
+    /// Replace or remove a section's saved values and commit its audit event
+    /// in the same transaction. An absent target addresses the defaults.
     async fn save_plugin_settings(
         &self,
         plugin_name: &str,
         section: &str,
+        target: Option<(&str, &str)>,
         revision: u32,
-        values: serde_json::Value,
-    ) -> Result<PluginSettingsRecord, StorageError>;
+        values: Option<serde_json::Value>,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError>;
+
+    /// Discard overrides whose keys are absent from this dimension's catalogue.
+    async fn prune_plugin_settings(
+        &self,
+        dimension: &str,
+        keys: Vec<String>,
+    ) -> Result<(), StorageError>;
 
     /// Every saved settings section of every plugin, by plugin then section.
     async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError>;
@@ -3125,6 +3151,9 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
+        async fn append_step_failure_notice(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         async fn record_turn_isolation(
             &self,
             _id: Uuid,
@@ -3171,6 +3200,15 @@ mod tests {
 
     #[async_trait]
     impl MessageStore for StubStorage {
+        async fn conversation_position(
+            &self,
+            _thread_id: Uuid,
+            _current_turn_id: Option<Uuid>,
+            _reply_position: Option<i32>,
+        ) -> Result<swage_protocol::plugin::ConversationPosition, StorageError> {
+            unimplemented!()
+        }
+
         async fn create_message(&self, _: NewMessage) -> Result<Message, StorageError> {
             unimplemented!()
         }
@@ -3322,6 +3360,9 @@ mod tests {
         async fn list_plugin_revisions(&self) -> Result<Vec<PluginRevisionRecord>, StorageError> {
             unimplemented!()
         }
+        async fn remove_plugin(&self, _: &str, _: u32) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         async fn set_plugin_enablement(
             &self,
             _: &str,
@@ -3367,9 +3408,14 @@ mod tests {
             &self,
             _: &str,
             _: &str,
+            _: Option<(&str, &str)>,
             _: u32,
-            _: serde_json::Value,
-        ) -> Result<PluginSettingsRecord, StorageError> {
+            _: Option<serde_json::Value>,
+            _: NewAuditEvent,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn prune_plugin_settings(&self, _: &str, _: Vec<String>) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {

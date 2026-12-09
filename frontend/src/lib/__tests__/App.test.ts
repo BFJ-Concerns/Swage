@@ -14,7 +14,7 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import * as workSurface from "../api/work-surface";
 import type { ServerEvent } from "../types";
 import App from "../../App.svelte";
-import { createConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
+import { abandonThread, createConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
 import { listTopics } from "../api/topics";
 import { fetchSettings } from "../api/settings";
 import { createMaterial } from "../api/materials";
@@ -503,6 +503,97 @@ describe("ambient channel control path", () => {
         );
         expect(waiting()).toBeNull();
       });
+    },
+  );
+
+  it.each(["abandoned", "idle"] as const)(
+    "opens and scrolls to a branch source when both threads have that message position (%s)",
+    async branchState => {
+      const main = detail("conv-1");
+      const message = { ...main.messages[0]!, position: 12 };
+      vi.mocked(getConversation).mockResolvedValue({
+        ...main, root_thread_id: "root-1", messages: [message],
+      });
+      vi.mocked(listBranches).mockResolvedValue([{
+        child_thread_id: "branch-1", parent_thread_id: "root-1",
+        branched_from_message_id: "m-0", branched_from_preview: null,
+        state: branchState, created_at: "2026-08-29T10:00:01Z",
+      }]);
+      const readBranch = vi.mocked(getThread);
+      const branchRecord = {
+        id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: branchState,
+        messages: [{ ...message, content: "Cited statement", thread_id: "branch-1" }],
+      };
+      readBranch.mockResolvedValueOnce(branchRecord);
+      if (branchState === "abandoned") readBranch.mockResolvedValueOnce(branchRecord);
+      onTestFinished(() => {
+        vi.mocked(getConversation).mockImplementation(async id => detail(id));
+        vi.mocked(listBranches).mockResolvedValue([]);
+      });
+
+      const scrolledTo: string[] = [];
+      const restoreScroll = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+      Object.defineProperty(Element.prototype, "scrollIntoView", {
+        configurable: true,
+        value(this: Element) { scrolledTo.push(this.id); },
+      });
+      onTestFinished(() => {
+        if (restoreScroll) Object.defineProperty(Element.prototype, "scrollIntoView", restoreScroll);
+        else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+      });
+
+      window.history.replaceState({}, "", "/conversations/conv-1?branch=branch-1#branch-branch-1-message-12");
+      component = mount(App, { target: document.body });
+      await vi.waitFor(() => {
+        expect(readBranch).toHaveBeenCalledWith("branch-1");
+        expect(document.querySelector(".source-target")?.textContent).toContain("Cited statement");
+        expect(scrolledTo).toContain("branch-branch-1-message-12");
+      });
+      expect(document.getElementById("message-12")).toBeNull();
+
+      if (branchState === "idle") {
+        vi.mocked(abandonThread).mockResolvedValueOnce({ ...branchRecord, state: "abandoned" });
+        document.querySelector<HTMLButtonElement>('button[aria-label="Abandon branch"]')!.click();
+        await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
+          .toContain("History of conv-1"));
+        expect(abandonThread).toHaveBeenCalledWith("branch-1");
+        expect(window.location.pathname + window.location.search + window.location.hash)
+          .toBe("/conversations/conv-1");
+        expect(document.querySelector(".source-target")).toBeNull();
+        return;
+      }
+
+      expect(document.body.textContent).toContain("This branch is abandoned");
+
+      const threads = document.querySelector<HTMLSelectElement>('select[aria-label="Active thread"]')!;
+      function selectThread(threadId: string) {
+        threads.value = threadId;
+        threads.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+
+      const historyLength = window.history.length;
+      selectThread("");
+      await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
+        .toContain("History of conv-1"));
+      expect(window.location.pathname + window.location.search + window.location.hash)
+        .toBe("/conversations/conv-1");
+
+      selectThread("branch-1");
+      await vi.waitFor(() => expect(document.getElementById("branch-branch-1-message-12")?.textContent)
+        .toContain("Cited statement"));
+      expect(window.location.search).toBe("?branch=branch-1");
+      expect(window.location.hash).toBe("");
+      expect(document.querySelector(".source-target")).toBeNull();
+      expect(window.history.length).toBe(historyLength);
+
+      const currentSession = document.querySelector<HTMLButtonElement>(".conversation-item.active .conversation-select-btn");
+      expect(currentSession).not.toBeNull();
+      currentSession!.click();
+      await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
+        .toContain("History of conv-1"));
+      expect(window.location.search).toBe("");
+      expect(threads.value).toBe("");
+      expect(document.getElementById("branch-branch-1-message-12")).toBeNull();
     },
   );
 

@@ -60,6 +60,7 @@ import type { ReplyControlOffers } from "./ReplyControlOffers";
 import type { ReplyControlOutcome } from "./ReplyControlOutcome";
 import type { RestartStatusResponse } from "./RestartStatusResponse";
 import type { RotateSecretRequest } from "./RotateSecretRequest";
+import type { SavePluginSettingsSection } from "./SavePluginSettingsSection";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
 import type { SaveSecuritySettingsRequest } from "./SaveSecuritySettingsRequest";
 import type { SaveSettingsRequest } from "./SaveSettingsRequest";
@@ -335,7 +336,7 @@ export async function listPlugins(): Promise<PluginListResponse> {
   return request<PluginListResponse>("GET", `/api/plugins`);
 }
 
-/** Install a plugin package from a directory on the gateway's host; an installed name takes a new revision. */
+/** Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision. */
 export async function installPlugin(body: InstallPluginRequest): Promise<PluginSummary> {
   return request<PluginSummary>("POST", `/api/plugins`, body);
 }
@@ -365,6 +366,11 @@ export async function diffTurnGraph(from: string, to: string): Promise<TurnGraph
   return request<TurnGraphDiff>("GET", `/api/turn-graph/diff/${encodeURIComponent(from)}/${encodeURIComponent(to)}`);
 }
 
+/** Remove an installed plugin, stop its execution and clear its enablement, secret bindings and settings. */
+export async function removePlugin(name: string): Promise<void> {
+  return request<void>("DELETE", `/api/plugins/${encodeURIComponent(name)}`);
+}
+
 /** Enable or disable a plugin for the install, or for one topic. */
 export async function setPluginEnablement(name: string, body: PluginEnablementRequest): Promise<PluginSummary> {
   return request<PluginSummary>("PUT", `/api/plugins/${encodeURIComponent(name)}/enablement`, body);
@@ -375,14 +381,20 @@ export async function setPluginSecretBinding(name: string, body: SetPluginSecret
   return request<PluginSummary>("PUT", `/api/plugins/${encodeURIComponent(name)}/secret-bindings`, body);
 }
 
-/** A plugin settings section's values, with the plugin revision serving. */
-export async function getPluginSettingsSection(name: string, section: string): Promise<PluginSettingsSectionValues> {
-  return request<PluginSettingsSectionValues>("GET", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}`);
+/** Read the section defaults or the effective values for a catalogue key. */
+export async function getPluginSettingsSection(name: string, section: string, key?: string | null): Promise<PluginSettingsSectionValues> {
+  const query = new URLSearchParams();
+  if (key != null) query.set("key", key);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<PluginSettingsSectionValues>("GET", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}${suffix}`);
 }
 
-/** Replace a plugin settings section's values, edited against the named revision. */
-export async function savePluginSettingsSection(name: string, section: string, body: PluginSettingsSectionValues): Promise<PluginSettingsSectionValues> {
-  return request<PluginSettingsSectionValues>("PUT", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}`, body);
+/** Save section defaults or change a catalogue override against the named plugin revision. */
+export async function savePluginSettingsSection(name: string, section: string, body: SavePluginSettingsSection, key?: string | null): Promise<PluginSettingsSectionValues> {
+  const query = new URLSearchParams();
+  if (key != null) query.set("key", key);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<PluginSettingsSectionValues>("PUT", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}${suffix}`, body);
 }
 
 /** List the reply controls offered to this conversation. */

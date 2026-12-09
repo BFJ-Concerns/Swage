@@ -1,4 +1,5 @@
 use swage_protocol::client::question::LocationAccess;
+use swage_protocol::plugin::ConversationPosition;
 use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
 
 use super::sandbox_policy::{PolicySource, TurnSandbox};
@@ -128,6 +129,7 @@ pub(super) async fn session_tool_surface(
     session_metadata: Option<&serde_json::Value>,
     topic_id: Option<Uuid>,
     attribution: Option<CompletionAttribution>,
+    conversation_position: Option<ConversationPosition>,
     remembered_answers: &crate::question::SessionAnswers,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
 ) -> SessionToolSurface {
@@ -154,6 +156,7 @@ pub(super) async fn session_tool_surface(
                 &config.experimentation,
                 topic_id,
                 attribution,
+                conversation_position,
                 |name| tool_permission_offers(&permissions, &protocol, name),
             )
             .await;
@@ -181,6 +184,10 @@ pub(crate) struct GatewayDispatcherRequest<'a> {
     /// `tool_call`, resolved by the turn from the revision it took at its
     /// start; none when the revision attaches nothing there.
     pub(crate) call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
+    /// Where the conversation stands for the plugin tools of a surface this
+    /// build assembles itself. A `tool_surface` passed in was bound with its
+    /// own position, so this applies only when that field is `None`.
+    pub(crate) conversation_position: Option<ConversationPosition>,
 }
 
 pub(super) struct TurnSandboxBuild {
@@ -1483,6 +1490,7 @@ pub(crate) async fn build_gateway_dispatcher(
         session_id,
         turn_id,
         call_hook,
+        conversation_position,
     } = request;
     #[cfg(test)]
     if state.take_dispatcher_build_failure() {
@@ -1513,6 +1521,7 @@ pub(crate) async fn build_gateway_dispatcher(
                     session_id,
                     turn_id,
                 }),
+                conversation_position,
                 &remembered_answers,
                 browser,
             )
@@ -1662,6 +1671,7 @@ impl DelegatedTools {
         &self,
         session: &swage_storage::Session,
         turn_id: Uuid,
+        conversation_position: Option<ConversationPosition>,
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
@@ -1684,6 +1694,7 @@ impl DelegatedTools {
                         session_id: session.id,
                         turn_id: Some(turn_id),
                     }),
+                    conversation_position,
                     |name| {
                         tool_permission_offers(&self.environment.permissions, &self.protocol, name)
                     },
@@ -1984,9 +1995,11 @@ pub(crate) async fn record_sandbox_setup_failure(
 
 /// The dispatcher's call hook for a turn: the plugin hooks attached at
 /// `tool_call`, in the revision's order, each handed the call with
-/// registered secrets masked and each rewrite recorded to the audit trail
-/// under `session_id`, and the captured revision's steps around tool
-/// dispatch, bound to `turn` when the turn is known.
+/// registered secrets masked and each rewrite or refusal recorded to the
+/// audit trail under `session_id`, and the captured revision's steps around tool
+/// dispatch, bound to `turn` when the turn is known. A call they leave on a
+/// tool other than the one the model chose (`choices`, as the turn's steps
+/// after the model call left it) goes on with registered secrets masked.
 pub(crate) fn call_hook_for(
     state: &AppState,
     hooks: Vec<(
@@ -1996,18 +2009,19 @@ pub(crate) fn call_hook_for(
     session_id: Option<Uuid>,
     graph: &Arc<crate::turn_graph::ActiveGraph>,
     turn: Option<&crate::turn_graph::steps::StepTurn<'_>>,
+    choices: &crate::turn_graph::model_call::ModelChoices,
 ) -> Option<Arc<dyn swage_tool::dispatch::ToolCallHook>> {
     let hooks = (!hooks.is_empty()).then(|| {
         Arc::new(crate::plugin::slot::PluginCallHook::new(
             hooks,
-            Some(crate::plugin::slot::audit_rewrite_recorder(
+            Some(crate::plugin::slot::audit_call_hook_recorder(
                 state.clone(),
                 session_id,
             )),
             state.storage.registered_secret_values(),
         )) as Arc<dyn swage_tool::dispatch::ToolCallHook>
     });
-    match turn {
+    let inner = match turn {
         Some(turn) => crate::turn_graph::tool_dispatch::ToolDispatchSite::for_turn(
             hooks,
             Arc::clone(graph),
@@ -2018,7 +2032,14 @@ pub(crate) fn call_hook_for(
             ),
         ),
         None => hooks,
-    }
+    }?;
+    Some(Arc::new(
+        crate::turn_graph::tool_dispatch::ModelChoiceGuard::new(
+            inner,
+            choices.clone(),
+            state.storage.registered_secret_values(),
+        ),
+    ))
 }
 
 /// The tools the model will be offered on this turn, by name, read before
@@ -2107,7 +2128,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     // A delegated child resolves its hooks when its own session and turn
     // exist, using the same graph revision as its context program.
     let request = if request.call_hook.is_none() && session_id.is_some() {
-        let graph = state.turn_graph.active();
+        let graph = state.turn_graph.served(topic_id).await;
         let provider =
             crate::startup::conversation_completion_provider(state, request.config).await;
         let hooks = crate::plugin::slot::hooks_for_turn(
@@ -2144,16 +2165,20 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
                     graph_revision: graph.revision,
                     provider: &provider,
                     stop: None,
+                    failures: None,
                 })
             }
             _ => None,
         };
+        // No step after a model call precedes an unattended dispatch here,
+        // so the tool each call raises is the model's own.
         let call_hook = call_hook_for(
             state,
             hooks.attached,
             session_id,
             &graph,
             step_turn.as_ref(),
+            &crate::turn_graph::model_call::ModelChoices::default(),
         );
         GatewayDispatcherRequest {
             call_hook,
@@ -2269,6 +2294,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
+                conversation_position: None,
             },
         )
         .await
@@ -2377,6 +2403,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(turn_id),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), turn_id),
@@ -2463,6 +2490,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
+                conversation_position: None,
             },
         )
         .await
@@ -2664,6 +2692,7 @@ mod tests {
                     session_id: Some(session_id),
                     turn_id: Some(turn_id),
                     call_hook: None,
+                    conversation_position: None,
                 },
             )
             .await
@@ -2978,6 +3007,7 @@ mod tests {
                 session_id: None,
                 turn_id: Some(sender_turn),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), sender_turn),
@@ -3029,6 +3059,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), Uuid::new_v4()),

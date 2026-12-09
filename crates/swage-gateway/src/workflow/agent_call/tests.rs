@@ -3223,10 +3223,7 @@ async fn a_worker_call_records_what_it_was_dispatched_with_and_what_it_resolved(
     );
     let resolved = dispatch.attempts.last().expect("attempt record");
     assert!(resolved.model.is_some(), "the resolved model is recorded");
-    assert_eq!(
-        resolved.effort,
-        Some(swage_protocol::client::settings::Effort::Low)
-    );
+    assert_eq!(resolved.effort, None, "the model takes no effort control");
     assert_eq!(resolved.turn_id, call.turn_id);
     assert_eq!(
         call.usage,

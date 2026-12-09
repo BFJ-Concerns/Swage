@@ -22,7 +22,8 @@ use chromiumoxide::cdp::browser_protocol::dom::{
     BackendNodeId, DescribeNodeParams, GetDocumentParams, QuerySelectorParams, ResolveNodeParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, GetFrameTreeParams, NavigateParams,
+    CaptureScreenshotFormat, CaptureScreenshotParams, EventNavigatedWithinDocument, FrameId,
+    GetFrameTreeParams, NavigateParams, SetLifecycleEventsEnabledParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams};
 use chromiumoxide::error::CdpError;
@@ -32,6 +33,7 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::json;
 use swage_core::ToolError;
+use swage_core::secret_masking::mask_record_text;
 use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
@@ -259,9 +261,8 @@ const UNTOLD_REFUSALS: usize = 4;
 
 impl SiteGate {
     /// Keep `stopped` to be told, once per host for each call. Past
-    /// `UNTOLD_REFUSALS` the newest is dropped, except that the running
-    /// call's first refusal takes the oldest's place: it is the one that
-    /// call fails with.
+    /// `UNTOLD_REFUSALS` the newest is dropped. The running call's own
+    /// first refusal has an extra slot so it cannot displace an earlier note.
     fn record_refusal(&mut self, stopped: StoppedNavigation) {
         if self
             .stopped
@@ -270,12 +271,12 @@ impl SiteGate {
         {
             return;
         }
-        if self.stopped.len() >= UNTOLD_REFUSALS {
-            let own = stopped.call.is_some() && stopped.call == self.running;
-            if !own || stopped.call.is_some_and(|call| self.has_refusal(call)) {
-                return;
-            }
-            self.stopped.remove(0);
+        if self.stopped.len() >= UNTOLD_REFUSALS
+            && !stopped
+                .call
+                .is_some_and(|call| self.running == Some(call) && !self.has_refusal(call))
+        {
+            return;
         }
         self.stopped.push(stopped);
     }
@@ -286,13 +287,9 @@ impl SiteGate {
             .any(|stopped| stopped.call == Some(call))
     }
 
-    /// The first refusal belonging to `call`, and every other one not yet
-    /// told; `None` where the call has none, leaving the others for its
-    /// observation.
-    fn take_refusal(
-        &mut self,
-        call: Option<u64>,
-    ) -> Option<(StoppedNavigation, Vec<StoppedNavigation>)> {
+    /// The first refusal belonging to `call`. Other calls' refusals
+    /// stay available for the next observation.
+    fn take_refusal(&mut self, call: Option<u64>) -> Option<StoppedNavigation> {
         let call = call?;
         let first = self
             .stopped
@@ -300,7 +297,7 @@ impl SiteGate {
             .position(|stopped| stopped.call == Some(call))?;
         let own = self.stopped.remove(first);
         self.stopped.retain(|stopped| stopped.call != Some(call));
-        Some((own, std::mem::take(&mut self.stopped)))
+        Some(own)
     }
 }
 
@@ -325,28 +322,25 @@ enum SiteRefusal {
 }
 
 impl StoppedNavigation {
-    /// The call's own refusal, after the notes of any earlier ones.
-    fn into_error(self, tool: &str, earlier: Vec<StoppedNavigation>) -> ToolError {
-        let notes: String = earlier.into_iter().map(StoppedNavigation::note).collect();
+    fn into_error(self, tool: &str) -> ToolError {
         ToolError::ExecutionFailed {
             name: tool.to_string(),
-            message: notes
-                + &match self.refusal {
-                    SiteRefusal::Rejected(reason) => {
-                        format!("{reason}; the page stayed where it was")
-                    }
-                    SiteRefusal::Cancelled => {
-                        format!("the navigation to {} was cancelled", self.host)
-                    }
-                    SiteRefusal::Unanswered => format!(
-                        "nobody answered whether the browser may open {}, so the page stayed where it was",
-                        self.host
-                    ),
-                    SiteRefusal::NoDecision => format!(
-                        "the page tried to go on to {}, which this session has not allowed, and stayed where it was",
-                        self.host
-                    ),
-                },
+            message: match self.refusal {
+                SiteRefusal::Rejected(reason) => {
+                    format!("{reason}; the page stayed where it was")
+                }
+                SiteRefusal::Cancelled => {
+                    format!("the navigation to {} was cancelled", self.host)
+                }
+                SiteRefusal::Unanswered => format!(
+                    "nobody answered whether the browser may open {}, so the page stayed where it was",
+                    self.host
+                ),
+                SiteRefusal::NoDecision => format!(
+                    "the page tried to go on to {}, which this session has not allowed, and stayed where it was",
+                    self.host
+                ),
+            },
         }
     }
 
@@ -401,6 +395,7 @@ impl Drop for CallOnPage {
         if gate.running == Some(self.call) {
             gate.running = None;
             gate.acting = false;
+            gate.stopped.truncate(UNTOLD_REFUSALS);
         }
     }
 }
@@ -728,17 +723,9 @@ impl BrowserTurn {
                     self.refresh_site_settings(page);
                     let _hold = self.install_site_decisions(sites);
                     let url = current_url(&page.page).await?;
-                    let hop = Hop {
-                        gate: Arc::clone(&page.sites),
-                        session_id: self.session_id.clone(),
-                        authorities: Arc::clone(&self.host.sites),
-                    };
-                    if let Some(stopped) = hop.decide(&url).await {
+                    if let Some(stopped) = self.site_hop(page).decide(&url).await {
                         page.refs.clear();
-                        let earlier = std::mem::take(
-                            &mut page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped,
-                        );
-                        return Err(stopped.into_error(tool, earlier));
+                        return Err(stopped.into_error(tool).before_execution());
                     }
                     let _call = matches!(kind, BrowserActionKind::Action)
                         .then(|| CallOnPage::begin(&page.sites, true));
@@ -781,21 +768,31 @@ impl BrowserTurn {
                 };
                 page.release_unfinished_navigation().await;
                 self.refresh_site_settings(page);
-                let host_before = current_url(&page.page)
-                    .await
-                    .ok()
-                    .as_deref()
-                    .and_then(host_of);
+                let url_before = current_url(&page.page).await.ok();
+                let host_before = url_before.as_deref().and_then(host_of);
                 let mut hold = self.install_site_decisions(sites);
                 if let (Some(hold), Some(host)) = (hold.as_mut(), host_before.as_deref()) {
                     hold.keep(host);
                 }
-                let previous_loader = page
+                let previous_frame = page
                     .page
                     .execute(GetFrameTreeParams::default())
                     .await
                     .ok()
-                    .map(|tree| tree.result.frame_tree.frame.loader_id);
+                    .map(|tree| tree.result.frame_tree.frame);
+                let is_fragment_move = parsed.fragment().is_some()
+                    && url_before.as_deref().is_some_and(|before| {
+                        before.split('#').next() == Some(&parsed[..url::Position::AfterQuery])
+                    });
+                // A fragment move may cause no intercepted request, so apply
+                // the same site policy as a read of the current document here.
+                if is_fragment_move
+                    && let Some(stopped) = self.site_hop(page).decide(parsed.as_str()).await
+                {
+                    page.refs.clear();
+                    return Err(stopped.into_error("browser_navigate").before_execution());
+                }
+                let fragment_frame = previous_frame.as_ref().filter(|_| is_fragment_move);
                 let call = CallOnPage::begin(&page.sites, false);
                 let released = {
                     let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
@@ -806,7 +803,7 @@ impl BrowserTurn {
                 // document but brings no new one for the navigation to
                 // finish on, so the refusal, taken below, ends the wait.
                 let went = tokio::select! {
-                    went = page.page.goto(NavigateParams::new(parsed.as_str())) => went.map(drop),
+                    went = page.navigate_and_wait(&parsed, fragment_frame.map(|frame| &frame.id)) => went,
                     () = refused_during(&page.sites, call.call) => {
                         page.release_abandoned_navigation().await;
                         Ok(())
@@ -826,9 +823,9 @@ impl BrowserTurn {
                 // timeout is recovered only when a new document has loaded.
                 let recovered = matches!(went, Err(CdpError::Timeout))
                     && approved
-                    && match &previous_loader {
-                        Some(previous_loader) => {
-                            page.wait_for_approved_document(previous_loader, call.call)
+                    && match &previous_frame {
+                        Some(frame) => {
+                            page.wait_for_approved_document(&frame.loader_id, call.call)
                                 .await
                         }
                         None => false,
@@ -838,9 +835,9 @@ impl BrowserTurn {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take_refusal(Some(call.call));
-                if let Some((stopped, earlier)) = refused {
+                if let Some(stopped) = refused {
                     page.refs.clear();
-                    return Err(stopped.into_error("browser_navigate", earlier));
+                    return Err(stopped.into_error("browser_navigate").after_execution());
                 }
                 if !recovered {
                     went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
@@ -850,8 +847,18 @@ impl BrowserTurn {
                     hold.left_kept(landed.as_deref().and_then(host_of).as_deref());
                 }
                 page.refs.clear();
-                page.masked_backend_nodes.clear();
-                page.masked_selectors.clear();
+                let same_document = match fragment_frame {
+                    Some(frame) => page
+                        .page
+                        .execute(GetFrameTreeParams::default())
+                        .await
+                        .is_ok_and(|tree| tree.result.frame_tree.frame.loader_id == frame.loader_id),
+                    None => false,
+                };
+                if !same_document {
+                    page.masked_backend_nodes.clear();
+                    page.masked_selectors.clear();
+                }
                 self.observe_locked(page, BrowserActionKind::Read).await
             })
             .await
@@ -963,6 +970,8 @@ impl BrowserTurn {
                 && !page.typed_secrets.iter().any(|kept| kept == value)
             {
                 page.typed_secrets.push(value.to_string());
+                page.typed_secrets
+                    .sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
             }
             let quoted_text = serde_json::to_string(text).expect("text serialises");
             if let Some(result) = self
@@ -1329,9 +1338,9 @@ impl BrowserTurn {
             let running = gate.running;
             gate.take_refusal(running)
         };
-        if let Some((stopped, earlier)) = refused {
+        if let Some(stopped) = refused {
             page.refs.clear();
-            return Err(stopped.into_error(tool, earlier));
+            return Err(stopped.into_error(tool).after_execution());
         }
         self.observe_locked(page, BrowserActionKind::Action).await
     }
@@ -1342,20 +1351,22 @@ impl BrowserTurn {
         kind: BrowserActionKind,
     ) -> Result<BrowserObservation, ToolError> {
         page.snapshot_seq += 1;
+        let mut observation = self.observe_page(page, kind).await?;
         let held_back: String =
             std::mem::take(&mut page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped)
                 .into_iter()
                 .map(StoppedNavigation::note)
                 .collect();
-        let observation = self.observe_page(page, kind).await?;
-        Ok(if held_back.is_empty() || observation.output.is_empty() {
-            observation
-        } else {
-            BrowserObservation {
-                output: held_back + &observation.output,
-                ..observation
-            }
-        })
+        if !held_back.is_empty() {
+            observation.output.insert_str(0, &held_back);
+        }
+        // A page can still echo a value after its registration has changed.
+        mask_record_text(&mut observation.title, &page.typed_secrets);
+        mask_record_text(&mut observation.output, &page.typed_secrets);
+        if let Some(full) = observation.full_snapshot.as_mut() {
+            mask_record_text(full, &page.typed_secrets);
+        }
+        Ok(observation)
     }
 
     async fn observe_page(
@@ -1447,6 +1458,14 @@ impl BrowserTurn {
         if gate.configured != self.allow_hosts {
             self.host.forget_sites(&self.session_id);
             gate.configured.clone_from(&self.allow_hosts);
+        }
+    }
+
+    fn site_hop(&self, page: &PageSession) -> Hop {
+        Hop {
+            gate: Arc::clone(&page.sites),
+            session_id: self.session_id.clone(),
+            authorities: Arc::clone(&self.host.sites),
         }
     }
 
@@ -1865,9 +1884,7 @@ impl PageSession {
     /// cannot reach; enabling lifecycle events again has Chromium report the
     /// document's `load` once more.
     async fn release_abandoned_navigation(&self) {
-        use chromiumoxide::cdp::browser_protocol::page::{
-            CreateIsolatedWorldParams, SetLifecycleEventsEnabledParams,
-        };
+        use chromiumoxide::cdp::browser_protocol::page::CreateIsolatedWorldParams;
         use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
         let released = async {
             let frame = self
@@ -1900,6 +1917,43 @@ impl PageSession {
         };
         if let Err(error) = released.await {
             debug!(%error, "a refused navigation could not be released");
+        }
+    }
+
+    async fn navigate_and_wait(
+        &self,
+        url: &Url,
+        fragment_frame: Option<&FrameId>,
+    ) -> Result<(), CdpError> {
+        let navigate = self.page.goto(NavigateParams::new(url.as_str()));
+        let Some(frame) = fragment_frame else {
+            return navigate.await.map(drop);
+        };
+        let mut events = self
+            .page
+            .event_listener::<EventNavigatedWithinDocument>()
+            .await?;
+        // Chromiumoxide clears the frame's load state when navigation starts.
+        // A fragment move has no new load event. Replay the current document's
+        // lifecycle after the browser confirms the move so its wait can finish.
+        let replay_lifecycle = async {
+            while let Some(event) = events.next().await {
+                if &event.frame_id == frame {
+                    if let Err(error) = self
+                        .page
+                        .execute(SetLifecycleEventsEnabledParams::new(true))
+                        .await
+                    {
+                        debug!(%error, "the fragment navigation lifecycle could not be replayed");
+                    }
+                    break;
+                }
+            }
+        };
+        tokio::pin!(navigate);
+        tokio::select! {
+            result = &mut navigate => result.map(drop),
+            () = replay_lifecycle => navigate.await.map(drop),
         }
     }
 
@@ -2884,24 +2938,19 @@ pub(crate) mod tests {
             gate.running = Some(7);
             gate.record_refusal(refused("own.example", Some(7)));
             assert!(gate.has_refusal(7), "the running call's refusal is kept");
-            assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS);
             gate.record_refusal(refused("second.example", Some(7)));
-            assert_eq!(
-                gate.stopped
-                    .iter()
-                    .filter(|kept| kept.call == Some(7))
-                    .count(),
-                1,
-                "one refusal is enough to fail the call"
-            );
+            assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS + 1);
+            assert_eq!(gate.take_refusal(Some(7)).unwrap().host, "own.example");
+            assert_eq!(gate.stopped.len(), super::super::UNTOLD_REFUSALS);
+            assert_eq!(gate.stopped[0].host, "retry.example");
         }
 
         #[tokio::test]
         async fn a_refusal_is_told_to_its_own_call_and_noted_to_any_other() {
             let gate = Arc::new(std::sync::Mutex::new(SiteGate::default()));
-            let refused = |call| StoppedNavigation {
-                url: "http://elsewhere.example/".into(),
-                host: "elsewhere.example".into(),
+            let refused = |host: &str, call| StoppedNavigation {
+                url: format!("http://{host}/"),
+                host: host.into(),
                 refusal: SiteRefusal::Unanswered,
                 call,
             };
@@ -2917,7 +2966,9 @@ pub(crate) mod tests {
             });
             {
                 let mut locked = gate.lock().unwrap();
-                locked.stopped.push(refused(Some(earlier_call)));
+                locked
+                    .stopped
+                    .push(refused("earlier.example", Some(earlier_call)));
                 locked.refused.notify_waiters();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2927,7 +2978,9 @@ pub(crate) mod tests {
             );
             {
                 let mut locked = gate.lock().unwrap();
-                locked.stopped.push(refused(Some(current.call)));
+                locked
+                    .stopped
+                    .push(refused("current.example", Some(current.call)));
                 locked.refused.notify_waiters();
             }
             tokio::time::timeout(Duration::from_secs(1), waiting)
@@ -2935,23 +2988,24 @@ pub(crate) mod tests {
                 .expect("the call's own refusal ends its wait")
                 .unwrap();
 
-            let (own, earlier) = gate
+            let own = gate
                 .lock()
                 .unwrap()
                 .take_refusal(Some(current.call))
                 .expect("the call's own refusal");
             assert_eq!(own.call, Some(current.call));
-            assert_eq!(
-                earlier.len(),
-                1,
-                "the earlier refusal rides along as a note"
+            let error = swage_agent::agent::format_tool_error_for_model(
+                &own.into_error("browser_navigate").after_execution(),
             );
-            let error = own.into_error("browser_navigate", earlier).to_string();
             assert!(
-                error.contains("The page tried to go on to elsewhere.example, nobody answered"),
+                error.contains("nobody answered whether the browser may open current.example"),
                 "{error}"
             );
-            assert!(gate.lock().unwrap().stopped.is_empty());
+            assert!(!error.contains("earlier.example"), "{error}");
+            let locked = gate.lock().unwrap();
+            assert_eq!(locked.stopped.len(), 1);
+            assert_eq!(locked.stopped[0].call, Some(earlier_call));
+            drop(locked);
             drop(current);
             assert_eq!(gate.lock().unwrap().running, None);
         }

@@ -510,6 +510,7 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
                 reads_images: None,
                 effort_parameters: None,
                 supports_tools: None,
+                short_replies: None,
             },
             listed: Default::default(),
             missing_from_listing: false,

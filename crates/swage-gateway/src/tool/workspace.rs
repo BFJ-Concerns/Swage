@@ -274,30 +274,18 @@ pub(crate) fn private_places(ctx: &dyn ToolContext) -> Vec<PrivatePlace> {
         .config_root
         .canonicalize()
         .unwrap_or_else(|_| state.config_root.clone());
-    private_place_paths(state)
+    // Without a home the operator's stores cannot be placed; the data root
+    // still can.
+    let masked = crate::turn::PolicyRoots::from_environment(&state.config_root)
+        .map(|roots| crate::turn::masked_paths(&roots))
+        .unwrap_or_else(|_| vec![data_root.clone()]);
+    masked
         .into_iter()
         .map(|path| PrivatePlace {
             is_data_root: path == data_root,
             path,
         })
         .collect()
-}
-
-/// The paths of the private places of the gateway `state` serves, as the
-/// sandbox masks them.
-pub(crate) fn private_place_paths(state: &crate::state::AppState) -> Vec<PathBuf> {
-    // Without a home the operator's stores cannot be placed; the data root
-    // still can.
-    crate::turn::PolicyRoots::from_environment(&state.config_root)
-        .map(|roots| crate::turn::masked_paths(&roots))
-        .unwrap_or_else(|_| {
-            vec![
-                state
-                    .config_root
-                    .canonicalize()
-                    .unwrap_or_else(|_| state.config_root.clone()),
-            ]
-        })
 }
 
 /// Whether `path`, reached through `root`, is in a private place that root

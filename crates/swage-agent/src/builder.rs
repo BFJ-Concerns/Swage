@@ -24,6 +24,7 @@ pub struct AgentBuilder {
     approval_registrar: Option<ApprovalChannelRegistrar>,
     request_judge: Option<crate::judge::SharedRequestJudge>,
     model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
+    required_step_failure: Option<Arc<std::sync::OnceLock<String>>>,
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
     compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
@@ -42,6 +43,7 @@ impl AgentBuilder {
             approval_registrar: None,
             request_judge: None,
             model_call_steps: None,
+            required_step_failure: None,
             delegation_handler: None,
             context_transfer_config: None,
             compaction_summariser: None,
@@ -103,6 +105,12 @@ impl AgentBuilder {
         self
     }
 
+    /// The reason a step this reply depends on has failed, set by the embedder.
+    pub fn required_step_failure(mut self, failure: Arc<std::sync::OnceLock<String>>) -> Self {
+        self.required_step_failure = Some(failure);
+        self
+    }
+
     pub fn delegation_handler(
         mut self,
         handler: Arc<dyn crate::delegation::DelegationHandler>,
@@ -161,11 +169,11 @@ impl AgentBuilder {
             approval_registrar: self.approval_registrar,
             request_judge: self.request_judge,
             model_call_steps: self.model_call_steps,
+            required_step_failure: self.required_step_failure,
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
             compaction_summariser: self.compaction_summariser,
             records_failure_explanation: self.records_failure_explanation,
-            granted_image_roots: Default::default(),
         })
     }
 }

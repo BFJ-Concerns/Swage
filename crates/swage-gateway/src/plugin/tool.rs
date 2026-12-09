@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::ToolError;
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, ToolDeclaration};
+use swage_protocol::plugin::ConversationPosition;
 use swage_python::NestedToolHost;
 use swage_tool::context::{ToolContext, serialise_tool_context};
 use uuid::Uuid;
@@ -35,6 +36,7 @@ pub struct PluginTool {
     /// turn's dispatcher to answer it.
     calls_tools: bool,
     execution: super::Execution,
+    conversation_position: Option<ConversationPosition>,
 }
 
 impl PluginTool {
@@ -51,6 +53,7 @@ impl PluginTool {
             declaration,
             calls_tools,
             execution,
+            conversation_position: None,
         }
     }
 
@@ -63,13 +66,19 @@ impl PluginTool {
 pub(super) struct BoundTool {
     declaration: ToolDeclaration,
     binding: super::function::FunctionBinding,
+    conversation_position: Option<ConversationPosition>,
 }
 
 impl PluginTool {
-    pub(super) fn bound(self, binding: super::function::FunctionBinding) -> BoundTool {
+    pub(super) fn bound(
+        self,
+        binding: super::function::FunctionBinding,
+        conversation_position: Option<ConversationPosition>,
+    ) -> BoundTool {
         BoundTool {
             declaration: self.declaration,
             binding,
+            conversation_position,
         }
     }
 }
@@ -98,13 +107,14 @@ impl Tool for BoundTool {
             self.name(),
             "a plugin tool runs inside a gateway turn",
         )?;
-        let tool = gateway
+        let mut tool = gateway
             .app_state()
             .and_then(|state| self.binding.tool(&state.plugins))
             .ok_or_else(|| ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
                 message: "The offered tool is unavailable. Try again on the next turn.".to_owned(),
             })?;
+        tool.conversation_position = self.conversation_position;
         tool.execute(params, ctx).await
     }
 }
@@ -198,6 +208,7 @@ impl Tool for PluginTool {
             agent_id: ctx.agent_id().to_owned(),
             call_id: Some(call_id.clone()),
             working_directory: ctx.working_directory().display().to_string(),
+            conversation_position: self.conversation_position,
             reply_request: None,
         };
         let outcome = match &self.execution {

@@ -123,6 +123,7 @@ async fn install_curator(state: &AppState, root: &std::path::Path, script: &str,
             plugin: name.into(),
             mode: HookMode::Observe,
             function: None,
+            placed_by: None,
         });
     }
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -159,6 +160,25 @@ async fn prompt_draws(storage: &SqliteStorage, session_id: Uuid) -> usize {
 
 const DEFINITION_OPENING: &str = "You keep your operator's memory";
 
+/// The visits recorded to the curator slot's body, in the order written.
+async fn curator_visits(storage: &SqliteStorage) -> Vec<Value> {
+    let mut visits: Vec<_> = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.event_kind == "turn_graph_step"
+                && event.metadata["site"] == "curator"
+                && event.metadata["step"]
+                    .get("position")
+                    .is_none_or(|position| position == "body")
+        })
+        .collect();
+    visits.sort_by_key(|event| event.created_at);
+    visits.into_iter().map(|event| event.metadata).collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shipped_curator_runs_the_pass_under_the_definitions_instructions() {
     let root = tempfile::tempdir().unwrap();
@@ -192,6 +212,18 @@ async fn the_shipped_curator_runs_the_pass_under_the_definitions_instructions() 
         curated.metadata["curator"]["served"],
         "plugin memory-curator"
     );
+    let visits = curator_visits(&storage).await;
+    assert_eq!(visits.len(), 1, "{visits:?}");
+    assert_eq!(visits[0]["outcome"], "completed");
+    assert_eq!(visits[0]["implementation"], "plugin memory-curator");
+    assert_eq!(visits[0]["turn_id"], json!(pass.turn_id));
+    assert!(
+        visits[0]["input"]["brief"]
+            .as_str()
+            .is_some_and(|brief| brief.contains("British spelling")),
+        "{visits:?}"
+    );
+    assert_eq!(visits[0]["result"]["reply"], "Updated your profile.");
     let shipped = state
         .plugins
         .summary("memory-curator")
@@ -336,6 +368,16 @@ async fn a_curator_that_ends_before_its_turn_gives_way_to_the_built_in() {
     );
     assert_eq!(pass.reply, "Updated your profile.");
     assert_eq!(pass.entries_written[0].to_string(), "general/profile");
+    let visits = curator_visits(&storage).await;
+    assert_eq!(visits.len(), 1, "{visits:?}");
+    assert_eq!(visits[0]["outcome"], "completed");
+    assert_eq!(visits[0]["implementation"], "builtin");
+    assert!(
+        visits[0]["fallback"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("not today")),
+        "the plugin's throw is recorded as why the built-in served: {visits:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -364,6 +406,21 @@ async fn a_curator_that_fails_after_its_turn_fails_the_pass_and_nothing_reruns_i
         captured.lock().unwrap().len(),
         2,
         "the turn's two rounds ran once"
+    );
+    let visits = curator_visits(&storage).await;
+    assert_eq!(visits.len(), 1, "{visits:?}");
+    assert_eq!(visits[0]["outcome"], "failed");
+    assert!(
+        visits[0]["implementation"]
+            .as_str()
+            .is_some_and(|served| served.starts_with("plugin ")),
+        "{visits:?}"
+    );
+    assert!(
+        visits[0]["failure"]
+            .as_str()
+            .is_some_and(|failure| failure.contains("lost my place")),
+        "{visits:?}"
     );
 }
 
@@ -440,6 +497,15 @@ async fn an_answer_its_turn_contradicts_fails_the_pass() {
         .filter(|event| event.event_kind == "memory_curated")
         .count();
     assert_eq!(curated, 0, "a contradicted pass is not recorded as curated");
+    let visits = curator_visits(&storage).await;
+    assert_eq!(visits.len(), 1, "{visits:?}");
+    assert_eq!(visits[0]["outcome"], "failed");
+    assert!(
+        visits[0]["failure"]
+            .as_str()
+            .is_some_and(|failure| failure.contains("does not match the pass")),
+        "{visits:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -642,7 +708,7 @@ async fn a_pass_whose_curator_plugin_was_switched_off_after_admission_fails() {
         .await
         .unwrap();
 
-    let failed = run_curator_turn(&state, curator_session_id, "Read this.".into())
+    let failed = run_curator_turn(&state, curator_session_id, "Read this.".into(), None)
         .await
         .expect_err("the pass does not run");
 

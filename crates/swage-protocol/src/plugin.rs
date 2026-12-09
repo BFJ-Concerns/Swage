@@ -117,6 +117,16 @@ pub struct ContextProgramOutput {
 /// The environment variable that names the socket the process connects to.
 pub const PLUGIN_SOCKET_ENV: &str = "SWAGE_PLUGIN_SOCKET";
 
+/// The selected branch at the start of the turn a plugin serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationPosition {
+    /// Earlier assistant replies retained on the branch.
+    pub prior_assistant_replies: u32,
+    /// Earlier retained turns whose recorded history compaction removed messages.
+    pub prior_compacted_turns: u32,
+}
+
 /// Where a tool call comes from, as the plugin's handler sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +136,10 @@ pub struct PluginCallContext {
     pub agent_id: String,
     pub call_id: Option<String>,
     pub working_directory: String,
+    /// The stored branch position, present for conversation calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub conversation_position: Option<ConversationPosition>,
     /// Present only on this plugin's hooks, slots and steps in a reply one of
     /// its own reply controls started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +170,10 @@ pub struct PluginProcessCallContext {
     pub agent_id: String,
     pub call_id: Option<String>,
     pub working_directory: String,
+    /// The stored branch position, present for conversation calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub conversation_position: Option<ConversationPosition>,
 }
 
 impl From<&PluginCallContext> for PluginProcessCallContext {
@@ -165,6 +183,7 @@ impl From<&PluginCallContext> for PluginProcessCallContext {
             agent_id: context.agent_id.clone(),
             call_id: context.call_id.clone(),
             working_directory: context.working_directory.clone(),
+            conversation_position: context.conversation_position,
         }
     }
 }
@@ -200,6 +219,8 @@ pub enum PluginProcessStopReason {
     GatewayStopping,
     /// A newer revision of the plugin was installed.
     Superseded,
+    /// The plugin was removed from the installation.
+    Removed,
     /// The session's turns now place processes under another boundary — a
     /// sandbox switched on or off, or a different filesystem policy — so
     /// the process is started again under the new one.

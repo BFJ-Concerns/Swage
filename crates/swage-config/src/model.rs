@@ -610,8 +610,12 @@ impl ProviderRoute<'_> {
             model: self.model_key.to_owned(),
             accepts_supplied_reasoning: self
                 .model
-                .accepts_supplied_reasoning(&self.endpoint.protocol),
-            drops_earlier_reasoning: self.model.drops_earlier_reasoning(&self.endpoint.protocol),
+                .accepts_supplied_reasoning(&self.endpoint.protocol)
+                .into(),
+            drops_earlier_reasoning: self
+                .model
+                .drops_earlier_reasoning(&self.endpoint.protocol)
+                .into(),
             reads_images: self.model.reads_images(&self.endpoint.protocol),
             supports_tools: self.model.supports_tools(&self.endpoint.protocol),
         }
@@ -622,7 +626,7 @@ impl ModelEndpointConfig {
     /// Whether this model takes reasoning a plugin's step supplies on an
     /// assistant message when `protocol` serves it: the model's own
     /// setting, or, where it sets none, the protocol's default.
-    pub fn accepts_supplied_reasoning(&self, protocol: &Protocol) -> ModelAnswer {
+    pub fn accepts_supplied_reasoning(&self, protocol: &Protocol) -> SettledAnswer {
         settled(
             self.capabilities.accepts_supplied_reasoning,
             None,
@@ -633,7 +637,7 @@ impl ModelEndpointConfig {
     /// Whether this model's provider drops reasoning from replies before
     /// the latest user message when `protocol` serves it: the model's own
     /// setting, or, where it sets none, the protocol's default.
-    pub fn drops_earlier_reasoning(&self, protocol: &Protocol) -> ModelAnswer {
+    pub fn drops_earlier_reasoning(&self, protocol: &Protocol) -> SettledAnswer {
         settled(
             self.capabilities.drops_earlier_reasoning,
             None,
@@ -662,6 +666,7 @@ impl ModelEndpointConfig {
             self.listed.reads_images,
             default,
         )
+        .into()
     }
 
     /// Whether this model takes tools when `protocol` serves it: the
@@ -673,32 +678,127 @@ impl ModelEndpointConfig {
             self.listed.supports_tools,
             protocol.supports_tools(),
         )
+        .into()
+    }
+
+    /// Whether requests ask this model for short replies when `provider`
+    /// serves it: the model's own setting, or, where it sets none, what is
+    /// known of the model on that provider's endpoint.
+    pub fn asks_for_short_replies(&self, provider: &ProviderEndpointConfig) -> SettledAnswer {
+        settled(
+            self.capabilities.short_replies,
+            None,
+            short_replies_default(provider, &self.model_id),
+        )
+    }
+}
+
+/// Whether `model_id` on `provider` is asked for short replies when its
+/// settings say nothing, and what that rests on. Only OpenAI's own
+/// Responses endpoint is known to take the preference, and there every GPT
+/// model from GPT-5 on takes it except the chat-tuned ones.
+fn short_replies_default(
+    provider: &ProviderEndpointConfig,
+    model_id: &str,
+) -> (bool, &'static str) {
+    if provider.protocol != Protocol::OpenAiResponses {
+        return (
+            false,
+            "only the OpenAI Responses API is known to take a reply-length preference",
+        );
+    }
+    if endpoint_host(provider.request_base_url()) != Some("api.openai.com") {
+        return (
+            false,
+            "an endpoint other than OpenAI's own may refuse the Responses API's \
+             reply-length preference",
+        );
+    }
+    let model = model_id.trim().to_ascii_lowercase();
+    if gpt_generation(&model).is_some_and(|generation| generation >= 5) && !model.contains("-chat")
+    {
+        (
+            true,
+            "OpenAI's GPT models from GPT-5 on take a low-verbosity preference on its own \
+             endpoint",
+        )
+    } else {
+        (
+            false,
+            "OpenAI's chat-tuned models and those before GPT-5 refuse a verbosity other than \
+             medium",
+        )
+    }
+}
+
+/// The host `base_url` names, without scheme, credentials or port.
+fn endpoint_host(base_url: &str) -> Option<&str> {
+    let (_, rest) = base_url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    host.split(':').next().filter(|host| !host.is_empty())
+}
+
+/// The generation a `gpt-<n>…` model id names (`5` for `gpt-5.6-luna`).
+fn gpt_generation(model: &str) -> Option<u32> {
+    let rest = model.strip_prefix("gpt-")?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
+}
+
+/// One of the answers a model gives about how it is served, and what
+/// decides it: the model's own setting, what its provider's listing
+/// declares, or the default where neither says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettledAnswer {
+    pub answer: bool,
+    pub source: CapabilitySource,
+    /// What the default rests on, kept whichever decides.
+    grounds: &'static str,
+}
+
+impl SettledAnswer {
+    /// Why the answer is what it is, in words a plugin's author reads.
+    pub fn why(&self) -> String {
+        match self.source {
+            CapabilitySource::Model => "This model's settings say so.".to_owned(),
+            CapabilitySource::Listing => "Its provider's model listing says so.".to_owned(),
+            CapabilitySource::ProtocolDefault => {
+                format!("The default for its provider's protocol: {}.", self.grounds)
+            }
+        }
+    }
+}
+
+impl From<SettledAnswer> for ModelAnswer {
+    fn from(settled: SettledAnswer) -> Self {
+        Self {
+            answer: settled.answer,
+            source: settled.source,
+            why: settled.why(),
+        }
     }
 }
 
 fn settled(
     setting: Option<bool>,
     listed: Option<bool>,
-    (default, grounds): (bool, &str),
-) -> ModelAnswer {
+    (default, grounds): (bool, &'static str),
+) -> SettledAnswer {
     match Sourced::first(setting, listed) {
-        Some(Sourced {
-            value: answer,
-            source: source @ CapabilitySource::Model,
-        }) => ModelAnswer {
-            answer,
+        Some(Sourced { value, source }) => SettledAnswer {
+            answer: value,
             source,
-            why: "This model's settings say so.".to_owned(),
+            grounds,
         },
-        Some(Sourced { value: answer, .. }) => ModelAnswer {
-            answer,
-            source: CapabilitySource::Listing,
-            why: "Its provider's model listing says so.".to_owned(),
-        },
-        None => ModelAnswer {
+        None => SettledAnswer {
             answer: default,
             source: CapabilitySource::ProtocolDefault,
-            why: format!("The default for its provider's protocol: {grounds}."),
+            grounds,
         },
     }
 }
@@ -1259,6 +1359,69 @@ mod tests {
         }
     }
 
+    /// Unset, only GPT models from GPT-5 on, other than the chat-tuned
+    /// ones, are asked for short replies, and only on OpenAI's own Responses
+    /// endpoint; a model's own setting stands anywhere.
+    #[test]
+    fn short_replies_default_by_model_and_endpoint_and_a_setting_overrides_them() {
+        let responses = |base_url: Option<&str>| ProviderEndpointConfig {
+            protocol: Protocol::OpenAiResponses,
+            base_url: base_url.map(str::to_owned),
+            ..ProviderEndpointConfig::default()
+        };
+        let model = |model_id: &str, short_replies| ModelEndpointConfig {
+            model_id: model_id.into(),
+            capabilities: ModelCapabilitiesConfig {
+                short_replies,
+                ..ModelCapabilitiesConfig::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let openai = responses(None);
+        for (model_id, asked) in [
+            ("gpt-5", true),
+            ("gpt-5-mini", true),
+            ("gpt-5-2025-08-07", true),
+            ("gpt-5.6-luna", true),
+            ("GPT-6.2-sol", true),
+            ("gpt-5-chat-latest", false),
+            ("gpt-4.1-mini", false),
+            ("o3", false),
+        ] {
+            let answer = model(model_id, None).asks_for_short_replies(&openai);
+            assert_eq!(answer.answer, asked, "{model_id}");
+            assert!(answer.why().starts_with("The default"), "{model_id}");
+        }
+        for elsewhere in [
+            responses(Some("https://gateway.example/v1")),
+            responses(Some("http://api.openai.com.example:8080/v1")),
+            ProviderEndpointConfig {
+                protocol: Protocol::OpenAi,
+                ..ProviderEndpointConfig::default()
+            },
+        ] {
+            assert!(
+                !model("gpt-5", None)
+                    .asks_for_short_replies(&elsewhere)
+                    .answer
+            );
+            let set = model("gpt-5", Some(true)).asks_for_short_replies(&elsewhere);
+            assert!(set.answer);
+            assert_eq!(set.why(), "This model's settings say so.");
+        }
+        let openai_with_port = responses(Some("https://user@api.openai.com:443/v1"));
+        assert!(
+            model("gpt-5", None)
+                .asks_for_short_replies(&openai_with_port)
+                .answer
+        );
+        assert!(
+            !model("gpt-5", Some(false))
+                .asks_for_short_replies(&openai)
+                .answer
+        );
+    }
+
     /// Unset, only a Chat Completions model takes supplied reasoning and
     /// only an Anthropic model keeps earlier reasoning; a model's own
     /// setting stands on any protocol, and each answer says which it is.
@@ -1280,10 +1443,10 @@ mod tests {
             assert_eq!(dropped.answer, drops, "{protocol:?}");
             assert!(
                 accepted
-                    .why
+                    .why()
                     .starts_with("The default for its provider's protocol: "),
                 "{protocol:?}: {}",
-                accepted.why
+                accepted.why()
             );
         }
 
@@ -1298,7 +1461,7 @@ mod tests {
         for protocol in [Protocol::Anthropic, Protocol::Plugin] {
             let accepted = set.accepts_supplied_reasoning(&protocol);
             assert!(accepted.answer, "{protocol:?}");
-            assert_eq!(accepted.why, "This model's settings say so.");
+            assert_eq!(accepted.why(), "This model's settings say so.");
             assert!(
                 !set.drops_earlier_reasoning(&protocol).answer,
                 "{protocol:?}"

@@ -2653,6 +2653,7 @@ message_ttl_secs = 86400
                     reads_images: None,
                     effort_parameters: None,
                     supports_tools: None,
+                    short_replies: None,
                 },
                 ..Default::default()
             },

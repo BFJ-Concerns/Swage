@@ -412,6 +412,12 @@ pub struct MessageView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub failure_message: Option<String>,
+    /// The reasons of failed steps whose caller asked for them to be
+    /// reported. Each site falls back as it does for any failure; where that
+    /// fallback is to fail, the turn fails too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub step_failure_notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

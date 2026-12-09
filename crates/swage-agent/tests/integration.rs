@@ -2530,7 +2530,9 @@ async fn native_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
     }
 }
 
-/// Saves a screenshot each call and names it in its result's `images`.
+/// Saves a screenshot each call among the tool output and names it in its
+/// result's `images` as the host records a saved copy: by absolute path,
+/// with its kind and size.
 struct ScreenshotTool {
     directory: std::path::PathBuf,
     calls: AtomicUsize,
@@ -2560,9 +2562,14 @@ impl Tool for ScreenshotTool {
         png.extend(1000_u32.to_be_bytes());
         png.extend(750_u32.to_be_bytes());
         png.extend([call as u8; 8]);
-        let name = format!("shot-{call}.png");
-        std::fs::write(self.directory.join(&name), png).expect("screenshot written");
-        Ok(json!({"page": call, "images": [{"path": name}]}))
+        let path = self.directory.join(format!("shot-{call}.png"));
+        std::fs::write(&path, png).expect("screenshot written");
+        Ok(json!({"page": call, "images": [{
+            "path": path.to_string_lossy(),
+            "media_type": "image/png",
+            "width": 1000,
+            "height": 750,
+        }]}))
     }
 }
 
@@ -2572,7 +2579,9 @@ async fn screenshot_turn(
 ) -> (Vec<CompletionRequest>, std::path::PathBuf) {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
     let workspace = tempfile::tempdir().expect("workspace");
-    let directory = workspace.path().canonicalize().expect("workspace path");
+    let root = workspace.path().canonicalize().expect("workspace path");
+    let directory = root.join(swage_tool::context::TOOL_OUTPUT_ROOT);
+    std::fs::create_dir_all(&directory).expect("tool output");
     let call = |id: &str| {
         vec![
             StreamChunk::ToolUse {
@@ -2601,7 +2610,7 @@ async fn screenshot_turn(
         directory: directory.clone(),
         calls: AtomicUsize::new(0),
     });
-    let mut config = AgentConfig::new("agent-a").with_workspace(&directory, vec![]);
+    let mut config = AgentConfig::new("agent-a").with_workspace(&root, vec![]);
     config.recent_result_images = recent_result_images;
     config.reads_images = reads_images;
     let agent = AgentBuilder::new()
@@ -2620,8 +2629,8 @@ async fn screenshot_turn(
         .await
         .expect("turn completes");
 
-    // The stored record names each image by the absolute path it is read
-    // from, with its kind and size.
+    // The stored record names each image by its saved copy, with its kind
+    // and size.
     let calls = storage
         .list_tool_calls_by_turn(outbound.turn_id)
         .await
