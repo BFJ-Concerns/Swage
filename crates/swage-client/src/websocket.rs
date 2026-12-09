@@ -548,7 +548,8 @@ mod tests {
         assert_eq!(
             subject,
             swage_protocol::client::question::QuestionSubject::ToolCall {
-                tool: "shell".to_string()
+                tool: "shell".to_string(),
+                action: None,
             }
         );
         assert_eq!(

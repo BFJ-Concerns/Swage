@@ -12,13 +12,20 @@ const REACH: Record<Exclude<AnswerScope, "once">, string> = {
   everywhere: "everywhere",
 };
 
+/** What a question about a tool call names: the tool, and where the tool is
+ *  asked about one action at a time, the action the answer is for. */
+function toolCallWords(subject: Extract<QuestionSubject, { kind: "tool_call" }>): string {
+  if (subject.action == null) return subject.tool;
+  return subject.action === "" ? `${subject.tool} with no action named` : `${subject.tool} ${subject.action}`;
+}
+
 /** The card's button for allowing `subject` with `scope`. */
 export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string {
   if (scope === "once") return subject.kind === "unrestricted" ? "Switch" : "Allow once";
   const reach = REACH[scope];
   switch (subject.kind) {
     case "tool_call":
-      return `Allow ${subject.tool} ${reach}`;
+      return `Allow ${toolCallWords(subject)} ${reach}`;
     case "location":
       return `Allow ${subject.access === "write" ? "writing" : "reading"} here ${reach}`;
     case "site":
@@ -34,7 +41,7 @@ export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string
 export function allowedWords(subject: QuestionSubject): string {
   switch (subject.kind) {
     case "tool_call":
-      return `Run ${subject.tool}`;
+      return `Run ${toolCallWords(subject)}`;
     case "location":
       return `${subject.access === "write" ? "Read and write" : "Read"} ${subject.path}`;
     case "site":

@@ -61,8 +61,8 @@ pub(crate) fn tool_result_image_request() -> CompletionRequest {
     messages.extend(swage_core::build_tool_round_messages(
         &[swage_core::ToolCall {
             call_id: "call-1".into(),
-            name: "browser_click".into(),
-            arguments: serde_json::json!({"ref": "e1"}),
+            name: "browser_act".into(),
+            arguments: serde_json::json!({"action": "click", "ref": "e1"}),
         }],
         &[swage_core::ToolResult {
             call_id: "call-1".into(),

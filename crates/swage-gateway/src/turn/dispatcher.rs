@@ -145,8 +145,14 @@ pub(super) async fn session_tool_surface(
         .as_ref()
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
     {
-        let permissions =
-            build_permission_config(config, &state.active_config(), remembered_answers);
+        // The plugin tools this decides on are not registered yet, and a
+        // plugin's tool is asked about as a whole.
+        let permissions = build_permission_config(
+            config,
+            &state.active_config(),
+            remembered_answers,
+            &registry,
+        );
         let protocol = config.default_provider_protocol();
         state
             .plugins
@@ -1502,7 +1508,6 @@ pub(crate) async fn build_gateway_dispatcher(
     let remembered_answers =
         crate::question::SessionAnswers::load(state, session_id, topic_id).await;
     let install_config = state.active_config();
-    let permissions = build_permission_config(config, &install_config, &remembered_answers);
 
     let SessionToolSurface {
         registry,
@@ -1528,6 +1533,10 @@ pub(crate) async fn build_gateway_dispatcher(
             .await
         }
     };
+    // Built once the turn's tools are known: a tool asked about action by
+    // action keeps its configured review whatever is remembered.
+    let permissions =
+        build_permission_config(config, &install_config, &remembered_answers, &registry);
     // Where the person has put sandboxed commands behind the recording
     // proxy, what they may reach and the record of it: the listed hosts,
     // then the judge, every attempt an audit event of this session and
@@ -2067,7 +2076,8 @@ pub(crate) fn turn_offered_tools(
     if super::runtime_launch::tools_withheld(config).is_some() {
         return swage_tool::registry::OfferedTools::default();
     }
-    let permissions = build_permission_config(config, &state.active_config(), remembered_answers);
+    let permissions =
+        build_permission_config(config, &state.active_config(), remembered_answers, registry);
     let protocol = config.default_provider_protocol();
     let filter = build_gateway_advertisement_filter(device, agent_config);
     let names = registry

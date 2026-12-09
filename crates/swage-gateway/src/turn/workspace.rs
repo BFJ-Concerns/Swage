@@ -3,7 +3,7 @@ use super::{
     ToolRequireApprovalEntry, Uuid,
 };
 use crate::turn::managed_scratch_workspace;
-use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+use swage_protocol::client::question::LocationAccess;
 pub(crate) use swage_tool::filesystem_authority::WorkspacePathAccess as TrustedWorkspacePath;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -422,12 +422,17 @@ pub(crate) fn session_policy(
 }
 
 /// The permission configuration a turn's dispatcher runs under. A tool the
-/// person has already allowed for this session leaves the approval list, so
-/// its calls run without a question.
+/// person has already allowed as a whole for this session leaves the
+/// approval list, so its calls run without a question. `tools` says which
+/// tools are asked about action by action: such a tool stays on the list
+/// whatever is remembered, and each of its calls is weighed against the
+/// answers once its action is known
+/// (`SessionAnswers::cover_every_call_of`).
 pub(super) fn build_permission_config(
     config: &swage_config::ResolvedConfig,
     install_config: &swage_config::ResolvedConfig,
     answers: &crate::question::SessionAnswers,
+    tools: &swage_tool::registry::ToolRegistry,
 ) -> PermissionConfig {
     let policy = session_policy(config, install_config);
 
@@ -456,9 +461,7 @@ pub(super) fn build_permission_config(
             .into_iter()
             .filter(|entry| {
                 swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()
-                    && !answers.cover(&QuestionSubject::ToolCall {
-                        tool: entry.tool_name.clone(),
-                    })
+                    && !answers.cover_every_call_of(&entry.tool_name, tools)
             })
             .collect();
     }

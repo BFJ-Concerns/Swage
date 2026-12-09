@@ -1,4 +1,4 @@
-use swage_protocol::client::question::{QuestionPlace, RememberedFor};
+use swage_protocol::client::question::{QuestionPlace, QuestionSubject, RememberedFor};
 
 use super::*;
 
@@ -67,7 +67,76 @@ fn gateway_advertisement_filter_keeps_remote_capability_with_matching_workspace(
 /// Convenience for invoking the private build_permission_config from tests
 /// without having to repeat the full ResolvedConfig wiring.
 fn build_permission_config_for_test(config: &swage_config::ResolvedConfig) -> PermissionConfig {
-    build_permission_config(config, config, &crate::question::SessionAnswers::default())
+    build_permission_config(
+        config,
+        config,
+        &crate::question::SessionAnswers::default(),
+        &swage_tool::registry::ToolRegistry::new(),
+    )
+}
+
+/// A tool asked about one action at a time, as a tool acting on a page is.
+struct PageActTool;
+
+#[async_trait::async_trait]
+impl Tool for PageActTool {
+    fn name(&self) -> &str {
+        "page_act"
+    }
+    fn description(&self) -> &str {
+        "Acts on the page."
+    }
+    fn approval_action_argument(&self) -> Option<&'static str> {
+        Some("action")
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+#[test]
+fn a_tool_asked_about_by_action_keeps_its_review_whatever_is_remembered_under_its_name() {
+    let place = QuestionPlace {
+        session_id: Uuid::new_v4(),
+        topic_id: None,
+    };
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::Simple(
+            "page_act".into(),
+        )];
+    let mut tools = swage_tool::registry::ToolRegistry::new();
+    tools.register(Arc::new(PageActTool)).expect("registered");
+    let reviews_with = |subject| {
+        build_permission_config(
+            &config,
+            &config,
+            &answers_at(&place, subject, RememberedFor::Everywhere),
+            &tools,
+        )
+        .require_approval
+        .len()
+    };
+
+    // An answer for the whole tool lifts nothing: no call of this tool is
+    // asked about as a whole.
+    assert_eq!(reviews_with(tool_question("page_act")), 1);
+    // Nor does an answer for one action, before a call names its action:
+    // the call's own subject is weighed where the call is held.
+    assert_eq!(
+        reviews_with(QuestionSubject::ToolCall {
+            tool: "page_act".into(),
+            action: Some("click".into()),
+        }),
+        1
+    );
 }
 
 #[test]
@@ -90,6 +159,7 @@ fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
             &config,
             &config,
             &answers_at(&place, tool_question("file_write"), remembered_for),
+            &swage_tool::registry::ToolRegistry::new(),
         )
     };
 
@@ -125,6 +195,7 @@ fn a_tool_allowed_for_a_session_is_asked_about_in_every_other_session() {
             &config,
             &config,
             &answers_at(&place, tool_question("file_write"), remembered_for),
+            &swage_tool::registry::ToolRegistry::new(),
         )
     };
 
@@ -156,6 +227,7 @@ fn allowing_a_location_leaves_every_tool_gate_in_place() {
             location_question(std::path::Path::new("/srv/data"), LocationAccess::Read),
             RememberedFor::Everywhere,
         ),
+        &swage_tool::registry::ToolRegistry::new(),
     );
 
     assert_eq!(permissions.require_approval.len(), 1);

@@ -620,6 +620,7 @@ mod tests {
             agent_id: "test-agent".to_string(),
             subject: QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
+                action: None,
             },
             offered: vec![AnswerScope::Once, AnswerScope::Session],
             tool_name: Some("shell".to_string()),

@@ -8,7 +8,9 @@ use swage_core::ToolError;
 use swage_core::secret_masking::{mask_json_strings, mask_record_text};
 use swage_storage::NewAuditEvent;
 use swage_tool::context::ToolContext;
+use swage_tool::normalisation::without_ignored_arguments;
 use swage_tool::question::QuestionError;
+use swage_tool::session_policy::CallEffect;
 use tokio::io::AsyncWriteExt;
 
 use crate::browser::{
@@ -19,16 +21,15 @@ use crate::tool::Tool;
 use crate::tool::workspace::{create_tool_output_artifact, tool_output_artifact_path};
 use crate::tool_executor::GatewayToolContext;
 
+mod act_definition;
+
 const TEXT_SECRET_KEYS: &[&str] = &["text"];
 
 pub fn browser_tools(browser: Option<Arc<BrowserTurn>>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(BrowserNavigateTool::new(browser.clone())),
         Arc::new(BrowserSnapshotTool::new(browser.clone())),
-        Arc::new(BrowserClickTool::new(browser.clone())),
-        Arc::new(BrowserTypeTool::new(browser.clone())),
-        Arc::new(BrowserSelectTool::new(browser.clone())),
-        Arc::new(BrowserScrollTool::new(browser)),
+        Arc::new(BrowserActTool { browser }),
     ]
 }
 
@@ -66,14 +67,14 @@ impl Tool for BrowserNavigateTool {
     fn description(&self) -> &str {
         "Open a web page in the platform's browser and return a snapshot of it. A snapshot \
          is a text outline of what the page shows: its elements with their roles, names and \
-         states, each one that can be acted on carrying a ref, which the other `browser_*` \
-         tools take. The result also gives the page's `url` and `title`. An outline too long \
+         states, each one that can be acted on carrying a ref, which `browser_act` takes to \
+         act on it. The result also gives the page's `url` and `title`. An outline too long \
          to return whole is cut, and `full_snapshot` then names a file holding all of it, \
          which `file_read` opens. The browser keeps its logins from one session to the next, \
          so a site the operator has signed in to opens signed in. A snapshot says only what \
          an outline can: what an image shows, and anything drawn on a canvas, is not in it. \
-         The tools that act on a page can also return a screenshot of it under `images`, \
-         naming the file it is saved in. For a page that needs no login, script or \
+         `browser_act` can also return a screenshot of the page under `images`, naming the \
+         file it is saved in. For a page that needs no login, script or \
          interaction, `url_fetch` is lighter."
     }
 
@@ -337,84 +338,38 @@ impl Tool for BrowserSnapshotTool {
     }
 }
 
-struct BrowserClickTool {
+struct BrowserActTool {
     browser: Option<Arc<BrowserTurn>>,
 }
 
-impl BrowserClickTool {
-    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
-        Self { browser }
-    }
-}
-
 #[async_trait]
-impl Tool for BrowserClickTool {
+impl Tool for BrowserActTool {
     fn name(&self) -> &str {
-        "browser_click"
+        act_definition::NAME
     }
 
     fn description(&self) -> &str {
-        "Click an element of the current page, named by its ref, and return a snapshot of \
-         the page as the click left it. A click acts on the site as the signed-in operator \
-         would: it can submit, send, buy or delete, and nothing here undoes it."
+        act_definition::DESCRIPTION
     }
 
     fn parameters(&self) -> Value {
-        ref_schema()
+        act_definition::parameters()
     }
 
-    fn requires_device_execution(&self) -> bool {
-        true
+    fn normalise_call(&self, params: Value) -> Value {
+        without_ignored_arguments(params, "action", act_definition::IGNORED)
     }
 
-    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let reference = string_param(&params, "ref", self.name())?;
-        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
-        let (observation, audit) =
-            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
-                browser.click_with_sites(reference, sites).await
-            })
-            .await?;
-        finish_action_call(self.name(), ctx, &browser, observation, audit).await
-    }
-}
-
-struct BrowserTypeTool {
-    browser: Option<Arc<BrowserTurn>>,
-}
-
-impl BrowserTypeTool {
-    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
-        Self { browser }
-    }
-}
-
-#[async_trait]
-impl Tool for BrowserTypeTool {
-    fn name(&self) -> &str {
-        "browser_type"
+    fn approval_action_argument(&self) -> Option<&'static str> {
+        Some("action")
     }
 
-    fn description(&self) -> &str {
-        "Enter text in a field of the current page, named by its ref, and return a snapshot \
-         of the page afterwards. The text takes the place of whatever the field holds, or, \
-         with `replace` false, is added to the end of it. With `submit` the form the field \
-         belongs to is then submitted. `text` may be a registered secret's \
-         reference in place of a value: the secret's value is then what is entered, and it \
-         is kept out of the conversation, the record and the snapshots that follow."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ref": {"type": "string", "description": "The element's ref, taken from the most recent snapshot. Every `browser_*` call returns a new snapshot with new refs, and a ref from an earlier one is refused, since the element it named may no longer be there."},
-                "text": {"type": "string", "description": "The text to enter, or a registered secret's reference to enter that secret's value."},
-                "submit": {"type": "boolean", "default": false, "description": "Once the text is entered, submit the form the field belongs to, as pressing Enter in the field would."},
-                "replace": {"type": "boolean", "default": true, "description": "`true`, the default, makes the text the field's whole value. `false` keeps what the field already holds and adds the text to the end of it."}
-            },
-            "required": ["ref", "text"]
-        })
+    fn effect(&self, params: &Value) -> CallEffect {
+        if params.get("action").and_then(Value::as_str) == Some("scroll") {
+            CallEffect::Observe
+        } else {
+            CallEffect::Act
+        }
     }
 
     fn device_secret_keys(&self) -> &[&str] {
@@ -426,152 +381,87 @@ impl Tool for BrowserTypeTool {
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let reference = string_param(&params, "ref", self.name())?;
-        let text = string_param(&params, "text", self.name())?;
-        let submit = params
-            .get("submit")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let replace = params
-            .get("replace")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let typed = if ctx
-            .as_any()
-            .downcast_ref::<GatewayToolContext>()
-            .is_some_and(|gateway| gateway.is_resolved_secret(text))
-        {
-            TypedText::Secret(text)
-        } else {
-            TypedText::Plain(text)
-        };
-        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
-        let (observation, audit) =
-            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
-                browser
-                    .type_text_with_sites(reference, typed, replace, submit, sites)
-                    .await
-            })
-            .await?;
-        finish_action_call(self.name(), ctx, &browser, observation, audit).await
-    }
-}
-
-struct BrowserSelectTool {
-    browser: Option<Arc<BrowserTurn>>,
-}
-
-impl BrowserSelectTool {
-    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
-        Self { browser }
-    }
-}
-
-#[async_trait]
-impl Tool for BrowserSelectTool {
-    fn name(&self) -> &str {
-        "browser_select"
-    }
-
-    fn description(&self) -> &str {
-        "Choose an option in a dropdown or list box of the current page, named by its ref, \
-         and return a snapshot of the page afterwards. The option is matched exactly, by its \
-         label or by its value, and one that matches neither fails the call saying so."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ref": {"type": "string", "description": "The element's ref, taken from the most recent snapshot. Every `browser_*` call returns a new snapshot with new refs, and a ref from an earlier one is refused, since the element it named may no longer be there."},
-                "value": {"type": "string", "description": "The option to choose: its label as the snapshot shows it, or its underlying value."}
-            },
-            "required": ["ref", "value"]
-        })
-    }
-
-    fn requires_device_execution(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let reference = string_param(&params, "ref", self.name())?;
-        let value = string_param(&params, "value", self.name())?;
-        let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
-        let (observation, audit) =
-            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
-                browser.select_with_sites(reference, value, sites).await
-            })
-            .await?;
-        finish_action_call(self.name(), ctx, &browser, observation, audit).await
-    }
-}
-
-struct BrowserScrollTool {
-    browser: Option<Arc<BrowserTurn>>,
-}
-
-impl BrowserScrollTool {
-    fn new(browser: Option<Arc<BrowserTurn>>) -> Self {
-        Self { browser }
-    }
-}
-
-#[async_trait]
-impl Tool for BrowserScrollTool {
-    fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
-        swage_tool::session_policy::CallEffect::Observe
-    }
-
-    fn name(&self) -> &str {
-        "browser_scroll"
-    }
-
-    fn description(&self) -> &str {
-        "Scroll the current page and return a snapshot of it afterwards: most of a screen \
-         `up` or `down`, or to the element a ref names. Give `direction` or `ref`; given \
-         both, the ref decides. Scrolling matters on a page that loads more of its content \
-         as it is scrolled."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "direction": {"type": "string", "enum": ["up", "down"], "description": "Which way to scroll, by most of a screen."},
-                "ref": {"type": "string", "description": "An element to bring into view, in place of a direction. The element's ref, taken from the most recent snapshot. Every `browser_*` call returns a new snapshot with new refs, and a ref from an earlier one is refused, since the element it named may no longer be there."}
-            }
-        })
-    }
-
-    fn requires_device_execution(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        if params.get("ref").is_some_and(|value| {
-            !value.is_null() && value.as_str().is_none_or(|text| text.trim().is_empty())
-        }) {
+        let action = string_param(&params, "action", self.name())?;
+        let reference = params.get("ref").and_then(Value::as_str);
+        if action == "scroll" && reference.is_some_and(|text| text.trim().is_empty()) {
             return Err(ToolError::InvalidParameters {
                 name: self.name().into(),
                 message: "ref must be a non-empty string".into(),
             });
         }
-        let direction = params.get("direction").and_then(Value::as_str);
-        let reference = params.get("ref").and_then(Value::as_str);
-        if direction.is_none() && reference.is_none() {
-            return Err(ToolError::InvalidParameters {
-                name: self.name().to_string(),
-                message: "provide either direction or ref".to_string(),
-            });
-        }
         let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
-        let (observation, audit) =
-            with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
-                browser.scroll_with_sites(direction, reference, sites).await
-            })
-            .await?;
-        finish_action_call(self.name(), ctx, &browser, observation, audit).await
+        let (observation, audit) = with_site_decisions(
+            &browser,
+            self.name(),
+            ctx,
+            false,
+            async |sites| match action {
+                "click" => {
+                    let reference = string_param(&params, "ref", self.name())?;
+                    browser.click_with_sites(reference, sites).await
+                }
+                "type" => {
+                    let reference = string_param(&params, "ref", self.name())?;
+                    let text = string_param(&params, "text", self.name())?;
+                    let replace = params
+                        .get("replace")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let submit = params
+                        .get("submit")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let typed = if ctx
+                        .as_any()
+                        .downcast_ref::<GatewayToolContext>()
+                        .is_some_and(|gateway| gateway.is_resolved_secret(text))
+                    {
+                        TypedText::Secret(text)
+                    } else {
+                        TypedText::Plain(text)
+                    };
+                    browser
+                        .type_text_with_sites(reference, typed, replace, submit, sites)
+                        .await
+                }
+                "select" => {
+                    let reference = string_param(&params, "ref", self.name())?;
+                    let option = string_param(&params, "option", self.name())?;
+                    browser.select_with_sites(reference, option, sites).await
+                }
+                "scroll" => {
+                    let direction = params.get("direction").and_then(Value::as_str);
+                    browser.scroll_with_sites(direction, reference, sites).await
+                }
+                _ => Err(ToolError::InvalidParameters {
+                    name: self.name().into(),
+                    message: "action must be click, type, select or scroll".into(),
+                }),
+            },
+        )
+        .await?;
+        let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_deref()).await?;
+        // The typed value can appear in pixels that text masking cannot redact.
+        let screenshot = if action == "type" {
+            None
+        } else {
+            write_screenshot(ctx, &browser).await?
+        };
+        write_audit_event(
+            self.name(),
+            Some(action),
+            ctx,
+            audit,
+            full_snapshot.clone(),
+            screenshot.clone(),
+        )
+        .await?;
+        Ok(observation_json(
+            observation,
+            full_snapshot,
+            screenshot,
+            BrowserActionKind::Action,
+        ))
     }
 }
 
@@ -584,6 +474,7 @@ async fn finish_read_call(
     let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_deref()).await?;
     write_audit_event(
         tool_name,
+        None,
         ctx,
         BrowserActionAudit {
             url_before: None,
@@ -597,31 +488,6 @@ async fn finish_read_call(
     )
     .await?;
     Ok(observation_json(observation, full_snapshot, None, kind))
-}
-
-async fn finish_action_call(
-    tool_name: &str,
-    ctx: &dyn ToolContext,
-    browser: &BrowserTurn,
-    observation: BrowserObservation,
-    audit: BrowserActionAudit,
-) -> Result<Value, ToolError> {
-    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_deref()).await?;
-    let screenshot = write_screenshot(tool_name, ctx, browser, &audit).await?;
-    write_audit_event(
-        tool_name,
-        ctx,
-        audit,
-        full_snapshot.clone(),
-        screenshot.clone(),
-    )
-    .await?;
-    Ok(observation_json(
-        observation,
-        full_snapshot,
-        screenshot,
-        BrowserActionKind::Action,
-    ))
 }
 
 async fn write_full_snapshot(
@@ -645,12 +511,10 @@ async fn write_full_snapshot(
 }
 
 async fn write_screenshot(
-    tool_name: &str,
     ctx: &dyn ToolContext,
     browser: &BrowserTurn,
-    audit: &BrowserActionAudit,
 ) -> Result<Option<String>, ToolError> {
-    let Some(bytes) = browser.screenshot_after_action(tool_name).await? else {
+    let Some(bytes) = browser.screenshot_after_action().await? else {
         return Ok(None);
     };
     let path = tool_output_artifact_path(ctx, "screenshot.jpg");
@@ -663,12 +527,12 @@ async fn write_screenshot(
     file.flush()
         .await
         .map_err(|error| artifact_error("screenshot", error))?;
-    let _ = audit;
     Ok(Some(path.reported))
 }
 
 async fn write_audit_event(
     tool_name: &str,
+    action: Option<&str>,
     ctx: &dyn ToolContext,
     audit: BrowserActionAudit,
     full_snapshot: Option<String>,
@@ -677,10 +541,14 @@ async fn write_audit_event(
     let Some(gateway_ctx) = ctx.as_any().downcast_ref::<GatewayToolContext>() else {
         return Ok(());
     };
+    let event_kind = match action {
+        Some(action) => format!("browser_{action}"),
+        None => tool_name.to_owned(),
+    };
     let mut summary = match &audit.target {
         Some(target) => format!(
             "{} \"{}\" — {}",
-            tool_name.trim_start_matches("browser_"),
+            event_kind.trim_start_matches("browser_"),
             target.name,
             host_for_summary(&audit.url_after)
         ),
@@ -712,7 +580,7 @@ async fn write_audit_event(
             session_id,
             entity_kind: "browser".to_string(),
             entity_id: "default".to_string(),
-            event_kind: tool_name.to_string(),
+            event_kind,
             summary,
             metadata,
         })
@@ -743,14 +611,6 @@ fn observation_json(
         result[swage_tool::result_images::RESULT_IMAGES_FIELD] = json!([{ "path": path }]);
     }
     result
-}
-
-fn ref_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {"ref": {"type": "string", "description": "The element's ref, taken from the most recent snapshot. Every `browser_*` call returns a new snapshot with new refs, and a ref from an earlier one is refused, since the element it named may no longer be there."}},
-        "required": ["ref"]
-    })
 }
 
 fn string_param<'a>(params: &'a Value, key: &str, tool_name: &str) -> Result<&'a str, ToolError> {
@@ -825,12 +685,148 @@ mod tests {
         );
     }
 
+    #[test]
+    fn browser_advertises_one_action_tool_with_action_specific_arguments_and_effects() {
+        let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all(browser_tools(None));
+        let definitions = dispatcher.tool_definitions();
+        let mut names = definitions
+            .iter()
+            .map(|definition| definition["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["browser_act", "browser_navigate", "browser_snapshot"]
+        );
+
+        let tool = super::BrowserActTool { browser: None };
+        let schema = tool.parameters();
+        let validate = |args: &Value| {
+            swage_tool::validation::validate_tool_schema(
+                tool.name(),
+                &schema,
+                &tool.normalise_call(args.clone()),
+            )
+        };
+        for args in [
+            json!({"action": "click", "ref": "button", "text": 42}),
+            json!({"action": "type", "ref": "field", "text": "content"}),
+            json!({"action": "select", "ref": "menu", "option": "First"}),
+        ] {
+            assert!(validate(&args).is_ok(), "{args}");
+            assert_eq!(tool.effect(&args), super::CallEffect::Act);
+        }
+        for args in [
+            json!({"action": "scroll", "direction": "up"}),
+            json!({"action": "scroll", "ref": "field", "direction": "down"}),
+        ] {
+            assert!(validate(&args).is_ok(), "{args}");
+            assert_eq!(tool.effect(&args), super::CallEffect::Observe);
+        }
+        for args in [
+            json!({"action": "click"}),
+            json!({"action": "type", "ref": "field", "text": 42}),
+            json!({"action": "select", "ref": "menu", "value": "First"}),
+            json!({"action": "scroll"}),
+        ] {
+            assert!(validate(&args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn remembered_browser_approvals_cover_only_the_same_action() {
+        use swage_tool::permission::{
+            PermissionCheckResult, PermissionConfig, RequireApprovalEntry,
+        };
+
+        let tool = BrowserActTool { browser: None };
+        let place = QuestionPlace {
+            session_id: uuid::Uuid::new_v4(),
+            topic_id: Some(uuid::Uuid::new_v4()),
+        };
+        let next_session = QuestionPlace {
+            session_id: uuid::Uuid::new_v4(),
+            topic_id: place.topic_id,
+        };
+        let next_topic = QuestionPlace {
+            session_id: uuid::Uuid::new_v4(),
+            topic_id: Some(uuid::Uuid::new_v4()),
+        };
+        let policy = SessionPolicy {
+            preset: PermissionPreset::Workspace,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        };
+        let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all(browser_tools(None));
+        let actions = [
+            json!({"action": "click", "ref": "button"}),
+            json!({"action": "type", "ref": "field", "text": "secret://fixture", "submit": true}),
+            json!({"action": "select", "ref": "menu", "option": "First"}),
+            json!({"action": "scroll", "direction": "down"}),
+        ];
+
+        for explicitly_reviewed in [true, false] {
+            let grants = PermissionConfig {
+                allow: vec![tool.name().into()],
+                require_approval: if explicitly_reviewed {
+                    vec![RequireApprovalEntry {
+                        tool_name: tool.name().into(),
+                        ..Default::default()
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            for (scope, included_place, outside_place) in [
+                (AnswerScope::Session, &place, Some(&next_session)),
+                (AnswerScope::Topic, &next_session, Some(&next_topic)),
+                (AnswerScope::Everywhere, &next_topic, None),
+            ] {
+                for approved in &actions {
+                    let subject = dispatcher.approval_subject(tool.name(), approved);
+                    let answer = RememberedAnswer::given(subject, scope, &place).unwrap();
+                    for args in &actions {
+                        let mut args = args.clone();
+                        if args.get("ref").is_some() {
+                            args["ref"] = json!("new-ref");
+                        }
+                        let permits = |at| {
+                            policy
+                                .check_call(
+                                    &grants,
+                                    &tool,
+                                    &args,
+                                    TurnAttendance::Attended,
+                                    explicitly_reviewed,
+                                    |asked| answer.covers(asked, at),
+                                )
+                                .unwrap()
+                                == PermissionCheckResult::Allowed
+                        };
+                        let scroll_without_review =
+                            !explicitly_reviewed && args["action"] == "scroll";
+                        assert_eq!(
+                            permits(included_place),
+                            args["action"] == approved["action"] || scroll_without_review,
+                            "approved {approved}, checking {args} at {scope:?}, explicit={explicitly_reviewed}"
+                        );
+                        if let Some(outside_place) = outside_place {
+                            assert_eq!(permits(outside_place), scroll_without_review);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn scroll_with_an_empty_ref_is_refused_before_browser_work() {
         let context = MockToolContext::new("agent", "session");
-        let error = super::BrowserScrollTool::new(None)
+        let error = super::BrowserActTool { browser: None }
             .execute(
-                serde_json::json!({"direction": "down", "ref": ""}),
+                serde_json::json!({"action": "scroll", "direction": "down", "ref": ""}),
                 &context,
             )
             .await
@@ -848,8 +844,8 @@ mod tests {
         let context = MockToolContext::new("agent", "session");
         let error = dispatcher
             .dispatch(
-                "browser_scroll",
-                json!({"direction": "down"}),
+                "browser_act",
+                json!({"action": "scroll", "direction": "down"}),
                 &context,
                 "agent",
             )

@@ -1501,11 +1501,12 @@ to `python3` or `python` on `PATH`. The tool is offered whenever
 runtime is found, the gateway logs why and the tool refuses each call with
 that reason.
 
-**Browser** — `browser_navigate`, `browser_snapshot`, `browser_click`,
-`browser_type`, `browser_select`, and `browser_scroll`. Each returns a text
-snapshot of the page's accessibility tree. A snapshot larger than
-`max_snapshot_bytes` under `[tools.browser]` (40,000 bytes by default) is
-cut down to fit: whole sections of the page collapse to one line,
+**Browser** — `browser_navigate` opens a page, `browser_snapshot` reads the
+current page, and `browser_act` takes a `click`, `type`, `select`, or
+`scroll` action. Each returns a text snapshot of the page's accessibility
+tree. A snapshot larger than `max_snapshot_bytes` under `[tools.browser]`
+(40,000 bytes by default) is cut down to fit. Whole sections of the page
+collapse to one line,
 `... (N nodes elided - full snapshot saved)`, and the full snapshot is saved
 as a file (see [Workspace tool output](#workspace-tool-output)). Prose
 sections collapse first, then sections holding links or controls, and
@@ -1513,7 +1514,12 @@ sections holding headings or navigation last, so the model keeps an outline
 of the page. The opening paragraph of the page's main content is never
 collapsed. An action tool's screenshot, where the browser keeps one, is the
 result's image (see [Images in tool results](#images-in-tool-results)), so a
-model that reads images sees the page it is driving.
+model that reads images sees the page it is driving. Explicit tool grants
+and approval settings use `browser_act` for all four actions. The
+`browser_actions` bundle grants that tool. A remembered approval applies
+to the action shown on the approval card and within the scope you choose.
+For example, allowing clicks for the session leaves typing subject to its
+own review.
 
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
 `knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.
@@ -1586,10 +1592,9 @@ of the attached workspace's write permission:
 truncated — a stream that fits in the tool result is reported inline and the
 artefact file is removed. The two streams share the output limit: a short
 stream is reported whole beside a long one, and two long streams take half
-the limit each. Three browser action tools — `browser_click`,
-`browser_select`, and `browser_scroll` — write a post-action screenshot when
-the browser screenshot policy is not Off; `browser_type` never captures.
-Once `browser_type` has entered a registered secret on a page, no
+the limit each. With screenshots enabled, `browser_act` can capture the page
+after a click, selection or scroll. It skips capture after typing.
+Once the tool has entered a registered secret on a page, no
 screenshot of that page is written while the secret is anywhere in it — in
 a field, in its text, in a frame, or on a form the page restores when you
 go back to it. A page with a frame from another site counts as holding the
