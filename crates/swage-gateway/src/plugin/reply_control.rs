@@ -419,6 +419,12 @@ async fn invoke_control(
             outcome = &mut run => outcome,
         };
         let interruption = action.lifetime.finish().await;
+        let interruption = match &outcome {
+            Err(PluginError::Terminated(swage_plugin::Termination::Retired)) => {
+                Some(super::call_interruption::REMOVED)
+            }
+            _ => interruption,
+        };
         host.release().await;
 
         if let Err(PluginError::Terminated(termination)) = &outcome {
@@ -1397,6 +1403,68 @@ mod tests {
             .into_iter()
             .filter(|event| event.event_kind == "plugin_reply_control_invoked")
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_the_plugin_reports_why_a_waiting_reply_control_stopped() {
+        use tokio::time::{Duration, timeout};
+
+        let fixture = fixture_with(
+            swage_storage::fixtures::FIXTURE_AGENT_ID,
+            swage_config::ResolvedConfig::default(),
+            |_| async {},
+        )
+        .await;
+        let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+        fixture
+            .state
+            .listen_to_session(fixture.session_id, events)
+            .await;
+        let state = fixture.state.clone();
+        let session_id = fixture.session_id;
+        let message_id = fixture.reply_id;
+        let invocation = tokio::spawn(async move {
+            invoke(
+                &state,
+                ReplyControlCall {
+                    session_id,
+                    message_id,
+                    plugin: "reply-notes",
+                    control: "save_note",
+                    request: InvokeReplyControlRequest {
+                        revision: 1,
+                        text: None,
+                    },
+                },
+            )
+            .await
+        });
+        let (_, _, _, tool) = next_question(&mut listened).await;
+        assert_eq!(tool.as_deref(), Some("file_write"));
+
+        timeout(
+            Duration::from_secs(10),
+            crate::handlers::plugins::remove_plugin(
+                axum::extract::State(fixture.state.clone()),
+                crate::error::Path(fixture.plugin.to_owned()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let outcome = timeout(Duration::from_secs(10), invocation)
+            .await
+            .unwrap()
+            .unwrap();
+        let wording = super::super::call_interruption::REMOVED;
+        assert!(
+            matches!(outcome, Err(ReplyControlError::Failed(ref message)) if message == wording),
+            "{outcome:?}"
+        );
+        let audit = invocations(&fixture).await;
+        assert_eq!(audit[0].metadata["outcome"], "interrupted");
+        assert_eq!(audit[0].metadata["error"], wording);
+        assert!(!fixture.workspace.join("reply-notes.md").exists());
     }
 
     /// The documented consumer end to end: the saved destination reaches the

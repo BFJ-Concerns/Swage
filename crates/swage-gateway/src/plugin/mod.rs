@@ -184,9 +184,9 @@ impl InstalledPlugin {
             .ok_or_else(|| PluginServiceError::Stale("The plugin has no active revision.".into()))
     }
 
-    /// Whether a session in `topic_id` (none: the general scope) may use
-    /// the plugin — its tools, its slots, its hooks: the topic's own answer
-    /// where it gave one, the install's otherwise.
+    /// Whether the plugin's tools, slots and hooks may serve this scope.
+    /// A topic decision takes precedence. With no topic decision or no
+    /// topic ID, the installation's decision applies.
     fn enabled_for(&self, topic_id: Option<Uuid>) -> bool {
         match topic_id {
             Some(topic) if self.enabled_topics.contains(&topic) => true,
@@ -845,6 +845,10 @@ impl PluginService {
                 .revision
         };
 
+        // Settings may contain material that a file-backed secret acquired
+        // after those settings were saved. Refresh the audit masking values.
+        let manager = crate::secret::SecretManager::new(Arc::clone(&self.storage));
+        crate::turn::registered_secret_values(&manager).await?;
         self.storage.remove_plugin(name, revision).await?;
         let removed = self.write().remove(name).expect("the install lock is held");
         if let Some(Ok(execution)) = removed.active.map(|active| active.execution) {
@@ -1056,8 +1060,8 @@ impl PluginService {
             })
     }
 
-    /// How `plugin` runs for a session in `topic_id` (none: the general
-    /// scope), when it is installed, serving, and enabled for that scope.
+    /// How `plugin` runs when installed, serving and enabled for the
+    /// given topic or installation scope.
     /// Enablement is the person's one switch for a plugin: off, it serves
     /// nothing there — no tool, no slot, no hook.
     pub fn execution_of(&self, plugin: &str, topic_id: Option<Uuid>) -> Option<(u32, Execution)> {
@@ -1068,7 +1072,7 @@ impl PluginService {
     }
 
     /// Whether `plugin` is installed and switched off for a session in
-    /// `topic_id` (none: the general scope). A plugin that is on but not
+    /// `topic_id` (none: the installation scope). A plugin that is on but not
     /// serving is not switched off.
     pub fn switched_off_for(&self, plugin: &str, topic_id: Option<Uuid>) -> bool {
         self.read()

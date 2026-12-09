@@ -11,10 +11,12 @@
 use swage_plugin::Termination;
 
 /// The plugin's isolate was terminated under the call, at a limit or by a
-/// stop. The plugin is still installed, and its next call builds a fresh
-/// isolate.
+/// stop. A retired isolate serves no more calls.
 pub(super) fn terminated(termination: Termination) -> String {
-    format!("{termination}; the plugin starts afresh on its next call")
+    match termination {
+        Termination::Retired => REMOVED.to_owned(),
+        _ => format!("{termination}; the plugin starts afresh on its next call"),
+    }
 }
 
 /// The plugin was removed while the call was running, and its isolate was
