@@ -2,7 +2,8 @@
 //!
 //! Any tool — built in, a plugin's script or a plugin's process — returns
 //! images through its ordinary JSON result: an object whose `images` field
-//! lists them. Each entry is either
+//! lists them, each as the wire contract publishes it
+//! ([`swage_protocol::plugin::ReturnedImage`]). Each entry is either
 //!
 //! - `{ "path": "<file>" }`, an image the tool saved, which the host reads
 //!   once, when the call returns, with that call's own file access; or
@@ -290,6 +291,37 @@ mod tests {
                 .iter()
                 .all(|entry| entry.get("data").is_none())
         );
+    }
+
+    /// The entries the published contract defines are the ones read here,
+    /// each as the source its shape names.
+    #[test]
+    fn the_published_entry_shapes_are_the_ones_read() {
+        use swage_protocol::plugin::ReturnedImage;
+        let entries = [
+            ReturnedImage::Data {
+                data: BASE64.encode(png(2, 2)),
+                media_type: Some("image/png".into()),
+            },
+            ReturnedImage::Data {
+                data: BASE64.encode(png(2, 2)),
+                media_type: None,
+            },
+            ReturnedImage::Path {
+                path: "shot.png".into(),
+            },
+        ];
+        let mut result = json!({ "images": entries });
+
+        let sources = result_image_sources(&mut result);
+
+        assert_eq!(sources.len(), 3);
+        for source in &sources[..2] {
+            assert!(
+                matches!(source, (_, ResultImageSource::Data(Ok(bytes))) if *bytes == png(2, 2))
+            );
+        }
+        assert!(matches!(&sources[2], (2, ResultImageSource::Path(path)) if path == "shot.png"));
     }
 
     /// Bytes are an image by their own kind and size, whatever a tool says.
