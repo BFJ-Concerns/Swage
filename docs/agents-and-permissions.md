@@ -517,7 +517,7 @@ POST /api/topics/{topic_id}/sessions
 ```
 
 The request body is the same `CreateConversationRequest` used elsewhere
-(with optional `selected_model_id` and `agent_id` fields), or it can be
+(with optional `selected_model_id`, `agent_id` and `effort` fields), or it can be
 omitted entirely. The endpoint returns 201 on success or 404 if the topic is
 not found.
 

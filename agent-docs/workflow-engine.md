@@ -780,7 +780,7 @@ a worker that dies mid-run still leaves evidence of the call it was serving.
 The dispatch record is written (`record_workflow_call_dispatch`) once the
 call has been resolved and admitted, before its worker starts. A call
 refused before that point — by the effort floor
-(`refuse_below_effort_floor`), for example — has no dispatch record.
+(`check_agent_effort_floor`), for example — has no dispatch record.
 
 ### Provider rounds
 

@@ -471,15 +471,20 @@ Settings discovery and a plugin adapter's `models()` both return.
 - Tools: `supports_tools` false → `runtime_launch::tools_offered` swaps the
   turn's dispatcher for an empty one and records `tools_withheld` (the
   `ModelAnswer`) in the provider-visible snapshot.
-- Effort fields: `EffortParameters { level, switch }` of
-  `RequestParameter { key, placement: body | chat_template_kwargs }`, carried
+- Effort fields: `EffortParameters { level, switch, off_level }`, the first
+  two of `RequestParameter { key, placement: body | chat_template_kwargs }`,
+  `off_level` an optional string, carried
   by `Protocol::carries_effort_parameters` (`openai`, `openrouter`).
   `EffortCapability::Switch` resolves to `EffortControl::Disabled` for `off`
   and `EffortControl::Enabled` otherwise; `carries_effort` admits it only
   with a switch field. `runtime_launch::resolve_turn_effort` puts the
   fields on `ResolvedEffort.parameters` for a control that sends something;
   `openai.rs` `chat_effort_fields` writes them (default level field
-  `reasoning_effort`; `off` without a switch field is level `none`).
+  `reasoning_effort`; `off` without a switch field is sent as the level
+  `EffortParameters::off_level()`: `off_level` where set, else `none`). A
+  listing that names `off` among a model's levels sets `off_level` to its
+  spelling where it also gives a level field and no switch
+  (`settings/model_listing.rs`).
 - Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
 
 ### Storage
@@ -2158,7 +2163,7 @@ field. A completion's reply reports the provider-facing model ID, and its
 `provider_id`.
 
 `swage.model()` needs no grant: `PluginHost::model` answers a
-`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images }`
+`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images, supports_tools }`
 for the model the conversation selects. The conversation's requests name
 that model, and a request naming a configured model is tried only on the
 first provider configured for it (`route_to_requested_model`,
