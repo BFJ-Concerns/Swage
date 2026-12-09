@@ -586,6 +586,7 @@ mod tests {
             *answers.subjects.lock().unwrap(),
             [QuestionSubject::ToolCall {
                 tool: "probe_shell".into(),
+                action: None,
             }]
         );
         let denied = result["denied"]

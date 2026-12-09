@@ -179,7 +179,33 @@ pub trait DelegationContextAssembler: Send + Sync {
         delegated_history: Vec<ChatMessage>,
         cancel_token: &CancellationToken,
         admission: Option<DelegationAdmission>,
-    ) -> Result<DelegatedAssembly, AgentError>;
+    ) -> Result<DelegatedAssembly, DelegatedAssemblyError>;
+}
+
+/// An assembly that failed: why, and what tells the child turn's ending to
+/// the observers the embedder resolved for it, which the executor calls
+/// once it has settled the turn as failed.
+pub struct DelegatedAssemblyError {
+    pub error: AgentError,
+    pub observe_end: Option<ObserveDelegatedEnd>,
+}
+
+impl std::fmt::Debug for DelegatedAssemblyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DelegatedAssemblyError")
+            .field("error", &self.error)
+            .field("observe_end", &self.observe_end.is_some())
+            .finish()
+    }
+}
+
+impl From<AgentError> for DelegatedAssemblyError {
+    fn from(error: AgentError) -> Self {
+        Self {
+            error,
+            observe_end: None,
+        }
+    }
 }
 
 /// A child this session has delegated to before, and everything it has heard
@@ -192,7 +218,9 @@ pub struct DelegatedChildContinuation {
     pub history: Vec<ChatMessage>,
 }
 
-type ObserveDelegatedEnd =
+/// Tells the child turn's recorded ending to the observers captured with
+/// its assembly.
+pub type ObserveDelegatedEnd =
     Box<dyn FnOnce(TurnState) -> futures::future::BoxFuture<'static, ()> + Send>;
 
 pub struct DelegatedAssembly {
@@ -443,6 +471,9 @@ impl DelegationExecutor {
         // the turn records why before it is marked failed and the sender gets
         // that failure as its Result.
         let message_lifetime_secs = target_config.message_lifetime_secs;
+        // Whatever ends the child after its assembly began, the observers the
+        // assembly resolved are told of the ending the turn settles in.
+        let mut observe_end = None;
         let prepared = async {
             // The child's own thread records everything this turn was told, so
             // a later delegation that returns to it rebuilds the original
@@ -463,7 +494,7 @@ impl DelegationExecutor {
                     })
                     .await?;
             }
-            let assembled = self
+            let assembled = match self
                 .context_assembler
                 .assemble(
                     &session,
@@ -472,7 +503,15 @@ impl DelegationExecutor {
                     &cancel_token,
                     admission.clone(),
                 )
-                .await?;
+                .await
+            {
+                Ok(assembled) => assembled,
+                Err(failure) => {
+                    observe_end = failure.observe_end;
+                    return Err(failure.error);
+                }
+            };
+            observe_end = assembled.observe_end;
             let report = assembled.report;
             if let Some(recorder) = &self.snapshot_recorder {
                 recorder.record(session.id, turn_id, &report).await?;
@@ -525,12 +564,12 @@ impl DelegationExecutor {
             }
 
             builder = builder.context_transfer_config(target_context_transfer_config);
-            Ok::<_, AgentError>((builder.build()?, assembled.messages, assembled.observe_end))
+            Ok::<_, AgentError>((builder.build()?, assembled.messages))
         }
         .await;
 
-        let (result, observe_end) = match prepared {
-            Ok((agent, assembled_context, observe_end)) => {
+        let result = match prepared {
+            Ok((agent, assembled_context)) => {
                 let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
 
                 let turn_request = TurnRequest {
@@ -566,7 +605,7 @@ impl DelegationExecutor {
                         }
                     }
                 }
-                (result, observe_end)
+                result
             }
             Err(error) => {
                 if let Err(record_error) = self
@@ -585,7 +624,7 @@ impl DelegationExecutor {
                         "delegated child failed before it ran ({error}) and turn {turn_id} could not be marked failed ({update_error})"
                     )));
                 }
-                (Err(error), None)
+                Err(error)
             }
         };
 
@@ -927,7 +966,7 @@ mod tests {
             delegated_history: Vec<ChatMessage>,
             _cancel_token: &CancellationToken,
             _admission: Option<DelegationAdmission>,
-        ) -> Result<DelegatedAssembly, AgentError> {
+        ) -> Result<DelegatedAssembly, DelegatedAssemblyError> {
             Ok(DelegatedAssembly {
                 tool_dispatcher: None,
                 messages: delegated_history,

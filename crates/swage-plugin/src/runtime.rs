@@ -208,7 +208,19 @@ struct Invocation {
     context_json: String,
     serving: Option<Serving>,
     stop: Option<CancellationToken>,
+    /// Set as the isolate enters the handler, after any reload.
+    entered: Arc<std::sync::atomic::AtomicBool>,
     reply: oneshot::Sender<Result<String, PluginError>>,
+}
+
+/// What became of a hook's invocation: whether the isolate entered its
+/// handler, and the handler's answer or why there is none. A stop before
+/// the isolate took the call, or a reload of the isolate that failed, ends
+/// it with `handler_ran` false.
+#[derive(Debug)]
+pub struct HookInvocation {
+    pub handler_ran: bool,
+    pub result: Result<Value, PluginError>,
 }
 
 /// The caller keeps the invocation and its host until the isolate is
@@ -333,6 +345,9 @@ impl PluginRuntime {
                             }
                         }
                         let live = program.as_mut().expect("the isolate was just built");
+                        invocation
+                            .entered
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         live.set_entry_cancellation(stop);
                         host_calls.set_serving(invocation.serving);
                         let mut result = invoke(
@@ -448,22 +463,30 @@ impl PluginRuntime {
     }
 
     /// Run the handler the script attached at `point` over `event`; the
-    /// result is `{ action: "continue" | "rewrite" | "veto", event?, reason? }`.
+    /// result is `{ action: "continue" | "rewrite" | "veto", event?, reason? }`,
+    /// with whether the handler was entered.
     pub async fn invoke_hook(
         &self,
         point: &str,
         event: &Value,
         context: &InvocationContext,
         host: Arc<dyn PluginHost>,
-    ) -> Result<Value, PluginError> {
-        self.invoke(
-            InvocationKind::Hook,
-            point,
-            event,
-            Some(context),
-            Some(host),
-        )
-        .await
+    ) -> HookInvocation {
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = self
+            .invoke_entering(
+                InvocationKind::Hook,
+                point,
+                event,
+                Some(context),
+                Some(host),
+                Arc::clone(&entered),
+            )
+            .await;
+        HookInvocation {
+            handler_ran: entered.load(std::sync::atomic::Ordering::SeqCst),
+            result,
+        }
     }
 
     async fn invoke<T: DeserializeOwned>(
@@ -473,6 +496,20 @@ impl PluginRuntime {
         input: &impl Serialize,
         context: Option<&InvocationContext>,
         host: Option<Arc<dyn PluginHost>>,
+    ) -> Result<T, PluginError> {
+        self.invoke_entering(kind, name, input, context, host, Arc::default())
+            .await
+    }
+
+    /// Invoke `name`, setting `entered` as the isolate enters the handler.
+    async fn invoke_entering<T: DeserializeOwned>(
+        &self,
+        kind: InvocationKind,
+        name: &str,
+        input: &impl Serialize,
+        context: Option<&InvocationContext>,
+        host: Option<Arc<dyn PluginHost>>,
+        entered: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<T, PluginError> {
         if self.cancellation.is_cancelled() {
             return Err(PluginError::Stopped);
@@ -504,6 +541,7 @@ impl PluginRuntime {
                 caller: tokio::runtime::Handle::current(),
             }),
             stop: stop.clone(),
+            entered,
             reply,
         };
         self.invocations
@@ -1308,7 +1346,8 @@ mod tests {
                     &ctx,
                     host.clone(),
                 )
-                .await;
+                .await
+                .result;
             if read && action == "rewrite" {
                 assert!(matches!(reply, Err(PluginError::Script(message))
                     if message.contains("cannot return a tool call or rewrite")));
@@ -2437,6 +2476,7 @@ mod tests {
                 host.clone(),
             )
             .await
+            .result
             .expect("serves");
         assert_eq!(
             veto,
@@ -2450,6 +2490,7 @@ mod tests {
                 host.clone(),
             )
             .await
+            .result
             .expect("serves");
         assert_eq!(rewrite["action"], "rewrite");
         assert_eq!(rewrite["event"]["arguments"]["path"], "/safe");
@@ -2461,11 +2502,51 @@ mod tests {
                 host,
             )
             .await
+            .result
             .expect("serves");
         assert_eq!(
             other,
             json!({ "action": "continue", "hasComplete": "undefined" })
         );
+    }
+
+    /// A hook whose isolate must be reloaded, and whose reload fails, ends
+    /// without its handler having run; one whose handler throws ran.
+    #[tokio::test]
+    async fn a_hook_invocation_says_whether_its_handler_was_entered() {
+        let runtime = PluginRuntime::start(
+            manifest_providing(
+                "",
+                "[[provides.hooks]]\npoint = \"turn_start\"\nmode = \"observe\"",
+            ),
+            r#"swage.provide.hook("turn_start", () => { throw new Error("handler threw"); });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let host = Arc::new(RecordingHost::default());
+        let threw = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runtime.invoke_hook("turn_start", &json!({}), &context(), host.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(threw.handler_ran);
+        assert!(
+            matches!(&threw.result, Err(PluginError::Script(message)) if message.contains("handler threw")),
+            "{threw:?}"
+        );
+        // The handler's throw drops the isolate; with the runtime's own
+        // cancellation set, the reload the next call needs cannot finish.
+        runtime.cancellation.cancel();
+        let reload_failed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runtime.invoke_hook("turn_start", &json!({}), &context(), host),
+        )
+        .await
+        .unwrap();
+        assert!(!reload_failed.handler_ran, "{reload_failed:?}");
+        assert!(reload_failed.result.is_err(), "{reload_failed:?}");
     }
 
     #[tokio::test]

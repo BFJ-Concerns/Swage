@@ -50,6 +50,7 @@ pub(super) fn location_question(path: &std::path::Path, access: LocationAccess) 
 pub(super) fn tool_question(tool: &str) -> QuestionSubject {
     QuestionSubject::ToolCall {
         tool: tool.to_string(),
+        action: None,
     }
 }
 

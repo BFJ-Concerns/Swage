@@ -251,6 +251,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
+                action: None,
             },
             offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".to_string()),

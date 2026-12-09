@@ -1414,6 +1414,7 @@ mod tests {
             &applied,
             &swage_config::ResolvedConfig::default(),
             &crate::question::SessionAnswers::default(),
+            &swage_tool::registry::ToolRegistry::new(),
         );
         assert!(matches!(
             check_permission(&permissions, "shell"),
@@ -1572,6 +1573,7 @@ mod tests {
             &topic,
             &install,
             &crate::question::SessionAnswers::default(),
+            &swage_tool::registry::ToolRegistry::new(),
         );
         let record = effective_tool_permissions_record(&permissions, &[]);
 

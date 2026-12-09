@@ -41,6 +41,10 @@ pub struct TurnInput {
     pub(crate) reply_request: Option<Box<ReplyControlRequest>>,
     /// Selected by the host caller for this reply alone.
     pub(crate) step_failure_plan: Option<crate::turn_graph::steps::StepFailurePlan>,
+    /// The turn serves a pass that settles after it, so the turn keeps its
+    /// hooks at `turn_end` here and the pass tells them once its ending is
+    /// final.
+    pub(crate) held_turn_end: Option<crate::turn::HeldTurnEnd>,
 }
 
 impl Default for TurnInput {
@@ -59,6 +63,7 @@ impl TurnInput {
             origin: MessageOrigin::User,
             reply_request: None,
             step_failure_plan: None,
+            held_turn_end: None,
         }
     }
 
@@ -71,6 +76,7 @@ impl TurnInput {
             origin: MessageOrigin::User,
             reply_request: None,
             step_failure_plan: None,
+            held_turn_end: None,
         }
     }
 
@@ -90,6 +96,14 @@ impl TurnInput {
     /// slots and steps in the turn.
     pub(crate) fn with_reply_request(mut self, request: ReplyControlRequest) -> Self {
         self.reply_request = Some(Box::new(request));
+        self
+    }
+
+    /// Keep this turn's hooks at `turn_end` in `held`, for the pass it
+    /// serves to tell ([`crate::turn::HeldTurnEnd::tell`]) in place of the
+    /// turn.
+    pub(crate) fn with_turn_end_held(mut self, held: crate::turn::HeldTurnEnd) -> Self {
+        self.held_turn_end = Some(held);
         self
     }
 

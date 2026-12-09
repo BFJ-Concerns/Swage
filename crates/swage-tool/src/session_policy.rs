@@ -82,7 +82,9 @@ impl SessionPolicy {
     }
 
     /// Use the same grant check for dispatch and for the settings account of
-    /// which tools can ask. A remembered tool answer covers only its review.
+    /// which tools can ask. A remembered tool answer covers only its review,
+    /// and only where it is an answer to this call's own subject
+    /// (`crate::approval_subject`).
     pub fn check_call(
         &self,
         grants: &PermissionConfig,
@@ -119,11 +121,7 @@ impl SessionPolicy {
         } else {
             review
         };
-        if review != Allowed
-            && answered(&QuestionSubject::ToolCall {
-                tool: tool.name().into(),
-            })
-        {
+        if review != Allowed && answered(&crate::approval_subject::approval_subject(tool, args)) {
             return Ok(Allowed);
         }
         Ok(review)
