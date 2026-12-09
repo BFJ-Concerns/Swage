@@ -713,7 +713,10 @@ template often do, names its own request fields:
 
 - the field its level goes in;
 - a field that switches its reasoning on or off, sent `true` with any level
-  and `false` for `off`, which then sends no level.
+  and `false` for `off`, which then sends no level;
+- with no switch field, the word its level field takes for `off`
+  (`off_level`), where that is not `none`. A listing that names `off` among
+  a model's levels gives it as the listing spells it.
 
 Each field sits at the top level of the request body or inside its
 `chat_template_kwargs` object. A model whose reasoning can only be switched
@@ -736,8 +739,10 @@ switch = { key = "enable_thinking", placement = "chat_template_kwargs" }
 
 `placement` is `body` or `chat_template_kwargs`. Configuration validation
 refuses effort fields on any other protocol, a field that would overwrite
-one the request already carries, and a switch-only control with no switch
-field. A turn's effort record names, under `parameters`, the fields the
+one the request already carries, and a switch-only control whose own
+fields name no switch. A switch-only control that names no fields of its
+own takes its switch field from the provider's listing, and is served no
+effort control while no listing names one. A turn's effort record names, under `parameters`, the fields the
 model names for its effort; which of them a request writes follows from the
 control the record gives (a switched-off model with a switch field is sent
 only the switch, for instance), and a level the model names no field for

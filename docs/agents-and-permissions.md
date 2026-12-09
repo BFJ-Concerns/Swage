@@ -192,7 +192,10 @@ Direct conversation creation stores the selected model's current default
 in session metadata if the request omits effort and the model has a default.
 Later changes to that default leave the stored session effort in place.
 
-When none of these supplies a value, no effort control is sent.
+When none of these supplies a value, no effort control is sent. A default
+effort is sent only where the model is served an effort control; one the
+model's provider listing no longer gives it is kept, shown unavailable in
+Settings, and sent as none.
 
 The web UI's **Settings → Providers** panel exposes a **Default effort**
 dropdown on each model entry, with all seven levels plus "No effort". The

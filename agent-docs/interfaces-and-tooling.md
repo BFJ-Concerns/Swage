@@ -437,9 +437,17 @@ Settings discovery and a plugin adapter's `models()` both return.
   carries `source`): `context_window_in_force`, `output_limit_in_force`,
   `default_effort_in_force`, `declared_effort`, `effort_parameters`,
   `served_effort`, `reasoning_replay_in_force` (listing before the drawn
-  session variant), `reads_images`, `supports_tools`. Validation checks
-  only owner-written contradictions: the `default_effort` check skips a
-  model whose listing declares its effort.
+  session variant), `reads_images`, `supports_tools`. Load validation checks
+  only owner-written contradictions (`owner_effort`,
+  `leaves_switch_field_to_listing`): a `default_effort` is refused only
+  where the row's own `effort` serves no control, and a switch-only
+  `effort` naming no fields takes its switch from the listing. A save that
+  sets or changes a `default_effort` on a row served no control as the
+  catalogue then stands is refused (`unserved_new_default_efforts` in
+  `settings.rs`). Per-model plugin settings are kept for
+  `ModelCatalogConfig::keys_with_settings`: every row, withheld included,
+  and every model a saved listing has named. An unreadable listings file
+  loads as none, and start-up warns.
 - Refresh: `settings/listing_refresh.rs`. `follow_listing` takes a read
   listing through `ModelListings::follow` (models it no longer names are
   marked `missing`; another endpoint's listing is replaced) inside
