@@ -148,7 +148,9 @@ pub fn error_code(error: &GatewayError) -> ErrorCode {
         GatewayError::TopicConflict(_) => ErrorCode::Conflict,
         GatewayError::ValidationError(_) => ErrorCode::ValidationError,
         GatewayError::DeliveryFailed(_) => ErrorCode::DeliveryFailed,
-        GatewayError::RuntimeError(_) => ErrorCode::RuntimeError,
+        GatewayError::RuntimeError(_) | GatewayError::RequiredStepFailed(_) => {
+            ErrorCode::RuntimeError
+        }
         GatewayError::Provider(_) => ErrorCode::ProviderError,
         GatewayError::SignInUnsupported(_) => ErrorCode::SignInUnsupported,
         GatewayError::SignInFailed(_) => ErrorCode::SignInFailed,

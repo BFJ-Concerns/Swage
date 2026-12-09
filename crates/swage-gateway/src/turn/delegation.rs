@@ -353,6 +353,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                         graph_revision: active_graph.revision,
                         provider: &provider,
                         stop: Some(cancel_token),
+                        failures: None,
                     }),
                 );
                 Some(
@@ -505,9 +506,13 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
+                failures: None,
             },
         );
-        let output = context_program.assemble(&elements).await;
+        let output = context_program
+            .assemble(&elements)
+            .await
+            .map_err(AgentError::RequiredStepFailed)?;
         let super::succession::SuccessionOutcome {
             output,
             account: succession,
@@ -526,12 +531,14 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 variables: &session_variables,
                 tokeniser: &tokeniser,
                 stop: Some(cancel_token),
+                failures: None,
             },
             elements,
             output,
             &mut context_program,
         ))
-        .await;
+        .await
+        .map_err(AgentError::RequiredStepFailed)?;
         let mut assembly_report = output.report;
         assembly_report.turn_graph = Some(TurnGraphAccount {
             revision: active_graph.revision,
@@ -571,6 +578,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
+                failures: None,
             },
         );
         let session_id = session.id;

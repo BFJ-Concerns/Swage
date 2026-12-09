@@ -56,7 +56,7 @@ pub enum TurnGraphError {
 /// The revision serving now, parsed once. A turn takes one of these at its
 /// start and reads every filler, hook and branch from it, so a revision
 /// activated mid-turn changes the next turn, never the one under way.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveGraph {
     pub revision: u32,
     pub graph: TurnGraph,

@@ -444,7 +444,7 @@ async fn invoke_control(
                         text: text.clone(),
                         data: asked.data.clone(),
                     };
-                    Some(fresh_reply::start(&state, &session, &reply, request).await)
+                    Some(fresh_reply::start(&state, &session, &reply, request, asked).await)
                 }
                 None => None,
             },
@@ -494,6 +494,12 @@ async fn invoke_control(
         });
         if let (Value::Object(metadata), Value::Object(detail)) = (&mut metadata, detail) {
             metadata.extend(detail);
+        }
+        if let (None, Ok(result)) = (&interruption, &outcome)
+            && let Some(asked) = &result.fresh_reply
+            && !asked.on_step_failure.is_empty()
+        {
+            metadata["fresh_reply"]["on_step_failure"] = serde_json::json!(asked.on_step_failure);
         }
         let recorded = state
             .storage

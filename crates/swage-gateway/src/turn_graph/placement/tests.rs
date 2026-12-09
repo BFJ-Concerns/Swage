@@ -327,6 +327,7 @@ mode = "observe"
             graph_revision: graph.revision,
             provider: &provider,
             stop: None,
+            failures: None,
         },
     );
     let site = crate::turn_graph::tool_dispatch::ToolDispatchSite::for_turn(None, graph, runner)

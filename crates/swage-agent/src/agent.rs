@@ -647,6 +647,7 @@ mod approval_tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             model_call_steps: None,
+            required_step_failure: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1201,6 +1202,7 @@ mod approval_tests {
                 approval_registrar: None,
                 request_judge: None,
                 model_call_steps: None,
+                required_step_failure: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
@@ -1510,6 +1512,7 @@ mod compaction_caller_tests {
             approval_registrar: None,
             request_judge: None,
             model_call_steps: None,
+            required_step_failure: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1725,6 +1728,7 @@ pub struct Agent {
     /// the round's reply. While any is served after the call, a round's
     /// text is held until they have run.
     pub(crate) model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
+    pub(crate) required_step_failure: Option<Arc<std::sync::OnceLock<String>>>,
 
     /// Handler for tool-as-delegation — called when the LLM invokes the
     /// "delegate" tool. When `None`, delegation tool calls return an error.
@@ -2374,7 +2378,7 @@ impl Agent {
                     });
                     tool_position += 1;
                     total_tool_calls += 1;
-                    if let Some(error) = interruption {
+                    if let Some(error) = interruption.or_else(|| self.required_step_error()) {
                         return Err(error);
                     }
 
@@ -2801,6 +2805,8 @@ impl Agent {
             };
         }
 
+        self.check_required_step(execution, accumulated_prefix, reply_events)
+            .await?;
         let request_snapshot = self.provider.provider_request_snapshot(request, true);
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
             turn_id: execution.turn_id,
@@ -3053,6 +3059,8 @@ impl Agent {
                 }
                 reply = steps.after(round, reply, calls) => reply,
             };
+            self.check_required_step(execution, accumulated_prefix, reply_events)
+                .await?;
             text = reply.text;
             tool_calls = reply.tool_calls;
             reply_events.push(&text);
@@ -4996,6 +5004,37 @@ impl Agent {
         }
     }
 
+    fn required_step_error(&self) -> Option<AgentError> {
+        self.required_step_failure
+            .as_ref()
+            .and_then(|reason| reason.get())
+            .map(|reason| AgentError::RequiredStepFailed(reason.clone()))
+    }
+
+    async fn check_required_step(
+        &self,
+        execution: &TurnExecutionContext,
+        text: &str,
+        reply_events: &mut ReplyEvents<'_>,
+    ) -> Result<(), AgentError> {
+        let Some(error) = self.required_step_error() else {
+            return Ok(());
+        };
+        let message = error.to_string();
+        self.record_failed_reply(
+            execution,
+            text,
+            AgentEvent::Error {
+                message: message.clone(),
+                provider_failure: false,
+            },
+            &message,
+            reply_events,
+        )
+        .await;
+        Err(error)
+    }
+
     /// Keep the partial reply when a turn fails.
     async fn record_failed_reply(
         &self,
@@ -5356,6 +5395,7 @@ mod judge_seam_tests {
             approval_registrar: None,
             request_judge: judge,
             model_call_steps: None,
+            required_step_failure: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,

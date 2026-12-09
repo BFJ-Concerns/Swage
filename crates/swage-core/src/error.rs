@@ -708,6 +708,10 @@ pub enum GatewayError {
     #[error("runtime error: {0}")]
     RuntimeError(String),
 
+    /// A dependency of the requested reply failed.
+    #[error("{0}")]
+    RequiredStepFailed(String),
+
     /// The selected provider does not expose the requested sign-in flow.
     #[error("provider sign-in is unsupported: {0}")]
     SignInUnsupported(String),
@@ -738,6 +742,7 @@ impl GatewayError {
             | GatewayError::ValidationError(_)
             | GatewayError::DeliveryFailed(_)
             | GatewayError::RuntimeError(_)
+            | GatewayError::RequiredStepFailed(_)
             | GatewayError::SignInUnsupported(_)
             | GatewayError::SignInFailed(_)
             | GatewayError::ProviderRuntimeUnavailable(_) => false,

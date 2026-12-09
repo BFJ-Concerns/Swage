@@ -266,6 +266,9 @@
     {#if result}
       <div class="result">
         <p class="reply">{result.reply}</p>
+        {#each result.step_failure_notices ?? [] as notice}
+          <p class="reply">{notice}</p>
+        {/each}
         {#if result.pages_changed.length === 0}
           <p class="note">No page changed.</p>
         {:else}

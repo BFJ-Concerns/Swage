@@ -3523,6 +3523,13 @@
         "instruction": {
           "type": "string"
         },
+        "on_step_failure": {
+          "additionalProperties": {
+            "$ref": "#/$defs/StepFailureAction"
+          },
+          "description": "How this pass handles failures of named added steps in its graph.",
+          "type": "object"
+        },
         "scope": {
           "$ref": "#/$defs/MemoryScopeSelector"
         }
@@ -3549,6 +3556,12 @@
         },
         "reply": {
           "type": "string"
+        },
+        "step_failure_notices": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "turn_id": {
           "format": "uuid",
@@ -3811,6 +3824,13 @@
         },
         "role": {
           "type": "string"
+        },
+        "step_failure_notices": {
+          "description": "The reasons of failed steps whose caller asked for them to be\nreported. Each site falls back as it does for any failure; where that\nfallback is to fail, the turn fails too.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "submitted_content": {
           "description": "Text to resubmit when repeating a person-authored input whose\nrecorded content was rewritten on admission.",
@@ -9613,6 +9633,20 @@
         "turn_id"
       ],
       "type": "object"
+    },
+    "StepFailureAction": {
+      "oneOf": [
+        {
+          "const": "report",
+          "description": "Show the failure and take the site's usual fallback.",
+          "type": "string"
+        },
+        {
+          "const": "stop",
+          "description": "Show the failure and end the reply as failed.",
+          "type": "string"
+        }
+      ]
     },
     "StepFiller": {
       "description": "What runs in a slot's place.",

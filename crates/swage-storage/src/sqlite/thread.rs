@@ -516,7 +516,7 @@ impl ThreadStore for SqliteStorage {
                                 input_tokens, output_tokens, state, created_at, completed_at,
                                 cost_microcents, structured_output, parent_turn_id, failure_message,
                                 NOT EXISTS(SELECT 1 FROM messages
-                                           WHERE turn_id = turns.id AND position >= ?2)
+                                           WHERE turn_id = turns.id AND position >= ?2), step_failure_notices
                          FROM turns WHERE id = ?1",
                         params![original_turn_id, source_position],
                         |row| {
@@ -535,6 +535,7 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, Option<String>>(11)?,
                                 row.get::<_, Option<String>>(12)?,
                                 row.get::<_, bool>(13)?,
+                                row.get::<_, String>(14)?,
                             ))
                         },
                     )
@@ -555,6 +556,7 @@ impl ThreadStore for SqliteStorage {
                     parent_turn_id,
                     failure_message,
                     messages_before_branch_point,
+                    step_failure_notices,
                 )) = turn
                 {
                     let recorded_state = state.parse::<TurnState>().map_err(|error| {
@@ -573,12 +575,24 @@ impl ThreadStore for SqliteStorage {
                     let ended_before_branch_point = messages_before_branch_point
                         && completed_at.as_deref().map(parse_dt).transpose()?
                             .is_some_and(|ended_at| ended_at <= source_created_at);
+                    // A reply anchors what the turn kept on it. A reply-less
+                    // turn's ending can also be kept if it predates the cut.
+                    let keeps_turn_outcome = turn_ids_with_assistant_messages
+                        .contains(original_turn_id.as_str())
+                        || ended_before_branch_point;
+                    // Step failure notices sit on the reply they were raised
+                    // for, so a cut that leaves the reply behind leaves them too.
+                    let step_failure_notices = if keeps_turn_outcome {
+                        step_failure_notices
+                    } else {
+                        "[]".to_owned()
+                    };
                     tx.execute(
                         "INSERT INTO turns
                          (id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
                           input_tokens, output_tokens, state, created_at, completed_at,
-                          cost_microcents, structured_output, parent_turn_id, failure_message)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                          cost_microcents, structured_output, parent_turn_id, failure_message, step_failure_notices)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                         params![
                             &child_turn_id,
                             child_thread_id.to_string(),
@@ -595,6 +609,7 @@ impl ThreadStore for SqliteStorage {
                             structured_output,
                             parent_turn_id,
                             failure_message,
+                            step_failure_notices,
                         ],
                     )?;
                     // A retained turn keeps its compaction fact whether or
@@ -609,11 +624,7 @@ impl ThreadStore for SqliteStorage {
                         params![original_turn_id, &child_turn_id],
                     )?;
 
-                    // A reply anchors its tool rounds. A reply-less turn can
-                    // also contribute rounds if its ending predates the cut.
-                    if turn_ids_with_assistant_messages.contains(original_turn_id.as_str())
-                        || ended_before_branch_point
-                    {
+                    if keeps_turn_outcome {
                         copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id)?;
                         copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id)?;
                     }
@@ -1655,6 +1666,162 @@ mod tests {
         assert_eq!(
             replay.full_result_ref,
             Some(tool_result_reference(&child_turn.id.to_string(), "call_1"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn step_failure_notices_follow_the_reply_they_were_raised_on() {
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: parent.id,
+                agent_id: "agent-1".into(),
+                state: TurnState::Completed,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .append_step_failure_notice(turn.id, "the lookup step failed")
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (position, role, origin, content) in [
+            (0, Role::User, crate::model::MessageOrigin::User, "ask"),
+            (
+                1,
+                Role::Assistant,
+                crate::model::MessageOrigin::Assistant,
+                "answer",
+            ),
+        ] {
+            let message = storage
+                .create_message(NewMessage {
+                    thread_id: parent.id,
+                    attachments: Vec::new(),
+                    turn_id: Some(turn.id),
+                    role,
+                    origin,
+                    delivered: false,
+                    content: content.into(),
+                    position,
+                    agent_id: "agent-1".into(),
+                })
+                .await
+                .unwrap();
+            ids.push(message.id);
+        }
+
+        let notices_on_branch_from = async |message_id| {
+            let branch = storage
+                .create_branch(parent.id, message_id, false)
+                .await
+                .unwrap();
+            let child_turns = storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap();
+            child_turns[0].step_failure_notices.clone()
+        };
+        assert!(notices_on_branch_from(ids[0]).await.is_empty());
+        assert_eq!(
+            notices_on_branch_from(ids[1]).await,
+            vec!["the lookup step failed".to_owned()]
+        );
+
+        // A turn that settles without a reply keeps its notices only on a
+        // branch from a message after its ending: a branch from its own
+        // request, or from a later message written while it still ran,
+        // leaves them behind. The anchors and the ending carry explicit
+        // times so the order does not rest on the clock.
+        let unanswered = storage
+            .create_turn(NewTurn {
+                thread_id: parent.id,
+                agent_id: "agent-1".into(),
+                state: TurnState::Processing,
+                user_input: Some("ask again".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .append_step_failure_notice(unanswered.id, "the check step failed")
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(unanswered.id, TurnState::Failed)
+            .await
+            .unwrap();
+        let mut later = Vec::new();
+        for (position, turn_id, content, stamp) in [
+            (2, unanswered.id, "ask again", "2026-12-01T10:00:00+00:00"),
+            (3, turn.id, "while it runs", "2026-12-01T10:01:00+00:00"),
+            (4, turn.id, "and once more", "2026-12-01T10:03:00+00:00"),
+        ] {
+            let message = storage
+                .create_message(NewMessage {
+                    thread_id: parent.id,
+                    attachments: Vec::new(),
+                    turn_id: Some(turn_id),
+                    role: Role::User,
+                    origin: crate::model::MessageOrigin::User,
+                    delivered: false,
+                    content: content.into(),
+                    position,
+                    agent_id: "agent-1".into(),
+                })
+                .await
+                .unwrap();
+            let id = message.id.to_string();
+            storage
+                .with_conn(move |conn| {
+                    conn.execute(
+                        "UPDATE messages SET created_at = ?1 WHERE id = ?2",
+                        params![stamp, id],
+                    )
+                })
+                .await
+                .unwrap();
+            later.push(message.id);
+        }
+        let unanswered_id = unanswered.id.to_string();
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE turns SET completed_at = '2026-12-01T10:02:00+00:00' WHERE id = ?1",
+                    params![unanswered_id],
+                )
+            })
+            .await
+            .unwrap();
+        let unanswered_notices_on_branch_from = async |message_id| {
+            let branch = storage
+                .create_branch(parent.id, message_id, false)
+                .await
+                .unwrap();
+            storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|copy| copy.user_input.as_deref() == Some("ask again"))
+                .map(|copy| copy.step_failure_notices)
+        };
+        assert_eq!(
+            unanswered_notices_on_branch_from(later[0]).await,
+            Some(Vec::new())
+        );
+        assert_eq!(
+            unanswered_notices_on_branch_from(later[1]).await,
+            Some(Vec::new())
+        );
+        assert_eq!(
+            unanswered_notices_on_branch_from(later[2]).await,
+            Some(vec!["the check step failed".to_owned()])
         );
     }
 

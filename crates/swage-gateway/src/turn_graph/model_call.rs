@@ -78,6 +78,9 @@ impl ModelCallSteps for ModelCallSite {
                     accept_request_value,
                 )
                 .await;
+            if self.runner.stopped().is_some() {
+                break;
+            }
             match returned {
                 Ok(returned) => messages = returned,
                 Err(error) => {
@@ -118,6 +121,9 @@ impl ModelCallSteps for ModelCallSite {
                     },
                 )
                 .await;
+            if self.runner.stopped().is_some() {
+                break;
+            }
             match returned {
                 Ok(returned) => reply = returned,
                 Err(error) => {

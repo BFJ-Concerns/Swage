@@ -1490,7 +1490,7 @@ Three API routes support this:
 |---|---|---|
 | `/api/memory/pages?topic_id=` | GET | List every page in one scope (`MemoryPageListResponse`: `scope`, `pages[]` each with `reference` and `summary`) |
 | `/api/memory/page?reference=&topic_id=` | GET | Read one page whole (`MemoryPageResponse`: `reference`, `summary`, `body`) |
-| `/api/memory/instructions` | POST | Instruct the curator (`MemoryInstructionRequest`: `scope`, `instruction`) → `MemoryInstructionResponse`: `reply`, `pages_changed[]` (each a `MemoryPageResponse`), `curator_session_id`, `turn_id` |
+| `/api/memory/instructions` | POST | Instruct the curator (`MemoryInstructionRequest`: `scope`, `instruction`, optional `on_step_failure`) → `MemoryInstructionResponse`: `reply`, optional `step_failure_notices[]`, `pages_changed[]` (each a `MemoryPageResponse`), `curator_session_id`, `turn_id` |
 
 All three routes are in the client route manifest. The scope selector
 (`MemoryScopeSelector`) is `General` or `Topic { topic_id }`: absent
@@ -2657,8 +2657,12 @@ A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. In `MessageView`,
 `tool_calls` appear on assistant messages, including a partial reply.
 If the turn has no assistant message, the last message carries the
-calls. The last message carries `failure_message` when present.
-A failed turn offers **Retry** in the web UI.
+calls. The last message carries `failure_message` when present, including
+the reason a required step failed. `step_failure_notices` carries reasons
+that were shown while taking the site's normal fallback. The last
+assistant reply carries them, or the last turn message if there is no
+assistant reply. The web UI renders both fields as text and offers
+**Retry** on a failed turn.
 
 Failed shell commands and workflow runs show as failed on their tool rows,
 both during the turn and after reload.
@@ -2759,9 +2763,28 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     failure fails the pass. `memory_curated` records `curator`
     `{filler, served, fallback}`.
 
+  `StepFailurePlan` binds the caller's choices to a captured graph
+  revision. It accepts the IDs of live added steps and rejects body and
+  unknown IDs. `TurnInput.step_failure_plan` carries it independently of
+  plugin invocation context. The fresh-reply and curator instruction
+  entry points accept those choices as `on_step_failure` with values
+  `report` (notice and ordinary fallback) or `stop` (notice and
+  `Failed`). A plan applies only to the reply it starts and only to
+  visited steps. The curator's before and after steps run on its own
+  pass. When an after step stops the pass, the record keeps the answer
+  that led to it and any memory writes.
+
   Each visit is recorded as a `turn_graph_step` audit event with the
   revision, `site`, step (with `placed_by` for a plugin's placement),
-  implementation, outcome, input and result.
+  implementation, outcome, input and result. For failures the event records `failure_action`, `reported`,
+  `stopped` and `notice`; `reported` is true once the turn's storage
+  accepted the write under either action. The shared step recorder uses
+  `StepFailure::told` for public reasons, masks registered secret values,
+  and supplies a generic reason for a host failure. Under `report` the
+  turn appends the reason to `step_failure_notices`; under `stop` it
+  writes the reason to `failure_message` instead, unless the turn already
+  carries one, which stands; the visit's `notice` then holds the step's
+  reason while the turn keeps the earlier one.
   A plugin step reads a secret its serving revision is granted through
   `swage.readSecret`, as a slot body does, with each delivery recorded.
   An ungranted secret is refused. After reading a secret, a
@@ -3296,7 +3319,7 @@ action's question (`approval_required` names `reply_action` with
 routes and remembered scopes.
 
 A handler returns `ReplyControlResult` (`message`, optional `fresh_reply`
-with `data`). With `fresh_reply`, once the handler has finished,
+with `data` and `on_step_failure`). With `fresh_reply`, once the handler has finished,
 `plugin/reply_control/fresh_reply.rs` branches just before the person's
 request the reply answered (`before: true`, as "Ask again") and starts an
 attended turn there that sends it again, its text as submitted. The turn's
@@ -3306,7 +3329,8 @@ attended turn there that sends it again, its text as submitted. The turn's
 `context.replyRequest`, only to that plugin's hooks, slots and steps. It is
 refused, leaving no branch, while the session's turn slot is claimed or
 queued input stands, and for a reply whose turn has no person-authored
-request; the control then fails (`runtime_error`) with the handler's
+request. An invalid step ID in `on_step_failure` also refuses the reply
+before a branch is opened. The control then fails (`runtime_error`) with the handler's
 message and the reason. The web client opens `started_reply.branch` through
 the conversation store's `openBranch`. Audit events, all with the session:
 

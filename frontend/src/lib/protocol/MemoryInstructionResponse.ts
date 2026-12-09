@@ -5,7 +5,7 @@ import type { MemoryPageResponse } from "./MemoryPageResponse";
  * What the curator did with an instruction: its reply, and every page it
  * changed, whole, so the view shows the result as instructed.
  */
-export type MemoryInstructionResponse = { reply: string, pages_changed: Array<MemoryPageResponse>,
+export type MemoryInstructionResponse = { reply: string, step_failure_notices?: Array<string>, pages_changed: Array<MemoryPageResponse>,
 /**
  * The curator session the instruction ran in — its record of the pass.
  */

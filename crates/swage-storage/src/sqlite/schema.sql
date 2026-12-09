@@ -231,7 +231,8 @@ CREATE TABLE turns (
     delegated_output_tokens INTEGER,
     isolation_kind TEXT,
     isolation_detail TEXT,
-    failure_message TEXT
+    failure_message TEXT,
+    step_failure_notices TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX idx_turns_thread_id ON turns(thread_id);
