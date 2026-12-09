@@ -1815,7 +1815,7 @@ scope, which is not a topic and has no switch in Settings: it takes the
 install's answer, unless a request has given the general scope an answer
 of its own by naming the general scope's stored ID as `topic_id`.
 
-`DELETE /api/plugins/{name}` removes the installed package and stops its
+`DELETE /api/plugins/{name}` uninstalls the plugin and stops its
 execution. It returns HTTP 204 on success, 404 for a name that is not
 installed, and 422 for a name with a shipped revision. Removal clears the
 plugin's enablement in every scope, its secret bindings and its saved
