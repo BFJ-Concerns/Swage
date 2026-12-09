@@ -194,7 +194,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     };
     let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
     let announce_request_with_reply = unrecorded_input.is_some();
-    let turn_end_held = input.turn_end_held;
+    let turn_end_held = input.held_turn_end.is_some();
     let mut turn_end_hooks = TurnEnd::Unresolved;
     let result = Box::pin(coordinate_turn(
         state,
@@ -280,6 +280,61 @@ type TurnEndHooks = Vec<(
     crate::plugin::slot::PluginSlot,
 )>;
 
+/// The hooks at `turn_end` a turn resolved, kept for the pass it serves
+/// to tell once the pass has settled the turn
+/// ([`TurnInput::with_turn_end_held`]). Clones share the same keeping.
+#[derive(Clone, Default)]
+pub(crate) struct HeldTurnEnd(Arc<std::sync::Mutex<Option<TurnEndHooks>>>);
+
+impl HeldTurnEnd {
+    fn keep(&self, hooks: TurnEndHooks) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hooks);
+    }
+
+    /// Tell the hooks at `turn_end` that `turn_id` ended, in the state its
+    /// row records: the hooks the turn resolved, under the model and
+    /// configuration it ran with, or, where it ended before resolving them,
+    /// the hooks [`tell_turn_end`] resolves for it under `graph`.
+    pub(crate) async fn tell(
+        self,
+        state: &AppState,
+        session_id: Uuid,
+        turn_id: Uuid,
+        graph: Arc<crate::turn_graph::ActiveGraph>,
+    ) {
+        let kept = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match kept {
+            Some(hooks) => {
+                let final_state = recorded_ending(state, turn_id).await;
+                observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+            }
+            None => tell_turn_end(state, session_id, turn_id, Some(graph), None).await,
+        }
+    }
+}
+
+impl std::fmt::Debug for HeldTurnEnd {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HeldTurnEnd")
+    }
+}
+
+/// Two inputs hold their turn's end alike when they share one keeping.
+impl PartialEq for HeldTurnEnd {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for HeldTurnEnd {}
+
 /// Where a turn stands with its hooks at `turn_end`.
 enum TurnEnd {
     /// The turn has not resolved its hooks.
@@ -304,9 +359,9 @@ async fn recorded_ending(state: &AppState, turn_id: Uuid) -> TurnState {
 
 /// Tell the hooks at `turn_end` that `turn_id` ended, resolving them for
 /// it as the turn would have: under `graph`, or the graph served for its
-/// topic (less the step `workflow_run_id`'s run serves). For a turn that
-/// ended before resolving its own hooks, and for one whose end the pass it
-/// serves held ([`TurnInput::with_turn_end_held`]). A turn not yet ended
+/// topic (less the step `workflow_run_id`'s run serves), with its agent's
+/// definition and its conversation's selected model. For a turn that ended
+/// before resolving its own hooks. A turn not yet ended
 /// tells nothing, and one whose hooks cannot be resolved — its session,
 /// topic, configuration or graph unreadable — is logged and tells nothing.
 pub(crate) async fn tell_turn_end(
@@ -354,7 +409,10 @@ async fn resolve_turn_end(
                 id: session.topic_id,
             })?;
     let scope = topic.location();
-    let config = load_session_config(state, &scope, &session.agent_id)?;
+    let config = effective_session_config(
+        load_agent_config(state, &scope, &session.agent_id, topic.id, None).await?,
+        session.selected_model_id.as_deref(),
+    );
     let graph = match graph {
         Some(graph) => graph,
         None => served_graph(state, topic.id, workflow_run_id).await?,
@@ -489,7 +547,7 @@ async fn coordinate_turn(
         instructions,
         reply_request,
         step_failure_plan,
-        turn_end_held,
+        held_turn_end,
     } = input;
 
     let cancel_token = match &authority {
@@ -901,8 +959,9 @@ async fn coordinate_turn(
     // ends: an inbound veto included. A turn whose pass holds its end
     // leaves them to the pass.
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
-    if !turn_end_held {
-        *pending_turn_end = TurnEnd::Pending(turn_end_hooks);
+    match &held_turn_end {
+        Some(held) => held.keep(turn_end_hooks),
+        None => *pending_turn_end = TurnEnd::Pending(turn_end_hooks),
     }
     // What the steps after the turn's model calls change of the calls, read
     // where the calls are dispatched.

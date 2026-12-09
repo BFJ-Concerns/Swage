@@ -460,6 +460,7 @@ async fn run_curator_turn(
         &brief,
     )
     .await?;
+    let turn_end = crate::turn::HeldTurnEnd::default();
     let pass = run_curator_pass(
         state,
         PassIds {
@@ -469,9 +470,12 @@ async fn run_curator_turn(
         brief,
         plan,
         Arc::clone(&graph),
+        turn_end.clone(),
     )
     .await;
-    crate::turn::tell_turn_end(state, curator_session_id, turn_id, Some(graph), None).await;
+    turn_end
+        .tell(state, curator_session_id, turn_id, graph)
+        .await;
     pass
 }
 
@@ -482,6 +486,7 @@ async fn run_curator_pass(
     brief: String,
     plan: Option<crate::turn_graph::steps::StepFailurePlan>,
     graph: Arc<crate::turn_graph::ActiveGraph>,
+    turn_end: crate::turn::HeldTurnEnd,
 ) -> Result<CurationPass, GatewayError> {
     let PassIds {
         session_id: curator_session_id,
@@ -562,6 +567,7 @@ async fn run_curator_pass(
         plugin: body.as_ref().map(|slot| slot.plugin.clone()),
         consumed: AtomicBool::new(false),
         step_failure_plan: plan,
+        turn_end,
     });
     let input = swage_protocol::plugin::isolate::CuratorInput {
         brief: brief.clone(),
@@ -861,6 +867,8 @@ struct CuratorPassTurn {
     plugin: Option<String>,
     consumed: AtomicBool,
     step_failure_plan: Option<crate::turn_graph::steps::StepFailurePlan>,
+    /// Where the turn keeps its hooks at `turn_end` for the pass to tell.
+    turn_end: crate::turn::HeldTurnEnd,
 }
 
 impl CuratorPassTurn {
@@ -908,7 +916,7 @@ impl CuratorPassTurn {
         let mut input = crate::turn::TurnInput::text(message)
             .with_origin(MessageOrigin::Platform)
             .with_instructions(instructions)
-            .with_turn_end_held();
+            .with_turn_end_held(self.turn_end.clone());
         input.step_failure_plan = self.step_failure_plan.clone();
         if input.instructions.is_none() {
             // The draw follows the curator session's topic's experimentation

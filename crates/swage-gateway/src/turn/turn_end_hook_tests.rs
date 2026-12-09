@@ -15,11 +15,21 @@ use crate::test_support::EmptyPendingProvider;
 
 /// A gateway whose turn graph attaches a `turn_end` hook that answers with
 /// an action no hook may give, naming the turn and the state it was handed,
-/// so the audit trail keeps what the hook was told; and an inbound hook
-/// that vetoes the message `Veto me`.
+/// and the model it reads where the turn has one, so the audit trail keeps
+/// what the hook was told; and an inbound hook that vetoes the message
+/// `Veto me`.
 async fn gateway_with_end_hook(
     root: &std::path::Path,
     provider: Arc<dyn LlmProvider>,
+) -> (Arc<AppState>, Uuid) {
+    gateway_with_end_hook_under(root, provider, swage_config::ResolvedConfig::default()).await
+}
+
+/// [`gateway_with_end_hook`] running under `config`.
+async fn gateway_with_end_hook_under(
+    root: &std::path::Path,
+    provider: Arc<dyn LlmProvider>,
+    config: swage_config::ResolvedConfig,
 ) -> (Arc<AppState>, Uuid) {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
@@ -37,7 +47,7 @@ async fn gateway_with_end_hook(
         storage.clone(),
         storage.clone(),
         provider,
-        swage_config::ResolvedConfig::default(),
+        config,
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
         root.join("home"),
@@ -51,7 +61,10 @@ async fn gateway_with_end_hook(
     .unwrap();
     std::fs::write(
         package.join("plugin.js"),
-        r#"swage.provide.hook("turn_end", (event) => ({ action: `ended ${event.turnId} ${event.state}` }));
+        r#"swage.provide.hook("turn_end", async (event) => {
+            const model = await swage.model().then(({ model }) => ` on ${model}`, () => "");
+            return { action: `ended ${event.turnId} ${event.state}${model}` };
+        });
         swage.provide.hook("message_inbound", (event) =>
             event.content === "Veto me" ? { action: "veto", reason: "not this one" } : { action: "continue" });"#,
     )
@@ -371,4 +384,121 @@ async fn a_delegated_child_dropped_with_its_parent_is_told_to_the_end_hook() {
     .expect("the end hook is told");
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains(&expected), "{told:?}");
+}
+
+/// A configuration whose catalogue serves `first`, its default, and
+/// `second`.
+fn two_model_config() -> swage_config::ResolvedConfig {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config
+        .providers
+        .entries
+        .insert("local".into(), Default::default());
+    config.models.default = "first".into();
+    for key in ["first", "second"] {
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: format!("{key}-upstream"),
+                ..Default::default()
+            },
+        );
+    }
+    config
+}
+
+/// End hooks resolved for a turn after it ended run under the model its
+/// conversation selected, as the turn's own did.
+#[tokio::test(flavor = "multi_thread")]
+async fn end_hooks_resolved_after_a_turn_ended_read_its_conversations_model() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = gateway_with_end_hook_under(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+        two_model_config(),
+    )
+    .await;
+    state
+        .storage
+        .set_session_selected_model(session_id, Some("second".into()))
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let result = process_turn(
+        &state,
+        session_id,
+        None,
+        "Veto me".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+    assert!(result.is_err(), "the veto refuses the message: {result:?}");
+    let turn = only_turn(&state, session_id).await;
+
+    tell_turn_end(&state, session_id, turn.id, None, None).await;
+
+    let told = told_end(&state).await;
+    let expected = format!("ended {} failed on second", turn.id);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.iter().all(|said| said.contains(&expected)), "{told:?}");
+}
+
+/// A turn whose pass holds its end keeps the end hooks it resolved, and
+/// the pass tells those: under the model the turn ran with, not one chosen
+/// since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_turn_end_tells_the_hooks_the_turn_resolved() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = gateway_with_end_hook_under(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(
+            crate::test_support::provider_witness_chunks(),
+        )),
+        two_model_config(),
+    )
+    .await;
+    let session = state
+        .storage
+        .set_session_selected_model(session_id, Some("second".into()))
+        .await
+        .unwrap();
+    let turn_id = crate::automated_turn::create_placeholder_turn(
+        &state,
+        session_id,
+        &session.agent_id,
+        "Run me",
+    )
+    .await
+    .unwrap();
+    let held = HeldTurnEnd::default();
+    let _ = crate::automated_turn::run_placeholder_turn(
+        &state,
+        session_id,
+        TurnInput::text("Run me").with_turn_end_held(held.clone()),
+        turn_id,
+    )
+    .await;
+    assert!(
+        told_end(&state).await.is_empty(),
+        "the turn leaves its end to the pass"
+    );
+    state
+        .storage
+        .set_session_selected_model(session_id, None)
+        .await
+        .unwrap();
+
+    let graph = state.turn_graph.served(Some(session.topic_id)).await;
+    held.tell(&state, session_id, turn_id, graph).await;
+
+    let told = told_end(&state).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains(&format!("ended {turn_id} completed on second\"")),
+        "{told:?}"
+    );
 }
