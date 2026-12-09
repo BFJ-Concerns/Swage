@@ -198,7 +198,7 @@ pub(crate) fn turn_state_to_wire(state: &TurnState) -> Option<WireTurnState> {
         TurnState::Cancelled => WireTurnState::Cancelled,
         TurnState::AwaitingApproval => WireTurnState::AwaitingApproval,
         TurnState::Delegating => WireTurnState::Delegating,
-        TurnState::RequestOnly => return None,
+        TurnState::BranchPrefix => return None,
     })
 }
 /// Mediates between HTTP handlers and storage.

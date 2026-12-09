@@ -58,8 +58,8 @@ pub enum TurnState {
     Cancelled,
     /// Turn was interrupted without a cancellation decision.
     Interrupted,
-    /// A branch retains the request without the turn's execution outcome.
-    RequestOnly,
+    /// A branch retains a prefix of the turn without its execution outcome.
+    BranchPrefix,
     /// Turn is suspended, waiting for human review of a tool call or
     /// hook-triggered approval request.
     ///
@@ -96,7 +96,7 @@ impl TurnState {
             | Self::Failed
             | Self::Interrupted
             | Self::Cancelled
-            | Self::RequestOnly => true,
+            | Self::BranchPrefix => true,
             Self::Pending | Self::Processing | Self::AwaitingApproval | Self::Delegating => false,
         }
     }
@@ -112,7 +112,7 @@ impl std::fmt::Display for TurnState {
             TurnState::Incomplete => "incomplete",
             TurnState::Failed => "failed",
             TurnState::Interrupted => "interrupted",
-            TurnState::RequestOnly => "request_only",
+            TurnState::BranchPrefix => "branch_prefix",
             TurnState::Cancelled => "cancelled",
             TurnState::AwaitingApproval => "awaiting_approval",
             TurnState::Delegating => "delegating",
@@ -133,7 +133,7 @@ impl FromStr for TurnState {
             "incomplete" => Ok(TurnState::Incomplete),
             "failed" => Ok(TurnState::Failed),
             "interrupted" => Ok(TurnState::Interrupted),
-            "request_only" => Ok(TurnState::RequestOnly),
+            "branch_prefix" => Ok(TurnState::BranchPrefix),
             "cancelled" => Ok(TurnState::Cancelled),
             "awaiting_approval" => Ok(TurnState::AwaitingApproval),
             "delegating" => Ok(TurnState::Delegating),
@@ -1340,6 +1340,8 @@ impl TurnIsolation {
 pub struct Turn {
     /// Added step failures reported while taking their site's fallback.
     pub step_failure_notices: Vec<String>,
+    /// The executed turn this row was copied from, across any number of forks.
+    pub branch_source_turn_id: Option<Uuid>,
     pub id: Uuid,
     /// The thread that owns this turn.
     pub thread_id: Uuid,
@@ -3594,6 +3596,7 @@ mod tests {
             execution_isolation: None,
             failure_message: None,
             step_failure_notices: Vec::new(),
+            branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3654,6 +3657,7 @@ mod tests {
             execution_isolation: None,
             failure_message: None,
             step_failure_notices: Vec::new(),
+            branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3688,6 +3692,7 @@ mod tests {
             execution_isolation: None,
             failure_message: None,
             step_failure_notices: Vec::new(),
+            branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3725,6 +3730,7 @@ mod tests {
             execution_isolation: None,
             failure_message: None,
             step_failure_notices: Vec::new(),
+            branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3760,6 +3766,7 @@ mod tests {
             execution_isolation: None,
             failure_message: None,
             step_failure_notices: Vec::new(),
+            branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };

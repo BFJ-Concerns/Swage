@@ -14,16 +14,18 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use swage_core::{
-    CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
+    CompletionRequest, CompletionResponse, ProviderError, Role, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
 };
 use swage_gateway::{server::build_router, state::AppState};
 use swage_provider::LlmProvider;
 use swage_storage::{
-    NewSchedule, NewScheduleRun, NewThread, NewTurn, ScheduleCreator, ScheduleKind,
-    ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleStatus, SessionPolicy,
-    SqliteStorage, TurnState,
-    store::{ScheduleStore, SessionStore, Storage, ThreadStore, TopicStore, TurnStore},
+    InboundAudit, MessageOrigin, NewMessage, NewSchedule, NewScheduleRun, NewThread, NewTurn,
+    ScheduleCreator, ScheduleKind, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate,
+    ScheduleStatus, SessionPolicy, SqliteStorage, TurnState,
+    store::{
+        MessageStore, ScheduleStore, SessionStore, Storage, ThreadStore, TopicStore, TurnStore,
+    },
 };
 
 struct MockProvider;
@@ -429,4 +431,115 @@ async fn operator_run_detail_tracks_live_execution_into_history() {
     assert_eq!(completed_body["run"]["status"], "completed");
     assert_eq!(completed_body["detail"]["assistant_response"], "finished");
     assert!(completed_body["run"]["completed_at"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_runs_list_executions_and_keep_a_copied_requests_prefix_in_detail() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let router = build_router(test_state(Arc::clone(&storage)));
+    let (_, _, thread_id) = seed_session(&storage).await;
+
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("first canonical\n\nsecond canonical".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    storage
+        .update_inbound_audit(
+            turn.id,
+            &InboundAudit {
+                canonical_input: "first canonical\n\nsecond canonical".into(),
+                modified_by_hooks: vec!["rewrite".into()],
+                submitted_inputs: vec![
+                    Some("first submitted".into()),
+                    Some("second submitted".into()),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let mut request = None;
+    let mut reply = None;
+    for (position, role, origin, content) in [
+        (0, Role::User, MessageOrigin::User, "first canonical"),
+        (1, Role::User, MessageOrigin::User, "second canonical"),
+        (2, Role::Assistant, MessageOrigin::Assistant, "answer"),
+    ] {
+        let message = storage
+            .create_message(NewMessage {
+                thread_id,
+                attachments: Vec::new(),
+                turn_id: Some(turn.id),
+                role,
+                origin,
+                delivered: false,
+                content: content.into(),
+                position,
+                agent_id: "gateway".into(),
+            })
+            .await
+            .unwrap();
+        if position == 0 {
+            request = Some(message.id);
+        }
+        if position == 2 {
+            reply = Some(message.id);
+        }
+    }
+    storage.update_response(turn.id, "answer").await.unwrap();
+    storage
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+
+    let prefix = storage
+        .create_branch(thread_id, request.unwrap(), false)
+        .await
+        .unwrap();
+    let full = storage
+        .create_branch(thread_id, reply.unwrap(), false)
+        .await
+        .unwrap();
+    let copied_request = &storage
+        .list_turns_by_thread(prefix.child_thread_id)
+        .await
+        .unwrap()[0];
+    let audit = copied_request.inbound_audit.as_ref().unwrap();
+    assert_eq!(audit.canonical_input, "first canonical");
+    assert_eq!(audit.submitted_inputs, [Some("first submitted".into())]);
+    let (status, detail) = get_json(
+        &router,
+        &format!("/api/operator/runs/user_turn/{}", copied_request.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["detail"]["user_input"], "first canonical");
+    assert_eq!(detail["detail"]["assistant_response"], Value::Null);
+    let own_turn = storage
+        .create_turn(NewTurn {
+            thread_id: full.child_thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("new turn on the branch".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+
+    for url in ["/api/operator/runs", "/api/operator/runs?limit=2"] {
+        let (status, body) = get_json(&router, url).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<_> = body["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| serde_json::from_value::<Uuid>(run["id"].clone()).unwrap())
+            .collect();
+        assert_eq!(ids, [own_turn.id, turn.id]);
+    }
 }

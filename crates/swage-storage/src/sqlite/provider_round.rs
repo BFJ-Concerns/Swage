@@ -183,9 +183,9 @@ impl ProviderRoundStore for SqliteStorage {
                 )?;
             }
             tx.execute(
-                "INSERT INTO provider_round_text (turn_id, round, text) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (turn_id, round) DO UPDATE SET text = excluded.text",
-                params![turn_id.to_string(), round, text],
+                "INSERT INTO provider_round_text (turn_id, round, text, recorded_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (turn_id, round) DO UPDATE SET text = excluded.text, recorded_at = excluded.recorded_at",
+                params![turn_id.to_string(), round, text, chrono::Utc::now().to_rfc3339()],
             )?;
             tx.commit()
         })
