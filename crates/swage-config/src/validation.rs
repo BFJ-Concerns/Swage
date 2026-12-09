@@ -815,8 +815,14 @@ pub fn validate_resolved_catalog_references(
                 ));
             }
         }
+        // What the owner wrote is judged on its own: a listing changes
+        // without the owner, and a listing that stops naming what the row
+        // rested on must not refuse its own refresh, a provider's save or
+        // the gateway's start. A switch whose field the row leaves to the
+        // listing is served no control until a listing names the field.
         if let (Some(protocol), Some(effort)) = (protocol, model.capabilities.effort.as_ref())
-            && !protocol.carries_effort(effort, model.effort_parameters(protocol).as_ref())
+            && !model.leaves_switch_field_to_listing(protocol)
+            && !protocol.carries_effort(effort, model.capabilities.effort_parameters.as_ref())
         {
             problems.push(make_problem(
                 file_path,
@@ -828,24 +834,21 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
-        // Only what the owner wrote and the protocol documents can refuse a
-        // default effort. A row a listing has been read for follows what the
-        // listing says, and that changes without the owner: a listing that
-        // says the model takes no effort, or stops saying it takes one, is a
-        // fact about the model, not a contradiction in what the owner wrote,
-        // and a default effort over it resolves to none, as the turn's
-        // record says. Judging it here would also refuse the listing's own
-        // refresh.
+        // Only the row's own effort setting can refuse a default effort.
+        // Where the row declares no control, the model's control is what
+        // its listing declares or its protocol documents, both of which
+        // change without the owner; a default effort over no control is
+        // then sent as none, as the turn's record says, and Settings shows
+        // it unavailable.
         if let (Some(protocol), Some(level)) = (protocol, model.default_effort)
-            && model.listed.is_empty()
-            && model.served_effort(protocol) == swage_core::EffortCapability::None
+            && model.owner_effort(protocol) == Some(swage_core::EffortCapability::None)
         {
             problems.push(make_problem(
                 file_path,
                 Some(format!("models.entries.{model_id}.default_effort")),
                 ConfigProblemKind::SemanticError {
                     message: format!(
-                        "model '{model_id}' sets a default effort of {level}, but it is served no effort control, so no request to it would carry one; remove the setting"
+                        "model '{model_id}' sets a default effort of {level}, but its own effort setting gives it no effort control its provider's requests carry, so no request to it would carry one; remove the default effort or change the effort setting"
                     ),
                 },
             ));
@@ -2787,8 +2790,21 @@ message_ttl_secs = 86400
             effort_parameters: parameters,
             ..Default::default()
         };
+        // On Chat Completions the field may come from the provider's
+        // listing, which changes without the owner; until one names it the
+        // model is served no control.
+        assert!(problems_for_model_on(crate::Protocol::OpenAi, switch(None)).is_empty());
         assert_eq!(
-            problems_for_model_on(crate::Protocol::OpenAi, switch(None)),
+            problems_for_model_on(
+                crate::Protocol::OpenAi,
+                switch(Some(EffortParameters {
+                    level: Some(field(
+                        "reasoning_level",
+                        ParameterPlacement::ChatTemplateKwargs
+                    )),
+                    switch: None,
+                }))
+            ),
             ["models.entries.m.capabilities.effort"]
         );
         assert!(
@@ -2880,13 +2896,13 @@ message_ttl_secs = 86400
     }
 
     #[test]
-    fn a_default_effort_no_request_would_carry_is_refused() {
+    fn a_default_effort_the_rows_own_effort_setting_contradicts_is_refused() {
         use swage_protocol::client::settings::{Effort, EffortCapability};
         let problems = problems_for_default_effort(
-            crate::Protocol::Anthropic,
-            "claude-haiku-4-5",
+            crate::Protocol::OpenAi,
+            "local-model",
             Effort::High,
-            None,
+            Some(EffortCapability::None),
         );
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert_eq!(
@@ -2895,13 +2911,8 @@ message_ttl_secs = 86400
         );
         let message = problems[0].to_string();
         assert!(message.contains("model 'm'"), "{message}");
-        assert!(message.contains("remove the setting"), "{message}");
+        assert!(message.contains("remove the default effort"), "{message}");
 
-        // A plugin's adapter is handed a declared control only.
-        assert_eq!(
-            problems_for_default_effort(crate::Protocol::Plugin, "any", Effort::Low, None).len(),
-            1
-        );
         // A declared control the provider's requests cannot carry serves none.
         let budget = EffortCapability::Budget {
             min_tokens: 128,
@@ -2921,6 +2932,22 @@ message_ttl_secs = 86400
                     == Some("models.entries.m.default_effort")),
             "{problems:?}"
         );
+    }
+
+    /// With no effort setting of its own, a row's control is what its
+    /// listing declares or its protocol documents, which change without the
+    /// owner: a default effort over none is sent as none, never refused.
+    #[test]
+    fn a_default_effort_with_no_effort_setting_of_the_rows_own_is_not_refused() {
+        use swage_protocol::client::settings::Effort;
+        for (protocol, model) in [
+            (crate::Protocol::Anthropic, "claude-haiku-4-5"),
+            (crate::Protocol::Plugin, "any"),
+            (crate::Protocol::OpenAi, "local-model"),
+        ] {
+            let problems = problems_for_default_effort(protocol, model, Effort::High, None);
+            assert!(problems.is_empty(), "{model}: {problems:?}");
+        }
     }
 
     #[test]
@@ -2951,13 +2978,14 @@ message_ttl_secs = 86400
         );
     }
 
-    /// A row a listing has been read for keeps its default effort whatever
-    /// the listing says of effort, so a listing that stops declaring levels
-    /// the default was chosen from does not make its own refresh invalid.
+    /// A listing never decides whether a default effort is refused: not
+    /// one that declares effort, one that stops declaring it, or one that
+    /// says something unrelated beside the row's own contradiction.
     #[test]
-    fn a_default_effort_on_a_listed_row_is_not_judged_by_the_listing() {
+    fn a_default_effort_is_judged_the_same_whatever_the_listing_says() {
         use swage_protocol::client::settings::Effort;
-        let problems_with = |listed: crate::ListedCapabilities| {
+        let problems_with = |own: Option<swage_core::EffortCapability>,
+                             listed: crate::ListedCapabilities| {
             let mut config = ResolvedConfig::default();
             config.models.default = "m".into();
             config.models.entries.insert(
@@ -2966,6 +2994,10 @@ message_ttl_secs = 86400
                     provider_id: "p".into(),
                     model_id: "local-model".into(),
                     default_effort: Some(Effort::High),
+                    capabilities: crate::ModelCapabilitiesConfig {
+                        effort: own,
+                        ..Default::default()
+                    },
                     listed,
                     ..Default::default()
                 },
@@ -2978,27 +3010,27 @@ message_ttl_secs = 86400
                     ..Default::default()
                 },
             );
-            validate_resolved_catalog_references(&config, Path::new("config.toml"))
+            validate_resolved_catalog_references(&config, Path::new("config.toml")).len()
         };
-        assert_eq!(
-            problems_with(crate::ListedCapabilities::default()).len(),
-            1,
-            "an unlisted row is judged by its own answer and its protocol"
-        );
-        assert!(
-            problems_with(crate::ListedCapabilities {
+        let listings = [
+            crate::ListedCapabilities::default(),
+            crate::ListedCapabilities {
                 name: Some("Local".into()),
                 ..Default::default()
-            })
-            .is_empty()
-        );
-        assert!(
-            problems_with(crate::ListedCapabilities {
+            },
+            crate::ListedCapabilities {
                 effort: Some(swage_core::EffortCapability::None),
                 ..Default::default()
-            })
-            .is_empty()
-        );
+            },
+        ];
+        for listed in listings {
+            assert_eq!(problems_with(None, listed.clone()), 0, "{listed:?}");
+            assert_eq!(
+                problems_with(Some(swage_core::EffortCapability::None), listed.clone()),
+                1,
+                "{listed:?}"
+            );
+        }
     }
 
     #[test]

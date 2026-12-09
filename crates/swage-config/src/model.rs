@@ -286,6 +286,32 @@ impl ModelEndpointConfig {
             .or_else(|| self.listed.effort_parameters.clone())
     }
 
+    /// Whether the row declares an effort switch and leaves the request
+    /// field it goes in to its provider's listing, which on a provider that
+    /// puts effort in fields a model names (Chat Completions) may name it.
+    /// Until a listing does, the model is served no effort control.
+    pub fn leaves_switch_field_to_listing(&self, protocol: &Protocol) -> bool {
+        self.capabilities.effort == Some(swage_core::EffortCapability::Switch)
+            && self.capabilities.effort_parameters.is_none()
+            && protocol.carries_effort_parameters()
+    }
+
+    /// The effort control the owner's own row gives the model on
+    /// `protocol`, judged without anything its provider's listing
+    /// declares: `None` where the row declares no control or leaves its
+    /// switch's field to the listing ([`Self::leaves_switch_field_to_listing`]).
+    pub fn owner_effort(&self, protocol: &Protocol) -> Option<swage_core::EffortCapability> {
+        if self.leaves_switch_field_to_listing(protocol) {
+            return None;
+        }
+        let declared = self.capabilities.effort.clone()?;
+        Some(protocol.served_effort_capability(
+            &self.model_id,
+            Some(declared),
+            self.capabilities.effort_parameters.as_ref(),
+        ))
+    }
+
     /// The effort control a request on `protocol` carries for the model,
     /// weighing its declaration (own, else listed) against what the
     /// adapter puts in a request.

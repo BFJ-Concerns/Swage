@@ -114,7 +114,9 @@ impl ModelListings {
         root.join(MODEL_LISTINGS_FILE)
     }
 
-    /// Read the listings kept under `root`; an absent file holds none.
+    /// Read the listings kept under `root`; an absent file holds none. A
+    /// configuration load takes a file this cannot read as holding none, and
+    /// the gateway warns of it as it starts.
     pub fn load(root: &Path) -> Result<Self, ConfigProblem> {
         let path = Self::path(root);
         let problem = |message: String| ConfigProblem {
@@ -125,8 +127,8 @@ impl ModelListings {
         match std::fs::read_to_string(&path) {
             Ok(body) => serde_json::from_str(&body).map_err(|error| {
                 problem(format!(
-                    "the saved model listings cannot be read ({error}); delete the file and each \
-                     provider's listing is read again"
+                    "the saved model listings cannot be read ({error}); each provider's listing \
+                     is read again and the file rewritten"
                 ))
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),

@@ -430,6 +430,41 @@ fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
     }
 }
 
+/// A default effort this save sets or changes on a model that is served no
+/// effort control as the catalogue now stands. Loading the configuration
+/// judges only what a row's own effort setting contradicts, since a listing
+/// changes without the owner; a default effort written now over no control
+/// is refused here instead, so it is never taken silently.
+fn unserved_new_default_efforts(
+    resolved: &swage_config::ResolvedConfig,
+    previous: &swage_config::ModelCatalogConfig,
+    path: &std::path::Path,
+) -> Vec<swage_config::ConfigProblem> {
+    resolved
+        .models
+        .every_row()
+        .filter_map(|(key, row)| {
+            let level = row.default_effort?;
+            let unchanged = previous
+                .every_row()
+                .any(|(earlier, model)| earlier == key && model.default_effort == Some(level));
+            let protocol = &resolved.providers.entries.get(&row.provider_id)?.protocol;
+            (!unchanged && row.served_effort(protocol) == swage_core::EffortCapability::None).then(
+                || swage_config::ConfigProblem {
+                    file_path: path.to_path_buf(),
+                    field_path: Some(format!("models.entries.{key}.default_effort")),
+                    kind: swage_config::ConfigProblemKind::SemanticError {
+                        message: format!(
+                            "model '{key}' is served no effort control, so no request to it \
+                             would carry a default effort of {level}; remove the setting"
+                        ),
+                    },
+                },
+            )
+        })
+        .collect()
+}
+
 /// Save the install's settings. A catalogue baseline lets a page apply its
 /// provider, model and default edits over the configuration under the write lock.
 pub async fn save_settings(
@@ -697,10 +732,14 @@ pub(crate) async fn change_catalogue(
     let mut validated = swage_config::validation::parse_and_validate(&body, &path)
         .map_err(|problems| ApiError::validation(format!("invalid settings: {problems:?}")))?;
     validated.model_listings = Some(listings.clone());
-    let problems = swage_config::validation::validate_resolved_catalog_references(
-        &swage_config::merge::resolve(validated),
+    let resolved = swage_config::merge::resolve(validated);
+    let mut problems =
+        swage_config::validation::validate_resolved_catalog_references(&resolved, &path);
+    problems.extend(unserved_new_default_efforts(
+        &resolved,
+        &previous_config.models,
         &path,
-    );
+    ));
     if !problems.is_empty() {
         let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
         return Err(ApiError::validation(format!(

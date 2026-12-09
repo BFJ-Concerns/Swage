@@ -108,6 +108,12 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         from_environment = std::env::var_os("SWAGE_HOME").is_some(),
         "Swage data root resolved"
     );
+    // The configuration loaded above took saved listings it could not read
+    // as none; the refresh started below reads each listing again and
+    // writes the file afresh.
+    if let Err(problem) = swage_config::ModelListings::load(&root) {
+        warn!(%problem, "the saved model listings could not be read");
+    }
     if let Err(problem) = ensure_managed_secret_key(&root) {
         eprintln!("{problem}");
         std::process::exit(1);

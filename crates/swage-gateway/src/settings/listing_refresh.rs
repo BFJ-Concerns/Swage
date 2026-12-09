@@ -723,6 +723,91 @@ mod tests {
         assert!(config.models.entries["local/vision"].from_listing);
     }
 
+    /// A default effort the owner chose from the levels a listing named
+    /// stays through the listing ceasing to name them, the provider moving
+    /// and the listings file going: each is written or loaded, and the
+    /// effort is sent as none until a listing names levels again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_effort_resting_on_listed_levels_never_refuses_a_change_of_listing() {
+        let (state, home) = configured("http://127.0.0.1:9/v1").await;
+        let queried = state.active_config().providers.entries["local"].clone();
+        let with_levels = |levels: bool| {
+            vec![DiscoveredModel {
+                id: "vision".into(),
+                listed: ListedCapabilities {
+                    effort: levels.then(|| swage_core::EffortCapability::Levels {
+                        levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                        can_disable: false,
+                    }),
+                    ..listed("Vision")
+                },
+            }]
+        };
+        follow_listing(&state, "local", &queried, &with_levels(true))
+            .await
+            .unwrap();
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            |document| {
+                document
+                    .models
+                    .get_mut("local:vision")
+                    .unwrap()
+                    .default_effort = Some(swage_core::Effort::High);
+                Ok(super::super::SettingsEdit {
+                    action: "update_model",
+                    summary: "effort".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            follow_listing(&state, "local", &queried, &with_levels(false))
+                .await
+                .unwrap(),
+            "the listing that drops the levels is written"
+        );
+        let config = state.active_config();
+        let row = &config.models.entries["local:vision"];
+        assert_eq!(row.default_effort, Some(swage_core::Effort::High));
+        assert_eq!(
+            row.served_effort(&swage_config::Protocol::OpenAi),
+            swage_core::EffortCapability::None
+        );
+
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            |document| {
+                document.providers.get_mut("local").unwrap().base_url =
+                    Some("http://127.0.0.1:10/v1".into());
+                Ok(super::super::SettingsEdit {
+                    action: "update_provider",
+                    summary: "moved".into(),
+                })
+            },
+        )
+        .await
+        .expect("the provider's move is saved");
+
+        std::fs::write(swage_config::ModelListings::path(home.path()), "not json").unwrap();
+        let reloaded = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .expect("the configuration loads without the listings");
+        assert_eq!(
+            reloaded.models.entries["local:vision"].default_effort,
+            Some(swage_core::Effort::High)
+        );
+    }
+
     fn listed(name: &str) -> ListedCapabilities {
         ListedCapabilities {
             name: Some(name.into()),
