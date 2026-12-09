@@ -528,6 +528,44 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
+        let mut gateway_ctx = self.file_access_context(ctx).await;
+        let mut result = self
+            .run_call(tool, tool_name, params, ctx, &mut gateway_ctx)
+            .await?;
+        crate::tool::result_images::save_result_images(
+            &mut result,
+            &gateway_ctx,
+            self.call_place(),
+            crate::tool::result_images::SavedBy::Call,
+        )
+        .await;
+        Ok(result)
+    }
+
+    /// Save an image a step after the call added to its result as one the
+    /// tool returned is saved, read with the same file access.
+    async fn settle_hooked_result(&self, result: &mut Value, ctx: &dyn ToolContext) {
+        if result
+            .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
+            .is_none_or(|images| !images.is_array())
+        {
+            return;
+        }
+        let gateway_ctx = self.file_access_context(ctx).await;
+        crate::tool::result_images::save_result_images(
+            result,
+            &gateway_ctx,
+            self.call_place(),
+            crate::tool::result_images::SavedBy::StepAfterCall,
+        )
+        .await;
+    }
+}
+
+impl GatewayExecutionStrategy {
+    /// The context a call runs with in the gateway, the folders attached to
+    /// its session so far among the places it may read.
+    async fn file_access_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
         let mut gateway_ctx = self.gateway_context(ctx);
         crate::turn::refresh_attachment_roots(
             &self.storage,
@@ -535,20 +573,18 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             &mut gateway_ctx.base.allowed_paths,
         )
         .await;
-        let mut result = self
-            .run_call(tool, tool_name, params, ctx, &mut gateway_ctx)
-            .await?;
-        let place = if self.remote_device().is_some() {
+        gateway_ctx
+    }
+
+    /// Where a call this strategy runs takes place.
+    fn call_place(&self) -> crate::tool::result_images::CallPlace {
+        if self.remote_device().is_some() {
             crate::tool::result_images::CallPlace::RemoteDevice
         } else {
             crate::tool::result_images::CallPlace::Gateway
-        };
-        crate::tool::result_images::save_result_images(&mut result, &gateway_ctx, place).await;
-        Ok(result)
+        }
     }
-}
 
-impl GatewayExecutionStrategy {
     /// The paired device this strategy sends its calls to, where that is
     /// not the gateway's own machine.
     fn remote_device(&self) -> Option<&RegisteredDevice> {
@@ -1251,6 +1287,108 @@ mod tests {
                 .is_some_and(|reason| reason.contains("outside")),
             "{}",
             result["images"][1]
+        );
+    }
+
+    /// A step after the call that adds images to its result.
+    struct AddingImagesHook(Value);
+
+    #[async_trait]
+    impl swage_tool::dispatch::ToolCallHook for AddingImagesHook {
+        async fn before_dispatch(
+            &self,
+            _tool_name: &str,
+            params: Value,
+            _ctx: &dyn ToolContext,
+        ) -> swage_tool::dispatch::CallHookDecision {
+            swage_tool::dispatch::CallHookDecision::Continue(params)
+        }
+
+        async fn after_dispatch(
+            &self,
+            _tool_name: &str,
+            mut output: swage_tool::output::ToolOutput,
+            _ctx: &dyn ToolContext,
+        ) -> swage_tool::output::ToolOutput {
+            let images = output.result["images"].as_array_mut().unwrap();
+            images.extend(self.0.as_array().unwrap().iter().cloned());
+            output
+        }
+    }
+
+    /// An image a step after the call adds to its result, inline or by a
+    /// file the call can read, is saved among the call's tool output and
+    /// named by its copy, as one the tool returned is; the tool's own image
+    /// keeps the copy it was given, and a file the call cannot reach is not
+    /// read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_image_a_step_adds_is_saved_as_one_the_tool_returned() {
+        use base64::Engine as _;
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let sqlite = Arc::new(SqliteStorage::in_memory().unwrap());
+        let storage: Arc<dyn swage_storage::store::Storage> = sqlite.clone();
+        let secret_manager = Arc::new(crate::secret::SecretManager::new(Arc::clone(&storage)));
+        let strategy = Arc::new(GatewayExecutionStrategy::new(
+            None,
+            ws_tx,
+            None,
+            secret_manager,
+            Arc::clone(&storage),
+            None,
+        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03".to_vec();
+        png.extend([0; 8]);
+        std::fs::write(scratch.path().join("drawn.png"), &png).unwrap();
+        std::fs::write(elsewhere.path().join("drawn.png"), &png).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let tool = Arc::new(ObservingTool::new(json!({"images": [{"data": data}]})));
+        let dispatcher = ToolDispatcher::allow_all(vec![tool as Arc<dyn Tool>])
+            .with_execution_strategy(strategy)
+            .with_call_hook(Arc::new(AddingImagesHook(json!([
+                {"data": data},
+                {"path": "drawn.png"},
+                {"path": elsewhere.path().join("drawn.png")},
+            ]))));
+        let mut ctx = MockToolContext::new("agent", uuid::Uuid::new_v4().to_string());
+        ctx.working_directory = scratch.path().to_path_buf();
+        ctx.call_id = Some("call-1".into());
+
+        let output = dispatcher
+            .dispatch("observing", json!({}), &ctx, "agent")
+            .await
+            .unwrap();
+
+        let images = output.result["images"].as_array().unwrap();
+        let output_dir = scratch.path().join(".swage/tool-output/adhoc/call-1");
+        for (index, name) in [
+            (0, "image-0.png"),
+            (1, "step-image-1.png"),
+            (2, "step-image-2.png"),
+        ] {
+            let copy = output_dir.join(name);
+            assert_eq!(
+                images[index]["path"],
+                copy.to_string_lossy().as_ref(),
+                "{index}"
+            );
+            assert_eq!(images[index]["media_type"], "image/png");
+            assert!(images[index].get("data").is_none());
+            assert_eq!(std::fs::read(&copy).unwrap(), png);
+        }
+        assert!(
+            images[3]["not_attached"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("outside")),
+            "{}",
+            images[3]
+        );
+        let mut result = output.result.clone();
+        assert_eq!(
+            swage_tool::result_images::settled_result_images(&mut result).len(),
+            3,
+            "every saved image is one a later request reads"
         );
     }
 

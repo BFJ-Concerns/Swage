@@ -101,6 +101,11 @@ pub trait ToolExecutionStrategy: Send + Sync {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError>;
+
+    /// Take in the images the call hook's after-dispatch step added to a
+    /// result (`crate::result_images`), as `execute` takes in those the tool
+    /// returned. The default leaves the result as it is.
+    async fn settle_hooked_result(&self, _result: &mut Value, _ctx: &dyn ToolContext) {}
 }
 
 /// Calls `tool.execute(params, ctx)` directly — the baseline behaviour.
@@ -671,10 +676,14 @@ impl ToolDispatcher {
         output: ToolOutput,
         ctx: &dyn ToolContext,
     ) -> ToolOutput {
-        match &self.call_hook {
-            Some(hook) => hook.after_dispatch(tool_name, output, ctx).await,
-            None => output,
+        let Some(hook) = &self.call_hook else {
+            return output;
+        };
+        let mut output = hook.after_dispatch(tool_name, output, ctx).await;
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.settle_hooked_result(&mut output.result, ctx).await;
         }
+        output
     }
 }
 

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 use swage_tool::context::ToolContext;
 use swage_tool::result_images::{
-    MOST_RESULT_IMAGE_BYTES, ResultImage, ResultImageSource, result_image_sources,
+    MOST_RESULT_IMAGE_BYTES, ResultImage, ResultImageSource, result_image_sources_except,
     settle_result_image,
 };
 use tokio::io::AsyncWriteExt;
@@ -32,17 +32,51 @@ pub(crate) enum CallPlace {
     RemoteDevice,
 }
 
-/// Save each image in `result` as `image-<n>.<ext>` among the call's tool
-/// output, and name it there by its absolute path. A named file is read
-/// where `ctx`, the call's own context, lets a file tool read it. An image
-/// that cannot be read or saved is marked `not_attached` with the reason;
-/// the call still stands.
+/// Which of a result's images are being saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SavedBy {
+    /// Those the tool returned, as the call returns; each is saved as
+    /// `image-<n>.<ext>`.
+    Call,
+    /// Those a step after the call added to its result, once the step has
+    /// run; each is saved as `step-image-<n>.<ext>`. An entry that already
+    /// names a copy among this call's tool output, or says why it has none,
+    /// is left as it is.
+    StepAfterCall,
+}
+
+/// Save each image in `result` among the call's tool output, and name it
+/// there by its absolute path. A named file is read where `ctx`, the call's
+/// own context, lets a file tool read it. An image that cannot be read or
+/// saved is marked `not_attached` with the reason; the call still stands.
 pub(crate) async fn save_result_images(
     result: &mut Value,
     ctx: &dyn ToolContext,
     place: CallPlace,
+    by: SavedBy,
 ) {
-    for (index, source) in result_image_sources(result) {
+    let call_output = tool_output_artifact_path(ctx, "image")
+        .absolute
+        .parent()
+        .map(|directory| std::path::absolute(directory).unwrap_or(directory.to_owned()));
+    let settled = |entry: &serde_json::Map<String, Value>| {
+        by == SavedBy::StepAfterCall
+            && (entry.contains_key("not_attached")
+                || (!entry.contains_key("data")
+                    && entry.contains_key("media_type")
+                    && entry
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .zip(call_output.as_deref())
+                        .is_some_and(|(path, output)| {
+                            std::path::Path::new(path).starts_with(output)
+                        })))
+    };
+    let stem = match by {
+        SavedBy::Call => "image",
+        SavedBy::StepAfterCall => "step-image",
+    };
+    for (index, source) in result_image_sources_except(result, settled) {
         let bytes = match source {
             ResultImageSource::Data(decoded) => decoded.map_err(str::to_owned),
             ResultImageSource::Path(_) if place == CallPlace::RemoteDevice => {
@@ -51,7 +85,7 @@ pub(crate) async fn save_result_images(
             ResultImageSource::Path(path) => read_named_image(ctx, &path).await,
         };
         let saved = match bytes.and_then(|bytes| ResultImage::check(bytes).map_err(str::to_owned)) {
-            Ok(image) => save_copy(ctx, index, &image)
+            Ok(image) => save_copy(ctx, &format!("{stem}-{index}"), &image)
                 .await
                 .map(|path| (path, image)),
             Err(reason) => Err(reason),
@@ -100,10 +134,10 @@ fn read_regular_file(path: PathBuf) -> Result<Vec<u8>, String> {
 /// it is saved at.
 async fn save_copy(
     ctx: &dyn ToolContext,
-    index: usize,
+    name: &str,
     image: &ResultImage,
 ) -> Result<String, String> {
-    let path = tool_output_artifact_path(ctx, &format!("image-{index}.{}", image.extension()));
+    let path = tool_output_artifact_path(ctx, &format!("{name}.{}", image.extension()));
     // A write that fails, or is dropped with the turn while under way,
     // tries to remove its file, logging a removal that fails. An image
     // already saved stays in the call's tool output whether or not the
@@ -169,7 +203,7 @@ mod tests {
             ],
         });
 
-        save_result_images(&mut result, &ctx, CallPlace::Gateway).await;
+        save_result_images(&mut result, &ctx, CallPlace::Gateway, SavedBy::Call).await;
 
         let output = dir.path().join(".swage/tool-output/adhoc/call-1");
         for (index, entry) in result["images"].as_array().unwrap()[..2].iter().enumerate() {
@@ -200,7 +234,7 @@ mod tests {
             {"data": base64::engine::general_purpose::STANDARD.encode(png())},
         ]});
 
-        save_result_images(&mut result, &ctx, CallPlace::RemoteDevice).await;
+        save_result_images(&mut result, &ctx, CallPlace::RemoteDevice, SavedBy::Call).await;
 
         assert_eq!(
             result["images"][0]["not_attached"],
@@ -226,7 +260,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let mut result = json!({"images": [{"path": "shot.png"}]});
 
-        save_result_images(&mut result, &ctx, CallPlace::Gateway).await;
+        save_result_images(&mut result, &ctx, CallPlace::Gateway, SavedBy::Call).await;
 
         assert_eq!(result["images"][0]["not_attached"], "it is not a file");
     }
