@@ -70,6 +70,7 @@ pub(crate) fn assemble(
                     agent_id: "contract".into(),
                     call_id: None,
                     working_directory: "/".into(),
+                    conversation_position: None,
                     reply_request: None,
                 },
             );

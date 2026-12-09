@@ -6,6 +6,10 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Conversation plugins can read `context.conversationPosition` in tools,
+  slots, graph steps, hooks and reply controls. It counts earlier assistant
+  replies and turns with recorded history compaction on the selected branch.
+
 - Plugins can choose a model by catalogue key or unique alias in
   `swage.complete`. Swage uses that entry's provider, credential and upstream
   model ID, and records the catalogue key and provider in the audit trail.

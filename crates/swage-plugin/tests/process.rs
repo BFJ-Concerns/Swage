@@ -35,6 +35,7 @@ fn context(session: &str) -> InvocationContext {
         agent_id: "agent-1".into(),
         call_id: Some("call-1".into()),
         working_directory: "/work".into(),
+        conversation_position: None,
         reply_request: None,
     }
 }
@@ -109,6 +110,41 @@ async fn invoke(
             &PlainLauncher,
         )
         .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_position_is_sent_with_each_process_tool_invocation() {
+    let mut spec = spec(vec![], vec![], Duration::from_secs(60));
+    spec.tools.push("position".into());
+    let plugin = ProcessPlugin::new(spec, Arc::new(SilentObserver));
+    let mut context = context("session");
+    let host = Arc::new(RecordingHost::default());
+    for (position, expected) in [
+        (None, None),
+        (
+            Some(swage_protocol::plugin::ConversationPosition {
+                prior_assistant_replies: 3,
+                prior_compacted_turns: 1,
+            }),
+            Some(json!({ "priorAssistantReplies": 3, "priorCompactedTurns": 1 })),
+        ),
+    ] {
+        context.conversation_position = position;
+        let received = plugin
+            .invoke_tool(
+                "position",
+                &json!({}),
+                &context,
+                Arc::clone(&host) as Arc<dyn PluginHost>,
+                &PlainLauncher,
+            )
+            .await
+            .expect("the process reads the invocation context");
+        assert_eq!(received.get("conversationPosition"), expected.as_ref());
+    }
+    plugin
+        .stop_all(PluginProcessStopReason::GatewayStopping)
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
