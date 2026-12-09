@@ -1761,3 +1761,220 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
     );
     assert!(!recomposed_context.contains("inspect delegated context"));
 }
+
+/// A tool that returns a screenshot held in memory.
+struct ScreenshotTool;
+
+#[async_trait::async_trait]
+impl Tool for ScreenshotTool {
+    fn name(&self) -> &str {
+        "screenshot"
+    }
+    fn description(&self) -> &str {
+        "Take a screenshot"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    async fn execute(
+        &self,
+        _arguments: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        use base64::Engine as _;
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03".to_vec();
+        png.extend([0; 8]);
+        Ok(serde_json::json!({"images": [{
+            "data": base64::engine::general_purpose::STANDARD.encode(png),
+        }]}))
+    }
+}
+
+/// An image a delegated child's tool saved is shown to the model again when
+/// a person carries on the child's conversation: the child's session records
+/// where its tool output was saved, made before the session existed, and the
+/// later turn reads the copy from there. Without that record the later turn
+/// reads only its own directory, and the saved copy, which the request names
+/// at a path outside it, is never loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation() {
+    let _swage_home = SwageHomeGuard::isolate();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    let session = storage
+        .create_session(NewSession {
+            agent_id: "agent-a".into(),
+            ..new_session(topic.id)
+        })
+        .await
+        .expect("create sender session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "agent-a".into(),
+        },
+    )
+    .await
+    .expect("create sender thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "agent-a".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegate a screenshot".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create sender turn");
+    for agent_id in ["agent-a", "agent-b"] {
+        storage
+            .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                id: agent_id.into(),
+                topic_id: Some(topic.id),
+                display_name: agent_id.into(),
+                description: String::new(),
+                instructions: String::new(),
+                model_id: None,
+                tool_permissions: Some(serde_json::json!({
+                    "allow": ["delegate", "screenshot"], "deny": [], "bundles": {},
+                    "require_approval": []
+                })),
+                skills: vec![],
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .expect("store agent definition");
+    }
+    let answer = |text: &str| {
+        vec![
+            StreamChunk::Delta {
+                content: text.into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]
+    };
+    let (provider, captured_requests) = CapturingMultiRoundProvider::new(vec![
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "c1".into(),
+                name: "screenshot".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        answer("child complete"),
+        answer("child continued"),
+        answer("child continued again"),
+    ]);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.entries.insert(
+        "openai".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            ..Default::default()
+        },
+    );
+    config.models.default = "gpt".into();
+    config.models.entries.insert(
+        "gpt".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "openai".into(),
+            model_id: "gpt-4o".into(),
+            ..Default::default()
+        },
+    );
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn Tool>,
+            Arc::new(ScreenshotTool) as Arc<dyn Tool>,
+        ]),
+        None,
+    );
+
+    let outcome = GatewayDelegationHandler::new(state.clone())
+        .handle_delegation(
+            "agent-b",
+            "take a screenshot",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "screenshot-delegate",
+            "agent-a",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .expect("delegation should complete");
+    assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+    let child_session = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .expect("list delegated sessions")
+        .into_iter()
+        .next()
+        .expect("delegated child session");
+
+    let carry_on = |state: AppState, session_id| async move {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::from("carry on"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .expect("the child's conversation carries on");
+    };
+    let replayed_image = |request: &swage_core::CompletionRequest| {
+        request
+            .messages
+            .iter()
+            .flat_map(ChatMessage::result_images)
+            .next()
+            .cloned()
+            .expect("the later request replays the saved image")
+    };
+
+    carry_on(state.clone(), child_session.id).await;
+    let image = replayed_image(&captured_requests.lock().unwrap()[2]);
+    assert!(image.path.ends_with("/c1/image-0.png"), "{}", image.path);
+    assert!(
+        image.data.is_some(),
+        "the image the child's tool saved is sent with its bytes"
+    );
+
+    storage
+        .set_session_metadata_key(
+            child_session.id,
+            crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY,
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("forget the child's recorded directory");
+    carry_on(state.clone(), child_session.id).await;
+    let unrecorded = replayed_image(&captured_requests.lock().unwrap()[3]);
+    assert_eq!(unrecorded.path, image.path);
+    assert!(
+        unrecorded.data.is_none(),
+        "a path outside the turn's own tool output is never loaded"
+    );
+}
