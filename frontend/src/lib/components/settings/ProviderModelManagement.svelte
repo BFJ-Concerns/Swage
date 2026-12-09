@@ -12,6 +12,8 @@
     modelEffortLevels: SettingsResponse["model_effort_levels"];
     defaultModel: string;
     codexUsable: boolean;
+    /** Whether the gateway also reads the listing as it starts and every hour, as it does for every provider but Codex. */
+    listingReadOnItsOwn: boolean;
     supportsReasoningReplay: boolean;
     /** The protocol's answers for a row that sets neither; null until the gateway has answered. */
     acceptsSuppliedReasoning: ProtocolDefault | null;
@@ -34,7 +36,7 @@
     onrefresh: (id: string) => void;
   }
 
-  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name or catalogue key. */
   const shownModels = $derived.by(() => {
@@ -101,7 +103,7 @@
     {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
     <div class="search-row">
       <input type="text" class="text search" value={selected ? query : ""} onfocus={() => onselect(providerId)} oninput={(event) => onquery(providerId, event.currentTarget.value)} placeholder="Search models" aria-label={`Search ${providerName}'s models`} autocomplete="off" />
-      <button type="button" class="opt" disabled={isPersisting || !codexUsable} onclick={() => onrefresh(providerId)} title="Read the provider's model listing again now. It is also read as the gateway starts and every hour.">Read listing</button>
+      <button type="button" class="opt" disabled={isPersisting || !codexUsable} onclick={() => onrefresh(providerId)} title={listingReadOnItsOwn ? "Read the provider's model listing again now. It is also read as the gateway starts and every hour." : "Read the provider's model listing again now. This provider's listing is read only from here."}>Read listing</button>
     </div>
     {#if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
     {#each shownModels as [modelKey, model] (modelKey)}

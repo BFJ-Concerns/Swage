@@ -157,7 +157,7 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p role="status">The provider's listing is read once the provider changes are saved.</p>{/if}
-      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortLevels={effortLevels} {defaultModel} {codexUsable} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} />
+      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortLevels={effortLevels} {defaultModel} {codexUsable} listingReadOnItsOwn={provider.protocol !== "codex"} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} />
     </div>
   {/if}
 </section>

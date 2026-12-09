@@ -383,6 +383,21 @@ describe("SettingsPage", () => {
     if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
   });
 
+  it("promises the start-up and hourly listing read only to a provider that gets it", async () => {
+    const settings = configuredProvider();
+    settings.providers.codex = { protocol: "codex", display_name: "Codex", base_url: null, api_key_secret_ref: null, api_key_env: null, has_credential: false, command: "codex", state_dir: null };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const titles = [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .filter((button) => button.textContent?.trim() === "Read listing")
+      .map((button) => [button.closest("[data-provider-id]")?.getAttribute("data-provider-id"), button.title]);
+    expect(Object.fromEntries(titles)).toEqual({
+      codex: "Read the provider's model listing again now. This provider's listing is read only from here.",
+      proxy: "Read the provider's model listing again now. It is also read as the gateway starts and every hour.",
+    });
+  });
+
   it("offers the model's reported effort levels and saves the selected level", async () => {
     const settings = configuredProvider();
     const model = "proxy:MixedCase-Model";
