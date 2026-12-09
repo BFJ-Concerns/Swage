@@ -700,7 +700,7 @@ async fn a_navigation_given_up_with_its_turn_lets_the_next_start_at_once() {
     host.shutdown().await;
 }
 
-/// No screenshot is written while a registered secret `browser_type`
+/// No screenshot is written while a registered secret the browser
 /// entered is anywhere in the page: on the form, on the form restored by
 /// going back to it, on a page whose scripts undo any styling of the
 /// field, or handed to a frame, same-origin or cross-site. Plain typed text, and a page the secret has left, still capture.
@@ -725,10 +725,7 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
         let target =
             extract_ref_for_name(output, name).unwrap_or_else(|| panic!("no {name} in {output}"));
         let (after, _) = turn.click(&target).await.expect("click");
-        let shot = turn
-            .screenshot_after_action("browser_click")
-            .await
-            .expect("capture");
+        let shot = turn.screenshot_after_action().await.expect("capture");
         (after, shot)
     };
 
@@ -1004,31 +1001,71 @@ async fn browser_site_question_leaves_another_conversation_free_to_browse() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn browser_type_appends_to_a_prefilled_field_and_submits_it() {
+async fn browser_act_clicks_selects_and_submits_typed_text() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
         return;
     };
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
-    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let host = FixtureBrowser::new(browser_config_with_screenshots(
+        &binary,
+        temp.path(),
+        fixture.host(),
+        BrowserScreenshotPolicy::default(),
+    ));
 
-    let page = host
-        .turn("typing-session")
-        .navigate(&fixture.url("/prefilled"))
-        .await
-        .expect("navigate to prefilled form");
-    let reference = extract_ref_for_name(&page.output, "Name").expect("field ref");
-    let (submitted, _) = host
-        .turn("typing-session")
-        .type_text(&reference, "surname", false, true)
-        .await
-        .expect("append and submit");
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(
+        swage_gateway::tool::browser::browser_tools(Some(Arc::new(host.turn("typing-session")))),
+    );
+    let mut context = swage_tool::context::MockToolContext::new("agent", "typing-session");
+    context.working_directory = temp.path().to_owned();
+    let call = |name, args| {
+        let dispatcher = &dispatcher;
+        let context = &context;
+        async move {
+            dispatcher
+                .dispatch(name, args, context, "agent")
+                .await
+                .expect("browser tool call")
+                .result
+        }
+    };
+    let page = call(
+        "browser_navigate",
+        json!({"url": fixture.url("/prefilled")}),
+    )
+    .await;
+    let button =
+        extract_ref_for_name(page["output"].as_str().unwrap(), "Show title").expect("button ref");
+    let clicked = call("browser_act", json!({"action": "click", "ref": button})).await;
+    assert!(
+        clicked["images"][0]["path"]
+            .as_str()
+            .is_some_and(|path| temp.path().join(path).is_file()),
+        "click should return a screenshot artefact: {clicked}"
+    );
+    let menu = extract_ref_for_name(clicked["output"].as_str().unwrap(), "Title")
+        .expect("click revealed the title menu");
+    let selected = call(
+        "browser_act",
+        json!({"action": "select", "ref": menu, "option": "Doctor"}),
+    )
+    .await;
+    let field =
+        extract_ref_for_name(selected["output"].as_str().unwrap(), "Name").expect("field ref");
+    let submitted = call(
+        "browser_act",
+        json!({"action": "type", "ref": field, "text": "surname", "replace": false, "submit": true}),
+    )
+    .await;
     host.shutdown().await;
     assert!(
-        submitted.output.contains("Received first surname"),
-        "{}",
-        submitted.output
+        submitted["output"]
+            .as_str()
+            .unwrap()
+            .contains("Received Dr first surname"),
+        "{submitted}"
     );
 }
 
@@ -1922,8 +1959,8 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
 
     tx2.send(StreamChunk::ToolUse {
         call_id: "browser-secret-type".into(),
-        name: "browser_type".into(),
-        arguments: json!({"ref": password_ref, "text": secret.reference, "replace": true}),
+        name: "browser_act".into(),
+        arguments: json!({"action": "type", "ref": password_ref, "text": secret.reference, "replace": true}),
     })
     .await
     .expect("send type chunk");
@@ -1935,6 +1972,8 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     drop(tx2);
 
     let approval = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+    assert_eq!(approval["tool_name"], "browser_act");
+    assert_eq!(approval["tool_arguments"]["action"], "type");
     let approval_id = approval["approval_id"].as_str().expect("approval id");
     ws_send(
         &mut ws_write,
@@ -1947,10 +1986,10 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     .await;
 
     let type_end = ws_recv_until(&mut ws_read, |event| {
-        event["type"] == "tool_end" && event["tool"] == "browser_type"
+        event["type"] == "tool_end" && event["tool"] == "browser_act"
     })
     .await;
-    assert_no_secret("browser_type tool_end event", &type_end.to_string());
+    assert_no_secret("browser_act type tool_end event", &type_end.to_string());
 
     let marker = swage_core::REDACTED_SECRET;
     assert_eq!(
@@ -1983,8 +2022,8 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     // The page still holds the old value, so the scroll writes no screenshot.
     tx3.send(StreamChunk::ToolUse {
         call_id: "browser-scroll-after-secret".into(),
-        name: "browser_scroll".into(),
-        arguments: json!({"ref": echo_ref}),
+        name: "browser_act".into(),
+        arguments: json!({"action": "scroll", "ref": echo_ref}),
     })
     .await
     .expect("send scroll chunk");
@@ -1994,8 +2033,20 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     .await
     .expect("finish scroll round");
     drop(tx3);
+    let approval = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+    assert_eq!(approval["tool_name"], "browser_act");
+    assert_eq!(approval["tool_arguments"]["action"], "scroll");
+    ws_send(
+        &mut ws_write,
+        json!({
+            "type": "approval_decision",
+            "approval_id": approval["approval_id"],
+            "decision": "approved"
+        }),
+    )
+    .await;
     let scroll_end = ws_recv_until(&mut ws_read, |event| {
-        event["type"] == "tool_end" && event["tool"] == "browser_scroll"
+        event["type"] == "tool_end" && event["tool"] == "browser_act"
     })
     .await;
     assert_eq!(scroll_end["status"], "success", "{scroll_end}");
@@ -2007,7 +2058,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         scroll_end["result"]["title"],
         format!("Echoed in title {marker}")
     );
-    assert_no_secret("browser_scroll tool_end event", &scroll_end.to_string());
+    assert_no_secret("browser_act scroll tool_end event", &scroll_end.to_string());
 
     tx4.send(StreamChunk::Delta {
         content: "Done".into(),
@@ -2035,8 +2086,8 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     );
     let scroll_call = calls
         .iter()
-        .find(|call| call.tool == "browser_scroll")
-        .expect("browser_scroll call row");
+        .find(|call| call.tool == "browser_act" && call.call_id == "browser-scroll-after-secret")
+        .expect("browser_act scroll call row");
     let scroll_result = serde_json::from_str::<Value>(scroll_call.result.as_deref().unwrap())
         .expect("scroll result JSON");
     assert!(
@@ -2045,14 +2096,14 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     );
     let type_call = calls
         .iter()
-        .find(|call| call.tool == "browser_type")
-        .expect("browser_type call row");
+        .find(|call| call.tool == "browser_act" && call.call_id == "browser-secret-type")
+        .expect("browser_act type call row");
     assert!(
         type_call.arguments.contains("secret://"),
         "tool arguments should preserve the secret reference"
     );
     assert_no_secret(
-        "browser_type tool_calls.result",
+        "browser_act type tool_calls.result",
         type_call.result.as_deref().unwrap_or(""),
     );
 
@@ -2088,16 +2139,19 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         );
     }
 
-    let type_result = type_call.result.as_deref().expect("browser_type result");
+    let type_result = type_call
+        .result
+        .as_deref()
+        .expect("browser_act type result");
     let parsed_type_result = serde_json::from_str::<Value>(type_result).expect("type result JSON");
     assert!(
         parsed_type_result.get("images").is_none(),
-        "browser_type must not capture post-type screenshots under the default actions policy: {type_result}"
+        "browser_act must not capture post-type screenshots under the default actions policy: {type_result}"
     );
     let snapshot_path = parsed_type_result["full_snapshot"]
         .as_str()
         .map(ToString::to_string)
-        .expect("browser_type should spill full snapshot artifact");
+        .expect("browser_act type should spill full snapshot artifact");
     let artifact_path = find_artifact_under(temp.path(), &snapshot_path).unwrap_or_else(|| {
         panic!(
             "snapshot artifact path did not exist under test temp; relative path: {snapshot_path}; result: {type_result}"
@@ -2186,8 +2240,12 @@ fn browser_permission_bundles_split_read_from_actions() {
     };
     assert!(check_permission(&read_only, "browser_snapshot").is_ok());
     assert!(check_permission(&read_only, "browser_navigate").is_ok());
-    assert!(check_permission(&read_only, "browser_click").is_err());
-    assert!(check_permission(&read_only, "browser_type").is_err());
+    assert!(check_permission(&read_only, "browser_act").is_err());
+    let actions = PermissionConfig {
+        allow: vec!["browser_actions".into()],
+        ..read_only
+    };
+    assert!(check_permission(&actions, "browser_act").is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2385,11 +2443,10 @@ async fn start_browser_tool_server(
     let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(
         swage_gateway::tool::browser::browser_tools(None),
     );
-    // Approval prompting defaults off; this attended-session journey asserts
-    // the approval flow, so opt the typed-secret tool in explicitly.
+    // Exercise explicit tool approval under the attended workspace preset.
     config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
-            "browser_type".to_string(),
+            "browser_act".to_string(),
         )];
     let state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
@@ -2733,6 +2790,16 @@ async fn prefilled_form() -> Html<&'static str> {
         <form action="/prefilled-result">
             <label for="name">Name</label>
             <input id="name" name="name" value="first ">
+            <button type="button" onclick="document.getElementById('titles').hidden = false">
+                Show title
+            </button>
+            <div id="titles" hidden>
+                <label for="title">Title</label>
+                <select id="title" name="title">
+                    <option value="">None</option>
+                    <option value="Dr">Doctor</option>
+                </select>
+            </div>
             <button>Send</button>
         </form>"#,
     )
@@ -2740,14 +2807,15 @@ async fn prefilled_form() -> Html<&'static str> {
 
 #[derive(serde::Deserialize)]
 struct PrefilledSubmission {
+    title: String,
     name: String,
 }
 
 async fn prefilled_result(Query(form): Query<PrefilledSubmission>) -> Html<&'static str> {
-    if form.name == "first surname" {
-        Html("<h1>Received first surname</h1>")
+    if form.title == "Dr" && form.name == "first surname" {
+        Html("<h1>Received Dr first surname</h1>")
     } else {
-        Html("<h1>Unexpected name</h1>")
+        Html("<h1>Unexpected title or name</h1>")
     }
 }
 

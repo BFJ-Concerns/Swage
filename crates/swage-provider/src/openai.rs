@@ -1770,8 +1770,8 @@ mod tests {
         };
         let call = |id: &str| swage_core::ToolCall {
             call_id: id.into(),
-            name: "browser_click".into(),
-            arguments: serde_json::json!({}),
+            name: "browser_act".into(),
+            arguments: serde_json::json!({"action": "click", "ref": "e1"}),
         };
         let result = |id: &str| swage_core::ToolResult {
             call_id: id.into(),

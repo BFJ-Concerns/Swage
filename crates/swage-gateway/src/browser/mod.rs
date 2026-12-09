@@ -941,8 +941,8 @@ impl BrowserTurn {
         reference: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(sites, "browser_click", BrowserActionKind::Action, async |page| {
-            self.act_on_ref(page, reference, "browser_click", false, |object_id| {
+        self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
+            self.act_on_ref(page, reference, "browser_act", false, |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
                         "function () { this.scrollIntoView({block: 'center', inline: 'center'}); this.click(); }",
@@ -957,7 +957,7 @@ impl BrowserTurn {
         })
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
-            name: "browser_click".to_string(),
+            name: "browser_act".to_string(),
             message: "navigate first with browser_navigate before acting on the page".to_string(),
         })
     }
@@ -1008,7 +1008,7 @@ impl BrowserTurn {
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         let text = typed.text();
-        self.with_existing_page(sites, "browser_type", BrowserActionKind::Action, async |page| {
+        self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
             if let TypedText::Secret(value) = typed
                 && !value.is_empty()
             {
@@ -1022,7 +1022,7 @@ impl BrowserTurn {
                 .act_on_selector_ref(
                     page,
                     reference,
-                    "browser_type",
+                    "browser_act",
                     true,
                     format!(
                         "(el) => {{ el.scrollIntoView({{block:'center',inline:'center'}}); el.focus(); el.value = ({replace} ? '' : el.value) + {quoted_text}; el.dispatchEvent(new InputEvent('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); if ({submit} && el.form) el.form.requestSubmit(); }}"
@@ -1033,7 +1033,7 @@ impl BrowserTurn {
                 return Ok(result);
             }
             let text_value = json!(text);
-            self.act_on_ref(page, reference, "browser_type", true, move |object_id| {
+            self.act_on_ref(page, reference, "browser_act", true, move |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
                         "function (text, replace, submit) {
@@ -1066,7 +1066,7 @@ impl BrowserTurn {
         })
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
-            name: "browser_type".to_string(),
+            name: "browser_act".to_string(),
             message: "navigate first with browser_navigate before acting on the page".to_string(),
         })
     }
@@ -1086,13 +1086,13 @@ impl BrowserTurn {
         value: &str,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(sites, "browser_select", BrowserActionKind::Action, async |page| {
+        self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
             let quoted_value = serde_json::to_string(value).expect("value serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
                     page,
                     reference,
-                    "browser_select",
+                    "browser_act",
                     false,
                     format!(
                         "(el) => {{ const wanted = {quoted_value}; const option = Array.from(el.options || []).find(o => o.value === wanted || o.label === wanted || o.textContent.trim() === wanted); if (!option) throw new Error('option not found: ' + wanted); el.value = option.value; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }}"
@@ -1103,7 +1103,7 @@ impl BrowserTurn {
                 return Ok(result);
             }
             let option_value = json!(value);
-            self.act_on_ref(page, reference, "browser_select", false, move |object_id| {
+            self.act_on_ref(page, reference, "browser_act", false, move |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
                         "function (wanted) {
@@ -1129,7 +1129,7 @@ impl BrowserTurn {
         })
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
-            name: "browser_select".to_string(),
+            name: "browser_act".to_string(),
             message: "navigate first with browser_navigate before acting on the page".to_string(),
         })
     }
@@ -1149,15 +1149,15 @@ impl BrowserTurn {
         reference: Option<&str>,
         sites: SiteDecisions,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.with_existing_page(sites, "browser_scroll", BrowserActionKind::Action, async |page| {
+        self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
             let url_before = current_url(&page.page).await.ok();
             let target = if let Some(reference) = reference {
                 let entry =
                     page.refs.get(reference).cloned().ok_or_else(|| {
-                        stale_ref_error("browser_scroll", reference, page.snapshot_seq)
+                        stale_ref_error("browser_act", reference, page.snapshot_seq)
                     })?;
                 let object_id =
-                    resolve_object(&page.page, entry.backend_node_id, "browser_scroll").await?;
+                    resolve_object(&page.page, entry.backend_node_id, "browser_act").await?;
                 page.page
                     .execute(
                         CallFunctionOnParams::builder()
@@ -1171,7 +1171,7 @@ impl BrowserTurn {
                             .expect("valid scroll-to-ref function"),
                     )
                     .await
-                    .map_err(browser_error("browser_scroll", "that element is no longer on the page — call browser_snapshot for the current state"))?;
+                    .map_err(browser_error("browser_act", "that element is no longer on the page — call browser_snapshot for the current state"))?;
                 Some(entry)
             } else {
                 let dir = direction.unwrap_or("down");
@@ -1180,7 +1180,7 @@ impl BrowserTurn {
                     "up" => -1,
                     _ => {
                         return Err(ToolError::InvalidParameters {
-                            name: "browser_scroll".to_string(),
+                            name: "browser_act".to_string(),
                             message: "direction must be \"up\" or \"down\"".to_string(),
                         });
                     }
@@ -1191,33 +1191,24 @@ impl BrowserTurn {
                         delta
                     ))
                     .await
-                    .map_err(browser_error("browser_scroll", "failed to scroll page"))?;
+                    .map_err(browser_error("browser_act", "failed to scroll page"))?;
                 None
             };
             page.settle().await;
-            self.observe_action(page, "browser_scroll", url_before, target).await
+            self.observe_action(page, "browser_act", url_before, target).await
         })
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
-            name: "browser_scroll".to_string(),
+            name: "browser_act".to_string(),
             message: "navigate first with browser_navigate before scrolling".to_string(),
         })
     }
 
-    pub(super) async fn capture_screenshot(
-        &self,
-        tool_name: &str,
-    ) -> Result<Option<Vec<u8>>, ToolError> {
-        // Text-tree masking cannot redact screenshot pixels. Type actions are
-        // therefore never captured. For other actions, check the DOM for
-        // secrets immediately before and after capturing the image.
-        if tool_name == "browser_type" {
-            return Ok(None);
-        }
+    pub(super) async fn capture_screenshot(&self) -> Result<Option<Vec<u8>>, ToolError> {
         Ok(self
             .with_existing_page(
                 SiteDecisions::Keep,
-                tool_name,
+                "browser_act",
                 BrowserActionKind::Read,
                 async |page| {
                     if page.may_show_secret(&self.page_secrets(page)).await {
@@ -1758,7 +1749,7 @@ fn snapshot_may_hold(
         })
 }
 
-/// What `browser_type` enters: text the call gave, or a registered secret's
+/// What the browser enters when typing: text the call gave, or a registered secret's
 /// value, which no later screenshot of the page may show.
 #[derive(Clone, Copy)]
 pub(crate) enum TypedText<'a> {
@@ -3250,7 +3241,7 @@ pub(crate) mod tests {
             let unreadable_frame = snapshot(&["HTML", frame], &[], &[""]);
             assert!(
                 !super::snapshot_may_hold(&unreadable_frame, &secrets, false),
-                "an unrelated registered secret cannot reach an unread {frame} through browser_type"
+                "an unrelated registered secret cannot reach an unread {frame} through browser typing"
             );
             assert!(
                 super::snapshot_may_hold(&unreadable_frame, &secrets, true),

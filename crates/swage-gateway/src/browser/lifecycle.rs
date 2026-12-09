@@ -179,14 +179,11 @@ impl BrowserTurn {
         experiment.select(session_id, self.turn_id).await
     }
 
-    pub async fn screenshot_after_action(
-        &self,
-        tool_name: &str,
-    ) -> Result<Option<Vec<u8>>, ToolError> {
+    pub async fn screenshot_after_action(&self) -> Result<Option<Vec<u8>>, ToolError> {
         if self.screenshots == BrowserScreenshotPolicy::Off {
             return Ok(None);
         }
-        self.capture_screenshot(tool_name).await
+        self.capture_screenshot().await
     }
 }
 

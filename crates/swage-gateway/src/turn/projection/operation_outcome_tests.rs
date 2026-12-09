@@ -289,10 +289,10 @@ async fn settlement_empty_optional_targets_are_validation_failures() {
     }
     let scroll = crate::tool::browser::browser_tools(None)
         .into_iter()
-        .find(|tool| tool.name() == "browser_scroll")
+        .find(|tool| tool.name() == "browser_act")
         .unwrap();
     let error = scroll
-        .execute(serde_json::json!({"ref":""}), &ctx)
+        .execute(serde_json::json!({"action": "scroll", "ref": ""}), &ctx)
         .await
         .unwrap_err();
     assert!(

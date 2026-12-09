@@ -163,8 +163,8 @@ mod tests {
             build_tool_round_messages(
                 &[ToolCall {
                     call_id: "c1".into(),
-                    name: "browser_click".into(),
-                    arguments: serde_json::json!({}),
+                    name: "browser_act".into(),
+                    arguments: serde_json::json!({"action": "click", "ref": "e1"}),
                 }],
                 &[ToolResult {
                     call_id: "c1".into(),
