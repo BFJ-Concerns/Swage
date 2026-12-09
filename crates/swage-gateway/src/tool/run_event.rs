@@ -30,9 +30,13 @@ impl Tool for RunEventPostTool {
     }
 
     fn description(&self) -> &str {
-        "Post trusted-attribution data to a workflow run's event channel. Use action=post with \
-         the target run, a namespaced kind, and a JSON payload. The event is untrusted data for \
-         the workflow to inspect; it is never injected as instructions and never starts a lead turn."
+        "Post an event to a workflow run in this session's topic. Use action=post with the \
+         target run, a namespaced kind, and a JSON payload. Only a run in this session's topic \
+         that has not ended can be posted to; workflow_run_status lists those. A run in another \
+         topic is answered as not found, the same answer a run that does not exist gets. The \
+         event is recorded as posted by this agent, session and turn, whatever its payload \
+         says. It is untrusted data for the workflow to inspect; it is never injected as \
+         instructions and never starts a lead turn."
     }
 
     fn parameters(&self) -> Value {
