@@ -3065,7 +3065,8 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
 - History rebuild (`turn/history.rs`, `record_result_images`) recovers the
   same entries from each stored record's result, and `with_image_paths`
   names on a line before the replay any path its stored preview cut off
-  (`names_path`: a whole path, not the start of a longer one). A result
+  (`names_path`: the path as a whole JSON string, quoted plainly or with
+  the escaped quotes of an envelope's preview). A result
   replayed as `REDACTED_SECRET` carries no images, and an image whose path
   now holds a registered secret is left out.
 - In the main agent loop only (not turn-graph tool steps or plugin slot

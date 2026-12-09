@@ -240,8 +240,14 @@ async fn a_saved_tool_image_reaches_the_first_request_of_a_later_turn() {
     );
 }
 
+/// `text` as the preview string of a replay envelope.
+fn json_preview(text: &str) -> serde_json::Value {
+    serde_json::json!({ "preview": text })
+}
+
 /// Every saved image the replayed text leaves out is named, including one
-/// whose path the text holds only as the start of a longer path.
+/// whose path the text holds only within a longer path; one the text quotes
+/// whole, plainly or within a replay's preview, is not named again.
 #[test]
 fn a_replay_names_each_saved_path_its_text_leaves_out() {
     let image = |path: &str| swage_core::ToolResultImage {
@@ -264,9 +270,18 @@ fn a_replay_names_each_saved_path_its_text_leaves_out() {
     );
     assert_eq!(with_image_paths(text.into(), &images[2..]), text);
 
+    let envelope =
+        serde_json::to_string(&json_preview(r#"{"images":[{"path":"/out/shot.png"}]}"#)).unwrap();
+    assert_eq!(
+        with_image_paths(envelope.clone(), &images[..1]),
+        envelope,
+        "a path quoted inside a replay's preview is named"
+    );
+
     for longer in [
         "/cache/out/shot.png",
         "/out/shot.png+copy",
+        "/out/shot.png (copy)",
         "backup/out/shot.png",
     ] {
         let text = format!(r#"{{"images":[{{"path":"{longer}"}}]}}"#);
