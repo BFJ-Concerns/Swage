@@ -177,6 +177,8 @@ fn offered_by_default() -> bool {
     true
 }
 
+// serde hands `skip_serializing_if` the field by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn offered_as_by_default(offered: &bool) -> bool {
     *offered
 }
