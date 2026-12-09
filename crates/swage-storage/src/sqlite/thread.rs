@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use swage_core::{CompactToolReplay, StorageError, tool_result_reference};
 
-use crate::model::{NewThread, Thread, ThreadBranch, ThreadState, TurnState};
+use crate::model::{InboundAudit, NewThread, Thread, ThreadBranch, ThreadState, TurnState};
 use crate::sqlite::SqliteStorage;
 use crate::store::ThreadStore;
 
@@ -69,24 +69,82 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
-/// Copy the native reasoning each of a turn's provider rounds returned, and
-/// the text each such round settled on, so a branch sends the model its
-/// earlier reasoning back as the source would.
+struct BranchMessage {
+    turn_id: Option<String>,
+    role: String,
+    content: String,
+    position: i32,
+    agent_id: String,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    created_at: String,
+    attachments: String,
+    origin: String,
+    delivered: bool,
+    transcript_only: bool,
+    client_id: Option<String>,
+    branch_input_source_id: Option<String>,
+}
+
+/// Queued requests record the batch as joined input and its individual
+/// messages in order. A cut through the batch can only keep its prefix.
+fn retained_input(
+    messages: &[&BranchMessage],
+    inbound_audit: Option<&str>,
+) -> rusqlite::Result<(Option<String>, Option<String>)> {
+    let inputs: Vec<_> = messages
+        .iter()
+        .filter(|message| message.role == "user" && !message.delivered)
+        .collect();
+    if inputs.is_empty() {
+        return Ok((None, None));
+    }
+    let canonical_input = inputs
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let audit = inbound_audit
+        .map(|audit| {
+            let mut audit: InboundAudit = serde_json::from_str(audit)?;
+            audit.canonical_input.clone_from(&canonical_input);
+            // Rewrites are indexed by person-authored input. The aggregate hook
+            // names cannot be attributed to a particular retained message.
+            audit.submitted_inputs.truncate(
+                inputs
+                    .iter()
+                    .filter(|message| message.origin == "user")
+                    .count(),
+            );
+            audit.modified_by_hooks.clear();
+            serde_json::to_string(&audit)
+        })
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    Ok((Some(canonical_input), audit))
+}
+
+/// Copy the replay records whose round had returned by the cut. A missing
+/// time bound means the whole turn is in the branch.
 fn copy_round_reasoning_for_branch(
     conn: &rusqlite::Connection,
     source_turn_id: &str,
     child_turn_id: &str,
+    through: Option<&str>,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO provider_round_reasoning (turn_id, round, seq, reasoning_json)
-         SELECT ?2, round, seq, reasoning_json FROM provider_round_reasoning
-         WHERE turn_id = ?1",
-        params![source_turn_id, child_turn_id],
+         SELECT ?2, r.round, r.seq, r.reasoning_json
+         FROM provider_round_reasoning r
+         JOIN provider_round_text t ON t.turn_id = r.turn_id AND t.round = r.round
+         WHERE r.turn_id = ?1 AND (?3 IS NULL OR t.recorded_at <= ?3)",
+        params![source_turn_id, child_turn_id, through],
     )?;
     conn.execute(
-        "INSERT INTO provider_round_text (turn_id, round, text)
-         SELECT ?2, round, text FROM provider_round_text WHERE turn_id = ?1",
-        params![source_turn_id, child_turn_id],
+        "INSERT INTO provider_round_text (turn_id, round, text, recorded_at)
+         SELECT ?2, round, text, recorded_at FROM provider_round_text
+         WHERE turn_id = ?1 AND (?3 IS NULL OR recorded_at <= ?3)",
+        params![source_turn_id, child_turn_id, through],
     )?;
     Ok(())
 }
@@ -95,16 +153,30 @@ fn copy_tool_calls_for_branch(
     conn: &rusqlite::Connection,
     source_turn_id: &str,
     child_turn_id: &str,
+    through: Option<&str>,
 ) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
-        "SELECT agent_id, call_id, tool, arguments, result, status,
-                duration_ms, truncated, total_bytes, provider_round, position, created_at,
-                parent_call_id, display_summary, model_result, execution, admitted_tool, admitted_arguments
-         FROM tool_calls
-         WHERE turn_id = ?1
+        "WITH calls_at_cut AS (
+             SELECT *, ?2 IS NULL OR settled_at <= ?2 AS keeps_result
+             FROM tool_calls
+             WHERE turn_id = ?1 AND (?2 IS NULL OR created_at <= ?2)
+         )
+         SELECT agent_id, call_id, tool, arguments,
+                CASE WHEN keeps_result THEN result END,
+                CASE WHEN keeps_result THEN status END,
+                CASE WHEN keeps_result THEN duration_ms END,
+                CASE WHEN keeps_result THEN truncated ELSE 0 END,
+                CASE WHEN keeps_result THEN total_bytes END,
+                provider_round, position, created_at, parent_call_id, display_summary,
+                CASE WHEN keeps_result THEN model_result END,
+                CASE WHEN keeps_result THEN execution END,
+                CASE WHEN keeps_result THEN admitted_tool END,
+                CASE WHEN keeps_result THEN admitted_arguments END,
+                CASE WHEN keeps_result THEN settled_at END
+         FROM calls_at_cut
          ORDER BY provider_round ASC, position ASC",
     )?;
-    let rows = stmt.query_map(params![source_turn_id], |row| {
+    let rows = stmt.query_map(params![source_turn_id, through], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -124,6 +196,7 @@ fn copy_tool_calls_for_branch(
             row.get::<_, Option<String>>(15)?,
             row.get::<_, Option<String>>(16)?,
             row.get::<_, Option<String>>(17)?,
+            row.get::<_, Option<String>>(18)?,
         ))
     })?;
     let calls = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -148,6 +221,7 @@ fn copy_tool_calls_for_branch(
         execution,
         admitted_tool,
         admitted_arguments,
+        settled_at,
     ) in calls
     {
         // Keep the source's model-safe replay and point its envelope at the
@@ -173,8 +247,8 @@ fn copy_tool_calls_for_branch(
 	             (id, turn_id, agent_id, call_id, tool, arguments, result,
 	              model_result, status, duration_ms, truncated, total_bytes, provider_round,
 	              position, created_at, parent_call_id, display_summary, execution,
-                  admitted_tool, admitted_arguments)
-	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                  admitted_tool, admitted_arguments, settled_at)
+	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 Uuid::new_v4().to_string(),
                 child_turn_id,
@@ -196,6 +270,7 @@ fn copy_tool_calls_for_branch(
                 execution,
                 admitted_tool,
                 admitted_arguments,
+                settled_at,
             ],
         )?;
     }
@@ -443,7 +518,16 @@ impl ThreadStore for SqliteStorage {
             let Some((source_position, source_created_at)) = anchor else {
                 return Ok(None);
             };
-            let source_created_at = parse_dt(&source_created_at)?;
+            // For an exclusive cut, effects stamped at the anchor belong
+            // beyond the prefix, just as the anchor message does.
+            let anchor_time = parse_dt(&source_created_at)?;
+            let through = if before {
+                anchor_time - chrono::TimeDelta::nanoseconds(1)
+            } else {
+                anchor_time
+            };
+            let through_text = through.to_rfc3339();
+            let last_position = source_position - i32::from(before);
             let child_thread_id = Uuid::new_v4();
             let now = Utc::now();
             let now_str = now.to_rfc3339();
@@ -466,48 +550,45 @@ impl ThreadStore for SqliteStorage {
                         m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id)
                  FROM messages m
                  LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
-                 WHERE m.thread_id = ?1 AND (m.position < ?2 OR (m.position = ?2 AND NOT ?3))
+                 WHERE m.thread_id = ?1 AND m.position <= ?2
                  ORDER BY m.position ASC",
             )?;
             let rows = stmt.query_map(
-                params![parent_thread_id.to_string(), source_position, before],
+                params![parent_thread_id.to_string(), last_position],
                 |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i32>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, bool>(10)?,
-                        row.get::<_, bool>(11)?,
-                        row.get::<_, Option<String>>(12)?,
-                        row.get::<_, Option<String>>(13)?,
-                    ))
+                    Ok(BranchMessage {
+                        turn_id: row.get(0)?,
+                        role: row.get(1)?,
+                        content: row.get(2)?,
+                        position: row.get(3)?,
+                        agent_id: row.get(4)?,
+                        tool_call_id: row.get(5)?,
+                        tool_name: row.get(6)?,
+                        created_at: row.get(7)?,
+                        attachments: row.get(8)?,
+                        origin: row.get(9)?,
+                        delivered: row.get(10)?,
+                        transcript_only: row.get(11)?,
+                        client_id: row.get(12)?,
+                        branch_input_source_id: row.get(13)?,
+                    })
                 },
             )?;
             let messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             drop(stmt);
 
-            let turn_ids_with_assistant_messages: HashSet<&str> = messages
-                .iter()
-                .filter_map(|(turn_id, role, ..)| {
-                    (role == "assistant").then_some(turn_id.as_deref()).flatten()
-                })
-                .collect();
-            let mut turn_id_map: HashMap<String, String> = HashMap::new();
-            let mut observed_turns = HashSet::new();
-            for original_turn_id in messages
-                .iter()
-                .filter_map(|(turn_id, ..)| turn_id.as_ref())
-            {
-                if !observed_turns.insert(original_turn_id) {
-                    continue;
+            let mut retained_messages = HashMap::<&str, Vec<_>>::new();
+            for message in &messages {
+                if let Some(turn_id) = message.turn_id.as_deref() {
+                    retained_messages.entry(turn_id).or_default().push(message);
                 }
+            }
+            let mut turn_id_map: HashMap<String, String> = HashMap::new();
+            for original_turn_id in messages.iter().filter_map(|message| message.turn_id.as_deref()) {
+                let Some(retained) = retained_messages.remove(original_turn_id) else {
+                    continue;
+                };
+                let retained_reply = retained.iter().rev().find(|message| message.role == "assistant");
 
                 let child_turn_id = Uuid::new_v4().to_string();
                 let turn = tx
@@ -516,9 +597,19 @@ impl ThreadStore for SqliteStorage {
                                 input_tokens, output_tokens, state, created_at, completed_at,
                                 cost_microcents, structured_output, parent_turn_id, failure_message,
                                 NOT EXISTS(SELECT 1 FROM messages
-                                           WHERE turn_id = turns.id AND position >= ?2), step_failure_notices
+                                           WHERE turn_id = turns.id AND position > ?2),
+                                EXISTS(SELECT 1 FROM messages
+                                       WHERE turn_id = turns.id AND position > ?2
+                                         AND role = 'user' AND NOT delivered),
+                                EXISTS(SELECT 1 FROM tool_calls WHERE turn_id = turns.id
+                                       AND (created_at > ?3 OR settled_at > ?3))
+                                OR EXISTS(SELECT 1 FROM provider_round_text
+                                          WHERE turn_id = turns.id AND recorded_at > ?3)
+                                OR EXISTS(SELECT 1 FROM json_each(step_failure_notices)
+                                          WHERE value ->> 'recorded_at' > ?3),
+                                step_failure_notices, branch_source_turn_id
                          FROM turns WHERE id = ?1",
-                        params![original_turn_id, source_position],
+                        params![original_turn_id, last_position, through_text],
                         |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
@@ -535,7 +626,10 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, Option<String>>(11)?,
                                 row.get::<_, Option<String>>(12)?,
                                 row.get::<_, bool>(13)?,
-                                row.get::<_, String>(14)?,
+                                row.get::<_, bool>(14)?,
+                                row.get::<_, bool>(15)?,
+                                row.get::<_, String>(16)?,
+                                row.get::<_, Option<String>>(17)?,
                             ))
                         },
                     )
@@ -555,8 +649,11 @@ impl ThreadStore for SqliteStorage {
                     structured_output,
                     parent_turn_id,
                     failure_message,
-                    messages_before_branch_point,
+                    all_messages_retained,
+                    omitted_input,
+                    later_activity,
                     step_failure_notices,
+                    branch_source_turn_id,
                 )) = turn
                 {
                     let recorded_state = state.parse::<TurnState>().map_err(|error| {
@@ -566,43 +663,72 @@ impl ThreadStore for SqliteStorage {
                             Box::new(StrError(error)),
                         )
                     })?;
-                    // A live turn belongs to its source thread. An exclusive
-                    // cut keeps earlier input rows without copying the outcome
-                    // of a turn whose later messages remain on the source.
-                    if !recorded_state.is_terminal() || (before && !messages_before_branch_point) {
+                    // A live request stays unbound on the branch. A reply
+                    // already in the transcript can carry its recorded work
+                    // without carrying the live turn's state.
+                    if !recorded_state.is_terminal() && retained_reply.is_none() {
                         continue;
                     }
-                    let ended_before_branch_point = messages_before_branch_point
-                        && completed_at.as_deref().map(parse_dt).transpose()?
-                            .is_some_and(|ended_at| ended_at <= source_created_at);
-                    // A reply anchors what the turn kept on it. A reply-less
-                    // turn's ending can also be kept if it predates the cut.
-                    let keeps_turn_outcome = recorded_state != TurnState::RequestOnly
-                        && (turn_ids_with_assistant_messages.contains(original_turn_id.as_str())
-                            || ended_before_branch_point);
+                    let ended_at = completed_at.as_deref().map(parse_dt).transpose()?;
+                    let ends_on_reply = retained.last().is_some_and(|message| {
+                        message.role == "assistant"
+                            && assistant_response.as_ref().is_none_or(|text| text == &message.content)
+                    });
+                    // The last reply carries its own settlement, normally
+                    // written just after the message. Further recorded work
+                    // makes it an intermediate reply even if it was the last
+                    // transcript row the turn wrote.
+                    let keeps_turn_outcome = recorded_state.is_terminal()
+                        && recorded_state != TurnState::BranchPrefix
+                        && all_messages_retained
+                        && !later_activity
+                        && (ended_at.is_some_and(|ended| ended <= through) || ends_on_reply);
                     let child_state = if keeps_turn_outcome {
                         recorded_state
                     } else {
-                        TurnState::RequestOnly
+                        TurnState::BranchPrefix
                     };
+                    let (user_input, inbound_audit) = if omitted_input {
+                        retained_input(&retained, inbound_audit.as_deref())?
+                    } else {
+                        (user_input, inbound_audit)
+                    };
+                    let activity_cut = if keeps_turn_outcome {
+                        None
+                    } else {
+                        Some(through_text.as_str())
+                    };
+                    let keeps_activity = keeps_turn_outcome || retained_reply.is_some();
                     let step_failure_notices = if keeps_turn_outcome {
                         step_failure_notices
+                    } else if keeps_activity {
+                        tx.query_row(
+                            "SELECT json_group_array(json(value)) FROM json_each(?1)
+                             WHERE value ->> 'recorded_at' <= ?2",
+                            params![step_failure_notices, through_text],
+                            |row| row.get(0),
+                        )?
                     } else {
                         "[]".to_owned()
+                    };
+                    let assistant_response = if keeps_turn_outcome {
+                        assistant_response
+                    } else {
+                        retained_reply.map(|message| message.content.clone())
                     };
                     tx.execute(
                         "INSERT INTO turns
                          (id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
                           input_tokens, output_tokens, state, created_at, completed_at,
-                          cost_microcents, structured_output, parent_turn_id, failure_message, step_failure_notices)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                          cost_microcents, structured_output, parent_turn_id, failure_message, step_failure_notices, branch_source_turn_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                         params![
                             &child_turn_id,
                             child_thread_id.to_string(),
                             agent_id,
                             user_input,
                             inbound_audit,
-                            assistant_response.filter(|_| keeps_turn_outcome),
+                            assistant_response,
                             input_tokens.filter(|_| keeps_turn_outcome),
                             output_tokens.filter(|_| keeps_turn_outcome),
                             child_state.to_string(),
@@ -613,6 +739,7 @@ impl ThreadStore for SqliteStorage {
                             parent_turn_id.filter(|_| keeps_turn_outcome),
                             failure_message.filter(|_| keeps_turn_outcome),
                             step_failure_notices,
+                            branch_source_turn_id.as_deref().unwrap_or(original_turn_id),
                         ],
                     )?;
                     // A retained turn keeps its compaction fact whether or
@@ -627,16 +754,16 @@ impl ThreadStore for SqliteStorage {
                         params![original_turn_id, &child_turn_id],
                     )?;
 
-                    if keeps_turn_outcome {
-                        copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id)?;
-                        copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id)?;
+                    if keeps_activity {
+                        copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;
+                        copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;
                     }
-                    turn_id_map.insert(original_turn_id.clone(), child_turn_id);
+                    turn_id_map.insert(original_turn_id.to_owned(), child_turn_id);
                 }
             }
 
             for row in messages {
-                let (
+                let BranchMessage {
                     turn_id,
                     role,
                     content,
@@ -651,7 +778,7 @@ impl ThreadStore for SqliteStorage {
                     transcript_only,
                     client_id,
                     branch_input_source_id,
-                ) = row;
+                } = row;
                 let child_turn_id = turn_id
                     .as_ref()
                     .and_then(|turn_id| turn_id_map.get(turn_id))
@@ -1331,7 +1458,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(copied.state, TurnState::RequestOnly);
+        assert_eq!(copied.state, TurnState::BranchPrefix);
         assert_eq!(copied.user_input.as_deref(), Some("ask"));
         assert!(copied.assistant_response.is_none());
         assert!(copied.failure_message.is_none());
@@ -1347,6 +1474,220 @@ mod tests {
             .unwrap();
         assert_eq!(position.prior_assistant_replies, 0);
         assert_eq!(position.prior_compacted_turns, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_at_an_early_reply_keeps_only_the_work_through_that_reply() {
+        use crate::store::ProviderRoundStore;
+
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: parent.id,
+                agent_id: parent.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let call = |round, id: &str, result: Option<&str>| NewToolCall {
+            execution: None,
+            turn_id: turn.id,
+            agent_id: parent.agent_id.clone(),
+            call_id: id.into(),
+            tool: "lookup".into(),
+            arguments: "{}".into(),
+            result: result.map(str::to_owned),
+            model_result: result.map(|text| compact_tool_result_for_model(text, false)),
+            status: result.map(|_| "success".into()),
+            duration_ms: result.map(|_| 1),
+            truncated: false,
+            total_bytes: None,
+            provider_round: round,
+            position: 0,
+            parent_call_id: None,
+            display_summary: None,
+        };
+        let reply = |position, text: &str| NewMessage {
+            thread_id: parent.id,
+            attachments: Vec::new(),
+            turn_id: Some(turn.id),
+            role: Role::Assistant,
+            origin: crate::model::MessageOrigin::Assistant,
+            delivered: false,
+            content: text.into(),
+            position,
+            agent_id: parent.agent_id.clone(),
+        };
+        let reasoning = swage_core::NativeReasoning {
+            format: swage_core::NativeReasoningFormat::AnthropicMessages,
+            provider: "house".into(),
+            model: "claude-test".into(),
+            item: serde_json::json!({"type": "thinking", "thinking": "", "signature": "sig"}),
+        };
+
+        storage
+            .create_tool_call(call(0, "earlier", Some("found")))
+            .await
+            .unwrap();
+        storage
+            .record_provider_round_reply(turn.id, 0, "early round".into(), vec![reasoning.clone()])
+            .await
+            .unwrap();
+        storage
+            .append_step_failure_notice(turn.id, "earlier notice")
+            .await
+            .unwrap();
+        let pending = storage
+            .create_tool_call(call(1, "straddles", None))
+            .await
+            .unwrap();
+        let early = storage
+            .create_message(reply(0, "first reply"))
+            .await
+            .unwrap();
+        let live = storage
+            .create_branch(parent.id, early.id, false)
+            .await
+            .unwrap();
+        storage
+            .update_tool_call_result(
+                pending.id,
+                "late result",
+                "late model result",
+                "success",
+                10,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(2, "later", Some("late call")))
+            .await
+            .unwrap();
+        storage
+            .record_provider_round_reply(turn.id, 2, "late round".into(), vec![reasoning])
+            .await
+            .unwrap();
+        storage
+            .append_step_failure_notice(turn.id, "later notice")
+            .await
+            .unwrap();
+        let late = storage
+            .create_message(reply(1, "final reply"))
+            .await
+            .unwrap();
+        storage
+            .update_response(turn.id, &late.content)
+            .await
+            .unwrap();
+        storage.update_tokens(turn.id, 8, 4).await.unwrap();
+        storage.update_cost(turn.id, 50).await.unwrap();
+        storage
+            .record_turn_failure_message(turn.id, "later failure")
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Failed)
+            .await
+            .unwrap();
+
+        let prefix = storage
+            .create_branch(parent.id, early.id, false)
+            .await
+            .unwrap();
+        let full = storage
+            .create_branch(parent.id, late.id, false)
+            .await
+            .unwrap();
+        let exclusive = storage
+            .create_branch(parent.id, late.id, true)
+            .await
+            .unwrap();
+        // An exclusive cut right before the final message keeps everything
+        // already done, even though there is still no completed outcome.
+        let exclusive_turn = &storage
+            .list_turns_by_thread(exclusive.child_thread_id)
+            .await
+            .unwrap()[0];
+        assert_eq!(exclusive_turn.state, TurnState::BranchPrefix);
+        assert_eq!(
+            storage
+                .list_tool_calls_by_turn(exclusive_turn.id)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let full_turn = &storage
+            .list_turns_by_thread(full.child_thread_id)
+            .await
+            .unwrap()[0];
+        assert_eq!(full_turn.state, TurnState::Failed);
+        assert_eq!(full_turn.failure_message.as_deref(), Some("later failure"));
+        assert_eq!(full_turn.cost_microcents, Some(50));
+
+        let messages = storage
+            .list_messages_by_thread(prefix.child_thread_id)
+            .await
+            .unwrap();
+        let [first] = messages.as_slice() else {
+            panic!("expected the first reply alone")
+        };
+        assert_eq!(first.content, "first reply");
+        let nested = storage
+            .create_branch(prefix.child_thread_id, first.id, false)
+            .await
+            .unwrap();
+        for branch in [prefix, nested, live] {
+            let copied = &storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap()[0];
+            assert_eq!(copied.branch_source_turn_id, Some(turn.id));
+            assert_eq!(copied.state, TurnState::BranchPrefix);
+            assert_eq!(copied.assistant_response.as_deref(), Some("first reply"));
+            assert_eq!(copied.step_failure_notices, ["earlier notice"]);
+            assert!(copied.failure_message.is_none());
+            assert!(copied.completed_at.is_none());
+            assert!(copied.input_tokens.is_none());
+            assert!(copied.output_tokens.is_none());
+            assert!(copied.cost_microcents.is_none());
+            let calls = storage.list_tool_calls_by_turn(copied.id).await.unwrap();
+            let [earlier, straddles] = calls.as_slice() else {
+                panic!("expected two calls at the cut")
+            };
+            assert_eq!(earlier.call_id, "earlier");
+            assert_eq!(earlier.result.as_deref(), Some("found"));
+            assert_eq!(straddles.call_id, "straddles");
+            assert!(straddles.result.is_none());
+            assert!(straddles.model_result.is_none());
+            assert!(straddles.status.is_none());
+            let texts = storage.list_provider_round_text(copied.id).await.unwrap();
+            assert_eq!(
+                texts
+                    .iter()
+                    .map(|text| text.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["early round"]
+            );
+            let reasoning = storage
+                .list_provider_round_reasoning(copied.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                reasoning.iter().map(|row| row.round).collect::<Vec<_>>(),
+                [0]
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1375,20 +1716,6 @@ mod tests {
                 delivered: false,
                 content: "use a tool".into(),
                 position: 0,
-                agent_id: "agent-1".into(),
-            })
-            .await
-            .unwrap();
-        let assistant_message = storage
-            .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
-                turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 1,
                 agent_id: "agent-1".into(),
             })
             .await
@@ -1449,6 +1776,21 @@ mod tests {
         )
         .await
         .unwrap();
+
+        let assistant_message = storage
+            .create_message(NewMessage {
+                thread_id: parent.id,
+                attachments: Vec::new(),
+                turn_id: Some(parent_turn.id),
+                role: Role::Assistant,
+                origin: crate::model::MessageOrigin::Assistant,
+                delivered: false,
+                content: "done".into(),
+                position: 1,
+                agent_id: "agent-1".into(),
+            })
+            .await
+            .unwrap();
 
         let branch = storage
             .create_branch(parent.id, assistant_message.id, false)
@@ -1641,20 +1983,6 @@ mod tests {
             })
             .await
             .unwrap();
-        let assistant_message = storage
-            .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
-                turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 0,
-                agent_id: "agent-1".into(),
-            })
-            .await
-            .unwrap();
         let account = "The user approved this call once.";
         storage
             .create_tool_call(NewToolCall {
@@ -1681,6 +2009,21 @@ mod tests {
                 position: 0,
                 parent_call_id: None,
                 display_summary: None,
+            })
+            .await
+            .unwrap();
+
+        let assistant_message = storage
+            .create_message(NewMessage {
+                thread_id: parent.id,
+                attachments: Vec::new(),
+                turn_id: Some(parent_turn.id),
+                role: Role::Assistant,
+                origin: crate::model::MessageOrigin::Assistant,
+                delivered: false,
+                content: "done".into(),
+                position: 0,
+                agent_id: "agent-1".into(),
             })
             .await
             .unwrap();
@@ -1834,7 +2177,10 @@ mod tests {
         storage
             .with_conn(move |conn| {
                 conn.execute(
-                    "UPDATE turns SET completed_at = '2026-12-01T10:02:00+00:00' WHERE id = ?1",
+                    "UPDATE turns SET completed_at = '2026-12-01T10:02:00+00:00',
+                        step_failure_notices = json_set(step_failure_notices, '$[0].recorded_at',
+                                                       '2026-12-01T10:01:30+00:00')
+                     WHERE id = ?1",
                     params![unanswered_id],
                 )
             })

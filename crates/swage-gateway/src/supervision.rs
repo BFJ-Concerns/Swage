@@ -84,6 +84,9 @@ async fn gather_runs(state: &AppState) -> Result<Vec<RunSummary>, GatewayError> 
 
             for thread in state.storage.list_by_session(session.id).await? {
                 for turn in state.storage.list_turns_by_thread(thread.id).await? {
+                    if turn.branch_source_turn_id.is_some() {
+                        continue;
+                    }
                     let status = classify_turn_status(turn.state.clone(), turn.created_at, now);
                     runs.push(RunSummary {
                         kind: if turn.parent_turn_id.is_some() {
@@ -289,7 +292,7 @@ fn classify_turn_status(state: TurnState, created_at: DateTime<Utc>, now: DateTi
         TurnState::Failed => "failed".to_string(),
         TurnState::Interrupted => "interrupted".to_string(),
         TurnState::Cancelled => "cancelled".to_string(),
-        TurnState::RequestOnly => "request_only".to_string(),
+        TurnState::BranchPrefix => "branch_prefix".to_string(),
     }
 }
 

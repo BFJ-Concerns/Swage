@@ -232,6 +232,7 @@ CREATE TABLE turns (
     isolation_kind TEXT,
     isolation_detail TEXT,
     failure_message TEXT,
+    branch_source_turn_id TEXT,
     step_failure_notices TEXT NOT NULL DEFAULT '[]'
 );
 
@@ -375,6 +376,7 @@ CREATE UNIQUE INDEX idx_messages_thread_position
         ON messages(thread_id, position);
 
 CREATE TABLE tool_calls (
+        settled_at TEXT,
         admitted_tool TEXT,
         admitted_arguments TEXT,
         execution TEXT,
@@ -1296,6 +1298,7 @@ CREATE TABLE provider_round_text (
     turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
     round INTEGER NOT NULL,
     text TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
     PRIMARY KEY (turn_id, round)
 );
 

@@ -43,12 +43,17 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 // Row mapping
 // ---------------------------------------------------------------------------
 
+#[derive(serde::Deserialize)]
+struct RecordedStepNotice {
+    message: String,
+}
+
 /// Column order: id, thread_id, agent_id, user_input, inbound_audit,
 /// assistant_response, input_tokens, output_tokens, state, created_at,
 /// completed_at, cost_microcents, structured_output, parent_turn_id,
 /// delegated_input_tokens, delegated_output_tokens, isolation_kind,
 /// isolation_detail, failure_message, attendance, delivery, automation,
-/// resume_delegation, client_id, step_failure_notices
+/// resume_delegation, client_id, step_failure_notices, branch_source_turn_id
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     let id: String = row.get(0)?;
     let thread_id: String = row.get(1)?;
@@ -119,15 +124,24 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
                 })?
         },
         failure_message: row.get(18)?,
-        step_failure_notices: serde_json::from_str(&row.get::<_, String>(24)?).map_err(
-            |error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    24,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            },
-        )?,
+        branch_source_turn_id: row
+            .get::<_, Option<String>>(25)?
+            .as_deref()
+            .map(parse_uuid)
+            .transpose()?,
+        step_failure_notices: serde_json::from_str::<Vec<RecordedStepNotice>>(
+            &row.get::<_, String>(24)?,
+        )
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                24,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?
+        .into_iter()
+        .map(|notice| notice.message)
+        .collect(),
         attribution: TurnAttribution {
             client_id: row
                 .get::<_, Option<String>>(23)?
@@ -213,6 +227,7 @@ impl TurnStore for SqliteStorage {
                 execution_isolation: None,
                 failure_message: None,
                 step_failure_notices: Vec::new(),
+                branch_source_turn_id: None,
                 attribution,
                 resume_delegation: false,
             })
@@ -228,7 +243,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
                  FROM turns WHERE id = ?1",
                 params![id.to_string()],
                 row_to_turn,
@@ -259,7 +274,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
                  FROM turns WHERE thread_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -277,7 +292,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
                  FROM turns WHERE parent_turn_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -309,13 +324,13 @@ impl TurnStore for SqliteStorage {
                 let now_str = Utc::now().to_rfc3339();
                 conn.execute(
                     "UPDATE turns SET state = ?1, completed_at = ?2
-                     WHERE id = ?3 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'request_only')",
+                     WHERE id = ?3 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
                     params![&state_str, &now_str, id.to_string()],
                 )?;
             } else {
                 conn.execute(
                     "UPDATE turns SET state = ?1
-                     WHERE id = ?2 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'request_only')",
+                     WHERE id = ?2 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
                     params![&state_str, id.to_string()],
                 )?;
             }
@@ -357,7 +372,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
                  FROM turns WHERE state IN ('pending', 'processing', 'awaiting_approval', 'delegating') AND agent_id = ?1",
             )?;
             let rows = stmt.query_map(params![&agent_id], row_to_turn)?;
@@ -494,9 +509,9 @@ impl TurnStore for SqliteStorage {
         self.mask(&mut message);
         self.with_conn(move |conn| {
             let updated = conn.execute(
-                "UPDATE turns SET step_failure_notices = json_insert(step_failure_notices, '$[#]', ?1)
+                "UPDATE turns SET step_failure_notices = json_insert(step_failure_notices, '$[#]', json_object('message', ?1, 'recorded_at', ?3))
                  WHERE id = ?2",
-                params![message, id.to_string()],
+                params![message, id.to_string(), Utc::now().to_rfc3339()],
             )?;
             if updated == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
