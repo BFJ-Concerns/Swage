@@ -93,6 +93,8 @@ pub enum Termination {
     BufferLimit,
     TimeLimit,
     Cancelled,
+    /// The owner retired the program and it will not take another entry.
+    Retired,
 }
 
 impl Termination {
@@ -103,6 +105,7 @@ impl Termination {
             Self::BufferLimit => "buffer_limit",
             Self::TimeLimit => "time_limit",
             Self::Cancelled => "cancelled",
+            Self::Retired => "retired",
         }
     }
 }
@@ -118,6 +121,7 @@ impl fmt::Display for Termination {
                 "the program ran past its execution time limit without yielding and was terminated"
             }
             Self::Cancelled => "the program was cancelled",
+            Self::Retired => "the program was retired",
         })
     }
 }
@@ -357,6 +361,7 @@ struct Watch {
     /// The stop of the entry the program is serving now, where its caller
     /// gave one: it ends that entry as the program's own token ends them all.
     entry: Mutex<Option<CancellationToken>>,
+    lifetime_termination: Termination,
 }
 
 impl Watch {
@@ -396,22 +401,24 @@ impl Watch {
         self.entry.lock().expect("entry lock").clone()
     }
 
+    fn cancel_if_stopped(&self, cancellation: Option<&CancellationToken>) -> bool {
+        // Hold the entry lock until termination so a replaced entry cannot
+        // inherit its predecessor's stop.
+        let entry = self.entry.lock().expect("entry lock");
+        let reason = if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            self.lifetime_termination
+        } else if entry.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            Termination::Cancelled
+        } else {
+            return false;
+        };
+        self.terminate(reason);
+        true
+    }
+
     fn watch(&self, limits: IsolateLimits, cancellation: Option<&CancellationToken>) {
         while !self.stopped.load(Ordering::Acquire) {
-            // The entry's stop is read and acted on under its lock, so a stop
-            // seen here belongs to the entry still running. Read apart from
-            // the lock, a watchdog that lost the processor in between could
-            // act on the stop of an entry that has since ended — its caller
-            // cancels that stop as it lets go — and terminate the program the
-            // next entry is handed.
-            {
-                let entry = self.entry.lock().expect("entry lock");
-                if cancellation.is_some_and(CancellationToken::is_cancelled)
-                    || entry.as_ref().is_some_and(CancellationToken::is_cancelled)
-                {
-                    self.terminate(Termination::Cancelled);
-                }
-            }
+            self.cancel_if_stopped(cancellation);
             let busy_since = *self.busy_since.lock().expect("busy lock");
             if busy_since.is_some_and(|since| since.elapsed() > limits.continuous_execution) {
                 self.terminate(Termination::TimeLimit);
@@ -445,6 +452,25 @@ impl Program {
         limits: IsolateLimits,
         host: Option<SharedHostCalls>,
         cancellation: Option<CancellationToken>,
+    ) -> Result<Self, IsolateError> {
+        Self::build(limits, host, cancellation, Termination::Cancelled)
+    }
+
+    /// Build a program whose lifetime token reports retirement, while an
+    /// entry stopped by its own token reports cancellation.
+    pub fn with_retirement(
+        limits: IsolateLimits,
+        host: Option<SharedHostCalls>,
+        retirement: CancellationToken,
+    ) -> Result<Self, IsolateError> {
+        Self::build(limits, host, Some(retirement), Termination::Retired)
+    }
+
+    fn build(
+        limits: IsolateLimits,
+        host: Option<SharedHostCalls>,
+        cancellation: Option<CancellationToken>,
+        lifetime_termination: Termination,
     ) -> Result<Self, IsolateError> {
         if limits.heap_bytes < MIN_HEAP_BYTES {
             return Err(IsolateError::Engine(format!(
@@ -484,6 +510,7 @@ impl Program {
             termination: Mutex::new(None),
             stopped: AtomicBool::new(false),
             entry: Mutex::new(None),
+            lifetime_termination,
         });
         let heap_watch = Arc::clone(&watch);
         runtime.add_near_heap_limit_callback(move |current_limit, _initial_limit| {
@@ -566,8 +593,8 @@ impl Program {
         let outcome = poll_fn(|cx| {
             if let Some(cancelled) = cancelled.as_mut()
                 && cancelled.poll_unpin(cx).is_ready()
+                && self.watch.cancel_if_stopped(self.cancellation.as_ref())
             {
-                self.watch.terminate(Termination::Cancelled);
                 return Poll::Ready(Err(CoreErrorKind::ExecutionTerminated.into()));
             }
             self.watch.busy();
@@ -594,9 +621,7 @@ impl Program {
         .await;
         // The final event-loop poll may settle the script before the
         // watchdog sees a stop that arrived during that poll.
-        if self.is_stopped() {
-            self.watch.terminate(Termination::Cancelled);
-        }
+        self.watch.cancel_if_stopped(self.cancellation.as_ref());
         let value = self.outcome(outcome)?;
         self.string_of(&value)
     }
@@ -614,8 +639,8 @@ impl Program {
         let outcome = poll_fn(|cx| {
             if let Some(cancelled) = cancelled.as_mut()
                 && cancelled.poll_unpin(cx).is_ready()
+                && self.watch.cancel_if_stopped(self.cancellation.as_ref())
             {
-                self.watch.terminate(Termination::Cancelled);
                 return Poll::Ready(Err(CoreErrorKind::ExecutionTerminated.into()));
             }
             self.watch.busy();
@@ -626,9 +651,7 @@ impl Program {
         .await;
         // As in `settle_to_string`: a stop that arrived during the final
         // poll is still a stop.
-        if self.is_stopped() {
-            self.watch.terminate(Termination::Cancelled);
-        }
+        self.watch.cancel_if_stopped(self.cancellation.as_ref());
         self.outcome(outcome)
     }
 
@@ -637,14 +660,6 @@ impl Program {
     /// terminate it, and the program with it. `None` takes the stop away.
     pub fn set_entry_cancellation(&mut self, entry: Option<CancellationToken>) {
         *self.watch.entry.lock().expect("entry lock") = entry;
-    }
-
-    /// Whether the program's token or the current entry's stop has fired.
-    fn is_stopped(&self) -> bool {
-        self.cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-            || self.watch.entry().is_some_and(|entry| entry.is_cancelled())
     }
 
     /// Resolves once the program's token or the current entry's stop fires;

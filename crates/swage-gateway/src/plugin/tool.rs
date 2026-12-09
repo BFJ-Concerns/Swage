@@ -23,6 +23,7 @@ use swage_python::NestedToolHost;
 use swage_tool::context::{ToolContext, serialise_tool_context};
 use uuid::Uuid;
 
+use super::call_interruption;
 use super::completion::{self, CompletionCaller};
 use super::invocation::InvocationLifetime;
 use crate::tool::Tool;
@@ -245,9 +246,7 @@ impl Tool for PluginTool {
                     serde_json::json!({ "tool": self.name(), "call_id": call_id }),
                 )
                 .await;
-                Err(failed(format!(
-                    "{termination}; the plugin starts afresh on its next call"
-                )))
+                Err(failed(call_interruption::terminated(termination)))
             }
             Err(error) => Err(failed(error.to_string())),
         }
@@ -414,12 +413,20 @@ mod tests {
         };
 
         #[derive(Default)]
-        struct Answers(std::sync::Mutex<Vec<QuestionSubject>>);
+        struct Answers {
+            subjects: std::sync::Mutex<Vec<QuestionSubject>>,
+            hold: std::sync::atomic::AtomicBool,
+            waiting: tokio::sync::Notify,
+        }
 
         #[async_trait]
         impl AskQuestion for Answers {
             async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
-                self.0.lock().unwrap().push(question.subject);
+                self.subjects.lock().unwrap().push(question.subject);
+                if self.hold.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.waiting.notify_one();
+                    return std::future::pending().await;
+                }
                 Ok(AnswerScope::Once)
             }
         }
@@ -498,7 +505,7 @@ mod tests {
             1,
             manifest.provides.tools[0].clone(),
             true,
-            super::super::Execution::Isolate(runtime),
+            super::super::Execution::Isolate(Arc::clone(&runtime)),
         );
 
         let mut registry = ToolRegistry::new();
@@ -576,7 +583,7 @@ mod tests {
             .expect("the plugin's call is served");
         assert_eq!(result["ran"], serde_json::json!({ "ran": "probe_shell" }));
         assert_eq!(
-            *answers.0.lock().unwrap(),
+            *answers.subjects.lock().unwrap(),
             [QuestionSubject::ToolCall {
                 tool: "probe_shell".into(),
             }]
@@ -589,6 +596,31 @@ mod tests {
             .as_str()
             .expect("another plugin's tool is refused");
         assert!(other.contains("another plugin's"), "{other}");
+
+        // If the isolate is retired during a call, the tool result tells
+        // the model the plugin was removed.
+        use tokio::time::{Duration, timeout};
+        answers
+            .hold
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let input = serde_json::json!({});
+        let call = turn_strategy.execute(&probe, "probe", &input, &ctx);
+        let retire = async {
+            answers.waiting.notified().await;
+            runtime.stop().await;
+        };
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(call, retire)
+        })
+        .await
+        .expect("retirement interrupts the pending host call");
+        let error = result.expect_err("the retired isolate cannot finish the call");
+        assert!(
+            error
+                .to_string()
+                .contains(super::super::call_interruption::REMOVED),
+            "{error:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
