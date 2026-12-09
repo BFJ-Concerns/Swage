@@ -4291,6 +4291,10 @@
               }
             ]
           },
+          "from_listing": {
+            "description": "Whether the provider's listing alone offers the model, with nothing\nset on it of its own. Saved unchanged, such a model is not written\nto the configuration, and it leaves the catalogue when the listing\ndrops it. The gateway reports it; a save ignores it.",
+            "type": "boolean"
+          },
           "generation_preset": {
             "type": [
               "string",
@@ -4299,14 +4303,19 @@
           },
           "listed": {
             "$ref": "#/components/schemas/ListedCapabilities",
-            "description": "What the provider's model listing last declared about the model,\nkept so a gateway that cannot reach the listing still knows it.\nThe gateway writes it; a listing that changes rewrites it."
+            "description": "What the provider's model listing last declared about the model,\nkept so a gateway that cannot reach the listing still knows it.\nThe gateway reads it from the listing; a save ignores it."
           },
           "missing_from_listing": {
-            "description": "Whether the provider's listing, when last read, no longer named the\nmodel. The model stays in the catalogue with what was last listed.",
+            "description": "Whether the provider's listing, when last read, no longer named the\nmodel. A model the owner set something on stays in the catalogue\nwith what was last listed; one the listing alone offered leaves it.\nThe gateway reports it; a save ignores it.",
             "type": "boolean"
           },
           "model_id": {
             "type": "string"
+          },
+          "offered": {
+            "default": true,
+            "description": "Whether the model is offered wherever a model is chosen. A model\nswitched off is offered nowhere and keeps everything set on it.",
+            "type": "boolean"
           },
           "provider_id": {
             "type": "string"

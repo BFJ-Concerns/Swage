@@ -616,6 +616,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
                 )]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             runtime: swage_protocol::client::settings::RuntimeSettings {
                 communication: swage_config::CommunicationConfig {

@@ -513,6 +513,8 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
             },
             listed: Default::default(),
             missing_from_listing: false,
+            offered: true,
+            from_listing: false,
         },
     );
     config

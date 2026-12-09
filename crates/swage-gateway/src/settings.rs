@@ -14,6 +14,7 @@ use crate::secret::{
 use crate::state::AppState;
 
 mod anthropic_discovery;
+mod google_discovery;
 pub(crate) mod listing_refresh;
 mod model_listing;
 
@@ -106,19 +107,24 @@ fn settings_from_config(
         })
         .collect::<Result<_, _>>()?;
 
+    // Every row, offered or switched off: each is shown and edited here.
     let models = config
         .models
-        .entries
-        .iter()
+        .every_row()
         .map(|(id, model)| (id.clone(), ModelSettings::from(model.clone())))
         .collect();
 
     let model_effort_levels = config
         .models
-        .entries
-        .keys()
-        .map(|id| {
-            let levels = crate::turn::effort_capability_for_model(&config, id, None)
+        .every_row()
+        .map(|(id, model)| {
+            let levels = config
+                .providers
+                .entries
+                .get(&model.provider_id)
+                .map_or(swage_core::EffortCapability::None, |provider| {
+                    model.served_effort(&provider.protocol)
+                })
                 .levels_served_as_asked();
             (id.clone(), levels)
         })
@@ -552,12 +558,28 @@ pub async fn change_settings(
     entity: SettingsEntity<'_>,
     edit: impl FnOnce(&mut SaveSettingsRequest) -> Result<SettingsEdit, ApiError>,
 ) -> Result<SettingsResponse, ApiError> {
+    change_catalogue(state, caller, entity, |document, _| edit(document)).await
+}
+
+/// [`change_settings`] for an edit that may also change what the
+/// providers' listings offer: `edit` receives the saved listings with the
+/// document, and both are written, applied and recorded together.
+pub(crate) async fn change_catalogue(
+    state: &AppState,
+    caller: ConfigChangeCaller<'_>,
+    entity: SettingsEntity<'_>,
+    edit: impl FnOnce(
+        &mut SaveSettingsRequest,
+        &mut swage_config::ModelListings,
+    ) -> Result<SettingsEdit, ApiError>,
+) -> Result<SettingsResponse, ApiError> {
     // Serialise with every other writer of the configuration: settings
     // saves, security saves and permanent approvals.
     let _config_update = state.config_updates.lock().await;
     let prior_settings = load_settings(state).await?;
     let mut request = saved_document(&prior_settings);
-    let SettingsEdit { action, summary } = edit(&mut request)?;
+    let mut listings = state.active_config().models.listings;
+    let SettingsEdit { action, summary } = edit(&mut request, &mut listings)?;
     validate_settings_request(&request)?;
     if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
@@ -602,31 +624,53 @@ pub async fn change_settings(
         );
     }
 
-    // What a listing declared describes the model it was read for at the
-    // endpoint it was read from: a saved row that now names another
-    // upstream model, or whose provider now reaches another endpoint, or
-    // which moved to another provider, keeps none of it until that
-    // endpoint's listing is read.
-    let mut requested_models = requested_models;
-    for (model_id, model) in &mut requested_models {
-        let Some(prior) = previous_config.models.entries.get(model_id) else {
-            continue;
-        };
-        let listed_from = previous_config.providers.entries.get(&prior.provider_id);
-        let reaches = providers.get(&model.provider_id);
-        if prior.model_id != model.model_id
-            || !listed_from
-                .zip(reaches)
-                .is_some_and(|(before, now)| same_endpoint(before, now))
-        {
-            model.listed = ListedCapabilities::default();
-            model.missing_from_listing = false;
-        }
-    }
+    // A listing describes the endpoint it was read from: one whose
+    // provider is gone or now reaches another endpoint is read afresh.
+    listings.retain_current(&providers);
 
-    let models: HashMap<_, swage_config::ModelEndpointConfig> = requested_models
+    // A row the listing alone offers, saved as it was served, is the
+    // listing's and not written; the owner's rows, and any row the
+    // document names as a default, are.
+    let mut next_runtime = previous_config.runtime.clone();
+    runtime.clone().apply(&mut next_runtime);
+    let named_by_document = [
+        Some(&default_model),
+        next_runtime.context.diagnosis_reader_model.as_ref(),
+        next_runtime.context.diagnosis_synthesis_model.as_ref(),
+    ];
+    let models: HashMap<String, swage_config::ModelEndpointConfig> = requested_models
         .iter()
-        .map(|(id, model)| (id.clone(), model.clone().into()))
+        .map(|(id, model)| {
+            (
+                id.clone(),
+                swage_config::ModelEndpointConfig::from(model.clone()),
+            )
+        })
+        .filter(|(id, model)| {
+            let listing_alone = previous_config
+                .models
+                .entries
+                .get(id)
+                .is_some_and(|served| {
+                    served.from_listing
+                        && served.provider_id == model.provider_id
+                        && served.model_id == model.model_id
+                });
+            !(listing_alone
+                && model.sets_nothing_of_its_own()
+                && !named_by_document.contains(&Some(id)))
+        })
+        // Every row written is the owner's, whatever the document says of
+        // where it was served from.
+        .map(|(id, model)| {
+            (
+                id,
+                swage_config::ModelEndpointConfig {
+                    from_listing: false,
+                    ..model
+                },
+            )
+        })
         .collect();
 
     let path = global_config_path(&state.config_root);
@@ -638,7 +682,7 @@ pub async fn change_settings(
     partial.models = Some(swage_config::merge::PartialModelCatalogConfig {
         default: Some(default_model.clone()),
         default_model_id: None,
-        entries: Some(models),
+        entries: Some(models.clone()),
     });
     partial.generation = if generation_presets.is_empty() {
         None
@@ -650,8 +694,9 @@ pub async fn change_settings(
     runtime.write_to(&mut partial.runtime);
     let body = toml::to_string_pretty(&partial)
         .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))?;
-    let validated = swage_config::validation::parse_and_validate(&body, &path)
+    let mut validated = swage_config::validation::parse_and_validate(&body, &path)
         .map_err(|problems| ApiError::validation(format!("invalid settings: {problems:?}")))?;
+    validated.model_listings = Some(listings.clone());
     let problems = swage_config::validation::validate_resolved_catalog_references(
         &swage_config::merge::resolve(validated),
         &path,
@@ -696,16 +741,26 @@ pub async fn change_settings(
     let mut runtime_config = previous_config.clone();
     runtime_config.providers.default = default_provider;
     runtime_config.providers.entries = saved_providers.clone();
-    runtime_config.models.default = default_model;
-    runtime_config.models.entries = requested_models
-        .into_iter()
-        .map(|(id, model)| (id, model.into()))
-        .collect();
+    let listings_changed = listings != previous_config.models.listings;
+    runtime_config.models = swage_config::ModelCatalogConfig {
+        default: default_model,
+        entries: models,
+        withheld: HashMap::new(),
+        listings,
+    };
+    runtime_config.models.serve(&runtime_config.providers);
     runtime_config.generation.presets = generation_presets;
-    runtime.apply(&mut runtime_config.runtime);
+    runtime_config.runtime = next_runtime;
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     write_config_atomically(&path, &body).await?;
+    if listings_changed {
+        write_config_atomically(
+            &swage_config::ModelListings::path(&state.config_root),
+            &runtime_config.models.listings.to_json(),
+        )
+        .await?;
+    }
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
     let mut failed_credentials = Vec::new();
@@ -845,7 +900,7 @@ pub async fn discover_models(
     let follows_listing = draft_api_key.is_none() && names_saved_endpoint(&provider);
 
     let mut models = list_models(state, &provider_id, &provider, draft_api_key).await?;
-    if follows_listing && listing_refresh::reads_a_listing(&provider.protocol) {
+    if follows_listing {
         listing_refresh::follow_listing(state, &provider_id, &provider, &models).await?;
     }
 
@@ -873,23 +928,18 @@ pub(crate) fn same_endpoint(
     a: &swage_config::ProviderEndpointConfig,
     b: &swage_config::ProviderEndpointConfig,
 ) -> bool {
-    a.protocol == b.protocol
-        && a.base_url == b.base_url
-        && a.adapter == b.adapter
-        && a.api_key_secret_ref == b.api_key_secret_ref
-        && a.api_key_env == b.api_key_env
+    swage_config::ListingEndpoint::of(a) == swage_config::ListingEndpoint::of(b)
 }
 
 /// Every model `provider`'s listing names, with what it declares of each,
 /// read with `draft_api_key` where one was pasted and the stored
-/// credential otherwise. A Google provider lists the catalogue's own rows.
+/// credential otherwise.
 pub(crate) async fn list_models(
     state: &AppState,
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
     draft_api_key: Option<String>,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
-    let config = state.active_config();
     let provider_id = provider_id.to_owned();
     let provider = provider.clone();
     let models = match provider.protocol {
@@ -957,7 +1007,18 @@ pub(crate) async fn list_models(
             .await?;
             anthropic_discovery::discover_models(&provider, api_key.as_deref()).await?
         }
-        swage_config::Protocol::Google => configured_models(&config.models, &provider_id),
+        swage_config::Protocol::Google => {
+            let base_url = provider.request_base_url();
+            let api_key = discovery_credential_for_endpoint(
+                state,
+                &provider_id,
+                &provider,
+                base_url,
+                draft_api_key,
+            )
+            .await?;
+            google_discovery::discover_models(&provider, api_key.as_deref()).await?
+        }
         swage_config::Protocol::Codex => {
             let response = state
                 .codex_supervisor
@@ -1238,6 +1299,7 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
                     )
                 })
                 .collect(),
+            ..Default::default()
         };
         for (field, name) in [
             ("diagnosis_reader_model", &context.diagnosis_reader_model),
@@ -1370,32 +1432,6 @@ async fn read_partial_config(
         .map_err(|error| ApiError::validation(format!("failed to read config: {error}")))?;
     swage_config::validation::parse_and_validate(&body, path)
         .map_err(|problems| ApiError::validation(format!("invalid settings: {problems:?}")))
-}
-
-fn configured_models(
-    catalogue: &swage_config::ModelCatalogConfig,
-    provider_id: &str,
-) -> Vec<DiscoveredModel> {
-    let mut models: Vec<_> = catalogue
-        .entries
-        .values()
-        .filter(|model| model.provider_id == provider_id)
-        .map(|model| DiscoveredModel {
-            id: model.model_id.clone(),
-            listed: ListedCapabilities {
-                context_window: model.context_window,
-                ..ListedCapabilities::default()
-            },
-        })
-        .collect();
-    // Several catalogue entries can point to the same upstream model.
-    // Keep one result, preferring the smallest configured context window.
-    let window = |model: &DiscoveredModel| model.listed.context_window;
-    models.sort_unstable_by(|a, b| {
-        (&a.id, window(a).is_none(), window(a)).cmp(&(&b.id, window(b).is_none(), window(b)))
-    });
-    models.dedup_by(|a, b| a.id == b.id);
-    models
 }
 
 async fn discovery_credential_for_endpoint(
@@ -1659,74 +1695,6 @@ mod tests {
         };
         assert_eq!(served(ProviderProtocol::OpenAi), Effort::ALL.to_vec());
         assert!(served(ProviderProtocol::OpenAiResponses).is_empty());
-    }
-
-    #[tokio::test]
-    async fn model_discovery_uses_configured_entries_for_providers_without_live_discovery() {
-        use std::sync::Arc;
-        use swage_config::{ModelEndpointConfig, Protocol, ProviderEndpointConfig};
-
-        let mut config = swage_config::ResolvedConfig::default();
-        for (id, protocol) in [("google", Protocol::Google), ("empty", Protocol::Google)] {
-            config.providers.entries.insert(
-                id.into(),
-                ProviderEndpointConfig {
-                    protocol,
-                    ..Default::default()
-                },
-            );
-            if id == "empty" {
-                continue;
-            }
-            for (key, upstream, window) in [
-                ("fast", "upstream-fast", Some(4096)),
-                ("duplicate", "upstream-fast", None),
-                ("slow", "upstream-slow", None),
-            ] {
-                config.models.entries.insert(
-                    format!("{id}-{key}"),
-                    ModelEndpointConfig {
-                        provider_id: id.into(),
-                        model_id: format!("{id}-{upstream}"),
-                        context_window: window,
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-
-        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
-        let state = AppState::for_test(
-            storage.clone(),
-            storage,
-            Arc::new(crate::test_support::MockProvider::new(vec![])),
-            config,
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-        );
-        for id in ["google"] {
-            let all = discover_models(&state, id.into(), None, None)
-                .await
-                .unwrap();
-            assert_eq!(all.models.len(), 2);
-            assert_eq!(all.models[0].id, format!("{id}-upstream-fast"));
-            assert_eq!(all.models[0].listed.name, None);
-            assert_eq!(all.models[0].listed.context_window, Some(4096));
-            assert_eq!(all.models[1].id, format!("{id}-upstream-slow"));
-
-            let filtered = discover_models(&state, id.into(), Some("SLOW".into()), None)
-                .await
-                .unwrap();
-            assert_eq!(filtered.models.len(), 1);
-            assert_eq!(filtered.models[0].id, all.models[1].id);
-        }
-        assert!(
-            discover_models(&state, "empty".into(), None, None)
-                .await
-                .unwrap()
-                .models
-                .is_empty()
-        );
     }
 
     #[tokio::test]
@@ -3407,6 +3375,8 @@ mod tests {
                 },
                 listed: Default::default(),
                 missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         );
         let state = AppState::new_with_config_root(
@@ -3466,6 +3436,8 @@ mod tests {
                     },
                     listed: Default::default(),
                     missing_from_listing: false,
+                    offered: true,
+                    from_listing: false,
                 },
             )]
             .into_iter()
@@ -3720,6 +3692,8 @@ mod tests {
                     capabilities: Default::default(),
                     listed: Default::default(),
                     missing_from_listing: false,
+                    offered: true,
+                    from_listing: false,
                 },
             )]
             .into_iter()
@@ -4117,6 +4091,8 @@ mod tests {
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
                     missing_from_listing: false,
+                    offered: true,
+                    from_listing: false,
                 },
             )]
             .into_iter()
@@ -4278,6 +4254,8 @@ mod tests {
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
                     missing_from_listing: false,
+                    offered: true,
+                    from_listing: false,
                 },
             )]
             .into_iter()
@@ -4415,6 +4393,8 @@ mod tests {
             },
             listed: Default::default(),
             missing_from_listing: false,
+            offered: true,
+            from_listing: false,
         };
         let empty = swage_protocol::client::settings::GenerationPresetConfig {
             max_tokens: None,

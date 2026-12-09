@@ -1,0 +1,487 @@
+//! What each provider's model listing offers, kept apart from what the
+//! owner decided about a model, and the catalogue the two make together.
+//!
+//! The owner's rows are the `[models.entries.<key>]` tables of
+//! `config.toml`: each names a provider and a model and carries what the
+//! owner set on it — aliases, overrides of what the listing declares, and
+//! whether it is offered at all. What a provider's endpoint offers is
+//! [`ModelListings`], kept in [`MODEL_LISTINGS_FILE`] beside the
+//! configuration and written only by the gateway as it reads each listing.
+//!
+//! The catalogue a turn and every model menu draw on is the two combined
+//! ([`ModelCatalogConfig::serve`]):
+//!
+//! - every owner row takes what its provider's listing declares about its
+//!   model, and is offered unless the owner switched it off;
+//! - every model a listing names that no owner row names is offered too,
+//!   under the key [`listing_key`] gives it, with nothing set of its own;
+//! - a listing describes the endpoint it was read from, and serves nothing
+//!   once its provider reaches another.
+//!
+//! A model a listing drops leaves the catalogue unless an owner row names
+//! it, and comes back when the listing names it again; what the owner
+//! wrote stays in `config.toml` throughout.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ConfigProblem, ConfigProblemKind};
+use crate::model::{
+    ListedCapabilities, ModelCatalogConfig, ModelEndpointConfig, Protocol, ProviderCatalogConfig,
+    ProviderEndpointConfig,
+};
+
+/// The file, beside the global `config.toml`, that holds every provider's
+/// last-read model listing.
+pub const MODEL_LISTINGS_FILE: &str = "model-listings.json";
+
+/// The catalogue key a model offered by its provider's listing alone takes.
+pub fn listing_key(provider_id: &str, model_id: &str) -> String {
+    format!("{provider_id}/{model_id}")
+}
+
+/// What every provider's endpoint offered when its listing was last read,
+/// keyed by provider id.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModelListings {
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderListing>,
+}
+
+/// One provider's listing, and the endpoint it was read from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderListing {
+    pub endpoint: ListingEndpoint,
+    /// Every model the listing has named since it was first read from this
+    /// endpoint, keyed by the provider's model id.
+    #[serde(default)]
+    pub models: BTreeMap<String, ListedModel>,
+}
+
+/// What a listing declares about one model.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ListedModel {
+    #[serde(default, skip_serializing_if = "ListedCapabilities::is_empty")]
+    pub listed: ListedCapabilities,
+    /// Whether the listing, when last read, no longer named the model. What
+    /// it last declared is kept for an owner row that still names it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+}
+
+/// What makes two provider entries reach the same listing: the same
+/// protocol, address, adapter and credential.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListingEndpoint {
+    pub protocol: Protocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_secret_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+}
+
+impl ListingEndpoint {
+    pub fn of(provider: &ProviderEndpointConfig) -> Self {
+        Self {
+            protocol: provider.protocol.clone(),
+            base_url: provider.base_url.clone(),
+            adapter: provider.adapter.clone(),
+            api_key_secret_ref: provider.api_key_secret_ref.clone(),
+            api_key_env: provider.api_key_env.clone(),
+        }
+    }
+}
+
+/// What following a listing changed about one model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListingChange {
+    /// The listing names a model it did not name before.
+    Added(String),
+    /// The listing declares something else about a model it names.
+    Declared(String),
+    /// The listing no longer names a model it named.
+    Missing(String),
+}
+
+impl ModelListings {
+    pub fn path(root: &Path) -> PathBuf {
+        root.join(MODEL_LISTINGS_FILE)
+    }
+
+    /// Read the listings kept under `root`; an absent file holds none.
+    pub fn load(root: &Path) -> Result<Self, ConfigProblem> {
+        let path = Self::path(root);
+        let problem = |message: String| ConfigProblem {
+            file_path: path.clone(),
+            field_path: None,
+            kind: ConfigProblemKind::DiscoveryError { message },
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(body) => serde_json::from_str(&body).map_err(|error| {
+                problem(format!(
+                    "the saved model listings cannot be read ({error}); delete the file and each \
+                     provider's listing is read again"
+                ))
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(problem(format!(
+                "failed to read the saved model listings: {error}"
+            ))),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("model listings serialise as JSON")
+    }
+
+    /// The listing `provider_id` serves while it reaches `provider`.
+    pub fn for_provider(
+        &self,
+        provider_id: &str,
+        provider: &ProviderEndpointConfig,
+    ) -> Option<&ProviderListing> {
+        self.providers
+            .get(provider_id)
+            .filter(|listing| listing.endpoint == ListingEndpoint::of(provider))
+    }
+
+    /// Take what `provider_id`'s listing, read just now from `provider`,
+    /// declares. A model it no longer names is kept, marked missing; a
+    /// listing earlier read from another endpoint is replaced whole. Returns
+    /// what changed, in model id order.
+    pub fn follow(
+        &mut self,
+        provider_id: &str,
+        provider: &ProviderEndpointConfig,
+        listing: impl IntoIterator<Item = (String, ListedCapabilities)>,
+    ) -> Vec<ListingChange> {
+        let endpoint = ListingEndpoint::of(provider);
+        let entry = self
+            .providers
+            .entry(provider_id.to_owned())
+            .or_insert_with(|| ProviderListing {
+                endpoint: endpoint.clone(),
+                models: BTreeMap::new(),
+            });
+        if entry.endpoint != endpoint {
+            *entry = ProviderListing {
+                endpoint,
+                models: BTreeMap::new(),
+            };
+        }
+        let listing: BTreeMap<String, ListedCapabilities> = listing.into_iter().collect();
+        let mut changes = Vec::new();
+        for (model_id, model) in &mut entry.models {
+            if !listing.contains_key(model_id) && !model.missing {
+                model.missing = true;
+                changes.push(ListingChange::Missing(model_id.clone()));
+            }
+        }
+        for (model_id, listed) in listing {
+            match entry.models.get_mut(&model_id) {
+                Some(model) if model.listed == listed && !model.missing => {}
+                Some(model) => {
+                    model.listed = listed;
+                    model.missing = false;
+                    changes.push(ListingChange::Declared(model_id));
+                }
+                None => {
+                    entry.models.insert(
+                        model_id.clone(),
+                        ListedModel {
+                            listed,
+                            missing: false,
+                        },
+                    );
+                    changes.push(ListingChange::Added(model_id));
+                }
+            }
+        }
+        changes
+    }
+
+    /// Keep only the listings still read from the endpoint their provider
+    /// reaches; a provider removed, or pointed elsewhere, has its listing
+    /// read afresh.
+    pub fn retain_current(&mut self, providers: &HashMap<String, ProviderEndpointConfig>) {
+        self.providers.retain(|provider_id, listing| {
+            providers
+                .get(provider_id)
+                .is_some_and(|provider| listing.endpoint == ListingEndpoint::of(provider))
+        });
+    }
+}
+
+impl ModelEndpointConfig {
+    /// Whether the owner has set nothing on this row: it is offered, and
+    /// carries no alias, override or preset of its own.
+    pub fn sets_nothing_of_its_own(&self) -> bool {
+        self.offered
+            && self.aliases.is_empty()
+            && self.context_window.is_none()
+            && self.generation_preset.is_none()
+            && self.default_effort.is_none()
+            && self.capabilities.is_empty()
+    }
+}
+
+impl ModelCatalogConfig {
+    /// Every row the catalogue holds, offered or not.
+    pub fn every_row(&self) -> impl Iterator<Item = (&String, &ModelEndpointConfig)> {
+        self.entries.iter().chain(self.withheld.iter())
+    }
+
+    /// Combine the owner's rows with what each provider's listing offers.
+    ///
+    /// The owner's rows are every row the catalogue holds, offered or
+    /// withheld, except those a listing alone supplied; `serve` may be run
+    /// again over its own result. Afterwards `entries` holds what is
+    /// offered and `withheld` the owner's rows switched off.
+    pub fn serve(&mut self, providers: &ProviderCatalogConfig) {
+        let rows: Vec<(String, ModelEndpointConfig)> = std::mem::take(&mut self.entries)
+            .into_iter()
+            .chain(std::mem::take(&mut self.withheld))
+            .filter(|(_, row)| !row.from_listing)
+            .collect();
+        let listing_of = |provider_id: &str| {
+            providers
+                .entries
+                .get(provider_id)
+                .and_then(|provider| self.listings.for_provider(provider_id, provider))
+        };
+        let named: HashSet<(String, String)> = rows
+            .iter()
+            .map(|(_, row)| (row.provider_id.clone(), row.model_id.clone()))
+            .collect();
+        let mut entries = HashMap::new();
+        let mut withheld = HashMap::new();
+        for (key, mut row) in rows {
+            let listed = listing_of(&row.provider_id)
+                .and_then(|listing| listing.models.get(&row.model_id))
+                .cloned()
+                .unwrap_or_default();
+            row.listed = listed.listed;
+            row.missing_from_listing = listed.missing;
+            if row.offered {
+                entries.insert(key, row);
+            } else {
+                withheld.insert(key, row);
+            }
+        }
+        for (provider_id, provider) in &providers.entries {
+            let Some(listing) = self.listings.for_provider(provider_id, provider) else {
+                continue;
+            };
+            for (model_id, model) in &listing.models {
+                let key = listing_key(provider_id, model_id);
+                if model.missing
+                    || named.contains(&(provider_id.clone(), model_id.clone()))
+                    || entries.contains_key(&key)
+                    || withheld.contains_key(&key)
+                {
+                    continue;
+                }
+                entries.insert(
+                    key,
+                    ModelEndpointConfig {
+                        provider_id: provider_id.clone(),
+                        model_id: model_id.clone(),
+                        listed: model.listed.clone(),
+                        from_listing: true,
+                        ..ModelEndpointConfig::default()
+                    },
+                );
+            }
+        }
+        self.entries = entries;
+        self.withheld = withheld;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(base_url: &str) -> ProviderEndpointConfig {
+        ProviderEndpointConfig {
+            protocol: Protocol::OpenAi,
+            base_url: Some(base_url.to_owned()),
+            ..ProviderEndpointConfig::default()
+        }
+    }
+
+    fn providers(base_url: &str) -> ProviderCatalogConfig {
+        ProviderCatalogConfig {
+            default: "local".into(),
+            entries: HashMap::from([("local".to_owned(), provider(base_url))]),
+        }
+    }
+
+    fn named(name: &str) -> ListedCapabilities {
+        ListedCapabilities {
+            name: Some(name.to_owned()),
+            ..ListedCapabilities::default()
+        }
+    }
+
+    fn row(model_id: &str) -> ModelEndpointConfig {
+        ModelEndpointConfig {
+            provider_id: "local".into(),
+            model_id: model_id.into(),
+            ..ModelEndpointConfig::default()
+        }
+    }
+
+    fn catalogue(
+        rows: &[(&str, ModelEndpointConfig)],
+        listings: ModelListings,
+    ) -> ModelCatalogConfig {
+        ModelCatalogConfig {
+            default: String::new(),
+            entries: rows
+                .iter()
+                .map(|(key, row)| ((*key).to_owned(), row.clone()))
+                .collect(),
+            withheld: HashMap::new(),
+            listings,
+        }
+    }
+
+    fn listed(models: &[&str]) -> ModelListings {
+        let mut listings = ModelListings::default();
+        listings.follow(
+            "local",
+            &provider("http://a/v1"),
+            models
+                .iter()
+                .map(|id| ((*id).to_owned(), named(&id.to_uppercase()))),
+        );
+        listings
+    }
+
+    #[test]
+    fn every_listed_model_is_offered_and_an_owner_row_takes_its_listing() {
+        let mut models = catalogue(&[("mine", row("alpha"))], listed(&["alpha", "beta"]));
+        models.serve(&providers("http://a/v1"));
+
+        assert_eq!(models.entries["mine"].listed, named("ALPHA"));
+        assert!(!models.entries["mine"].from_listing);
+        let beta = &models.entries["local/beta"];
+        assert!(beta.from_listing && beta.sets_nothing_of_its_own());
+        assert_eq!(beta.listed, named("BETA"));
+        assert!(
+            !models.entries.contains_key("local/alpha"),
+            "a model an owner row names is offered under the owner's key alone"
+        );
+    }
+
+    #[test]
+    fn a_switched_off_model_is_withheld_with_its_settings_and_not_offered_from_the_listing() {
+        let off = ModelEndpointConfig {
+            offered: false,
+            aliases: vec!["b".into()],
+            ..row("beta")
+        };
+        let mut models = catalogue(&[("local/beta", off)], listed(&["beta"]));
+        models.serve(&providers("http://a/v1"));
+
+        assert!(models.entries.is_empty());
+        assert_eq!(models.withheld["local/beta"].aliases, ["b"]);
+        assert_eq!(models.withheld["local/beta"].listed, named("BETA"));
+    }
+
+    #[test]
+    fn serving_again_after_a_listing_drops_a_model_removes_only_what_the_listing_supplied() {
+        let mut models = catalogue(&[("mine", row("alpha"))], listed(&["alpha", "beta"]));
+        let reached = providers("http://a/v1");
+        models.serve(&reached);
+        models.listings.follow(
+            "local",
+            &provider("http://a/v1"),
+            [("gamma".to_owned(), named("GAMMA"))],
+        );
+        models.serve(&reached);
+
+        assert!(!models.entries.contains_key("local/beta"));
+        assert!(models.entries.contains_key("local/gamma"));
+        assert!(models.entries["mine"].missing_from_listing);
+        assert_eq!(
+            models.entries["mine"].listed,
+            named("ALPHA"),
+            "an owner row keeps what its model was last listed with"
+        );
+
+        models.listings.follow(
+            "local",
+            &provider("http://a/v1"),
+            [("beta".to_owned(), named("BETA"))],
+        );
+        models.serve(&reached);
+        assert!(models.entries.contains_key("local/beta"));
+    }
+
+    #[test]
+    fn a_listing_from_another_endpoint_serves_nothing() {
+        let mut models = catalogue(&[("mine", row("alpha"))], listed(&["alpha", "beta"]));
+        models.serve(&providers("http://elsewhere/v1"));
+
+        assert_eq!(models.entries.len(), 1);
+        assert!(models.entries["mine"].listed.is_empty());
+    }
+
+    #[test]
+    fn following_a_listing_reports_each_change_and_a_new_endpoint_starts_afresh() {
+        let mut listings = listed(&["alpha", "beta"]);
+        let changes = listings.follow(
+            "local",
+            &provider("http://a/v1"),
+            [
+                ("alpha".to_owned(), named("ALPHA")),
+                ("gamma".to_owned(), named("GAMMA")),
+            ],
+        );
+        assert_eq!(
+            changes,
+            [
+                ListingChange::Missing("beta".into()),
+                ListingChange::Added("gamma".into())
+            ]
+        );
+        assert!(
+            listings
+                .follow(
+                    "local",
+                    &provider("http://a/v1"),
+                    [
+                        ("alpha".to_owned(), named("ALPHA")),
+                        ("gamma".to_owned(), named("GAMMA")),
+                    ],
+                )
+                .is_empty()
+        );
+
+        listings.follow("local", &provider("http://b/v1"), []);
+        assert!(listings.providers["local"].models.is_empty());
+    }
+
+    #[test]
+    fn saved_listings_load_back_and_an_absent_file_holds_none() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            ModelListings::load(root.path()).unwrap(),
+            ModelListings::default()
+        );
+        let listings = listed(&["alpha"]);
+        std::fs::write(ModelListings::path(root.path()), listings.to_json()).unwrap();
+        assert_eq!(ModelListings::load(root.path()).unwrap(), listings);
+
+        std::fs::write(ModelListings::path(root.path()), "not json").unwrap();
+        assert!(ModelListings::load(root.path()).is_err());
+    }
+}

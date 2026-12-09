@@ -1058,6 +1058,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         };
         let providers = swage_config::ProviderCatalogConfig {
             default: "provider-a".into(),

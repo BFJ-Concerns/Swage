@@ -10,13 +10,27 @@ export type ModelSettings = { provider_id: string, model_id: string, aliases: Ar
  */
 capabilities?: ModelCapabilitiesConfig,
 /**
+ * Whether the model is offered wherever a model is chosen. A model
+ * switched off is offered nowhere and keeps everything set on it.
+ */
+offered?: boolean,
+/**
  * What the provider's model listing last declared about the model,
  * kept so a gateway that cannot reach the listing still knows it.
- * The gateway writes it; a listing that changes rewrites it.
+ * The gateway reads it from the listing; a save ignores it.
  */
 listed?: ListedCapabilities,
 /**
  * Whether the provider's listing, when last read, no longer named the
- * model. The model stays in the catalogue with what was last listed.
+ * model. A model the owner set something on stays in the catalogue
+ * with what was last listed; one the listing alone offered leaves it.
+ * The gateway reports it; a save ignores it.
  */
-missing_from_listing?: boolean, };
+missing_from_listing?: boolean,
+/**
+ * Whether the provider's listing alone offers the model, with nothing
+ * set on it of its own. Saved unchanged, such a model is not written
+ * to the configuration, and it leaves the catalogue when the listing
+ * drops it. The gateway reports it; a save ignores it.
+ */
+from_listing?: boolean, };

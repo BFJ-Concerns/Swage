@@ -185,6 +185,21 @@ fn resolve_layers(
         }
     }
 
+    // A full load serves the catalogue with the listings saved beside the
+    // global file; a running base carries its own.
+    if !has_base {
+        match crate::model_listing::ModelListings::load(root) {
+            Ok(listings) => config_chain.insert(
+                0,
+                PartialConfig {
+                    model_listings: Some(listings),
+                    ..PartialConfig::default()
+                },
+            ),
+            Err(problem) => problems.push(problem),
+        }
+    }
+
     // Fail fast if any file had errors — report everything collected.
     if !problems.is_empty() {
         return Err(ConfigError::new(problems));

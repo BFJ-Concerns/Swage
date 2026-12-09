@@ -2629,6 +2629,7 @@ async fn route_budgets_isolate_admission_and_journal_their_balances() {
             ]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -3437,6 +3438,7 @@ fn route_test_config(model: &str, provider_id: &str) -> swage_config::ResolvedCo
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
         ..Default::default()
     }

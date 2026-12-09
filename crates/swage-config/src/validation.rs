@@ -748,7 +748,9 @@ pub fn validate_resolved_catalog_references(
         }
     }
 
-    for (model_id, model) in &config.models.entries {
+    // A model switched off is judged as one offered: switching it back on
+    // must not bring in a row the configuration would refuse.
+    for (model_id, model) in config.models.every_row() {
         if let Some(effort) = model.capabilities.effort.as_ref()
             && let Err(message) = effort.validate()
         {
@@ -904,15 +906,21 @@ pub fn validate_resolved_catalog_references(
     }
 
     let Some(default_model) = config.models.entries.get(&config.models.default) else {
+        let message = if config.models.withheld.contains_key(&config.models.default) {
+            format!(
+                "models.default names model '{}', which is switched off; offer it or choose another default",
+                config.models.default
+            )
+        } else {
+            format!(
+                "models.default references missing model entry '{}'",
+                config.models.default
+            )
+        };
         problems.push(make_problem(
             file_path,
             Some("models.default".to_string()),
-            ConfigProblemKind::SemanticError {
-                message: format!(
-                    "models.default references missing model entry '{}'",
-                    config.models.default
-                ),
-            },
+            ConfigProblemKind::SemanticError { message },
         ));
         return problems;
     };
@@ -3056,5 +3064,26 @@ message_ttl_secs = 86400
                 "{problems:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_switched_off_default_model_is_refused_by_name() {
+        let config = crate::merge::resolve(
+            parse_and_validate(
+                "[providers]\ndefault = \"p\"\n[providers.entries.p]\nprotocol = \"openai\"\n\
+                 [models]\ndefault = \"m\"\n[models.entries.m]\nprovider_id = \"p\"\n\
+                 model_id = \"m\"\noffered = false\n",
+                Path::new("config.toml"),
+            )
+            .unwrap(),
+        );
+        assert!(config.models.entries.is_empty());
+        let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.to_string().contains("which is switched off")),
+            "{problems:?}"
+        );
     }
 }

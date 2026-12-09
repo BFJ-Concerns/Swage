@@ -580,17 +580,35 @@ pub struct ModelSettings {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub capabilities: ModelCapabilitiesConfig,
+    /// Whether the model is offered wherever a model is chosen. A model
+    /// switched off is offered nowhere and keeps everything set on it.
+    #[serde(default = "model_offered_by_default")]
+    #[ts(optional, as = "Option<_>")]
+    pub offered: bool,
     /// What the provider's model listing last declared about the model,
     /// kept so a gateway that cannot reach the listing still knows it.
-    /// The gateway writes it; a listing that changes rewrites it.
+    /// The gateway reads it from the listing; a save ignores it.
     #[serde(default, skip_serializing_if = "ListedCapabilities::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub listed: ListedCapabilities,
     /// Whether the provider's listing, when last read, no longer named the
-    /// model. The model stays in the catalogue with what was last listed.
+    /// model. A model the owner set something on stays in the catalogue
+    /// with what was last listed; one the listing alone offered leaves it.
+    /// The gateway reports it; a save ignores it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub missing_from_listing: bool,
+    /// Whether the provider's listing alone offers the model, with nothing
+    /// set on it of its own. Saved unchanged, such a model is not written
+    /// to the configuration, and it leaves the catalogue when the listing
+    /// drops it. The gateway reports it; a save ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub from_listing: bool,
+}
+
+fn model_offered_by_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

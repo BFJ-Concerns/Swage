@@ -132,7 +132,11 @@ impl ProviderCatalogConfig {
 }
 
 /// Model identity and metadata separate from provider connection settings.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+///
+/// As written in `config.toml` a row is what the owner decided about a
+/// model; in a served catalogue it also carries what the model's listing
+/// declares (see [`crate::model_listing`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelEndpointConfig {
     pub provider_id: String,
     pub model_id: String,
@@ -146,14 +150,53 @@ pub struct ModelEndpointConfig {
     pub default_effort: Option<swage_protocol::client::settings::Effort>,
     #[serde(default, skip_serializing_if = "ModelCapabilitiesConfig::is_empty")]
     pub capabilities: ModelCapabilitiesConfig,
+    /// Whether the model is offered wherever a model is chosen. One the
+    /// owner switched off keeps everything set on it.
+    #[serde(
+        default = "offered_by_default",
+        skip_serializing_if = "offered_as_by_default"
+    )]
+    pub offered: bool,
     /// What the provider's model listing last declared about the model;
-    /// each of the model's own settings overrides it.
-    #[serde(default, skip_serializing_if = "ListedCapabilities::is_empty")]
+    /// each of the model's own settings overrides it. Taken from the saved
+    /// listings when the catalogue is served, never written to the
+    /// configuration.
+    #[serde(skip)]
     pub listed: ListedCapabilities,
     /// Whether the provider's listing, when last read, no longer named the
     /// model.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip)]
     pub missing_from_listing: bool,
+    /// Whether the row is offered by its provider's listing alone, with
+    /// nothing the owner set on it.
+    #[serde(skip)]
+    pub from_listing: bool,
+}
+
+fn offered_by_default() -> bool {
+    true
+}
+
+fn offered_as_by_default(offered: &bool) -> bool {
+    *offered
+}
+
+impl Default for ModelEndpointConfig {
+    fn default() -> Self {
+        Self {
+            provider_id: String::new(),
+            model_id: String::new(),
+            aliases: Vec::new(),
+            context_window: None,
+            generation_preset: None,
+            default_effort: None,
+            capabilities: ModelCapabilitiesConfig::default(),
+            offered: true,
+            listed: ListedCapabilities::default(),
+            missing_from_listing: false,
+            from_listing: false,
+        }
+    }
 }
 
 pub use swage_protocol::client::settings::{
@@ -263,8 +306,10 @@ impl From<swage_protocol::client::settings::ModelSettings> for ModelEndpointConf
             generation_preset,
             default_effort,
             capabilities,
+            offered,
             listed,
             missing_from_listing,
+            from_listing,
         } = model;
         Self {
             provider_id,
@@ -274,8 +319,10 @@ impl From<swage_protocol::client::settings::ModelSettings> for ModelEndpointConf
             generation_preset,
             default_effort,
             capabilities,
+            offered,
             listed,
             missing_from_listing,
+            from_listing,
         }
     }
 }
@@ -290,8 +337,10 @@ impl From<ModelEndpointConfig> for swage_protocol::client::settings::ModelSettin
             generation_preset,
             default_effort,
             capabilities,
+            offered,
             listed,
             missing_from_listing,
+            from_listing,
         } = model;
         Self {
             provider_id,
@@ -301,8 +350,10 @@ impl From<ModelEndpointConfig> for swage_protocol::client::settings::ModelSettin
             generation_preset,
             default_effort,
             capabilities,
+            offered,
             listed,
             missing_from_listing,
+            from_listing,
         }
     }
 }
@@ -457,12 +508,22 @@ impl Protocol {
     }
 }
 
-/// Configured LLM models keyed by app-level model id.
+/// The model catalogue keyed by app-level model id: what is offered, the
+/// owner's rows switched off, and the listings both draw on
+/// ([`ModelCatalogConfig::serve`]).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelCatalogConfig {
     pub default: String,
+    /// The models offered wherever a model is chosen.
     #[serde(default)]
     pub entries: HashMap<String, ModelEndpointConfig>,
+    /// The owner's rows switched off: offered nowhere, kept with all that
+    /// was set on them.
+    #[serde(skip)]
+    pub withheld: HashMap<String, ModelEndpointConfig>,
+    /// What each provider's listing offered when last read.
+    #[serde(skip)]
+    pub listings: crate::model_listing::ModelListings,
 }
 
 impl ModelCatalogConfig {
@@ -1132,6 +1193,8 @@ impl ResolvedConfig {
                 capabilities: ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
                 missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             });
         model.model_id = model_id;
     }
@@ -1399,25 +1462,55 @@ mod tests {
         );
     }
 
-    /// A stored listing survives the configuration file, so a restart
-    /// without network access still serves the model with it.
+    /// The configuration file holds what the owner decided about a model,
+    /// a switched-off model included, and nothing a listing declared: the
+    /// listings are saved apart and taken again when the catalogue is
+    /// served.
     #[test]
-    fn a_listing_round_trips_through_the_configuration_file() {
+    fn a_row_writes_what_the_owner_decided_and_no_listing() {
         let model = ModelEndpointConfig {
             provider_id: "p".into(),
             model_id: "m".into(),
+            aliases: vec!["em".into()],
+            offered: false,
             listed: ListedCapabilities {
                 name: Some("Model M".into()),
                 supports_tools: Some(false),
-                effort: Some(swage_core::EffortCapability::Switch),
                 ..ListedCapabilities::default()
             },
             missing_from_listing: true,
+            from_listing: true,
             ..ModelEndpointConfig::default()
         };
         let body = toml::to_string(&model).unwrap();
+        assert!(body.contains("offered = false"), "{body}");
+        assert!(
+            !body.contains("Model M") && !body.contains("missing"),
+            "{body}"
+        );
         let read: ModelEndpointConfig = toml::from_str(&body).unwrap();
-        assert_eq!(read, model);
+        assert_eq!(
+            read,
+            ModelEndpointConfig {
+                listed: ListedCapabilities::default(),
+                missing_from_listing: false,
+                from_listing: false,
+                ..model
+            }
+        );
+
+        let offered = ModelEndpointConfig {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            ..ModelEndpointConfig::default()
+        };
+        let body = toml::to_string(&offered).unwrap();
+        assert!(!body.contains("offered"), "{body}");
+        assert!(
+            toml::from_str::<ModelEndpointConfig>(&body)
+                .unwrap()
+                .offered
+        );
     }
 
     /// A session's model is named by its catalogue key and answered from
@@ -1446,6 +1539,7 @@ mod tests {
         let mut models = ModelCatalogConfig {
             default: "house".into(),
             entries: HashMap::new(),
+            ..Default::default()
         };
         models.entries.insert(
             "house".into(),
@@ -1459,6 +1553,8 @@ mod tests {
                 capabilities: ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
                 missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         );
         models.entries.insert(
@@ -1473,6 +1569,8 @@ mod tests {
                 capabilities: ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
                 missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         );
 

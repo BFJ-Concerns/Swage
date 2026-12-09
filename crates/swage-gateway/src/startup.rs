@@ -2079,6 +2079,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2168,6 +2169,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2278,6 +2280,7 @@ mod tests {
                 entries: [("codex".to_string(), model("codex", "gpt-5.6-codex"))]
                     .into_iter()
                     .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2390,6 +2393,7 @@ mod tests {
             models: ModelCatalogConfig {
                 default: "test".into(),
                 entries: [("test".into(), model)].into_iter().collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2484,6 +2488,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2504,6 +2509,8 @@ mod tests {
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
             listed: Default::default(),
             missing_from_listing: false,
+            offered: true,
+            from_listing: false,
         }
     }
 
@@ -2567,6 +2574,7 @@ mod tests {
                 entries: [("lan-model".into(), model("lan", "lan-wire"))]
                     .into_iter()
                     .collect(),
+                ..Default::default()
             },
             ..Default::default()
         }
@@ -2865,6 +2873,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2988,6 +2997,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3084,6 +3094,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3178,6 +3189,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3250,6 +3262,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3301,6 +3314,7 @@ mod tests {
                 entries: [("luna".to_string(), model("proxy", "gpt-6-luna"))]
                     .into_iter()
                     .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3363,6 +3377,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3406,6 +3421,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3772,6 +3788,8 @@ mod tests {
                 capabilities: swage_config::ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
                 missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         );
 
@@ -3849,6 +3867,8 @@ mod tests {
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
             listed: Default::default(),
             missing_from_listing: false,
+            offered: true,
+            from_listing: false,
         };
 
         let config = resolve_provider_config(&provider, &model, &secret_manager)
