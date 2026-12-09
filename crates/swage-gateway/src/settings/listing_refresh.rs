@@ -96,6 +96,28 @@ pub(crate) async fn follow_listing(
                 })
                 .collect();
             changed = !changes.is_empty();
+            // An install with no default model takes the first model a
+            // listing offers, as it would the first one added by hand.
+            if document.default_model.is_empty()
+                && let Some(model) = listings
+                    .providers
+                    .get(provider_id)
+                    .and_then(|listing| listing.models.iter().find(|(_, model)| !model.missing))
+                    .map(|(model_id, _)| model_id.clone())
+            {
+                let key = swage_config::listing_key(provider_id, &model);
+                document.models.insert(
+                    key.clone(),
+                    swage_config::ModelEndpointConfig {
+                        provider_id: provider_id.to_owned(),
+                        model_id: model,
+                        ..swage_config::ModelEndpointConfig::default()
+                    }
+                    .into(),
+                );
+                document.default_model = key;
+                document.default_provider = provider_id.to_owned();
+            }
             Ok(SettingsEdit {
                 action: "follow_model_listing",
                 summary: format!(
@@ -511,6 +533,42 @@ mod tests {
         let config = state.active_config();
         assert!(config.models.entries["local/coder"].missing_from_listing);
         assert_eq!(config.models.default, "local/coder");
+        server.abort();
+    }
+
+    /// An install with no model yet takes the first model a listing offers
+    /// as its default, and keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_listing_of_an_install_with_no_models_gives_it_a_default() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "b"}, {"id": "a"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, home) = configured(&base_url).await;
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                document.models.clear();
+                document.default_model.clear();
+                Ok(super::super::SettingsEdit {
+                    action: "save_settings",
+                    summary: "emptied".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local/a");
+        assert!(config.models.entries.contains_key("local/b"));
+        assert!(read_config_file(&home).contains("[models.entries.\"local/a\"]"));
         server.abort();
     }
 

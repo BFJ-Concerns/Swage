@@ -175,7 +175,53 @@ pub(crate) mod test_support {
                     ..Default::default()
                 });
         }
+        serve_listed_values_set_on_rows(&mut config);
         config
+    }
+
+    /// Save what a test set as each row's listed values as its provider's
+    /// listing, and serve the catalogue again, so the values survive the
+    /// serving every configuration overlay does.
+    pub(crate) fn serve_listed_values_set_on_rows(config: &mut swage_config::ResolvedConfig) {
+        let mut rows: Vec<_> = config
+            .models
+            .every_row()
+            .filter(|(_, row)| !row.listed.is_empty() || row.missing_from_listing)
+            .map(|(_, row)| row.clone())
+            .collect();
+        rows.sort_by(|a, b| (&a.provider_id, &a.model_id).cmp(&(&b.provider_id, &b.model_id)));
+        for row in rows {
+            let Some(provider) = config.providers.entries.get(&row.provider_id) else {
+                continue;
+            };
+            let mut listed: Vec<_> = config
+                .models
+                .listings
+                .for_provider(&row.provider_id, provider)
+                .map(|listing| {
+                    listing
+                        .models
+                        .iter()
+                        .filter(|(_, model)| !model.missing)
+                        .map(|(id, model)| (id.clone(), model.listed.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            listed.retain(|(id, _)| id != &row.model_id);
+            listed.push((row.model_id.clone(), row.listed.clone()));
+            config
+                .models
+                .listings
+                .follow(&row.provider_id, provider, listed.clone());
+            if row.missing_from_listing {
+                listed.retain(|(id, _)| id != &row.model_id);
+                config
+                    .models
+                    .listings
+                    .follow(&row.provider_id, provider, listed);
+            }
+        }
+        config.models.serve(&config.providers);
     }
 
     static SWAGE_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

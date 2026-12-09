@@ -534,6 +534,7 @@ async fn a_worker_pins_the_listed_default_effort_when_it_opens() {
     let route = config.models.entries.get_mut("steady").expect("route");
     route.default_effort = None;
     route.listed.default_effort = Some(swage_core::Effort::Low);
+    crate::test_support::serve_listed_values_set_on_rows(&mut config);
     let (_storage, run, _provider, _home) = run_held_worker_script_with_config(
         source,
         vec![scripted_text_output("first done")],

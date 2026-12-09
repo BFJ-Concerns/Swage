@@ -934,15 +934,21 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_listed_value_is_listed_as_such_and_an_own_setting_overrides_it() {
         let (context, state, _session_id, _home) = configured_session().await;
-        crate::settings::change_settings(
+        let config = state.active_config();
+        let provider = config.providers.entries["local"].clone();
+        let model_id = config.models.entries["local:plain"].model_id.clone();
+        crate::settings::change_catalogue(
             &state,
             ConfigChangeCaller::MODEL_LISTING,
             SettingsEntity::ModelProvider("local"),
-            |document| {
-                let row = document.models.get_mut("local:plain").unwrap();
-                row.listed.supports_tools = Some(false);
-                row.listed.context_window = Some(65_536);
-                row.missing_from_listing = true;
+            |_, listings| {
+                let listed = swage_config::ListedCapabilities {
+                    supports_tools: Some(false),
+                    context_window: Some(65_536),
+                    ..swage_config::ListedCapabilities::default()
+                };
+                listings.follow("local", &provider, [(model_id, listed)]);
+                listings.follow("local", &provider, []);
                 Ok(SettingsEdit {
                     action: "follow_model_listing",
                     summary: "listing".into(),
