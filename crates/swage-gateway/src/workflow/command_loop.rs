@@ -584,7 +584,14 @@ async fn run_host_commands_inner(
                 let recheck_admission = existing_call
                     .is_some_and(|entry| entry.kind == "agent_call" && entry.status == "started")
                     && request.worker.is_none();
+                // A recorded wind-down belongs to the ledger its intent names:
+                // the route it carries, or the fallback where it carries none.
+                // Resolving the call again could name a route the catalogue
+                // has since moved it to.
+                let recorded_wind_down =
+                    existing_call.is_some_and(|entry| entry.kind == "wind_down");
                 let (budget_route, captured_model, call_admission) = if settled_call
+                    || recorded_wind_down
                     || (recorded_route.is_some() && !recheck_admission)
                 {
                     (recorded_route.clone(), recorded_model, None)

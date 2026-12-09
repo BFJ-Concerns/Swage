@@ -1237,6 +1237,147 @@ async fn replay_completes_a_started_wind_down_transition_once() {
     assert_replayed_wind_down_transition(false).await;
 }
 
+/// A fallback wind-down whose completion did not land is finished against
+/// the fallback ledger after a restart, even where the call now resolves
+/// to a route with its own budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_completes_a_fallback_wind_down_on_the_fallback_ledger() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source_hash: source_hash("return null"),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    let transition_request = AgentCallRequest {
+        agent: Some("gateway".into()),
+        ..swage_workflow::fixtures::agent_call_request("cross working boundary".into())
+    };
+    let transition_json = serde_json::to_value(&transition_request).expect("transition request");
+    storage
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 0,
+            kind: "wind_down".into(),
+            args_hash: journal_args_hash(&transition_json),
+            request: transition_json,
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .expect("fallback wind-down intent");
+    let replay = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal");
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let config = swage_config::ResolvedConfig {
+        providers: swage_config::ProviderCatalogConfig {
+            default: "alpha-route".into(),
+            entries: [(
+                "alpha-route".into(),
+                swage_config::ProviderEndpointConfig::default(),
+            )]
+            .into_iter()
+            .collect(),
+        },
+        models: swage_config::ModelCatalogConfig {
+            default: "alpha".into(),
+            entries: [(
+                "alpha".into(),
+                swage_config::ModelEndpointConfig {
+                    provider_id: "alpha-route".into(),
+                    model_id: "alpha".into(),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+        ..Default::default()
+    };
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let budget: WorkflowBudget = serde_json::from_value(serde_json::json!({
+        "max_total_tokens": 6,
+        "reserved_closing_tokens": 2,
+        "per_route": {
+            "alpha-route": {"max_total_tokens": 10, "reserved_closing_tokens": 3}
+        }
+    }))
+    .expect("route budget");
+    let (tx, rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(run_host_commands(
+        state,
+        run.id,
+        topic.id,
+        vec![],
+        vec![],
+        None,
+        None,
+        budget,
+        replay,
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(StdMutex::new(LiveBudgetReading::default())),
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+        CancellationToken::new(),
+        PARK_TIMER_THRESHOLD_MS,
+        rx,
+    ));
+    let (reply, receive) = oneshot::channel();
+    tx.send(HostCommand::Agent {
+        resolved_working_directory: None,
+        request: transition_request,
+        cancellation: CancellationToken::new(),
+        reply,
+    })
+    .expect("replay wind-down transition");
+    assert_eq!(
+        receive
+            .await
+            .expect("transition reply")
+            .expect_err("working partition exhausted")
+            .to_string(),
+        "BudgetWindDownError: working token allowance exhausted"
+    );
+    drop(tx);
+    task.await.expect("host loop");
+
+    let journal = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal after replay");
+    let transition = journal
+        .iter()
+        .find(|entry| entry.kind == "wind_down")
+        .expect("wind-down entry");
+    assert_eq!(transition.status, "completed");
+    let reading = transition.result.as_ref().expect("reading");
+    assert_eq!(
+        reading["ledger"],
+        serde_json::to_value(WorkflowBudgetLedger::Fallback).expect("ledger"),
+        "recorded against the ledger whose wind-down began"
+    );
+    assert_eq!(
+        reading["closing_remaining"], 2,
+        "the fallback ledger's reserve"
+    );
+    assert_eq!(reading["closing_limit"], Value::Null);
+    assert!(provider.requests.lock().expect("requests").is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn replayed_started_closing_call_keeps_its_reserved_partition() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
