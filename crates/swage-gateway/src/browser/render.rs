@@ -6,6 +6,8 @@ use chromiumoxide::cdp::browser_protocol::accessibility::{
 };
 use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
 
+use super::mask_browser_text;
+
 pub type RefTable = HashMap<String, RefEntry>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,18 +58,20 @@ pub fn render_snapshot(
     max_bytes: usize,
     masked_backend_nodes: &HashSet<BackendNodeId>,
 ) -> RenderedSnapshot {
-    prepare_snapshot(nodes, url, title, snapshot_seq, masked_backend_nodes)
+    prepare_snapshot(nodes, url, title, snapshot_seq, masked_backend_nodes, &[])
         .finish(max_bytes, SnapshotPriority::default())
 }
 
 pub(super) struct PreparedSnapshot {
-    renderer: Renderer,
+    lines: Vec<RenderLine>,
+    refs: RefTable,
+    has_page_content: bool,
     full_output: String,
 }
 
 impl PreparedSnapshot {
     pub(super) fn has_page_content(&self) -> bool {
-        self.renderer.has_page_content
+        self.has_page_content
     }
 
     pub(super) fn exceeds(&self, max_bytes: usize) -> bool {
@@ -77,12 +81,7 @@ impl PreparedSnapshot {
     pub(super) fn finish(self, max_bytes: usize, priority: SnapshotPriority) -> RenderedSnapshot {
         let (output, full_output) = if self.exceeds(max_bytes) {
             (
-                truncate_snapshot(
-                    &self.renderer.lines,
-                    self.full_output.len(),
-                    max_bytes,
-                    priority,
-                ),
+                truncate_snapshot(&self.lines, self.full_output.len(), max_bytes, priority),
                 Some(self.full_output),
             )
         } else {
@@ -91,7 +90,7 @@ impl PreparedSnapshot {
         RenderedSnapshot {
             output,
             full_output,
-            refs: self.renderer.refs,
+            refs: self.refs,
         }
     }
 }
@@ -102,9 +101,10 @@ pub(super) fn prepare_snapshot(
     title: &str,
     snapshot_seq: u64,
     masked_backend_nodes: &HashSet<BackendNodeId>,
+    secrets: &[String],
 ) -> PreparedSnapshot {
     let header = snapshot_header(url, title, snapshot_seq);
-    let mut renderer = Renderer::new(header, snapshot_seq, masked_backend_nodes);
+    let mut renderer = Renderer::new(header, snapshot_seq, masked_backend_nodes, secrets);
     let tree = AxTree::new(nodes);
     for node in nodes.iter().filter(|node| node.parent_id.is_none()) {
         renderer.render_node(&tree, node, 0, false, false, false);
@@ -121,12 +121,15 @@ pub(super) fn prepare_snapshot(
     }
     let full_output = join_render_lines(&renderer.lines);
     PreparedSnapshot {
-        renderer,
+        lines: renderer.lines,
+        refs: renderer.refs,
+        has_page_content: renderer.has_page_content,
         full_output,
     }
 }
 
-struct Renderer {
+struct Renderer<'a> {
+    secrets: &'a [String],
     refs: RefTable,
     next_ref: usize,
     snapshot_seq: u64,
@@ -136,13 +139,15 @@ struct Renderer {
     has_page_content: bool,
 }
 
-impl Renderer {
+impl<'a> Renderer<'a> {
     fn new(
         lines: Vec<RenderLine>,
         snapshot_seq: u64,
         masked_backend_nodes: &HashSet<BackendNodeId>,
+        secrets: &'a [String],
     ) -> Self {
         Self {
+            secrets,
             refs: HashMap::new(),
             next_ref: 1,
             snapshot_seq,
@@ -200,11 +205,9 @@ impl Renderer {
             && self.has_unmasked_text(tree, node);
         self.opening_started |= starts_opening;
         let in_opening = in_opening || starts_opening;
-        let name = ax_value_string(node.name.as_ref())
-            .map(|name| name.trim().to_string())
-            .unwrap_or_default();
+        let mut name = ax_value_string(node.name.as_ref()).unwrap_or_default();
         let masked = self.is_masked(node);
-        if role == "generic" && name.is_empty() && !has_interesting_state(node) {
+        if role == "generic" && name.trim().is_empty() && !has_interesting_state(node) {
             if !masked {
                 for child in tree.children(node) {
                     self.render_node(tree, child, depth, in_main, in_opening, in_navigation);
@@ -218,16 +221,20 @@ impl Renderer {
                 .as_ref()
                 .and_then(|parent_id| tree.by_id.get(parent_id))
                 .and_then(|parent| ax_value_string(parent.name.as_ref()))
-                .is_some_and(|parent_name| parent_name == name)
+                .is_some_and(|parent_name| parent_name == name.trim())
         {
             return;
         }
 
-        let mut line = format!("{}- {}", "  ".repeat(depth), role);
+        mask_browser_text(&mut name, self.secrets);
+        let name = name.trim();
+        let mut display_role = role.clone();
+        mask_browser_text(&mut display_role, self.secrets);
+        let mut line = format!("{}- {}", "  ".repeat(depth), display_role);
         if !name.is_empty() {
-            line.push_str(&format!(" \"{}\"", escape_text(&name)));
+            line.push_str(&format!(" \"{}\"", escape_text(name)));
         }
-        let state_text = state_text(node, masked);
+        let state_text = state_text(node, masked, self.secrets);
         if !state_text.is_empty() {
             line.push(' ');
             line.push_str(&state_text);
@@ -250,8 +257,8 @@ impl Renderer {
                     reference,
                     backend_node_id,
                     selector: None,
-                    role: role.clone(),
-                    name: name.clone(),
+                    role: display_role,
+                    name: name.to_owned(),
                 },
             );
         }
@@ -424,7 +431,7 @@ fn has_interesting_state(node: &AxNode) -> bool {
     .any(|name| property_value(node, name).is_some())
 }
 
-fn state_text(node: &AxNode, mask_value: bool) -> String {
+fn state_text(node: &AxNode, mask_value: bool, secrets: &[String]) -> String {
     let mut states = Vec::new();
     for name in [
         "checked", "disabled", "selected", "expanded", "required", "invalid",
@@ -433,15 +440,20 @@ fn state_text(node: &AxNode, mask_value: bool) -> String {
             match value.as_bool() {
                 Some(true) => states.push(name.to_string()),
                 Some(false) => {}
-                None => states.push(format!("{name}={}", short_json(value))),
+                None => {
+                    let mut value = short_json(value);
+                    mask_browser_text(&mut value, secrets);
+                    states.push(format!("{name}={value}"));
+                }
             }
         }
     }
     if mask_value {
         states.push("value=\"[masked]\"".to_string());
-    } else if let Some(value) = ax_value_string(node.value.as_ref())
+    } else if let Some(mut value) = ax_value_string(node.value.as_ref())
         && !value.is_empty()
     {
+        mask_browser_text(&mut value, secrets);
         states.push(format!("value=\"{}\"", escape_text(&value)));
     }
     if states.is_empty() {
@@ -638,6 +650,37 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_masks_a_secret_before_the_byte_limit_cuts_through_it() {
+        let prefix = "Visible before the secret ";
+        let secret = "CUT-THROUGH-ME".repeat(16);
+        let name = format!("{prefix}{secret} {}", "after ".repeat(40));
+        let nodes = [
+            node("1", None, "RootWebArea", "Example", None, &["2"]),
+            node("2", Some("1"), "button", &name, Some(10), &[]),
+        ];
+        let prepare = |secrets: &[String]| {
+            prepare_snapshot(
+                &nodes,
+                "https://fixture/",
+                "Example",
+                1,
+                &HashSet::new(),
+                secrets,
+            )
+            .finish(180, SnapshotPriority::default())
+        };
+        let unmasked = prepare(&[]);
+        assert!(unmasked.output.contains("CUT-THROUGH-ME"));
+        assert!(!unmasked.output.contains(&secret));
+
+        let masked = prepare(&[secret]);
+        assert!(masked.output.contains("[REDACTED_SECRET]"));
+        assert!(!masked.output.contains("CUT-THROUGH-ME"));
+        assert!(!masked.full_output.unwrap().contains("CUT-THROUGH-ME"));
+        assert!(!masked.refs["s1e1"].name.contains("CUT-THROUGH-ME"));
+    }
+
+    #[test]
     fn over_budget_snapshot_preserves_late_interactive_refs() {
         let mut nodes = vec![node(
             "1",
@@ -749,8 +792,15 @@ mod tests {
         }
 
         let render = |priority| {
-            prepare_snapshot(&nodes, "https://fixture/", "Example", 1, &HashSet::new())
-                .finish(1_000, priority)
+            prepare_snapshot(
+                &nodes,
+                "https://fixture/",
+                "Example",
+                1,
+                &HashSet::new(),
+                &[],
+            )
+            .finish(1_000, priority)
         };
         let outline = render(SnapshotPriority::PageOutline);
         let interactive = render(SnapshotPriority::Interactive);

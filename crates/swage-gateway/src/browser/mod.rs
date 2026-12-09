@@ -33,7 +33,7 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::json;
 use swage_core::ToolError;
-use swage_core::secret_masking::mask_record_text;
+use swage_core::secret_masking::{REDACTED_SECRET, RegisteredSecretValues, mask_text};
 use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
@@ -79,6 +79,7 @@ pub struct BrowserObservation {
 pub struct SiteRequest {
     pub url: String,
     pub host: String,
+    pub(crate) reported_url: String,
     reply: tokio::sync::oneshot::Sender<SiteAnswer>,
 }
 
@@ -115,6 +116,7 @@ impl SiteRequest {
             Self {
                 url: url.into(),
                 host: host.into(),
+                reported_url: url.into(),
                 reply,
             },
             answered,
@@ -248,6 +250,8 @@ struct SiteGate {
     acting: bool,
     held: usize,
     released: u64,
+    // Keep values for the page's lifetime, including after rotation.
+    typed_secrets: Vec<String>,
     /// Woken when a refusal is recorded in `stopped`. A request failed as
     /// aborted keeps the page's document, so a navigation command waiting
     /// for a new one would wait out its deadline; this ends the wait.
@@ -322,36 +326,44 @@ enum SiteRefusal {
 }
 
 impl StoppedNavigation {
-    fn into_error(self, tool: &str) -> ToolError {
-        ToolError::ExecutionFailed {
-            name: tool.to_string(),
-            message: match self.refusal {
-                SiteRefusal::Rejected(reason) => {
-                    format!("{reason}; the page stayed where it was")
-                }
-                SiteRefusal::Cancelled => {
-                    format!("the navigation to {} was cancelled", self.host)
-                }
-                SiteRefusal::Unanswered => format!(
-                    "nobody answered whether the browser may open {}, so the page stayed where it was",
-                    self.host
-                ),
-                SiteRefusal::NoDecision => format!(
-                    "the page tried to go on to {}, which this session has not allowed, and stayed where it was",
-                    self.host
-                ),
+    fn into_error(self, tool: &str, secrets: &[String]) -> ToolError {
+        mask_browser_error(
+            ToolError::ExecutionFailed {
+                name: tool.to_string(),
+                message: match self.refusal {
+                    SiteRefusal::Rejected(reason) => {
+                        format!("{reason}; the page stayed where it was")
+                    }
+                    SiteRefusal::Cancelled => {
+                        format!("the navigation to {} was cancelled", self.host)
+                    }
+                    SiteRefusal::Unanswered => format!(
+                        "nobody answered whether the browser may open {}, so the page stayed where it was",
+                        self.host
+                    ),
+                    SiteRefusal::NoDecision => format!(
+                        "the page tried to go on to {}, which this session has not allowed, and stayed where it was",
+                        self.host
+                    ),
+                },
             },
-        }
+            secrets,
+        )
     }
 
     /// How a refusal no call was failed with is told beside what the
     /// browser returns next.
-    fn note(self) -> String {
+    fn note(mut self, secrets: &[String]) -> String {
+        mask_browser_address(&mut self.url, secrets);
+        mask_browser_text(&mut self.host, secrets);
         match self.refusal {
-            SiteRefusal::Rejected(reason) => format!(
-                "The page tried to go on to {} and stayed here: {reason}\n\n",
-                self.host
-            ),
+            SiteRefusal::Rejected(mut reason) => {
+                mask_browser_text(&mut reason, secrets);
+                format!(
+                    "The page tried to go on to {} and stayed here: {reason}\n\n",
+                    self.host
+                )
+            }
             SiteRefusal::Cancelled => {
                 format!("The navigation to {} was cancelled.\n\n", self.host)
             }
@@ -364,6 +376,22 @@ impl StoppedNavigation {
                 self.host, self.url
             ),
         }
+    }
+}
+
+/// A site question can outlive the future that awaits its answer.
+struct HeldSiteQuestion<'a>(&'a std::sync::Mutex<SiteGate>);
+
+impl<'a> HeldSiteQuestion<'a> {
+    fn begin(gate: &'a std::sync::Mutex<SiteGate>) -> Self {
+        gate.lock().unwrap_or_else(|e| e.into_inner()).held += 1;
+        Self(gate)
+    }
+}
+
+impl Drop for HeldSiteQuestion<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).held -= 1;
     }
 }
 
@@ -423,6 +451,7 @@ pub struct BrowserHost {
     lifecycle: Mutex<BrowserState>,
     /// Each session's site authority, read by its page's navigation watch.
     sites: Arc<SiteAuthorities>,
+    registered_secrets: RegisteredSecretValues,
 }
 
 /// Process selection and page reservation change together under this lock.
@@ -486,15 +515,18 @@ struct PageSession {
     refs: RefTable,
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
-    /// The registered secrets `browser_type` has entered on this page, kept
-    /// while the page lives: a document the page returns to, or one that
-    /// restores a filled form, can show them again.
-    typed_secrets: Vec<String>,
     snapshot_seq: u64,
 }
 
 impl BrowserHost {
     pub fn new(config: BrowserConfig) -> Arc<Self> {
+        Self::with_secrets(config, RegisteredSecretValues::default())
+    }
+
+    fn with_secrets(
+        config: BrowserConfig,
+        registered_secrets: RegisteredSecretValues,
+    ) -> Arc<Self> {
         let process_idle = config.process_idle;
         Arc::new(Self {
             config,
@@ -503,6 +535,7 @@ impl BrowserHost {
                 processes: ProcessKeeper::new(process_idle),
             }),
             sites: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            registered_secrets,
         })
     }
 
@@ -725,11 +758,16 @@ impl BrowserTurn {
                     let url = current_url(&page.page).await?;
                     if let Some(stopped) = self.site_hop(page).decide(&url).await {
                         page.refs.clear();
-                        return Err(stopped.into_error(tool).before_execution());
+                        return Err(stopped
+                            .into_error(tool, &self.page_secrets(page))
+                            .before_execution());
                     }
                     let _call = matches!(kind, BrowserActionKind::Action)
                         .then(|| CallOnPage::begin(&page.sites, true));
-                    action(page).await.map(Some)
+                    action(page)
+                        .await
+                        .map(Some)
+                        .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))
                 }
                 None => Ok(None),
             })
@@ -763,7 +801,7 @@ impl BrowserTurn {
                 let page = match slot {
                     Some(page) => page,
                     None => slot.insert(
-                        PageSession::open(&process, &self.session_id, &self.host.sites).await?,
+                        PageSession::open(&process, &self.session_id, &self.host).await?,
                     ),
                 };
                 page.release_unfinished_navigation().await;
@@ -790,7 +828,7 @@ impl BrowserTurn {
                     && let Some(stopped) = self.site_hop(page).decide(parsed.as_str()).await
                 {
                     page.refs.clear();
-                    return Err(stopped.into_error("browser_navigate").before_execution());
+                    return Err(stopped.into_error("browser_navigate", &self.page_secrets(page)).before_execution());
                 }
                 let fragment_frame = previous_frame.as_ref().filter(|_| is_fragment_move);
                 let call = CallOnPage::begin(&page.sites, false);
@@ -837,10 +875,11 @@ impl BrowserTurn {
                     .take_refusal(Some(call.call));
                 if let Some(stopped) = refused {
                     page.refs.clear();
-                    return Err(stopped.into_error("browser_navigate").after_execution());
+                    return Err(stopped.into_error("browser_navigate", &self.page_secrets(page)).after_execution());
                 }
                 if !recovered {
-                    went.map_err(browser_error("browser_navigate", "failed to navigate"))?;
+                    went.map_err(browser_error("browser_navigate", "failed to navigate"))
+                        .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
                 }
                 if let Some(hold) = hold.as_mut() {
                     let landed = current_url(&page.page).await.ok();
@@ -859,7 +898,8 @@ impl BrowserTurn {
                     page.masked_backend_nodes.clear();
                     page.masked_selectors.clear();
                 }
-                self.observe_locked(page, BrowserActionKind::Read).await
+                self.observe_locked(page, BrowserActionKind::Read).await.map(|(observation, _)| observation)
+                    .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))
             })
             .await
     }
@@ -876,7 +916,11 @@ impl BrowserTurn {
             sites,
             "browser_snapshot",
             BrowserActionKind::Read,
-            async |page| self.observe_locked(page, BrowserActionKind::Read).await,
+            async |page| {
+                self.observe_locked(page, BrowserActionKind::Read)
+                    .await
+                    .map(|(observation, _)| observation)
+            },
         )
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
@@ -967,11 +1011,11 @@ impl BrowserTurn {
         self.with_existing_page(sites, "browser_type", BrowserActionKind::Action, async |page| {
             if let TypedText::Secret(value) = typed
                 && !value.is_empty()
-                && !page.typed_secrets.iter().any(|kept| kept == value)
             {
-                page.typed_secrets.push(value.to_string());
-                page.typed_secrets
-                    .sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+                let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
+                if !gate.typed_secrets.iter().any(|kept| kept == value) {
+                    gate.typed_secrets.push(value.to_owned());
+                }
             }
             let quoted_text = serde_json::to_string(text).expect("text serialises");
             if let Some(result) = self
@@ -1151,15 +1195,7 @@ impl BrowserTurn {
                 None
             };
             page.settle().await;
-            let observation = self.observe_action(page, "browser_scroll").await?;
-            let audit = BrowserActionAudit {
-                url_before: url_before.clone(),
-                url_after: observation.url.clone(),
-                title_after: observation.title.clone(),
-                target,
-                navigated: url_before.as_deref() != Some(observation.url.as_str()),
-            };
-            Ok((observation, audit))
+            self.observe_action(page, "browser_scroll", url_before, target).await
         })
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
@@ -1173,9 +1209,8 @@ impl BrowserTurn {
         tool_name: &str,
     ) -> Result<Option<Vec<u8>>, ToolError> {
         // Text-tree masking cannot redact screenshot pixels. Type actions are
-        // therefore never post-captured, and no capture is kept while the
-        // page holds a secret typed on it: an honest absence beats a leaked
-        // JPEG.
+        // therefore never captured. For other actions, check the DOM for
+        // secrets immediately before and after capturing the image.
         if tool_name == "browser_type" {
             return Ok(None);
         }
@@ -1185,7 +1220,7 @@ impl BrowserTurn {
                 tool_name,
                 BrowserActionKind::Read,
                 async |page| {
-                    if page.holds_typed_secret().await {
+                    if page.may_show_secret(&self.page_secrets(page)).await {
                         return Ok(None);
                     }
                     let captured = page
@@ -1203,7 +1238,7 @@ impl BrowserTurn {
                         ))?;
                     // Checked again after the capture, so a value the page
                     // put back meanwhile is not kept either.
-                    if page.holds_typed_secret().await {
+                    if page.may_show_secret(&self.page_secrets(page)).await {
                         return Ok(None);
                     }
                     Ok(Some(captured))
@@ -1245,15 +1280,9 @@ impl BrowserTurn {
                 page.mask_ref_target(&target).await;
             }
             page.settle().await;
-            let observation = self.observe_action(page, tool_name).await?;
-            let audit = BrowserActionAudit {
-                url_before: url_before.clone(),
-                url_after: observation.url.clone(),
-                title_after: observation.title.clone(),
-                target: Some(target),
-                navigated: url_before.as_deref() != Some(observation.url.as_str()),
-            };
-            return Ok((observation, audit));
+            return self
+                .observe_action(page, tool_name, url_before, Some(target))
+                .await;
         }
         let object_id = resolve_object(&page.page, target.backend_node_id, tool_name).await?;
         let called = page
@@ -1274,15 +1303,8 @@ impl BrowserTurn {
             page.mask_ref_target(&target).await;
         }
         page.settle().await;
-        let observation = self.observe_action(page, tool_name).await?;
-        let audit = BrowserActionAudit {
-            url_before: url_before.clone(),
-            url_after: observation.url.clone(),
-            title_after: observation.title.clone(),
-            target: Some(target),
-            navigated: url_before.as_deref() != Some(observation.url.as_str()),
-        };
-        Ok((observation, audit))
+        self.observe_action(page, tool_name, url_before, Some(target))
+            .await
     }
 
     async fn act_on_selector_ref(
@@ -1315,15 +1337,9 @@ impl BrowserTurn {
             page.mask_ref_target(&target).await;
         }
         page.settle().await;
-        let observation = self.observe_action(page, tool_name).await?;
-        let audit = BrowserActionAudit {
-            url_before: url_before.clone(),
-            url_after: observation.url.clone(),
-            title_after: observation.title.clone(),
-            target: Some(target),
-            navigated: url_before.as_deref() != Some(observation.url.as_str()),
-        };
-        Ok(Some((observation, audit)))
+        self.observe_action(page, tool_name, url_before, Some(target))
+            .await
+            .map(Some)
     }
 
     /// The page after an action, or the refusal of a document request the
@@ -1332,7 +1348,9 @@ impl BrowserTurn {
         &self,
         page: &mut PageSession,
         tool: &str,
-    ) -> Result<BrowserObservation, ToolError> {
+        mut url_before: Option<String>,
+        mut target: Option<RefEntry>,
+    ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         let refused = {
             let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
             let running = gate.running;
@@ -1340,40 +1358,52 @@ impl BrowserTurn {
         };
         if let Some(stopped) = refused {
             page.refs.clear();
-            return Err(stopped.into_error(tool).after_execution());
+            return Err(stopped
+                .into_error(tool, &self.page_secrets(page))
+                .after_execution());
         }
-        self.observe_locked(page, BrowserActionKind::Action).await
+        let (observation, actual_url) =
+            self.observe_locked(page, BrowserActionKind::Action).await?;
+        let navigated = url_before.as_deref() != Some(actual_url.as_str());
+        let secrets = self.page_secrets(page);
+        if let Some(url) = &mut url_before {
+            mask_browser_address(url, &secrets);
+        }
+        if let Some(target) = &mut target {
+            mask_ref(target, &secrets);
+        }
+        let audit = BrowserActionAudit {
+            url_before,
+            url_after: observation.url.clone(),
+            title_after: observation.title.clone(),
+            target,
+            navigated,
+        };
+        Ok((observation, audit))
     }
 
     async fn observe_locked(
         &self,
         page: &mut PageSession,
         kind: BrowserActionKind,
-    ) -> Result<BrowserObservation, ToolError> {
+    ) -> Result<(BrowserObservation, String), ToolError> {
         page.snapshot_seq += 1;
-        let mut observation = self.observe_page(page, kind).await?;
-        let held_back: String =
-            std::mem::take(&mut page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped)
-                .into_iter()
-                .map(StoppedNavigation::note)
-                .collect();
-        if !held_back.is_empty() {
+        let (mut observation, actual_url) = self.observe_page(page, kind).await?;
+        let stopped =
+            std::mem::take(&mut page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped);
+        if !stopped.is_empty() {
+            let secrets = self.page_secrets(page);
+            let held_back: String = stopped.into_iter().map(|hop| hop.note(&secrets)).collect();
             observation.output.insert_str(0, &held_back);
         }
-        // A page can still echo a value after its registration has changed.
-        mask_record_text(&mut observation.title, &page.typed_secrets);
-        mask_record_text(&mut observation.output, &page.typed_secrets);
-        if let Some(full) = observation.full_snapshot.as_mut() {
-            mask_record_text(full, &page.typed_secrets);
-        }
-        Ok(observation)
+        Ok((observation, actual_url))
     }
 
     async fn observe_page(
         &self,
         page: &mut PageSession,
         kind: BrowserActionKind,
-    ) -> Result<BrowserObservation, ToolError> {
+    ) -> Result<(BrowserObservation, String), ToolError> {
         page.page
             .execute(EnableParams::default())
             .await
@@ -1394,14 +1424,19 @@ impl BrowserTurn {
         if nodes.len() <= 1 {
             nodes = query_accessibility_tree(&page.page).await?;
         }
-        let url = current_url(&page.page).await?;
-        let title = current_title(&page.page).await?;
+        let secrets = self.page_secrets(page);
+        let actual_url = current_url(&page.page).await?;
+        let mut url = actual_url.clone();
+        let mut title = current_title(&page.page).await?;
+        mask_browser_address(&mut url, &secrets);
+        mask_browser_text(&mut title, &secrets);
         let snapshot = prepare_snapshot(
             &nodes,
             &url,
             &title,
             page.snapshot_seq,
             &page.masked_backend_nodes,
+            &secrets,
         );
         if !snapshot.has_page_content() {
             let rendered = dom_snapshot(
@@ -1411,17 +1446,21 @@ impl BrowserTurn {
                 page.snapshot_seq,
                 self.max_snapshot_bytes,
                 &page.masked_selectors,
+                &secrets,
             )
             .await?;
             page.refs = rendered.refs.clone();
-            return Ok(BrowserObservation {
-                output: rendered.output,
-                url,
-                title,
-                snapshot_seq: page.snapshot_seq,
-                full_snapshot: rendered.full_output,
-                refs: rendered.refs,
-            });
+            return Ok((
+                BrowserObservation {
+                    output: rendered.output,
+                    url,
+                    title,
+                    snapshot_seq: page.snapshot_seq,
+                    full_snapshot: rendered.full_output,
+                    refs: rendered.refs,
+                },
+                actual_url,
+            ));
         }
         let priority = if snapshot.exceeds(self.max_snapshot_bytes) {
             self.snapshot_priority().await?
@@ -1431,18 +1470,21 @@ impl BrowserTurn {
         let rendered = snapshot.finish(self.max_snapshot_bytes, priority);
         page.refs = rendered.refs.clone();
         let include_output = matches!(kind, BrowserActionKind::Action | BrowserActionKind::Read);
-        Ok(BrowserObservation {
-            output: if include_output {
-                rendered.output
-            } else {
-                String::new()
+        Ok((
+            BrowserObservation {
+                output: if include_output {
+                    rendered.output
+                } else {
+                    String::new()
+                },
+                url,
+                title,
+                snapshot_seq: page.snapshot_seq,
+                full_snapshot: rendered.full_output,
+                refs: rendered.refs,
             },
-            url,
-            title,
-            snapshot_seq: page.snapshot_seq,
-            full_snapshot: rendered.full_output,
-            refs: rendered.refs,
-        })
+            actual_url,
+        ))
     }
 
     /// Whether the configuration allows the browser on `host` outright
@@ -1461,11 +1503,16 @@ impl BrowserTurn {
         }
     }
 
+    fn page_secrets(&self, page: &PageSession) -> Vec<String> {
+        combined_secrets(&page.sites, &self.host.registered_secrets)
+    }
+
     fn site_hop(&self, page: &PageSession) -> Hop {
         Hop {
             gate: Arc::clone(&page.sites),
             session_id: self.session_id.clone(),
             authorities: Arc::clone(&self.host.sites),
+            registered_secrets: self.host.registered_secrets.clone(),
         }
     }
 
@@ -1496,6 +1543,7 @@ async fn watch_sites(
     gate: Arc<std::sync::Mutex<SiteGate>>,
     session_id: String,
     authorities: Arc<SiteAuthorities>,
+    registered_secrets: RegisteredSecretValues,
 ) -> Result<SiteWatch, ToolError> {
     use chromiumoxide::cdp::browser_protocol::fetch::{
         ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused,
@@ -1532,6 +1580,7 @@ async fn watch_sites(
         gate,
         session_id,
         authorities,
+        registered_secrets,
     });
     Ok(SiteWatch(tokio::spawn(async move {
         while let Some(event) = paused.next().await {
@@ -1582,6 +1631,91 @@ async fn watch_sites(
             });
         }
     })))
+}
+
+fn combined_secrets(
+    gate: &std::sync::Mutex<SiteGate>,
+    registered: &RegisteredSecretValues,
+) -> Vec<String> {
+    let mut values = gate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .typed_secrets
+        .clone();
+    values.extend(registered.current().iter().cloned());
+    // Some page fields contain JSON text. Prepare its escaped spellings
+    // once for the whole page, before ordering both forms by length.
+    let escaped: Vec<_> = values
+        .iter()
+        .filter_map(|value| {
+            let json = serde_json::to_string(value).expect("secret text serialises");
+            let escaped = &json[1..json.len() - 1];
+            (escaped != value).then(|| escaped.to_owned())
+        })
+        .collect();
+    values.extend(escaped);
+    values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    values
+}
+
+fn mask_browser_text(text: &mut String, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    // The browser percent-encodes some characters in an address. Hide the
+    // entire field if decoding exposes a secret, including a mixed literal
+    // and encoded value. The real address stays available to site policy.
+    if text.contains('%') {
+        let decoded = percent_encoding::percent_decode_str(text).decode_utf8_lossy();
+        if let std::borrow::Cow::Owned(mut decoded) = decoded
+            && mask_text(&mut decoded, secrets)
+        {
+            *text = REDACTED_SECRET.to_owned();
+            return;
+        }
+    }
+    mask_text(text, secrets);
+}
+
+fn mask_browser_address(address: &mut String, secrets: &[String]) {
+    // Forms can also encode a space as '+' in a query parameter.
+    if let Some((_, query)) = address.split_once('?')
+        && query.contains('+')
+    {
+        let query = query.replace('+', " ");
+        let mut decoded = percent_encoding::percent_decode_str(&query)
+            .decode_utf8_lossy()
+            .into_owned();
+        if mask_text(&mut decoded, secrets) {
+            *address = REDACTED_SECRET.to_owned();
+            return;
+        }
+    }
+    mask_browser_text(address, secrets);
+}
+
+fn mask_ref(entry: &mut RefEntry, secrets: &[String]) {
+    mask_browser_text(&mut entry.name, secrets);
+    mask_browser_text(&mut entry.role, secrets);
+}
+
+fn mask_browser_error(mut error: ToolError, secrets: &[String]) -> ToolError {
+    let mut inner = &mut error;
+    loop {
+        match inner {
+            ToolError::ExecutionFailed { message, .. }
+            | ToolError::InvalidParameters { message, .. } => {
+                mask_browser_text(message, secrets);
+                break;
+            }
+            ToolError::BeforeExecution { source }
+            | ToolError::AfterExecution { source }
+            | ToolError::ExecutionUncertain { source } => inner = source,
+            _ => break,
+        }
+    }
+    error
 }
 
 /// Whether a DOM snapshot may hold any of `secrets`. A frame rendered in
@@ -1671,6 +1805,7 @@ struct Hop {
     gate: Arc<std::sync::Mutex<SiteGate>>,
     session_id: String,
     authorities: Arc<SiteAuthorities>,
+    registered_secrets: RegisteredSecretValues,
 }
 
 enum HopAuthority {
@@ -1733,18 +1868,29 @@ impl Hop {
             HopAuthority::Check => {}
             HopAuthority::Refuse => return stopped(SiteRefusal::NoDecision),
             HopAuthority::Ask { asker, generation } => {
+                let secrets = combined_secrets(&self.gate, &self.registered_secrets);
+                let mut reported_host = host.clone();
+                mask_browser_text(&mut reported_host, &secrets);
+                if reported_host != host {
+                    return stopped(SiteRefusal::Rejected(
+                        "The site address contains a secret and cannot be shown for approval"
+                            .into(),
+                    ));
+                }
+                let mut reported_url = url.to_owned();
+                mask_browser_address(&mut reported_url, &secrets);
                 let (reply, answer) = tokio::sync::oneshot::channel();
-                self.gate.lock().unwrap_or_else(|e| e.into_inner()).held += 1;
+                let _held = HeldSiteQuestion::begin(&self.gate);
                 let outcome = match asker.send(SiteRequest {
                     url: url.to_string(),
                     host: host.clone(),
+                    reported_url,
                     reply,
                 }) {
                     Ok(()) => answer.await.ok(),
                     Err(_) => None,
                 };
                 let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-                gate.held -= 1;
                 match outcome {
                     Some(SiteAnswer::Go) => {
                         gate.released += 1;
@@ -1782,7 +1928,7 @@ impl PageSession {
     async fn open(
         process: &BrowserProcess,
         session_id: &str,
-        authorities: &Arc<SiteAuthorities>,
+        host: &BrowserHost,
     ) -> Result<Self, ToolError> {
         let page = process
             .browser
@@ -1796,7 +1942,8 @@ impl PageSession {
             &page,
             Arc::clone(&sites),
             session_id.to_string(),
-            Arc::clone(authorities),
+            Arc::clone(&host.sites),
+            host.registered_secrets.clone(),
         )
         .await?;
         Ok(Self {
@@ -1807,7 +1954,6 @@ impl PageSession {
             refs: HashMap::new(),
             masked_backend_nodes: HashSet::new(),
             masked_selectors: HashSet::new(),
-            typed_secrets: Vec::new(),
             snapshot_seq: 0,
         })
     }
@@ -1981,16 +2127,16 @@ impl PageSession {
     /// which nothing the page runs can change or hide; true where that
     /// snapshot cannot be had, or where it shows a frame whose document it
     /// could not read (`snapshot_may_hold`).
-    async fn holds_typed_secret(&self) -> bool {
+    async fn may_show_secret(&self, secrets: &[String]) -> bool {
         use chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotParams;
-        if self.typed_secrets.is_empty() {
+        if secrets.is_empty() {
             return false;
         }
         // Chromium requires the style list, and the client leaves an empty
         // one out of the request, so one style is asked for.
         let snapshot = CaptureSnapshotParams::new(vec!["visibility".into()]);
         match self.page.execute(snapshot).await {
-            Ok(snapshot) => snapshot_may_hold(&snapshot.result, &self.typed_secrets),
+            Ok(snapshot) => snapshot_may_hold(&snapshot.result, secrets),
             Err(error) => {
                 debug!(%error, "the page could not be read for typed secrets");
                 true
@@ -2226,7 +2372,12 @@ async fn wait_for_devtools_endpoint(
     child: &mut ChildProcessManager,
     error_output: &mut BrowserErrorOutput,
 ) -> Result<String, ToolError> {
-    let client = reqwest::Client::new();
+    let client =
+        swage_provider::http::build_client_for("http://127.0.0.1", reqwest::Client::builder)
+            .map_err(|message| ToolError::ExecutionFailed {
+                name: "browser".into(),
+                message: format!("Could not create the Chromium DevTools client ({message})"),
+            })?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if !child.is_running() {
@@ -2244,14 +2395,19 @@ async fn wait_for_devtools_endpoint(
         }
         if let Ok(contents) = tokio::fs::read_to_string(active_port_file).await {
             let mut lines = contents.lines();
-            let port = lines.next().unwrap_or_default().trim();
-            if !port.is_empty() {
-                let endpoint = format!("http://127.0.0.1:{port}");
-                let version_url = format!("{endpoint}/json/version");
+            let port = lines
+                .next()
+                .and_then(|port| port.trim().parse::<u16>().ok());
+            let socket_path = lines.next().map(str::trim);
+            if let (Some(port), Some(socket_path)) = (port, socket_path)
+                && socket_path.starts_with("/devtools/browser/")
+            {
+                let version_url = format!("http://127.0.0.1:{port}/json/version");
                 if let Ok(response) = client.get(&version_url).send().await
                     && response.status().is_success()
                 {
-                    return Ok(endpoint);
+                    // A WebSocket URL lets chromiumoxide skip its own HTTP discovery.
+                    return Ok(format!("ws://127.0.0.1:{port}{socket_path}"));
                 }
             }
         }
@@ -2428,6 +2584,7 @@ async fn dom_snapshot(
     snapshot_seq: u64,
     max_bytes: usize,
     masked_selectors: &HashSet<String>,
+    secrets: &[String],
 ) -> Result<RenderedSnapshot, ToolError> {
     let masked_selectors_json =
         serde_json::to_string(masked_selectors).map_err(|error| ToolError::ExecutionFailed {
@@ -2508,7 +2665,12 @@ async fn dom_snapshot(
         format!("snapshot: {snapshot_seq}"),
         String::new(),
     ];
-    for (index, node) in nodes.into_iter().enumerate() {
+    for (index, mut node) in nodes.into_iter().enumerate() {
+        mask_browser_text(&mut node.name, secrets);
+        mask_browser_text(&mut node.role, secrets);
+        for state in &mut node.state {
+            mask_browser_text(state, secrets);
+        }
         let reference = element_reference(snapshot_seq, index + 1);
         let state = if node.state.is_empty() {
             String::new()
@@ -2673,6 +2835,7 @@ pub(crate) mod tests {
                 gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
                 session_id: session.into(),
                 authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
             };
             let answering = tokio::spawn(async move {
                 let mut asked = 0;
@@ -2765,6 +2928,7 @@ pub(crate) mod tests {
                 gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
                 session_id: first_name.clone(),
                 authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
             };
             assert!(
                 idle.decide(PAGE).await.is_some(),
@@ -2816,6 +2980,7 @@ pub(crate) mod tests {
                 gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
                 session_id: "page".into(),
                 authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
             };
             let (result, ()) = tokio::join!(decider.decide(PAGE), async {
                 let allowed = requests.recv().await.unwrap();
@@ -2859,6 +3024,7 @@ pub(crate) mod tests {
                 gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
                 session_id: "page".into(),
                 authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
             };
             assert!(
                 idle.decide(PAGE).await.is_some(),
@@ -2875,6 +3041,7 @@ pub(crate) mod tests {
                 gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
                 session_id: "page".into(),
                 authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
             };
             assert_eq!(hop(&browser, "page", unrestricted, Ok(())).await, (true, 1));
 
@@ -2995,7 +3162,7 @@ pub(crate) mod tests {
                 .expect("the call's own refusal");
             assert_eq!(own.call, Some(current.call));
             let error = swage_agent::agent::format_tool_error_for_model(
-                &own.into_error("browser_navigate").after_execution(),
+                &own.into_error("browser_navigate", &[]).after_execution(),
             );
             assert!(
                 error.contains("nobody answered whether the browser may open current.example"),
@@ -3041,6 +3208,22 @@ pub(crate) mod tests {
             "strings": table,
         }))
         .expect("snapshot shape")
+    }
+
+    #[test]
+    fn browser_addresses_mask_plain_and_encoded_secrets_as_whole_values() {
+        let secrets = vec!["fixture pass/word".into(), "fixture".into()];
+        for raw in [
+            "https://example.test/?token=fixture%20pass%2Fword",
+            "https://example.test/?token=fixture+pass%2Fword",
+        ] {
+            let mut address = raw.to_owned();
+            super::mask_browser_address(&mut address, &secrets);
+            assert_eq!(address, swage_core::REDACTED_SECRET);
+        }
+        let mut address = "https://example.test/?token=fixture".to_owned();
+        super::mask_browser_address(&mut address, &secrets);
+        assert_eq!(address, "https://example.test/?token=[REDACTED_SECRET]");
     }
 
     #[test]
