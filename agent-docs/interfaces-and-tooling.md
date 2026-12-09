@@ -119,12 +119,17 @@ Memory tab with that page selected. The `scope` parameter identifies
 whether the page belongs to the general memory or a specific topic;
 a reference alone does not identify a page across scopes.
 
-The curator cites a fact's source as `(conversation <uuid>, message <n>)`,
-`<n>` being the message's `position` (`transcript_brief` in
-`memory_curation.rs`). The Memory tab renders each citation in a page body
-as a link to `/conversations/<uuid>#message-<n>`. The conversation view
-gives each message of the conversation's root thread the id
-`message-<position>` (none while a branch is the active thread), scrolls a
+The curator cites a fact's source as `(conversation <uuid>, message <n>)`
+for a message on the conversation's root thread and as
+`(conversation <uuid>, branch <thread-uuid>, message <n>)` for a message on
+a branch, `<n>` being the message's `position` and `<thread-uuid>` the
+branch's thread id (`transcript_brief` in `memory_curation.rs`). The Memory
+tab renders each citation in a page body as a link: to
+`/conversations/<uuid>#message-<n>` for the root thread, and to
+`/conversations/<uuid>?branch=<thread-uuid>#branch-<thread-uuid>-message-<n>`
+for a branch. The conversation view opens the thread `?branch=` names, gives
+each message of the active thread the id `message-<position>` on the root
+thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
 fragment's message into view on load and outlines it.
 
 ## Operator history
@@ -1544,7 +1549,10 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     step, the body's visit is a `turn_graph_step` (`record_body_visit`):
     `implementation` is what served, `fallback` why the filler did not,
     `input` the `CuratorInput`, and `result` the `CuratorOutput` or
-    `failure` the reason, a throw or a contradicted answer included.
+    `failure` the reason, a throw or a contradicted answer included. A
+    revision with no live curator step (`curator` omitted, where only an
+    instruction pass runs) records no `turn_graph_step` for the body;
+    its `memory_curated` event is the pass's only record of what served.
 
   `StepFailurePlan` binds the caller's choices to a captured graph
   revision. It accepts the IDs of live added steps and rejects body and
@@ -2109,8 +2117,12 @@ field. A completion's reply reports the provider-facing model ID, and its
 
 `swage.model()` needs no grant: `PluginHost::model` answers a
 `SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images }`
-for the model the conversation selects, which after a failover may differ
-from the one that answers (each `completion` event names that). Like every
+for the model the conversation selects. The conversation's requests name
+that model, and a request naming a configured model is tried only on the
+first provider configured for it (`route_to_requested_model`,
+`crates/swage-provider/src/failover.rs`), so failover never puts another
+model's answer under it; each `completion` event names the model that
+served. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot

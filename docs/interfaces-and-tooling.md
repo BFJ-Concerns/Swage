@@ -142,9 +142,11 @@ carries both the scope (general or the topic's id) and the page reference,
 since a reference alone does not identify a page across scopes.
 
 The curator cites where each fact came from as
-`(conversation <id>, message <n>)`. In a page opened on the Memory tab, each
-such citation is a link: it opens that conversation scrolled to the message,
-outlined so you can find it.
+`(conversation <id>, message <n>)`, or as
+`(conversation <id>, branch <thread id>, message <n>)` for a message said on
+a branch. In a page opened on the Memory tab, each such citation is a link:
+it opens that conversation, on the branch where the citation names one,
+scrolled to the message and outlined so you can find it.
 
 Memory is the only way the operator reads and edits pages from Settings; there
 is no direct page-editing interface — every change runs through the curator.
@@ -2464,11 +2466,13 @@ built-in curator, which runs the turn over the brief itself; once the turn has
 started, a plugin that then fails fails the pass, and nothing runs the
 turn again. Each `memory_curated` audit event records under `curator`
 the revision's filler, what served (`builtin` or `plugin <name>`), and why
-the filler did not serve as chosen, when it did not. The body's visit is
-recorded as a `turn_graph_step` audit event, as every step's is, whether
-the pass finished or failed: what served it, the brief it was handed, and
+the filler did not serve as chosen, when it did not. Where the graph has a
+`curator` step, the body's visit is also recorded as a `turn_graph_step`
+audit event, as every step's is, whether the pass finished or failed: what served it, the brief it was handed, and
 the pass it made or why it failed, a plugin that threw or answered with a
-pass its turn contradicts included. The shapes are in the
+pass its turn contradicts included. A graph that omits `curator` has no
+step to record, so an instruction from the Memory tab that runs there is
+recorded by its `memory_curated` event alone. The shapes are in the
 `plugin-isolate` schema under `crates/swage-protocol/schema/`.
 
 A saved workflow's workers, in a step or in any run a conversation starts,
@@ -2514,10 +2518,10 @@ supports_tools }`, the model by its catalogue name and each answer as
 `{ answer, source, why }`: `source` is `model`, `listing` or
 `protocol_default` (see
 [What a model listing declares](#what-a-model-listing-declares)), and `why`
-a sentence the plugin may show a person. The selected model is the one each
-request goes to first: where it fails and another model takes over, the
-other model answers, and each request's `completion` audit event names the
-model that served it. Like every call to the host, `swage.model()` is
+a sentence the plugin may show a person. The conversation's requests name
+its selected model and go only to the provider configured for that model,
+so where that provider fails, no other model answers in its place. Each
+request's `completion` audit event names the model that served it. Like every call to the host, `swage.model()` is
 refused once the invocation has read a secret, so read the model before the
 secret. A provider adapter serves no one conversation,
 so there it is refused with `HostCapabilityError`.
