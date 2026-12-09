@@ -12,6 +12,7 @@ pub struct DelegatedSelection {
     pub model_key: String,
     pub model_id: String,
     // Boxed: a whole model entry, carried by every session record.
+    #[serde(default, with = "served_model")]
     pub model: Option<Box<ModelEndpointConfig>>,
     pub preset: Option<GenerationPresetConfig>,
     pub effort: Option<ResolvedEffort>,
@@ -31,6 +32,61 @@ impl DelegatedSelection {
         if let Some(note) = self.effort.as_mut().and_then(|effort| effort.note.as_mut()) {
             mask_record_text(note, secrets);
         }
+    }
+}
+
+/// The model as it was served, what its listing declared included. A row
+/// written to the configuration leaves the listing out, since the listing is
+/// saved apart; a child's snapshot keeps it, so a later turn of the child is
+/// served the model as it was chosen.
+mod served_model {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use swage_config::{ListedCapabilities, ModelEndpointConfig};
+
+    #[derive(Serialize)]
+    struct Written<'a> {
+        #[serde(flatten)]
+        row: &'a ModelEndpointConfig,
+        #[serde(skip_serializing_if = "nothing_listed")]
+        listed: &'a ListedCapabilities,
+    }
+
+    // serde hands `skip_serializing_if` the field by reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn nothing_listed(listed: &&ListedCapabilities) -> bool {
+        listed.is_empty()
+    }
+
+    #[derive(Deserialize)]
+    struct Read {
+        #[serde(flatten)]
+        row: ModelEndpointConfig,
+        #[serde(default)]
+        listed: ListedCapabilities,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        model: &Option<Box<ModelEndpointConfig>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        model
+            .as_deref()
+            .map(|row| Written {
+                row,
+                listed: &row.listed,
+            })
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Box<ModelEndpointConfig>>, D::Error> {
+        Ok(
+            Option::<Read>::deserialize(deserializer)?.map(|Read { mut row, listed }| {
+                row.listed = listed;
+                Box::new(row)
+            }),
+        )
     }
 }
 
@@ -55,4 +111,36 @@ pub enum SelectionReason {
     Drawn,
     /// Nothing to choose between; no alternative variants are registered.
     DefaultOnly,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swage_config::ListedCapabilities;
+
+    #[test]
+    fn a_snapshot_keeps_what_the_model_s_listing_declared() {
+        let selection = DelegatedSelection {
+            model_key: "local/vision".into(),
+            model_id: "vision".into(),
+            model: Some(Box::new(ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: "vision".into(),
+                listed: ListedCapabilities {
+                    output_limit: Some(4096),
+                    supports_tools: Some(false),
+                    ..ListedCapabilities::default()
+                },
+                ..ModelEndpointConfig::default()
+            })),
+            preset: None,
+            effort: None,
+            prompt: None,
+        };
+
+        let stored = serde_json::to_string(&selection).unwrap();
+        let restored: DelegatedSelection = serde_json::from_str(&stored).unwrap();
+
+        assert_eq!(restored, selection);
+    }
 }
