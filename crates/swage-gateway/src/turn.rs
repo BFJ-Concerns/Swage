@@ -194,6 +194,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     };
     let mut unrecorded_input = (!reuse_persisted_input).then(|| input.clone());
     let announce_request_with_reply = unrecorded_input.is_some();
+    let mut turn_end_hooks = None;
     let result = Box::pin(coordinate_turn(
         state,
         session_id,
@@ -217,6 +218,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         reuse_persisted_input,
         &mut prepared_turn_id,
         &mut unrecorded_input,
+        &mut turn_end_hooks,
     ))
     .await;
     if let Some(turn_id) = prepared_turn_id {
@@ -241,12 +243,52 @@ pub(super) async fn process_turn_with_composition_and_focus(
     // A turn that ended on its own handed its session on as it finished;
     // one that returned early, or was stopped before its agent ran, is
     // handed on here.
-    if let Some(owner) = held
-        && let Some(permission) = turn_release::hand_off(state, owner, result.as_ref().err()).await
-    {
+    let drain = match held {
+        Some(owner) => turn_release::hand_off(state, owner, result.as_ref().err()).await,
+        None => None,
+    };
+    // A turn whose `turn_start` hooks were told of it and that returned
+    // early tells its `turn_end` hooks here, with the state it was settled
+    // in above.
+    if let (Some(hooks), Some(turn_id)) = (turn_end_hooks, prepared_turn_id) {
+        let final_state = match state.storage.get_turn(turn_id).await {
+            Ok(Some(turn)) => turn.state,
+            unreadable => {
+                tracing::warn!(?unreadable, %turn_id, "the ended turn's state could not be read for its turn_end hooks");
+                TurnState::Failed
+            }
+        };
+        observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+    }
+    if let Some(permission) = drain {
         crate::turn_queue::spawn_drain_after(state.clone(), permission);
     }
     result
+}
+
+/// The hooks at `turn_end` a turn holds until it has ended.
+type TurnEndHooks = Vec<(
+    swage_protocol::client::turn_graph::HookMode,
+    crate::plugin::slot::PluginSlot,
+)>;
+
+/// Tell the hooks at `turn_end` that `turn_id` ended in `final_state`.
+async fn observe_turn_end(
+    hooks: &TurnEndHooks,
+    session_id: Uuid,
+    turn_id: Uuid,
+    final_state: TurnState,
+) {
+    Box::pin(crate::plugin::slot::observe(
+        hooks,
+        "turn_end",
+        serde_json::json!({
+            "sessionId": session_id,
+            "turnId": turn_id,
+            "state": final_state,
+        }),
+    ))
+    .await;
 }
 
 /// The graph a turn in `topic_id` serves under: the active revision with
@@ -277,7 +319,10 @@ async fn served_graph(
 /// its session (from the start for a caller's own turn), so the caller can
 /// settle and hand on a turn that fails after that point. A turn that ends
 /// on its own publishes its ending, clears `prepared_turn_slot` and takes
-/// `held` to hand its session on.
+/// `held` to hand its session on. Once the hooks at `turn_start` are told of
+/// the turn, `turn_end_hooks` holds the hooks at `turn_end` until they are
+/// told of its end: a turn that ends on its own tells them and takes them,
+/// and the caller tells them of a turn that returned early.
 #[allow(clippy::too_many_arguments)]
 async fn coordinate_turn(
     state: &AppState,
@@ -302,6 +347,7 @@ async fn coordinate_turn(
     reuse_persisted_input: bool,
     prepared_turn_slot: &mut Option<Uuid>,
     unrecorded_input: &mut Option<TurnInput>,
+    pending_turn_end: &mut Option<TurnEndHooks>,
 ) -> Result<(), GatewayError> {
     let existing_turn_id = match &authority {
         Some(authority) => authority.turn_id(),
@@ -673,8 +719,19 @@ async fn coordinate_turn(
         provider: &hook_provider,
         stop: Some(&cancel_token),
     };
+    // The hooks at `turn_end` are told of a turn the person stopped as of
+    // any other, so the turn's Stop does not end them.
+    let end_hook_turn = crate::plugin::slot::HookTurn {
+        stop: None,
+        ..hook_turn
+    };
     let hooks_at = |point| {
-        crate::plugin::slot::hooks_for_turn(state, &active_graph, point, &slot_context, &hook_turn)
+        let hook_turn = if point == HookPoint::TurnEnd {
+            &end_hook_turn
+        } else {
+            &hook_turn
+        };
+        crate::plugin::slot::hooks_for_turn(state, &active_graph, point, &slot_context, hook_turn)
     };
     use swage_protocol::client::turn_graph::HookPoint;
     let mut turn_hooks = TurnHookAccount::default();
@@ -848,6 +905,7 @@ async fn coordinate_turn(
         serde_json::json!({ "sessionId": session_id, "turnId": prepared_turn_id }),
     ))
     .await;
+    *pending_turn_end = Some(turn_end_hooks);
 
     if !before_inbound.modified_by_hooks.is_empty() {
         if awaiting_admission.is_empty() && origin == swage_storage::MessageOrigin::User {
@@ -1221,7 +1279,7 @@ async fn coordinate_turn(
                 !reuse_persisted_input,
                 prepared_turn_slot,
                 held,
-                &turn_end_hooks,
+                pending_turn_end,
             )
             .await;
         }
@@ -1263,7 +1321,7 @@ async fn coordinate_turn(
                 !reuse_persisted_input,
                 prepared_turn_slot,
                 held,
-                &turn_end_hooks,
+                pending_turn_end,
             )
             .await;
         }
@@ -1676,7 +1734,7 @@ async fn coordinate_turn(
         !reuse_persisted_input,
         prepared_turn_slot,
         held,
-        &turn_end_hooks,
+        pending_turn_end,
     )
     .await;
     Ok(())
@@ -1695,10 +1753,7 @@ async fn end_before_runtime(
     announce_request_with_reply: bool,
     prepared_turn_slot: &mut Option<Uuid>,
     held: &mut Option<ownership::OwnedTurn>,
-    turn_end_hooks: &[(
-        swage_protocol::client::turn_graph::HookMode,
-        crate::plugin::slot::PluginSlot,
-    )],
+    turn_end_hooks: &mut Option<TurnEndHooks>,
 ) -> Result<(), GatewayError> {
     let final_state =
         turn_release::end_on_required_step(state, session_id, turn_id, reason, events).await?;
@@ -1727,10 +1782,7 @@ async fn finish_ended_turn(
     announce_request_with_reply: bool,
     prepared_turn_slot: &mut Option<Uuid>,
     held: &mut Option<ownership::OwnedTurn>,
-    turn_end_hooks: &[(
-        swage_protocol::client::turn_graph::HookMode,
-        crate::plugin::slot::PluginSlot,
-    )],
+    turn_end_hooks: &mut Option<TurnEndHooks>,
 ) {
     // The turn's own events told the session how it ended, so the session
     // is handed on as soon as they are delivered, before the hooks at
@@ -1747,16 +1799,9 @@ async fn finish_ended_turn(
 
     // The turn's end, as recorded: the hooks at `turn_end` see the state
     // the turn settled in, after every terminal write.
-    Box::pin(crate::plugin::slot::observe(
-        turn_end_hooks,
-        "turn_end",
-        serde_json::json!({
-            "sessionId": session_id,
-            "turnId": turn_id,
-            "state": final_state,
-        }),
-    ))
-    .await;
+    if let Some(hooks) = turn_end_hooks.take() {
+        observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+    }
     if let Some(permission) = drain {
         crate::turn_queue::spawn_drain_after(state.clone(), permission);
     }
@@ -1839,6 +1884,8 @@ mod completed_turn_tests;
 mod succession_slot_tests;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod turn_end_hook_tests;
 
 // ---------------------------------------------------------------------------
 // Tests

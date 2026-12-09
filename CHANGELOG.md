@@ -272,6 +272,15 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A plugin hook that fails — its handler throws, cannot be reached, is
+  terminated at a limit or is stopped with its turn — is in the audit trail
+  as `plugin_hook_failed` with why, where only a terminated one was recorded.
+  A hook at a shared-function position is recorded as admitted only when its
+  handler runs; one on a turn already stopped is recorded as skipped, with
+  why. The hooks at `turn_end` are told of a turn the person stopped, and of
+  one that ended early after its `turn_start` hooks were told of it, as they
+  are of one that ran to its end.
+
 - Plugin installs use saved revision history to choose the next number and
   preserve existing packages if an install fails. Settings → Plugins and
   `GET /api/plugins` show plugins with no active revision, including their

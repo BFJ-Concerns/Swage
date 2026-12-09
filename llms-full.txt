@@ -2874,6 +2874,18 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `from` and `to`, each `{name, arguments}` masked) and a veto is
   `tool_call_refused` (`call_id`, `location`, `name`, `reason`), both under
   the hook's plugin; the model is told the reason alone.
+  `PluginSlot::hook` records each hook's outcome: `plugin_hook_failed`
+  (entity the plugin; `point`, `location`, `revision`, `turn_id`,
+  `reason`) when the handler cannot be reached, throws, is terminated or
+  is stopped mid-run, and `plugin_hook_answer_unused` (`problem`) for an
+  unusable answer; at a `function` position, `plugin_hook_admitted` only
+  as the handler is invoked, otherwise `plugin_hook_skipped` with `reason`
+  (no serving package, plugin switched off, turn already stopped). Every
+  outcome but a used answer continues the event. `turn_end` hooks are
+  resolved without the turn's stop token and are told of every turn whose
+  `turn_start` hooks were: `coordinate_turn` hands them to its caller
+  (`process_turn_with_composition_and_focus`), which tells them of a turn
+  that returned early, with the state it was settled in.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
