@@ -281,8 +281,9 @@ All notable changes to Swage are documented in this file.
   reload, is recorded as skipped, with why. The hooks at `turn_end` are told
   of a turn the person stopped, one an inbound hook vetoed (each refused
   message of a queued batch included), and one that ended early, as they
-  are of one that ran to its end; a memory curation pass's turn is told
-  once the steps around the curator have settled it.
+  are of one that ran to its end, a delegated child's included; a memory
+  curation pass's turn is told once the steps around the curator have
+  settled it.
 
 - Plugin installs use saved revision history to choose the next number and
   preserve existing packages if an install fails. Settings → Plugins and

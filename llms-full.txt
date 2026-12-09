@@ -2894,7 +2894,15 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `turn::tell_turn_end`, which resolves them for it; the same call tells
   a turn whose end its pass held (`TurnInput::with_turn_end_held`), which
   `run_curator_turn` does once the steps around the curator have settled
-  the pass.
+  the pass. A refused batch turn is told through `tell_turn_end` too, so
+  its hooks' records name that turn. A delegated child resolves its
+  `turn_end` hooks first in `GatewayDelegatedContextAssembler`, without its
+  stop token; an assembly failure carries them back in
+  `DelegatedAssemblyError::observe_end` (falling back to `tell_turn_end`
+  where they were not yet resolved), and `execute_delegation` calls it
+  once it has settled the child, as it does after the agent runs. A child
+  dropped with its parent is told by `RegisteredChild`'s cleanup when that
+  cleanup records it cancelled.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.

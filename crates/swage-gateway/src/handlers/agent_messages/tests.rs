@@ -1620,3 +1620,215 @@ async fn message_http_delivery_deadlines_survive_install_changes_and_restart() {
     );
     assert_eq!(long_message.status, swage_core::MessageStatus::Pending);
 }
+
+/// Install a plugin whose `turn_end` hook answers with an action no hook may
+/// give, naming the turn and the state it was handed, and a revision that
+/// attaches it, so the audit trail keeps what the hook was told.
+async fn install_end_observer(state: &AppState, root: &std::path::Path) {
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
+    };
+    let package = root.join("end-observer");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        "name = \"end-observer\"\nversion = \"1\"\ndescription = \"Observes.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("plugin.js"),
+        r#"swage.provide.hook("turn_end", (event) => ({ action: `ended ${event.turnId} ${event.state}` }));"#,
+    )
+    .unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("end-observer", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks = vec![HookAttachment {
+        plugin: "end-observer".into(),
+        point: HookPoint::TurnEnd,
+        mode: HookMode::Observe,
+        function: None,
+        placed_by: None,
+    }];
+    state.turn_graph.load().await.unwrap();
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+}
+
+/// What the end observer was told, each with the turn its record names.
+async fn told_end(storage: &swage_storage::SqliteStorage) -> Vec<(serde_json::Value, String)> {
+    use swage_storage::store::AuditStore;
+    storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.event_kind == "plugin_hook_answer_unused" && event.metadata["point"] == "turn_end"
+        })
+        .map(|event| {
+            (
+                event.metadata["turn_id"].clone(),
+                event.metadata["problem"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The one turn of `agent_id`'s one child session.
+async fn child_turn(
+    storage: &swage_storage::SqliteStorage,
+    agent_id: &str,
+) -> Option<swage_storage::model::Turn> {
+    use swage_storage::store::{ThreadStore, TurnStore};
+    let session = storage
+        .list_sessions_by_agent_id(agent_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()?;
+    let thread = ThreadStore::list_by_session(storage, session.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()?;
+    TurnStore::list_turns_by_thread(storage, thread.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+}
+
+/// A child that fails before its agent runs — its output schema does not
+/// compile — is told to the end hook as failed, under its own turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_child_that_fails_before_it_runs_is_told_to_the_end_hook() {
+    use swage_agent::MessageRouter;
+    use swage_core::MessageKind;
+    use swage_storage::model::NewAgentMessage;
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let swage_home = SwageHomeGuard::new();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(Vec::new())) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    install_end_observer(&state, swage_home.path()).await;
+    let delegate_msg = MessageRouter::new(state.storage.clone(), None)
+        .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "external".to_string(),
+            recipient_agent_id: "unbuildable".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({
+                "task": "answer in shape",
+                "output_schema": { "type": 42 },
+            }),
+        })
+        .await
+        .unwrap();
+    Box::pin(execute_external_delegate_message(
+        state,
+        delegate_msg,
+        topic.id,
+        None,
+    ))
+    .await
+    .expect("a child that cannot be built settles as a failed run");
+
+    let turn = child_turn(&storage, "unbuildable")
+        .await
+        .expect("child turn");
+    assert_eq!(turn.state, swage_storage::model::TurnState::Failed);
+    let told = told_end(&storage).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].1.contains(&format!("ended {} failed", turn.id)),
+        "{told:?}"
+    );
+    assert_eq!(told[0].0, serde_json::json!(turn.id));
+}
+
+/// A child stopped while it runs is told to the end hook as cancelled: its
+/// Stop does not end its `turn_end` hooks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_child_that_was_stopped_is_told_to_the_end_hook() {
+    use swage_agent::MessageRouter;
+    use swage_core::MessageKind;
+    use swage_storage::model::NewAgentMessage;
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let swage_home = SwageHomeGuard::new();
+    let stream_polled = Arc::new(tokio::sync::Notify::new());
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::EmptyPendingProvider {
+            stream_polled: Arc::clone(&stream_polled),
+        }) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        swage_home.path().to_path_buf(),
+    );
+    install_end_observer(&state, swage_home.path()).await;
+    let delegate_msg = MessageRouter::new(state.storage.clone(), None)
+        .send_message(NewAgentMessage {
+            topic_id: None,
+            lifetime_secs: 86_400,
+            sender_agent_id: "external".to_string(),
+            recipient_agent_id: "stoppable".to_string(),
+            kind: MessageKind::Delegate,
+            correlation_id: None,
+            payload: serde_json::json!({ "task": "take your time" }),
+        })
+        .await
+        .unwrap();
+    let running = tokio::spawn(Box::pin(execute_external_delegate_message(
+        state.clone(),
+        delegate_msg,
+        topic.id,
+        None,
+    )));
+    tokio::time::timeout(std::time::Duration::from_secs(20), stream_polled.notified())
+        .await
+        .expect("the child reached its model");
+    let session = storage
+        .list_sessions_by_agent_id("stoppable")
+        .await
+        .unwrap()
+        .remove(0);
+    crate::turn::cancel_turn(&state, session.id).await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), running)
+        .await
+        .expect("the stopped child settles");
+
+    let turn = child_turn(&storage, "stoppable").await.expect("child turn");
+    assert_eq!(turn.state, swage_storage::model::TurnState::Cancelled);
+    let told = told_end(&storage).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].1.contains(&format!("ended {} cancelled", turn.id)),
+        "{told:?}"
+    );
+}

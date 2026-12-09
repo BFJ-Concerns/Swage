@@ -294,3 +294,81 @@ async fn every_turn_a_queued_batch_ends_in_is_told_to_the_end_hook() {
         }
     }
 }
+
+/// A delegated child dropped with its stopped parent's tool call is
+/// recorded cancelled by its registration, and its end hook is told so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_child_dropped_with_its_parent_is_told_to_the_end_hook() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = gateway_with_end_hook(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+    )
+    .await;
+    let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
+    let turn = state
+        .storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("Delegated request".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    started
+        .send(swage_agent::DetachedDelegation {
+            delegate_message_id: Uuid::new_v4(),
+            child_session_id: session_id,
+            child_thread_id: thread_id,
+            target_agent_id: "gateway".into(),
+            child_turn_id: turn.id,
+            status: None,
+            status_as_of: None,
+            error_message: None,
+        })
+        .ok()
+        .unwrap();
+    let tracking = {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let execution = Box::pin(std::future::pending::<
+                Result<swage_storage::AgentMessage, swage_agent::AgentError>,
+            >());
+            super::delegation::track_delegated_session(
+                &state,
+                tokio_util::sync::CancellationToken::new(),
+                started_rx,
+                None,
+                execution,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !state.session_is_occupied(session_id).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the child registers as running");
+    tracking.abort();
+    let _ = tracking.await;
+
+    let expected = format!("ended {} cancelled", turn.id);
+    let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let told = told_end(&state).await;
+            if !told.is_empty() {
+                return told;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the end hook is told");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&expected), "{told:?}");
+}
