@@ -2050,6 +2050,17 @@ async fn read_gate_state_digest(
             {
                 continue;
             }
+            // The ending read is bounded, so a run that ended after the open
+            // read can be missing from both lists. Read its state again: an
+            // ended run is never shown as open, and its ending waits for a
+            // later check, which the flag says.
+            let Some(current) = storage.get_workflow_run(run.id).await? else {
+                continue;
+            };
+            if crate::tool::workflow_run_status::is_terminal_run_state(&current.state) {
+                more_ended_workflow_runs = true;
+                continue;
+            }
             if open_workflow_runs.len() == GATE_DIGEST_RUNS {
                 more_open_workflow_runs = true;
                 break;
@@ -2067,9 +2078,9 @@ async fn read_gate_state_digest(
                 })
                 .collect();
             open_workflow_runs.push(DigestWorkflowRun {
-                run_id: run.id,
-                script_name: run.script_name,
-                state: run.state,
+                run_id: current.id,
+                script_name: current.script_name,
+                state: current.state,
                 pending_events,
                 more_pending_events,
             });
@@ -3003,6 +3014,79 @@ mod tests {
         assert_eq!(
             count, 1,
             "a run completing between digest reads must appear exactly once"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completion_beyond_the_ending_bound_is_not_shown_open() {
+        use swage_storage::{ScheduleStore, SqliteStorage, TopicStore, WorkflowStore};
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        for _ in 0..=GATE_DIGEST_RUNS {
+            let finished = storage
+                .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+                .await
+                .unwrap();
+            storage
+                .update_workflow_run_state(finished.id, "completed", None, None, None)
+                .await
+                .unwrap();
+        }
+        let ending = storage
+            .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+            .await
+            .unwrap();
+        let schedule = storage
+            .create_schedule(NewSchedule {
+                id: Uuid::new_v4(),
+                message: "Handle finished workflows".into(),
+                status: ScheduleStatus::Active,
+                kind: ScheduleKind::Interval,
+                expression: "every 5 minutes".into(),
+                session_policy: SessionPolicy::Fresh {
+                    topic_id: Some(topic.id),
+                    agent_id: "gateway".into(),
+                },
+                creator: ScheduleCreator::User,
+                delivery_routing: serde_json::to_value(DeliveryRoutingRequest::local_only())
+                    .unwrap(),
+                gate: Some(GateConfig {
+                    model: "small".into(),
+                    criteria: None,
+                    observations: Vec::new(),
+                }),
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+        DIGEST_TRANSITIONS
+            .lock()
+            .unwrap()
+            .insert(schedule.id, ending.id);
+        let storage: Arc<dyn Storage> = storage;
+        let digest = read_gate_state_digest(&storage, &schedule).await.unwrap();
+        assert!(
+            digest
+                .open_workflow_runs
+                .iter()
+                .all(|run| run.run_id != ending.id),
+            "a run that ended while the digest was read is not shown as open"
+        );
+        assert!(digest.more_ended_workflow_runs);
+
+        let mut later = Vec::new();
+        loop {
+            let next = read_gate_state_digest(&storage, &schedule).await.unwrap();
+            later.extend(next.ended_workflow_runs.iter().map(|run| run.run_id));
+            if !next.more_ended_workflow_runs {
+                break;
+            }
+        }
+        assert!(
+            later.contains(&ending.id),
+            "the ending is listed by a later check"
         );
     }
 
