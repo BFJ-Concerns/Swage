@@ -670,7 +670,8 @@ model the listing still names is then offered from the listing again.
 A listing describes the endpoint it was read from. Pointing a provider at
 another address, adapter or credential sets its last listing aside until
 the new endpoint's listing is read. An install with no default model takes
-the first model the first listing offers.
+the first model offered, by key, once a listing offers one; a listing read
+never offers a switched-off model again or changes what is set on it.
 
 #### When the listing is read again
 
