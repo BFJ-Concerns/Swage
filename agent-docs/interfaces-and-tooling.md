@@ -2051,6 +2051,39 @@ inactive, including settings, secret bindings and reply control calls. An
 install of the same name activates a new revision using the saved enablement
 choices.
 
+`DELETE /api/plugins/{name}` (`handlers::plugins::remove_plugin` →
+`PluginService::remove`) answers 204; 404 for a name not installed; 422
+where any saved revision's provenance is `shipped`. One storage transaction
+(`remove_plugin`, `swage-storage/src/sqlite/plugin.rs`) deactivates the
+active revision, marks the newest revision `removed`, deletes the name's
+rows in `plugin_enablement`, `plugin_secret_grants` and `plugin_settings`,
+and writes a `plugin_removed` audit event (no session; metadata `revision`,
+`source: "operator_http"`, `prior_state` `{enablement, settings,
+secret_bindings}` as they stood, `new_state` with each list empty;
+registered secret values masked, refreshed first so a file-backed secret's
+current value is masked). The gateway then drops the plugin from the
+installed set and stops its active and retired executions: an isolate is
+stopped, a process plugin's processes with reason `removed`. Revision
+history, the package copies under `<data root>/plugins/<name>/`, the
+secret inventory and earlier audit events stay. A name whose newest
+revision is `removed` is not loaded at start and is absent from
+`GET /api/plugins`, unlike one with only inactive revisions. A later
+install of the name takes the next revision number with no saved
+enablement, settings or bindings, so its request's `enable` alone decides
+where it serves. A running isolate tool call or reply control that the
+removal cuts off fails, its message carrying `the plugin was removed while this was
+running, so it was stopped before it finished; the plugin is no longer
+installed` (`call_interruption::REMOVED`).
+
+Enablement (`InstalledPlugin::enabled_for`): a topic's own answer wins;
+with none, or with no topic ID, the install's answer applies.
+`PUT /api/plugins/{name}/enablement` with `topic_id` sets that topic's
+answer (an unknown ID is refused) and with none sets the install's. A
+session in the general scope carries the general scope's stored topic ID
+(`TopicStore::general_scope`), so an answer set under that ID governs it
+and the install's answer governs it otherwise. The topic list never shows
+that ID, and a general-scope session carries no `topic_id` on the wire.
+
 A script plugin loads in a V8 isolate during installation. A process plugin
 initialises a broker and starts its process on each session's first call. A
 scope that does not enable the plugin (`PUT /api/plugins/{name}/enablement`,
@@ -2093,7 +2126,12 @@ turn graph's placement rules). `[limits]`: `heap_mib` (default 64, at least 4) a
 `continuous_execution_secs` (default 5); an isolate crossing one is
 terminated, recorded as `plugin_terminated`, and restarts on its next call.
 `[process]`: `command` (relative to the package), `args`, `idle_secs`
-(default 300); a process plugin provides tools only.
+(default 300); a process plugin provides tools only. The gateway tells a
+process why it stops (`PluginProcessStopReason`): `session_closed`,
+`idle`, `gateway_stopping`, `superseded` (a newer revision installed),
+`removed` (the plugin removed) or `boundary_changed` (the session's turns
+now run under another sandbox boundary; the process starts again under
+it).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:

@@ -1741,8 +1741,12 @@ A plugin that needs a real runtime — packages, native code, a long-lived
 driver — declares a `[process]` instead of a script: a command in the
 package the gateway starts for a session on its first call to one of the
 plugin's tools, keeps for that session, and stops when the session closes,
-after `idle_secs` without a call (300 by default), or when the gateway
-stops — each stop announced to the process with its reason, and recorded
+after `idle_secs` without a call (300 by default), when a newer revision of
+the plugin is installed, when the plugin is removed, when the session's
+turns move to another sandbox boundary (the process then starts again under
+the new one), or when the gateway stops. Each stop is announced to the
+process with its reason (`session_closed`, `idle`, `superseded`, `removed`,
+`boundary_changed` or `gateway_stopping`), and recorded
 as `plugin_process_started`, `plugin_process_stopped` and
 `plugin_process_exited` audit events. The process runs under the same
 boundary the session's turn runs its commands under — the sandbox with its
@@ -1801,9 +1805,12 @@ installed. An install whose enabling fails stands; the error says the
 plugin is installed and that enabling it failed. The install and the
 enablement are each an audit event (`plugin_installed`, then
 `plugin_enabled`). `PUT /api/plugins/{name}/enablement` changes one scope's
-answer afterwards, and Settings → Plugins has a switch for the install and
-one for the selected topic. A decision for the general topic applies to
-sessions in that topic.
+answer afterwards: with a `topic_id`, that topic's own answer; with none,
+the install's. Settings → Plugins has a switch for the install and one for
+the selected topic. A session started without a topic is in the general
+scope, which is not a topic and has no switch in Settings: it takes the
+install's answer, unless a request has given the general scope an answer
+of its own by naming the general scope's stored ID as `topic_id`.
 
 `DELETE /api/plugins/{name}` removes the installed package and stops its
 execution. It returns HTTP 204 on success, 404 for a name that is not
@@ -1812,9 +1819,11 @@ plugin's enablement in every scope, its secret bindings and its saved
 settings. The secret inventory, revision history, archived package copies
 and earlier audit events remain available. The gateway records a
 `plugin_removed` audit event with the cleared decisions, settings and bindings
-and their prior values. Registered secret material is masked. Reinstalling
-the same name takes the next revision and uses the new package's defaults
-and the new install request's enablement.
+and their prior values. Registered secret material is masked. A removed
+plugin is not in Settings → Plugins or `GET /api/plugins`, where a plugin
+with only inactive revisions is. Reinstalling the same name takes the next
+revision and uses the new package's defaults and the new install request's
+enablement.
 
 The install response, each enablement change and `GET /api/plugins` give
 each plugin's `placements`: every placement its manifest declares (see
