@@ -1955,6 +1955,9 @@ pub enum PluginSecretGrantChange {
 pub struct PluginSettingsRecord {
     pub plugin_name: String,
     pub section: String,
+    /// Dimension name and catalogue key. Both are empty for section defaults.
+    pub dimension: String,
+    pub target_key: String,
     pub revision: u32,
     pub values: serde_json::Value,
     pub changed_at: DateTime<Utc>,

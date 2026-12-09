@@ -1,4 +1,5 @@
 use super::*;
+use crate::config_change::ConfigChangeCaller;
 use serde_json::json;
 use swage_storage::store::{AuditStore, PluginStore, SessionStore};
 
@@ -11,9 +12,34 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     const PLUGIN_SETTINGS: &str = swage_tool::configuration::PLUGIN_SETTINGS.kind();
     use tower::ServiceExt;
 
-    let fixture =
-        super::tests::fixture_for_agent(swage_storage::fixtures::FIXTURE_AGENT_ID, |_| async {})
-            .await;
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.default = "local".into();
+    config
+        .providers
+        .entries
+        .insert("local".into(), Default::default());
+    config.models.default = "base".into();
+    for key in ["base", "fast-route"] {
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: format!("{key}-upstream"),
+                aliases: if key == "fast-route" {
+                    vec!["fast".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            },
+        );
+    }
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        |_| async {},
+    )
+    .await;
     let state = &fixture.state;
     let session = fixture
         .storage
@@ -88,14 +114,15 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
             .dispatch(PLUGIN_SETTINGS, params, &context, &session.agent_id)
     };
     let router = crate::server::build_router(state.clone());
-    let http = |method, body: Value| {
+    let request = |method, suffix: &str, body: Value| {
         let router = router.clone();
+        let uri = format!("/api/plugins/{suffix}");
         async move {
             let response = router
                 .oneshot(
                     Request::builder()
                         .method(method)
-                        .uri("/api/plugins/reply-notes/settings/notes")
+                        .uri(uri)
                         .header("content-type", "application/json")
                         .body(Body::from(body.to_string()))
                         .unwrap(),
@@ -107,6 +134,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
             (status, serde_json::from_slice::<Value>(&body).unwrap())
         }
     };
+    let http = |method, body| request(method, "reply-notes/settings/notes", body);
     let read = json!({"action": "read", "plugin": "reply-notes", "section": "notes"});
     let save = |revision, destination: Value| {
         json!({
@@ -327,4 +355,321 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     let refused = dispatch(read).await.unwrap_err().to_string();
     assert!(refused.contains("secret store"));
     assert!(!refused.contains("agent.md"));
+    assert_eq!(
+        http(
+            "PUT",
+            json!({ "revision": revision, "values": { "destination": "public.md" } })
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let replacement = events
+        .iter()
+        .find(|event| event.metadata["new_state"]["fields"]["destination"]["value"] == "public.md")
+        .expect("replacement was recorded");
+    assert!(!replacement.metadata.to_string().contains("agent.md"));
+
+    let source = state.config_root.join("editor-source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("plugin.toml"),
+        r#"
+        name = "editor"
+        version = "1"
+        description = "Editing preferences."
+        script = "plugin.js"
+        [[provides.settings_sections]]
+        name = "format"
+        label = "Format"
+        varies_by = "model"
+        [provides.settings_sections.fields.markdown]
+        label = "Markdown"
+        default = false
+    "#,
+    )
+    .unwrap();
+    std::fs::write(source.join("plugin.js"), "").unwrap();
+    state.plugins.install(&source, &[], None).await.unwrap();
+
+    let addressed = "editor/settings/format?key=fast-route";
+    let default = "editor/settings/format";
+    let section = |revision, values: Value| json!({"revision": revision, "values": values});
+    let markdown = |value| json!({"markdown": value});
+    let scoped = |action: &str| {
+        json!({
+            "action": action, "plugin": "editor", "section": "format", "key": "fast-route"
+        })
+    };
+    let change = |values: Value| {
+        let mut args = scoped("save");
+        args["values"] = values;
+        args["revision"] = json!(1);
+        args
+    };
+    let listing = dispatch(json!({"action":"list"})).await.unwrap().result;
+    assert_eq!(listing["keys"]["model"], json!(["base", "fast-route"]));
+    assert_eq!(listing["plugins"][0]["sections"][0]["varies_by"], "model");
+    assert_eq!(
+        request("GET", addressed, Value::Null).await,
+        (
+            StatusCode::OK,
+            json!({"revision": 1, "values": markdown(false), "overridden": false})
+        )
+    );
+    assert_eq!(
+        request("PUT", default, section(1, markdown(true))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        dispatch(scoped("read")).await.unwrap().result["values"],
+        markdown(true)
+    );
+
+    for (suffix, message) in [
+        (
+            "editor/settings/format?key=fast",
+            "unknown model catalogue key",
+        ),
+        (
+            "editor/settings/format?key=fast-route-upstream",
+            "unknown model catalogue key",
+        ),
+        ("editor/settings/format?key=", "unknown model catalogue key"),
+        ("reply-notes/settings/notes?key=fast-route", "shared values"),
+    ] {
+        for (method, body) in [("GET", Value::Null), ("PUT", section(1, markdown(false)))] {
+            let (status, error) = request(method, suffix, body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+    for (revision, body, status) in [
+        (2, markdown(false), StatusCode::CONFLICT),
+        (1, json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            1,
+            json!({"markdown": "false"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            1,
+            json!({"markdown": false, "absent": false}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(
+            request("PUT", addressed, section(revision, body)).await.0,
+            status
+        );
+    }
+    assert_eq!(
+        request("PUT", default, section(1, Value::Null)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        request("PUT", addressed, json!({"revision": 1})).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let mut wrong = change(markdown(false));
+    wrong["key"] = json!("missing");
+    assert!(
+        dispatch(wrong)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unknown model catalogue key")
+    );
+    assert_eq!(
+        fixture.storage.list_plugin_settings().await.unwrap().len(),
+        2
+    );
+
+    let overridden = dispatch(change(markdown(false))).await.unwrap().result;
+    assert_eq!(
+        overridden,
+        json!({"revision": 1, "values": markdown(false), "overridden": true})
+    );
+    assert_eq!(
+        request("GET", addressed, Value::Null).await,
+        (StatusCode::OK, overridden.clone())
+    );
+    assert_eq!(
+        request("GET", "editor/settings/format?key=base", Value::Null)
+            .await
+            .1["values"],
+        markdown(true)
+    );
+    state.plugins.load().await.unwrap();
+    assert_eq!(request("GET", addressed, Value::Null).await.1, overridden);
+
+    let reset = dispatch(change(Value::Null)).await.unwrap().result;
+    assert_eq!(
+        reset,
+        json!({"revision": 1, "values": markdown(true), "overridden": false})
+    );
+    let events = fixture
+        .storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap();
+    let reset = events
+        .iter()
+        .find(|event| event.metadata["action"] == "clear_plugin_settings_override")
+        .unwrap();
+    assert_eq!(reset.entity_id, "editor/format/model/fast-route");
+    assert_eq!(reset.metadata["prior_state"]["values"], "override");
+    assert_eq!(
+        reset.metadata["new_state"]["target"],
+        json!({"dimension": "model", "key": "fast-route"})
+    );
+    assert_eq!(
+        reset.metadata["new_state"]["fields"]["markdown"]["value"],
+        true
+    );
+
+    // Remove and re-add through the same configuration writer as Settings.
+    use crate::settings::{SettingsEdit, SettingsEntity, change_settings};
+    assert_eq!(
+        request("PUT", addressed, section(1, markdown(false)))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let retained = "editor/settings/format?key=base";
+    assert_eq!(
+        request("PUT", retained, section(1, markdown(false)))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let edit = || SettingsEdit {
+        action: "save_settings",
+        summary: "Edit catalogue".into(),
+    };
+    let mut removed = None;
+    change_settings(
+        state,
+        ConfigChangeCaller::OPERATOR_HTTP,
+        SettingsEntity::Document,
+        |request| {
+            removed = request.models.remove("fast-route");
+            Ok(edit())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        request("GET", addressed, Value::Null).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        request("GET", retained, Value::Null).await.1,
+        json!({
+            "revision": 1, "values": markdown(false), "overridden": true
+        })
+    );
+    assert_eq!(
+        fixture.storage.list_plugin_settings().await.unwrap().len(),
+        3
+    );
+    assert!(
+        fixture
+            .storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event.event_kind == "plugin_settings_override_discarded"
+                    && event.entity_id == "editor/format/model/fast-route"
+            })
+    );
+    change_settings(
+        state,
+        ConfigChangeCaller::OPERATOR_HTTP,
+        SettingsEntity::Document,
+        |request| {
+            request.models.insert("fast-route".into(), removed.unwrap());
+            Ok(edit())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        request("GET", addressed, Value::Null).await.1,
+        json!({
+            "revision": 1, "values": markdown(true), "overridden": false
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discarding_a_model_override_masks_a_secret_that_rotated_to_its_value() {
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let state = &fixture.state;
+    let material = "override-value-now-a-registered-secret";
+    let event = || NewAuditEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_id: None,
+        entity_kind: "plugin_settings".into(),
+        entity_id: "notes/files/model/removed".into(),
+        event_kind: "configuration_change".into(),
+        summary: "Saved override".into(),
+        metadata: json!({}),
+    };
+    fixture
+        .storage
+        .save_plugin_settings(
+            "notes",
+            "files",
+            Some(("model", "removed")),
+            1,
+            Some(json!({"path": material})),
+            event(),
+        )
+        .await
+        .unwrap();
+    let secret_file = state.config_root.join("rotating-credential");
+    std::fs::write(&secret_file, "earlier-material").unwrap();
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "rotating".into(),
+            material_kind: "text".into(),
+            owner_kind: "operator".into(),
+            backend_kind: crate::secret::FILE_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(secret_file.display().to_string()),
+        })
+        .await
+        .unwrap();
+    state.secret_manager.refresh_registered_values().await;
+    // The file rotates after the store last read the registered values.
+    std::fs::write(&secret_file, material).unwrap();
+
+    state
+        .plugins
+        .prune_model_settings(&state.active_config().models)
+        .await
+        .unwrap();
+    let discarded = fixture
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "plugin_settings_override_discarded")
+        .expect("discard was recorded");
+    assert!(!discarded.metadata.to_string().contains(material));
 }

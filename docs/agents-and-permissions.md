@@ -143,8 +143,9 @@ tools can also be granted individually in **Settings → Automation**.
 | `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn; a switch to a looser one applies from the next turn. |
 
 `plugin_settings`, outside the bundle, lists, reads and saves the settings
-sections installed plugins declare. A read-only session with this grant
-can list and read sections. Saving requires a session that allows changes.
+sections installed plugins declare. For a section that varies by model, it
+can read or change the defaults or one model's override. A read-only
+session with this grant can list and read sections. Saving requires a session that allows changes.
 See [Reply controls and settings sections](interfaces-and-tooling.md#reply-controls-and-settings-sections).
 
 An agent switches its session's preset from within one of that session's

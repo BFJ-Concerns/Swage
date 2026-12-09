@@ -2,7 +2,10 @@
 import type { PluginSettingValue } from "./PluginSettingValue";
 
 /**
- * The complete values read or written for a named section. Writes apply to
- * the revision the person edited.
+ * The effective values for the addressed section and the revision serving.
  */
-export type PluginSettingsSectionValues = { revision: number, values: { [key in string]: PluginSettingValue }, };
+export type PluginSettingsSectionValues = { revision: number, values: { [key in string]: PluginSettingValue },
+/**
+ * For a catalogue key, whether it has saved values of its own.
+ */
+overridden?: boolean | null, };

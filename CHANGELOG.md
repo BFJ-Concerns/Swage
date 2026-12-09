@@ -17,6 +17,10 @@ All notable changes to Swage are documented in this file.
   returns the full metadata in the audit API, and removes a payload when its
   last event is deleted.
 
+- Plugins can declare settings that vary by catalogue model. Settings →
+  Plugins and the `plugin_settings` tool edit the section defaults and
+  individual model overrides, and isolate handlers receive the values for
+  the model serving their turn.
 - Plugins can choose a model by catalogue key or unique alias in
   `swage.complete`. Swage uses that entry's provider, credential and upstream
   model ID, and records the catalogue key and provider in the audit trail.

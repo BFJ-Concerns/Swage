@@ -4652,6 +4652,40 @@
       ],
       "description": "The default determines the field's editor and the type accepted on save."
     },
+    "PluginSettingsDimension": {
+      "description": "A catalogue whose keys can each have their own section values.",
+      "enum": [
+        "model"
+      ],
+      "type": "string"
+    },
+    "PluginSettingsEdit": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "$ref": "#/$defs/PluginSettingValue"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "All declared fields, or null to return a catalogue key to its default."
+    },
+    "PluginSettingsQuery": {
+      "additionalProperties": false,
+      "description": "The key within the section's declared dimension. Omit to address the default.",
+      "properties": {
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "PluginSettingsSection": {
       "additionalProperties": false,
       "description": "A section in this plugin's settings, with fields keyed by stable name.",
@@ -4667,6 +4701,17 @@
         },
         "name": {
           "type": "string"
+        },
+        "varies_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginSettingsDimension"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Omit for a single shared section. Otherwise, values can vary by catalogue key."
         }
       },
       "required": [
@@ -4678,8 +4723,15 @@
     },
     "PluginSettingsSectionValues": {
       "additionalProperties": false,
-      "description": "The complete values read or written for a named section. Writes apply to\nthe revision the person edited.",
+      "description": "The effective values for the addressed section and the revision serving.",
       "properties": {
+        "overridden": {
+          "description": "For a catalogue key, whether it has saved values of its own.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "revision": {
           "format": "uint32",
           "minimum": 0,
@@ -6443,6 +6495,25 @@
           "type": "string"
         }
       ]
+    },
+    "SavePluginSettingsSection": {
+      "additionalProperties": false,
+      "description": "Change the addressed section's values against the named revision.",
+      "properties": {
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "values": {
+          "$ref": "#/$defs/PluginSettingsEdit"
+        }
+      },
+      "required": [
+        "revision",
+        "values"
+      ],
+      "type": "object"
     },
     "SaveProviderSettings": {
       "properties": {
@@ -14403,6 +14474,9 @@
     "plugin_list": {
       "$ref": "#/$defs/PluginListResponse"
     },
+    "plugin_settings_query": {
+      "$ref": "#/$defs/PluginSettingsQuery"
+    },
     "plugin_settings_section_values": {
       "$ref": "#/$defs/PluginSettingsSectionValues"
     },
@@ -14459,6 +14533,9 @@
     },
     "rotate_secret_request": {
       "$ref": "#/$defs/RotateSecretRequest"
+    },
+    "save_plugin_settings_section": {
+      "$ref": "#/$defs/SavePluginSettingsSection"
     },
     "save_provider_settings": {
       "$ref": "#/$defs/SaveProviderSettings"
@@ -14724,6 +14801,8 @@
     "install_plugin_request",
     "plugin_enablement_request",
     "set_plugin_secret_binding",
+    "plugin_settings_query",
+    "save_plugin_settings_section",
     "plugin_settings_section_values",
     "reply_control_offers",
     "invoke_offered_reply_control",

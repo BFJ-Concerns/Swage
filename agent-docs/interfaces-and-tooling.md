@@ -1812,14 +1812,34 @@ turn fails, and its failure names the lost position record.
 
 | Route | Body | Errors |
 |---|---|---|
-| `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
-| `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
+| `GET /api/plugins/{name}/settings/{section}` | Optional `?key=<catalogue-key>` → `PluginSettingsSectionValues` (`revision`, `values`, `overridden` for a key) | 404 unknown plugin, 422 unknown section or invalid target |
+| `PUT /api/plugins/{name}/settings/{section}` | Same query. `SavePluginSettingsSection` (`revision`, complete `values` object or null to clear an override) → `PluginSettingsSectionValues` | 409 stale plugin revision, 422 invalid target or values |
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
 
 A setting's type follows its `default` (`PluginSettingValue`: text,
-boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
-`{name}/{section}`. Every isolate handler receives the resolved values as
-`context.settings[section][field]`.
+boolean, `i32`). A section without `varies_by` has one shared value per
+field. A section with `varies_by = "model"` has defaults and can override
+them by exact key from the installation's model catalogue. An omitted
+`key` addresses the defaults. The HTTP handlers and `plugin_settings`
+tool share the same validation and save path. The tool's `list` names each
+section's dimension when declared and returns the configured model keys
+in `keys.model`.
+
+SQLite keys settings by plugin, section, dimension and catalogue key.
+A save or reset and its `configuration_change` event commit together.
+The audit entity is `plugin_settings` `{name}/{section}` for defaults or
+`{name}/{section}/{dimension}/{key}` for an override. Catalogue saves
+discard removed models' overrides. Startup also discards overrides for
+keys absent from the catalogue. Each discard has an audit event. A model
+re-added under the same key starts on the section defaults.
+
+`PluginRuntime` snapshots `context.settings[section][field]` on admission
+to the isolate queue. It resolves each field using the first compatible
+value from the override, saved section default and manifest default.
+Model overrides use the same catalogue key as the invocation host's
+`swage.model()` answer, including the selected key of a delegated turn.
+A host without a single catalogue model uses the section defaults.
+Provider adapter calls also use those defaults.
 
 `plugin::reply_control::invoke` runs the handler on a spawned task, so a
 dropped request does not end it. The handler receives `{ content, text }`

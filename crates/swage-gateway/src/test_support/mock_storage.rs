@@ -3379,14 +3379,19 @@ impl PluginStore for MockStorage {
 
     async fn save_plugin_settings(
         &self,
-        _plugin_name: &str,
-        _section: &str,
-        _revision: u32,
-        _values: serde_json::Value,
-    ) -> Result<PluginSettingsRecord, StorageError> {
+        _: &str,
+        _: &str,
+        _: Option<(&str, &str)>,
+        _: u32,
+        _: Option<serde_json::Value>,
+        _: NewAuditEvent,
+    ) -> Result<(), StorageError> {
         Err(StorageError::QueryFailed(
-            "plugin settings are not exercised in turn tests".to_owned(),
+            "plugin settings are not exercised in turn tests".into(),
         ))
+    }
+    async fn prune_plugin_settings(&self, _: &str, _: Vec<String>) -> Result<(), StorageError> {
+        Ok(())
     }
     async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
         Ok(vec![])

@@ -227,6 +227,16 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             );
         }
     }
+    // Overrides for models a hand edit removed leave memory whatever happens;
+    // a failed discard keeps them stored until the next start or until the
+    // key is added again, which settles it first.
+    if let Err(error) = state
+        .plugins
+        .prune_model_settings(&state.active_config().models)
+        .await
+    {
+        warn!(%error, "settings for removed models could not be discarded from storage");
+    }
     // A provider entry an installed plugin serves was built before the
     // plugins loaded; build the chain again now that its adapter can serve.
     if config
