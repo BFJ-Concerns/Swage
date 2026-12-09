@@ -349,14 +349,16 @@ accepts:
 Vision is claimed only where the adapter's message conversion maps
 `ContentPart::ImageUrl` to the wire body (`Protocol::carries_images`). Turn admission resolves the
 capability per turn from the selected model's provider (see *Intake check*).
-The copy resolved at startup from the default provider's protocol
-(`for_protocol`, the adapter's ceiling, never narrowed by one model's
-answer) and held in `AppState.workflow_capabilities` serves the
-capabilities route and material-attachment classification
-(`attachment.rs`), not image admission. An image upload is therefore not
-refused because the default model reads no images, but it is refused
-where the default provider's protocol carries none (Codex, a plugin),
-whatever model a session selects.
+An upload through `POST /api/attachments` (`attachment.rs`) is classified
+against the running configuration, read afresh on each upload so a
+settings save is followed at once. A session's upload is judged by the
+model its next turn would use (`session_turn_capabilities`:
+`resolve_turn_admission_config`, then `effective_session_config` with the
+session's selected model, then `for_config`). A topic's upload, which any
+of its conversations may use, and the capabilities route read
+`AppState::default_workflow_capabilities`: `for_protocol` on the running
+default provider's protocol, the adapter's ceiling, never narrowed by one
+model's answer.
 
 ### Models that read images
 
@@ -1756,7 +1758,10 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 ### Images in tool results
 
 Contract (`swage-tool/src/result_images.rs`): a tool's JSON result object
-may carry `images`, an array of `{path}` or `{data, media_type}` entries.
+may carry `images`, an array of `{path}` or `{data, media_type?}` entries,
+defined once as `swage_protocol::plugin::ReturnedImage` and published in
+`plugin-process.json` as the `images` of a process's `result` value
+(`ToolResultValue`); the result's other fields stay open.
 
 - `GatewayExecutionStrategy::execute` (`tool_executor.rs`) builds the
   call's `GatewayToolContext` (`refresh_attachment_roots` included), runs
@@ -1775,9 +1780,18 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   `image-<n>.<ext>` in the call's tool-output directory, and
   `settle_result_image` rewrites the entry to `{path, media_type, width?,
   height?}` naming the copy's absolute path; a refused entry keeps the
-  tool's path and gains `not_attached: <reason>`. A write that fails or is
-  dropped removes its file where it can (`PendingToolOutput`'s drop); a
-  gateway killed mid-write leaves it.
+  tool's path and gains `not_attached: <reason>`. The copy's path is made
+  absolute (`std::path::absolute`), and `effective_root_path` makes a
+  relative `SWAGE_HOME` absolute, since a later request reads only an
+  absolute path. A write that fails or is dropped removes its file where it
+  can (`PendingToolOutput`'s drop); a gateway killed mid-write leaves it.
+- After the call hook's `after_dispatch` (the turn graph's steps after tool
+  dispatch, a plugin's included), the dispatcher hands the result to
+  `ToolExecutionStrategy::settle_hooked_result`; the gateway strategy runs
+  `save_result_images` again (`SavedBy::StepAfterCall`) under the same file
+  access, saving each entry a step added as `step-image-<n>.<ext>` and
+  leaving those that already name a copy in this call's tool output or
+  carry `not_attached`.
 - The agent loop (`swage-agent/src/agent.rs`, `take_result_images`) takes
   the settled entries with `settled_result_images` (an entry still holding
   `data` is marked `not saved`). The result is the stored record and the
@@ -1809,6 +1823,13 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   `turn.recent_result_images` (`LOCATION_RECENT_RESULT_IMAGES`, only the
   authored variant `AUTHORED_RECENT_RESULT_IMAGES` = 3 registered), drawn
   only where `recent_result_images_drawn` says the count is open.
+- A delegated child's tool-output directory is made from the sender's
+  turn ID before the child's session exists, so the child's session
+  records it (`TOOL_OUTPUT_DIRECTORY_METADATA_KEY`), and
+  `session_tool_output_directory` takes it for a later turn in that
+  session where it is one of the scope's managed scratch directories.
+  Explicit context transfer (`context_transfer.rs`) carries each message
+  `without_images`, so a delegation's stored payload holds no image bytes.
 - `ProviderConfig::messages_for_model` gives a model that reads no images
   `ChatMessage::without_images`: attached `ImageUrl` parts become the
   `IMAGE_NOT_SENT` note and result images lose their `data`.
@@ -1822,7 +1843,8 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   scaled to ≤ 1568 px long edge and ≈ 1.15 MP, `ceil(pixels / 750)`, 1600
   when size is unknown) counts attachments and carried result images, in
   `swage-context` `count_messages` and agent compaction's
-  `estimated_tokens`.
+  `estimated_tokens`, which also counts a quarter of the length of each
+  message's text, tool calls (name and arguments) and tool results.
 
 ### Workspace tool output
 
