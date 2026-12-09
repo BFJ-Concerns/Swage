@@ -763,6 +763,13 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   }
 
   const first = await createSurface("Branch notes");
+  await page.goBack();
+  await expect(page).toHaveURL(conversationAddress + branchQuery);
+  await expect(surfaces).toBeHidden();
+  await expect(threads).toHaveValue(branchId);
+  await page.goForward();
+  await expect(page).toHaveURL(first);
+  await expect(page.getByRole("heading", { name: "Branch notes", exact: true })).toBeVisible();
   const second = await createSurface("Branch draft");
   await surfaces.getByRole("button", { name: "Branch notes", exact: true }).click();
   await expect(page).toHaveURL(first);
@@ -798,6 +805,15 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   await page.getByRole("button", { name: "Close library" }).click();
   await expect(page).toHaveURL(conversationAddress + branchQuery);
   await expect(threads).toHaveValue(branchId);
+
+  await threads.selectOption({ label: "Main thread" });
+  await navigation.getByRole("button", { name: "Surfaces", exact: true }).click();
+  await surfaces.getByRole("button", { name: "Branch notes", exact: true }).click();
+  await expect(page).toHaveURL(first.replace(branchQuery, ""));
+  await page.goBack();
+  await expect(page).toHaveURL(conversationAddress);
+  await expect(surfaces).toBeHidden();
+  await expect(threads).toHaveValue("");
 });
 
 test("branches from a running request without inheriting its activity", async ({ page, context }) => {
