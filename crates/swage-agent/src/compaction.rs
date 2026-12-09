@@ -1663,6 +1663,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
+            SuppliedReasoning::Sent,
             false,
             Some(&refusal),
         )
