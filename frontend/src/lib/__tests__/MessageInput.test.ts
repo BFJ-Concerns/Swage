@@ -245,6 +245,21 @@ describe("MessageInput", () => {
     );
   });
 
+  it("names the effort and model menus beside each, so neither is taken for the other", () => {
+    mountComponent(undefined, {
+      modelOptions: ["provider/model-a"],
+      modelCatalogueReady: true,
+      canSelectAgent: true,
+    });
+    const effort = document.querySelector('[aria-label="Effort"]') as HTMLSelectElement;
+    const model = document.querySelector('[aria-label="Model"]') as HTMLSelectElement;
+
+    expect(effort.closest("label")?.textContent).toContain("Effort");
+    expect(effort.closest("label")?.textContent).not.toContain("provider/model-a");
+    expect(model.closest("label")?.textContent).toContain("Model");
+    expect(effort.options[0].textContent).toBe("Model's default");
+  });
+
   it("forwards the rendered effort selection when starting a conversation", () => {
     const store = mountComponent(undefined, {
       modelOptions: ["provider/model-a"],
