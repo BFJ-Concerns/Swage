@@ -56,6 +56,54 @@ describe("PluginsPanel", () => {
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("gateway unavailable");
   });
 
+  it("shows inactive history and applies enablement to the reinstalled package", async () => {
+    const initial = plugin("echo");
+    const inactive = plugin("echo", {
+      service: { state: "inactive" },
+      profile: null,
+      provides: { tools: [] },
+      grants: [],
+      revisions: initial.revisions.map((revision) => ({ ...revision, active: false })),
+    });
+    const installed = plugin("echo", {
+      version: "2.0.0",
+      revision: 2,
+      revisions: [...inactive.revisions, { ...initial.revisions[0], revision: 2, version: "2.0.0" }],
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
+      if (url === "/api/plugins" && options?.method === "POST") return jsonResponse(installed);
+      if (url === "/api/plugins/echo/enablement") {
+        return jsonResponse({ ...installed, enabled_for_install: true, description: "Enabled by the gateway." });
+      }
+      return jsonResponse({ plugins: [inactive] });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const detail = () => document.querySelector('[aria-label="echo details"]');
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("No active revision"));
+    expect(detail()?.textContent).toContain("last saved revision 1");
+    expect(detail()?.textContent).toContain("from /src/plugin");
+    expect(detail()?.querySelector(".active")).toBeNull();
+    expect(detail()?.textContent).not.toContain("Runs as");
+
+    const form = document.querySelector<HTMLFormElement>('form[aria-label="Install a plugin"]')!;
+    const input = form.querySelector("input")!;
+    input.value = "/src/updated-plugin";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("v2.0.0 · revision 2"));
+    expect(detail()?.querySelector(".active")?.textContent).toBe("Active");
+    detail()?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/plugins/echo/enablement",
+      expect.objectContaining({ method: "PUT" }),
+    ));
+    const enablementCall = fetchSpy.mock.calls.find(([url]) => url === "/api/plugins/echo/enablement")!;
+    expect(JSON.parse(String(enablementCall[1]?.body))).toMatchObject({ enabled: true });
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("Enabled by the gateway."));
+    expect(detail()?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true);
+  });
+
   it("lists plugins with what each provides and where it is enabled", async () => {
     const echo = plugin("echo", {
       secrets: [{ name: "api_key", description: "The upstream key." }],
@@ -581,4 +629,220 @@ describe("PluginsPanel", () => {
     expect(document.querySelector<HTMLInputElement>('form[aria-label="Reply notes"] input')?.value).toBe("journal.md");
     expect(settingsReads).toBe(1);
   });
+  it("shows catalogue overrides, updates inherited values and can return a model to the default", async () => {
+    const tuned = plugin("tuned", { provides: { tools: [], settings_sections: [{
+      name: "editing", label: "Editing", varies_by: "model",
+      fields: { mode: { label: "Mode", default: "normal" } },
+    }] } });
+    const overrides = new Map([["slow+route", "thorough"]]);
+    let defaultMode = "normal";
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://gateway.test");
+      if (url.pathname === "/api/plugins") return jsonResponse({ plugins: [tuned] });
+      expect(url.pathname).toBe("/api/plugins/tuned/settings/editing");
+      const key = url.searchParams.get("key");
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        expect(body.revision).toBe(1);
+        if (key === null) defaultMode = body.values.mode;
+        else if (body.values === null) overrides.delete(key);
+        else overrides.set(key, body.values.mode);
+      }
+      return jsonResponse({
+        revision: 1, values: { mode: (key && overrides.get(key)) || defaultMode },
+        ...(key === null ? {} : { overridden: overrides.has(key) }),
+      });
+    });
+    const model = { provider_id: "local", model_id: "same-upstream", aliases: [] };
+    component = mount(PluginsPanel, {
+      target: document.body,
+      props: { topicId: null, models: { "slow+route": model, "quick-route": model } },
+    });
+    const form = (label: string) => document.querySelector<HTMLFormElement>(`form[aria-label="${label}"]`)!;
+    const mode = (label: string) => form(label)?.querySelector<HTMLInputElement>("input")!;
+    const save = (label: string, value: string) => {
+      mode(label).value = value;
+      mode(label).dispatchEvent(new Event("input", { bubbles: true }));
+      form(label).querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+    };
+
+    await vi.waitFor(() => expect(mode("quick-route")?.value).toBe("normal"));
+    expect(form("quick-route").textContent).toContain("Uses default");
+    expect(form("slow+route").textContent).toContain("Overrides default");
+    expect(mode("slow+route").value).toBe("thorough");
+
+    const reads = (key: string) => fetch.mock.calls.filter(([input, init]) =>
+      String(input).endsWith(`?key=${encodeURIComponent(key)}`) && init?.method !== "PUT").length;
+    expect(reads("slow+route")).toBe(1);
+    save("Default", "balanced");
+    await vi.waitFor(() => expect(mode("quick-route").value).toBe("balanced"));
+    // An override re-reads too: a field it does not hold takes the new default.
+    await vi.waitFor(() => expect(reads("slow+route")).toBe(2));
+    expect(mode("slow+route").value).toBe("thorough");
+
+    save("quick-route", "concise");
+    await vi.waitFor(() => expect(form("quick-route").textContent).toContain("Overrides default"));
+    expect(mode("Default").value).toBe("balanced");
+
+    form("slow+route").querySelector<HTMLButtonElement>('button[type="button"]')!.click();
+    await vi.waitFor(() => expect(form("slow+route").textContent).toContain("Uses default"));
+    expect(mode("slow+route").value).toBe("balanced");
+    expect(mode("quick-route").value).toBe("concise");
+    expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
+      expect.objectContaining({ method: "PUT", body: '{"revision":1,"values":null}' }));
+
+    // The default changed elsewhere; returning to it shows what the gateway resolves.
+    defaultMode = "changed-elsewhere";
+    form("quick-route").querySelector<HTMLButtonElement>('button[type="button"]')!.click();
+    await vi.waitFor(() => expect(form("quick-route").textContent).toContain("Uses default"));
+    expect(mode("quick-route").value).toBe("changed-elsewhere");
+  });
+  it("shows a refreshed default under a model's edits and saves it with them", async () => {
+    const tuned = plugin("tuned", { provides: { tools: [], settings_sections: [{
+      name: "editing", label: "Editing", varies_by: "model",
+      fields: { mode: { label: "Mode", default: "normal" }, width: { label: "Width", default: "narrow" } },
+    }] } });
+    const defaults = { mode: "normal", width: "narrow" };
+    let override: Record<string, string> = { mode: "thorough" };
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://gateway.test");
+      if (url.pathname === "/api/plugins") return jsonResponse({ plugins: [tuned] });
+      const key = url.searchParams.get("key");
+      if (init?.method === "PUT") {
+        const { values } = JSON.parse(String(init.body));
+        if (key === null) Object.assign(defaults, values);
+        else override = values;
+      }
+      return key === null
+        ? jsonResponse({ revision: 1, values: defaults })
+        : jsonResponse({ revision: 1, values: { ...defaults, ...override }, overridden: true });
+    });
+    component = mount(PluginsPanel, {
+      target: document.body,
+      props: { topicId: null, models: { "slow+route": { provider_id: "local", model_id: "m", aliases: [] } } },
+    });
+    const input = (label: string, field: string) => {
+      const labels = [...document.querySelectorAll<HTMLLabelElement>(`form[aria-label="${label}"] label`)];
+      return labels.find((each) => each.textContent?.includes(field))?.querySelector("input") ?? null;
+    };
+    const type = (label: string, field: string, value: string) => {
+      input(label, field)!.value = value;
+      input(label, field)!.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const submit = (label: string) =>
+      document.querySelector<HTMLButtonElement>(`form[aria-label="${label}"] button[type="submit"]`)!.click();
+
+    await vi.waitFor(() => expect(input("slow+route", "Width")?.value).toBe("narrow"));
+    expect(input("slow+route", "Mode")!.value).toBe("thorough");
+    type("slow+route", "Mode", "careful");
+    type("Default", "Width", "wide");
+    submit("Default");
+    await vi.waitFor(() => expect(input("slow+route", "Width")!.value).toBe("wide"));
+    expect(input("slow+route", "Mode")!.value).toBe("careful");
+
+    submit("slow+route");
+    await vi.waitFor(() => expect(override).toEqual({ mode: "careful", width: "wide" }));
+    expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
+      expect.objectContaining({ method: "PUT" }));
+  });
+
+  it("ends a model's form on the gateway's values when a save overlaps a refresh", async () => {
+    const tuned = plugin("tuned", { provides: { tools: [], settings_sections: [{
+      name: "editing", label: "Editing", varies_by: "model",
+      fields: { mode: { label: "Mode", default: "normal" }, width: { label: "Width", default: "narrow" } },
+    }] } });
+    const defaults = { mode: "normal", width: "narrow" };
+    let override: Record<string, string> = { mode: "thorough" };
+    let saveRefusal: string | null = null;
+    let readRefusal: string | null = null;
+    let holdReads = false;
+    const held: Array<() => void> = [];
+    const refused = (message: string, status: number) => new Response(
+      JSON.stringify({ code: "refused", message }), { status, headers: { "Content-Type": "application/json" } });
+    const resolved = () => jsonResponse({ revision: 1, values: { ...defaults, ...override }, overridden: true });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://gateway.test");
+      if (url.pathname === "/api/plugins") return jsonResponse({ plugins: [tuned] });
+      const key = url.searchParams.get("key");
+      if (init?.method === "PUT") {
+        const { values } = JSON.parse(String(init.body));
+        if (key === null) Object.assign(defaults, values);
+        else if (saveRefusal) return refused(saveRefusal, 422);
+        else override = values;
+        return key === null ? jsonResponse({ revision: 1, values: defaults }) : resolved();
+      }
+      if (key === null) return jsonResponse({ revision: 1, values: defaults });
+      // A model read answers with the values as they stood when it was made.
+      const answer = readRefusal ? refused(readRefusal, 500) : resolved();
+      return holdReads ? new Promise<Response>((resolve) => held.push(() => resolve(answer))) : answer;
+    });
+    component = mount(PluginsPanel, {
+      target: document.body,
+      props: { topicId: null, models: { "slow+route": { provider_id: "local", model_id: "m", aliases: [] } } },
+    });
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="slow+route"]')!;
+    const input = (label: string, field: string) => {
+      const labels = [...document.querySelectorAll<HTMLLabelElement>(`form[aria-label="${label}"] label`)];
+      return labels.find((each) => each.textContent?.includes(field))?.querySelector("input") ?? null;
+    };
+    const type = (label: string, field: string, value: string) => {
+      input(label, field)!.value = value;
+      input(label, field)!.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const submit = (label: string) =>
+      document.querySelector<HTMLButtonElement>(`form[aria-label="${label}"] button[type="submit"]`)!.click();
+    const alerts = () => [...form().querySelectorAll('[role="alert"]')].map((each) => each.textContent);
+    /** Save a new default and hold the model read it starts. */
+    const holdRefresh = async (width: string) => {
+      holdReads = true;
+      type("Default", "Width", width);
+      submit("Default");
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+      holdReads = false;
+    };
+    const release = async () => {
+      held.shift()!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    await vi.waitFor(() => expect(input("slow+route", "Mode")?.value).toBe("thorough"));
+
+    // A read the save overtook does not replace what the save stored.
+    await holdRefresh("wide");
+    type("slow+route", "Mode", "careful");
+    submit("slow+route");
+    await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision 1"));
+    override = { mode: "thorough" };
+    await release();
+    expect(input("slow+route", "Mode")!.value).toBe("careful");
+
+    // A refused save reads again, so an untouched field shows the new default
+    // beside the edit and the reason.
+    override = { mode: "careful" };
+    await holdRefresh("wider");
+    saveRefusal = "mode is not one of the declared choices";
+    type("slow+route", "Mode", "unknown");
+    submit("slow+route");
+    await vi.waitFor(() => expect(input("slow+route", "Width")!.value).toBe("wider"));
+    await release();
+    expect(input("slow+route", "Width")!.value).toBe("wider");
+    expect(input("slow+route", "Mode")!.value).toBe("unknown");
+    expect(alerts()).toEqual([expect.stringContaining("mode is not one of the declared choices")]);
+
+    // A failed read keeps its own alert beside the refusal, until a save succeeds.
+    await holdRefresh("widest");
+    readRefusal = "the gateway could not read the settings";
+    submit("slow+route");
+    await vi.waitFor(() => expect(alerts()).toEqual([
+      expect.stringContaining("the gateway could not read the settings"),
+      expect.stringContaining("mode is not one of the declared choices"),
+    ]));
+    await release();
+    saveRefusal = null;
+    type("slow+route", "Mode", "brief");
+    submit("slow+route");
+    await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision 1"));
+    expect(alerts()).toEqual([]);
+    expect(override).toEqual({ mode: "brief", width: "wider" });
+  });
+
 });

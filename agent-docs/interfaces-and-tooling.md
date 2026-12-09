@@ -131,7 +131,20 @@ fragment's message into view on load and outlines it.
 
 The operator history pane reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
-(`GET /api/operator/audit-events`).
+(`GET /api/operator/audit-events`). The audit API returns complete JSON
+metadata, including inline data URLs. Every Rust audit writer goes through
+`insert_audit_event_at` (`crates/swage-storage/src/sqlite/audit.rs`),
+directly with the time of the change it records or through
+`insert_audit_event`, which stamps the current time. The writer masks registered secrets and then shares base64 data URL payloads of at
+least 4 KiB by SHA-256 digest (`audit_payloads`), recording each
+reference's position and masked media type (`audit_payload_refs`) in the
+same transaction. It keeps an event inline instead when taking a body out
+would leave text the column's masking trigger would change. The schema's
+triggers (tool-call settlement and delivery included) insert into
+`audit_events` directly and stay inline whatever their size; the column's
+masking trigger covers them. Deleting a session removes its events, and the
+store removes a payload when its last event reference is deleted.
+Archiving a session retains its events.
 
 A configuration change names each setting it altered (`changes`, a list of
 `SettingChange`: the setting's `path` in the entity's recorded state, its
@@ -1363,9 +1376,10 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
 
   Each visit is recorded as a `turn_graph_step` audit event with the
   revision, `site`, step (with `placed_by` for a plugin's placement),
-  implementation, outcome and the input the step received. A plugin step reads a secret its serving revision is granted
-  through `swage.readSecret`, as a slot body does, with each delivery
-  recorded; an ungranted secret is refused. After reading a secret, a
+  implementation, outcome, input and result.
+  A plugin step reads a secret its serving revision is granted through
+  `swage.readSecret`, as a slot body does, with each delivery recorded.
+  An ungranted secret is refused. After reading a secret, a
   step before `tool_dispatch` must return the call unchanged, and a step
   after `model_call` must keep the reply's `tool_calls`. Workers of a
   workflow run that a session starts, and of the workflows it composes,
@@ -1679,14 +1693,28 @@ Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 manifest and either a script or a `[process]`; the manifest declares the tools it provides, the host
 grants it needs, the secrets it holds and the function it is a variant of.
 Installing (`POST /api/plugins`, Settings → Plugins, or the `plugin_package`
-tool, all through `plugin::installation`) copies the package under
-`<data root>/plugins/<name>/<revision>/`, records the revision and
-registers the tools beside the built-ins, then enables the plugin as the
+tool, all through `plugin::installation`) uses the next number
+after the highest saved revision for the package's name. The gateway copies
+the package to a fresh directory under `<data root>/plugins/<name>/` before
+recording the revision and registering its tools. If the copy, load or
+revision write fails, the gateway tries to remove the attempted copy and never
+writes into an existing package. The `plugin_installed` audit event records
+both `installed_from` and the `install_dir` the revision runs from. The
+install then enables the plugin as the
 request's `enable` says (`PluginInstallEnablement`: `install`, the HTTP
 default; `topic` with `topic_id`; `unchanged`). A topic that does not exist
 refuses the request before the install; an enabling that fails after the
-install is `PluginServiceError::Incomplete`, the install standing. A script
-plugin loads in a V8 isolate during installation. A process plugin
+install is `PluginServiceError::Incomplete`, the install standing.
+
+`GET /api/plugins` includes plugins with only inactive revisions. For those
+plugins, `service.state` is `inactive`, the top-level revision metadata
+describes the newest saved revision, and the plugin offers no capabilities.
+The gateway returns 409 for revision-specific requests while the plugin is
+inactive, including settings, secret bindings and reply control calls. An
+install of the same name activates a new revision using the saved enablement
+choices.
+
+A script plugin loads in a V8 isolate during installation. A process plugin
 initialises a broker and starts its process on each session's first call. A
 scope that does not enable the plugin (`PUT /api/plugins/{name}/enablement`,
 per install or topic) has them withheld at the turn. Every `PluginSummary`
@@ -1810,18 +1838,68 @@ and sends nothing. A translation that throws is a `ProviderAnomaly`. A
 completion a plugin requests through `swage.complete` cannot be served by
 that plugin's own adapter and is refused.
 
+### Plugin conversation position
+
+`PluginCallContext.conversation_position` projects to
+`context.conversationPosition` for script handlers and process tool invocations.
+The turn coordinator and delegated turn assembler capture it from the
+selected thread before invoking plugins. The position travels with the graph
+context and the bound tool registry. Provider translations and curation
+calls omit it.
+
+`priorAssistantReplies` counts stored assistant reply rows in replay history
+on the retained prefix. `priorCompactedTurns` counts the distinct earlier
+turns represented in that history whose context snapshots record removal
+of history messages. The storage transaction that writes the snapshot
+keeps the compaction fact with its turn. Branch creation carries it with
+every retained turn record, whether or not the turn's reply survives the
+cut. Edits, Ask again and `fresh_reply` count from the new branch's prefix.
+Retry on a failed turn resends on the same thread, so the failed turn's
+stored partial reply counts. A reply control reads the prefix before its
+target reply's turn, or before the reply for a row with no turn. Its own
+`swage.callTool` cannot name a plugin tool, but a plugin tool reached
+through a tool it calls, such as a `python_execute` program's nested call,
+sees the same position.
+
+The trail records the served counts in `conversation_position_recorded`
+for turns and `plugin_reply_control_started` for reply controls. The turn
+event is a reconstructive record: if it cannot be written, the turn
+records a `turn_record_degraded` gap naming `conversation_position` and
+goes on serving the position. If that gap cannot be written either, the
+turn fails, and its failure names the lost position record.
+
 ### Reply controls and plugin settings
 
 | Route | Body | Errors |
 |---|---|---|
-| `GET /api/plugins/{name}/settings/{section}` | → `PluginSettingsSectionValues` (`revision`, `values`) | |
-| `PUT /api/plugins/{name}/settings/{section}` | `PluginSettingsSectionValues` | 409 revision no longer serving; 422 key or value type not declared |
+| `GET /api/plugins/{name}/settings/{section}` | Optional `?key=<catalogue-key>` → `PluginSettingsSectionValues` (`revision`, `values`, `overridden` for a key) | 404 unknown plugin, 422 unknown section or invalid target |
+| `PUT /api/plugins/{name}/settings/{section}` | Same query. `SavePluginSettingsSection` (`revision`, complete `values` object or null to clear an override) → `PluginSettingsSectionValues` | 409 stale plugin revision, 422 invalid target or values |
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
 
 A setting's type follows its `default` (`PluginSettingValue`: text,
-boolean, `i32`). A save is a `configuration_change` for `plugin_settings`
-`{name}/{section}`. Every isolate handler receives the resolved values as
-`context.settings[section][field]`.
+boolean, `i32`). A section without `varies_by` has one shared value per
+field. A section with `varies_by = "model"` has defaults and can override
+them by exact key from the installation's model catalogue. An omitted
+`key` addresses the defaults. The HTTP handlers and `plugin_settings`
+tool share the same validation and save path. The tool's `list` names each
+section's dimension when declared and returns the configured model keys
+in `keys.model`.
+
+SQLite keys settings by plugin, section, dimension and catalogue key.
+A save or reset and its `configuration_change` event commit together.
+The audit entity is `plugin_settings` `{name}/{section}` for defaults or
+`{name}/{section}/{dimension}/{key}` for an override. Catalogue saves
+discard removed models' overrides. Startup also discards overrides for
+keys absent from the catalogue. Each discard has an audit event. A model
+re-added under the same key starts on the section defaults.
+
+`PluginRuntime` snapshots `context.settings[section][field]` on admission
+to the isolate queue. It resolves each field using the first compatible
+value from the override, saved section default and manifest default.
+Model overrides use the same catalogue key as the invocation host's
+`swage.model()` answer, including the selected key of a delegated turn.
+A host without a single catalogue model uses the section defaults.
+Provider adapter calls also use those defaults.
 
 `plugin::reply_control::invoke` runs the handler on a spawned task, so a
 dropped request does not end it. The handler receives `{ content, text }`

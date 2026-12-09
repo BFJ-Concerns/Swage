@@ -40,8 +40,9 @@ use super::{
     permission::{PermissionPresetResponse, SwitchPermissionPresetRequest},
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-        PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
-        ReplyControlOffers, ReplyControlOutcome, SetPluginSecretBinding,
+        PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
+        PluginSettingsSectionValues, PluginSummary, ReplyControlOffers, ReplyControlOutcome,
+        SavePluginSettingsSection, SetPluginSecretBinding,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -1016,8 +1017,8 @@ pub fn routes() -> Vec<Route> {
                     kind: ParameterType::String,
                 },
             ],
-            query_parameters: vec![],
-            summary: "A plugin settings section's values, with the plugin revision serving.",
+            query_parameters: query_parameters::<PluginSettingsQuery>(),
+            summary: "Read the section defaults or the effective values for a catalogue key.",
             request_optional: false,
 
             request: None,
@@ -1040,11 +1041,11 @@ pub fn routes() -> Vec<Route> {
                     kind: ParameterType::String,
                 },
             ],
-            query_parameters: vec![],
-            summary: "Replace a plugin settings section's values, edited against the named revision.",
+            query_parameters: query_parameters::<PluginSettingsQuery>(),
+            summary: "Save section defaults or change a catalogue override against the named plugin revision.",
             request_optional: false,
 
-            request: schema::<PluginSettingsSectionValues>(),
+            request: schema::<SavePluginSettingsSection>(),
             response: Response {
                 status: 200,
                 body: schema::<PluginSettingsSectionValues>(),

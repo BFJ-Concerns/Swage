@@ -630,7 +630,15 @@ async fn coordinate_turn(
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
     let active_graph = served_graph(state, topic_id, workflow_run_id).await?;
+    let conversation_position = crate::plugin::conversation_position::for_turn(
+        state.storage.as_ref(),
+        &session,
+        thread_id,
+        prepared_turn_id,
+    )
+    .await?;
     let slot_context = swage_plugin::InvocationContext {
+        conversation_position,
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
@@ -1060,6 +1068,7 @@ async fn coordinate_turn(
             session_id,
             turn_id: Some(prepared_turn_id),
         }),
+        conversation_position,
         &remembered_answers,
         Some(browser),
     )

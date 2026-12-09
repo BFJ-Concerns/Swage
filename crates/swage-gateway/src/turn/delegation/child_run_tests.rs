@@ -1679,14 +1679,27 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         None,
     );
 
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Pending,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
     let output = assembler
-        .assemble(
-            &session,
-            Uuid::new_v4(),
-            vec![],
-            &CancellationToken::new(),
-            None,
-        )
+        .assemble(&session, turn.id, vec![], &CancellationToken::new(), None)
         .await
         .expect("assemble delegated context");
     let context = output
@@ -1733,13 +1746,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         .await
         .expect("update delegated session value through the session_values tool");
     let recomposed = assembler
-        .assemble(
-            &session,
-            Uuid::new_v4(),
-            vec![],
-            &CancellationToken::new(),
-            None,
-        )
+        .assemble(&session, turn.id, vec![], &CancellationToken::new(), None)
         .await
         .expect("reassemble delegated context");
     let recomposed_context = recomposed

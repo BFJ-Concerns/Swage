@@ -5,16 +5,19 @@
 use serde_json::json;
 use swage_protocol::client::plugin::InvokeReplyControlRequest;
 use swage_protocol::client::turn_graph::{
-    RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, StepPosition, TurnGraph,
+    TurnSlot, TurnStep,
 };
 use swage_storage::fixtures::new_session;
 use swage_storage::model::NewThread;
 use swage_storage::store::{
-    AuditStore, MessageStore, SessionStore, Storage, TopicStore, TurnStore,
+    AuditStore, ContextSnapshotStore, MessageStore, SessionStore, Storage, ToolCallStore,
+    TopicStore, TurnStore,
 };
 use tokio::sync::{Mutex, mpsc};
 
 use super::*;
+use crate::service::ConversationService;
 use crate::subscription::SubscriptionState;
 use crate::test_support::{CapturingMultiRoundProvider, provider_witness_chunks};
 use crate::turn::{TurnInput, process_turn};
@@ -38,7 +41,13 @@ fn write_package(root: &std::path::Path, name: &str, provides: &str, script: &st
 fn tell_step(slot: &str) -> String {
     format!(
         r#"swage.provide.slot("{slot}", ({{ messages }}, context) => ({{
-            messages: [...messages, {{ role: "user", content: JSON.stringify(context.replyRequest ?? null) }}]
+            messages: [...messages.filter(message => message.role !== "assistant" || message.tool_replay || message.tool_calls), {{
+                role: "user",
+                content: JSON.stringify({{
+                    request: context.replyRequest ?? null,
+                    position: context.conversationPosition,
+                }}),
+            }}]
         }}));"#
     )
 }
@@ -55,13 +64,14 @@ struct Conversation {
 /// A conversation that has had one turn, with the `redo` plugin's step and
 /// the `other` plugin's step before each model call.
 async fn conversation() -> Conversation {
+    conversation_with_rounds(vec![provider_witness_chunks(); 4]).await
+}
+
+async fn conversation_with_rounds(rounds: Vec<Vec<swage_core::StreamChunk>>) -> Conversation {
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
-    let (provider, requests) = CapturingMultiRoundProvider::new(vec![
-        provider_witness_chunks(),
-        provider_witness_chunks(),
-    ]);
+    let (provider, requests) = CapturingMultiRoundProvider::new(rounds);
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
     let state = AppState::new_with_config_root(
@@ -78,13 +88,32 @@ async fn conversation() -> Conversation {
         "redo",
         "[[provides.reply_controls]]\nname = \"redo\"\nlabel = \"Redo\"\ntext_label = \"How\"\n\
          [[provides.reply_controls]]\nname = \"note\"\nlabel = \"Note\"\n\
-         [[provides.slots]]\nname = \"redo_tell\"\n",
+         [[provides.slots]]\nname = \"redo_tell\"\n\
+         [[provides.slots]]\nname = \"context_program\"\n\
+         [[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"rewrite\"\n\
+         [[provides.tools]]\nname = \"read_position\"\ndescription = \"Read the turn position.\"\nparameters = { type = \"object\" }\n",
         &format!(
             r#"swage.provide.replyControl("redo", () => ({{
                 message: "Asking again.",
                 fresh_reply: {{ data: {{ tone: "brief" }} }},
             }}));
-            swage.provide.replyControl("note", () => ({{ message: "Noted." }}));
+            swage.provide.replyControl("note", (_, context) => ({{
+                message: context.conversationPosition.priorAssistantReplies
+                    ? JSON.stringify(context.conversationPosition)
+                    : "Noted.",
+            }}));
+            swage.provide.tool("read_position", (_, context) => context.conversationPosition);
+            swage.provide.slot("context_program", (input, context) => ({{
+                messages: [
+                    ...[...input.elements].sort((a, b) => b.priority - a.priority)
+                        .flatMap(element => element.rendered_messages),
+                    {{ role: "user", content: "Assembly position: " + JSON.stringify(context.conversationPosition) }},
+                ],
+            }}));
+            swage.provide.hook("message_inbound", (event, context) => {{
+                if (event.content !== "Read position") return {{ action: "continue" }};
+                return {{ action: "rewrite", event: {{ content: JSON.stringify(context.conversationPosition) }} }};
+            }});
             {}"#,
             tell_step("redo_tell")
         ),
@@ -109,8 +138,21 @@ async fn conversation() -> Conversation {
     }
     let mut graph = TurnGraph::shipped();
     for step in &mut graph.steps {
-        step.filler = StepFiller::Builtin;
+        step.filler = if step.slot == TurnSlot::ContextProgram {
+            StepFiller::Plugin {
+                name: "redo".into(),
+            }
+        } else {
+            StepFiller::Builtin
+        };
     }
+    graph.hooks.push(HookAttachment {
+        point: HookPoint::MessageInbound,
+        plugin: "redo".into(),
+        mode: HookMode::Rewrite,
+        function: None,
+        placed_by: None,
+    });
     let body = graph
         .steps
         .iter()
@@ -174,7 +216,47 @@ fn told(request: &swage_core::CompletionRequest) -> (Value, Value) {
         .iter()
         .map(|message| serde_json::from_str(&message.text_content()).unwrap())
         .collect();
-    (texts[0].clone(), texts[1].clone())
+    (texts[0]["request"].clone(), texts[1]["request"].clone())
+}
+
+fn assert_positions(request: &swage_core::CompletionRequest, replies: u32, compacted: u32) {
+    let expected = json!({ "priorAssistantReplies": replies, "priorCompactedTurns": compacted });
+    let assembled = request
+        .messages
+        .iter()
+        .find_map(|message| {
+            message
+                .text_content()
+                .strip_prefix("Assembly position: ")
+                .map(str::to_owned)
+        })
+        .expect("the context program's witness");
+    assert_eq!(serde_json::from_str::<Value>(&assembled).unwrap(), expected);
+    for message in &request.messages[request.messages.len() - 2..] {
+        let witness: Value = serde_json::from_str(&message.text_content()).unwrap();
+        assert_eq!(witness["position"], expected);
+    }
+    assert!(
+        request
+            .messages
+            .iter()
+            .all(|message| message.role() != Role::Assistant || message.text_content() != "answer")
+    );
+}
+
+async fn send(conversation: &Conversation, thread: Uuid, text: &str) {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &conversation.state,
+        conversation.session_id,
+        Some(thread),
+        TurnInput::from(text),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
 }
 
 async fn invoke_on(
@@ -217,6 +299,7 @@ async fn a_control_starts_a_fresh_reply_on_a_branch_and_hands_its_request_to_its
     let storage = &conversation.storage;
     let first = conversation.requests.lock().unwrap()[0].clone();
     assert_eq!(told(&first), (Value::Null, Value::Null));
+    assert_positions(&first, 0, 0);
     let messages = storage
         .list_messages_by_thread(conversation.thread_id)
         .await
@@ -271,6 +354,18 @@ async fn a_control_starts_a_fresh_reply_on_a_branch_and_hands_its_request_to_its
     );
 
     let second = conversation.requests.lock().unwrap()[1].clone();
+    assert_positions(&second, 0, 0);
+    let control_start = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "plugin_reply_control_started")
+        .unwrap();
+    assert_eq!(
+        control_start.metadata["conversation_position"],
+        json!({ "priorAssistantReplies": 0, "priorCompactedTurns": 0 })
+    );
     assert_eq!(
         told(&second),
         (
@@ -296,6 +391,162 @@ async fn a_control_starts_a_fresh_reply_on_a_branch_and_hands_its_request_to_its
             "turn_id": started.turn_id,
         })
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_position_is_shared_by_the_slot_hook_step_and_tool_on_a_later_turn() {
+    use swage_core::StreamChunk;
+    let conversation = conversation_with_rounds(vec![
+        provider_witness_chunks(),
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "read-position".into(),
+                name: "read_position".into(),
+                arguments: json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        provider_witness_chunks(),
+    ])
+    .await;
+    send(&conversation, conversation.thread_id, "Read position").await;
+    let expected = json!({ "priorAssistantReplies": 1, "priorCompactedTurns": 0 });
+    let messages = conversation
+        .storage
+        .list_messages_by_thread(conversation.thread_id)
+        .await
+        .unwrap();
+    let input = messages
+        .iter()
+        .rfind(|message| message.role == Role::User)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&input.content).unwrap(),
+        expected
+    );
+    let calls = conversation
+        .storage
+        .list_tool_calls_by_turn(input.turn_id.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(calls[0].result.as_deref().unwrap()).unwrap(),
+        expected
+    );
+    let requests = conversation.requests.lock().unwrap();
+    assert_positions(&requests[1], 1, 0);
+    assert_positions(&requests[2], 1, 0);
+}
+
+async fn position_after_branching(replacement: &str) {
+    use swage_protocol::client::conversation::CreateConversationBranchRequest;
+
+    let conversation = conversation().await;
+    let storage = &conversation.storage;
+    let root = conversation.thread_id;
+    let first = storage.list_turns_by_thread(root).await.unwrap()[0].id;
+    // Keep two removals in one turn's report and one no-op on the next.
+    // The position counts turns whose history shrank, not passes.
+    storage
+        .store_snapshot(
+            first,
+            &json!({
+                "compaction_applied": [
+                    { "element": "history", "messages_removed": 2 },
+                    { "element": "agent_history", "messages_removed": 1 },
+                ]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    send(&conversation, root, "A second request.").await;
+    let messages = storage.list_messages_by_thread(root).await.unwrap();
+    let original = messages
+        .iter()
+        .find(|message| message.content == "A second request.")
+        .unwrap();
+    let second = original.turn_id.unwrap();
+    let reply = messages
+        .iter()
+        .find(|message| message.turn_id == Some(second) && message.role == Role::Assistant)
+        .unwrap();
+    storage
+        .store_snapshot(
+            second,
+            &json!({
+                "compaction_applied": [{ "element": "history", "messages_removed": 0 }]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    send(&conversation, root, "A third request.").await;
+    {
+        let requests = conversation.requests.lock().unwrap();
+        assert_positions(&requests[1], 1, 1);
+        assert_positions(&requests[2], 2, 1);
+    }
+    // A control on an older reply sees the earlier prefix, even though the
+    // source branch has gone on to another completed turn.
+    let outcome = invoke_on(&conversation, reply.id, "note", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&outcome.message).unwrap(),
+        json!({ "priorAssistantReplies": 1, "priorCompactedTurns": 1 })
+    );
+    let control = storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "plugin_reply_control_started")
+        .unwrap();
+    assert_eq!(
+        control.metadata["conversation_position"],
+        json!({
+            "priorAssistantReplies": 1, "priorCompactedTurns": 1
+        })
+    );
+
+    // Compaction on the source reply being replaced stays on that branch.
+    storage
+        .store_snapshot(
+            second,
+            &json!({
+                "compaction_applied": [{ "element": "history", "messages_removed": 1 }]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let branch = ConversationService::new(storage.clone(), storage.clone())
+        .create_branch(
+            conversation.session_id,
+            CreateConversationBranchRequest {
+                thread_id: root,
+                from_message_id: original.id,
+                before: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    send(&conversation, branch.child_thread_id, replacement).await;
+    assert_positions(&conversation.requests.lock().unwrap()[3], 1, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_position_after_edit_tracks_only_the_retained_prefix() {
+    position_after_branching("An edited second request.").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_position_after_ask_again_excludes_the_reply_it_replaces() {
+    position_after_branching("A second request.").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

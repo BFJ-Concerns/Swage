@@ -285,6 +285,9 @@ fn plugin_view(plugin: &PluginSummary) -> Value {
         "description": plugin.description,
         "loads": match &plugin.service {
             PluginServiceState::Failed { reason } => json!({ "ok": false, "reason": reason }),
+            PluginServiceState::Inactive => {
+                json!({ "ok": false, "reason": "no active revision; install the package again to serve it" })
+            }
             _ => json!({ "ok": true }),
         },
         "enabled_for_install": plugin.enabled_for_install,
@@ -565,12 +568,19 @@ async fn enablement_note(
             plugin.name
         );
     }
+    let Some(profile) = &plugin.profile else {
+        return format!(
+            "Enable plugin {} for {scope}. It has no active revision, so it serves nothing \
+             until a package of that name is installed; the choice applies from then.",
+            plugin.name
+        );
+    };
     let mut lines = vec![
         format!(
             "Enable plugin {} {} (revision {}) for {scope}: {}",
             plugin.name, plugin.version, plugin.revision, plugin.description
         ),
-        format!("Runs as: {}", plugin.profile),
+        format!("Runs as: {profile}"),
         format!("Grants: {}", list_or_none(plugin.grants.clone())),
         format!(
             "Tools: {}",

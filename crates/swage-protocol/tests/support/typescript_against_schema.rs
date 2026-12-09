@@ -71,7 +71,8 @@ pub fn disagreements(documents: &[Value], bindings: &Path) -> Vec<String> {
                             "{name}.{property}: the schema accepts any JSON value"
                         ));
                     }
-                    if stated.nullable && !member.nullable {
+                    if stated.nullable && !member.nullable && !nullable_alias(&member.ty, bindings)
+                    {
                         offenders.insert(format!("{name}.{property}: the schema admits null"));
                     }
                 }
@@ -79,6 +80,27 @@ pub fn disagreements(documents: &[Value], bindings: &Path) -> Vec<String> {
         }
     }
     offenders.into_iter().collect()
+}
+
+/// A named union can carry its own null arm while a property that uses it
+/// remains required. Read that binding as part of the member's type.
+fn nullable_alias(name: &str, bindings: &Path) -> bool {
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    let Ok(binding) = std::fs::read_to_string(bindings.join(format!("{name}.ts"))) else {
+        return false;
+    };
+    let declaration = format!("export type {name} = ");
+    let source = without_comments(&binding);
+    source
+        .split_once(&declaration)
+        .and_then(|(_, body)| body.trim_end().strip_suffix(';'))
+        .is_some_and(|body| {
+            split_top_level(body, '|')
+                .iter()
+                .any(|part| part.trim() == "null")
+        })
 }
 
 /// Whether a TypeScript arm is the one a schema shape projects to: it has

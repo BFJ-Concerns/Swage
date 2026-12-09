@@ -15,21 +15,21 @@ impl PluginService {
 
     /// The placements each package declares, by package name, for every
     /// package that loaded and is enabled in at least one scope. A package
-    /// switched off everywhere, or one that failed to load, places nothing.
+    /// switched off everywhere, one with no active revision, or one that
+    /// failed to load, places nothing.
     pub fn declared_placements(&self) -> Vec<(PlacementSource, Vec<GraphPlacement>)> {
         self.read()
             .values()
-            .filter(|plugin| {
-                plugin.execution.is_ok()
-                    && (plugin.enabled_for_install || !plugin.enabled_topics.is_empty())
-            })
-            .map(|plugin| {
+            .filter(|plugin| plugin.enabled_for_install || !plugin.enabled_topics.is_empty())
+            .filter_map(|plugin| plugin.active.as_ref())
+            .filter(|active| active.execution.is_ok())
+            .map(|active| {
                 (
                     PlacementSource {
-                        plugin: plugin.manifest.name.clone(),
-                        revision: plugin.active.revision,
+                        plugin: active.manifest.name.clone(),
+                        revision: active.record.revision,
                     },
-                    plugin.manifest.graph.placements(),
+                    active.manifest.graph.placements(),
                 )
             })
             .filter(|(_, placements)| !placements.is_empty())

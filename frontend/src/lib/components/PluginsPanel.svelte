@@ -10,16 +10,19 @@
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
   import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
   import type { PluginPlacement } from "../protocol/PluginPlacement";
+  import type { SettingsResponse } from "../protocol/SettingsResponse";
   import type { PluginSummary } from "../protocol/PluginSummary";
   import type { SetPluginSecretBinding } from "../protocol/SetPluginSecretBinding";
   import PluginSecretBindings from "./PluginSecretBindings.svelte";
+  import ScopedPluginSettings from "./ScopedPluginSettings.svelte";
   import PluginSettingsSectionForm from "./PluginSettingsSectionForm.svelte";
 
   interface Props {
     topicId: string | null;
+    models?: SettingsResponse["models"];
   }
 
-  let { topicId }: Props = $props();
+  let { topicId, models = {} }: Props = $props();
   let plugins = $state<PluginSummary[]>([]);
   let selectedName = $state("");
   let loading = $state(false);
@@ -211,8 +214,15 @@
     return "A script in its own isolate";
   }
 
+  function revisionLabel(plugin: PluginSummary): string {
+    const label = plugin.service.state === "inactive" ? "last saved revision" : "revision";
+    return `v${plugin.version} · ${label} ${plugin.revision}`;
+  }
+
   function serviceLabel(plugin: PluginSummary): string {
     switch (plugin.service.state) {
+      case "inactive":
+        return "No active revision";
       case "serving":
         return "Serving";
       case "terminated":
@@ -277,7 +287,7 @@
             onclick={() => (selectedName = plugin.name)}
           >
             <span class="item-name">{plugin.name}</span>
-            <span class="meta">v{plugin.version} · revision {plugin.revision} · {provenanceLabel(plugin)}</span>
+            <span class="meta">{revisionLabel(plugin)} · {provenanceLabel(plugin)}</span>
             <span class="meta" class:warn={plugin.service.state !== "serving"}>{serviceLabel(plugin)}</span>
             {#if plugin.description}<span class="description">{plugin.description}</span>{/if}
           </button>
@@ -288,7 +298,7 @@
         <article class="catalogue-detail" aria-label={`${selected.name} details`}>
           <header>
             <div>
-              <p class="meta">v{selected.version} · revision {selected.revision}</p>
+              <p class="meta">{revisionLabel(selected)}</p>
               <h2>{selected.name}</h2>
             </div>
           </header>
@@ -317,13 +327,17 @@
           </div>
 
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
-            <PluginSettingsSectionForm plugin={selected.name} {section} />
+            {#if section.varies_by === "model"}
+              <ScopedPluginSettings plugin={selected.name} {section} keys={Object.keys(models).sort()} />
+            {:else}
+              <PluginSettingsSectionForm plugin={selected.name} {section} />
+            {/if}
           {/each}
 
           <dl>
             <div><dt>Description</dt><dd>{selected.description || "Not provided"}</dd></div>
             <div><dt>Provenance</dt><dd>{provenanceLabel(selected)}</dd></div>
-            <div><dt>Runs as</dt><dd>{runsAs(selected)}</dd></div>
+            {#if selected.profile}<div><dt>Runs as</dt><dd>{runsAs(selected)}</dd></div>{/if}
             <div><dt>Service</dt><dd>{serviceLabel(selected)}</dd></div>
             <div>
               <dt>Tools</dt>

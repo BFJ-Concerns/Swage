@@ -44,6 +44,7 @@ pub(crate) struct MockStorage {
     fail_skill_activations: AtomicBool,
     pub(crate) fail_audit_writes: AtomicBool,
     pub(crate) fail_audit_reads: AtomicBool,
+    fail_audit_writes_of_kind: std::sync::Mutex<Option<&'static str>>,
     fail_snapshot_writes: AtomicBool,
     fail_tool_call_settlement: AtomicBool,
     fail_tool_call_creates: AtomicBool,
@@ -641,6 +642,7 @@ impl MockStorage {
             fail_skill_activations: AtomicBool::new(false),
             fail_audit_writes: AtomicBool::new(false),
             fail_audit_reads: AtomicBool::new(false),
+            fail_audit_writes_of_kind: std::sync::Mutex::new(None),
             fail_snapshot_writes: AtomicBool::new(false),
             fail_tool_call_settlement: AtomicBool::new(false),
             fail_tool_call_creates: AtomicBool::new(false),
@@ -706,6 +708,12 @@ impl MockStorage {
 
     pub(crate) fn fail_audit_writes(&self) {
         self.fail_audit_writes.store(true, Ordering::SeqCst);
+    }
+
+    /// Fail only the audit writes of one event kind, so a test can lose a
+    /// record while the trail stays writable for what reports the loss.
+    pub(crate) fn fail_audit_writes_of(&self, event_kind: &'static str) {
+        *self.fail_audit_writes_of_kind.lock().unwrap() = Some(event_kind);
     }
 
     pub(crate) fn fail_workflow_attempt_writes(&self) {
@@ -2880,6 +2888,64 @@ impl ContextSnapshotStore for MockStorage {
 
 #[async_trait]
 impl MessageStore for MockStorage {
+    async fn conversation_position(
+        &self,
+        thread_id: Uuid,
+        current_turn_id: Option<Uuid>,
+        reply_position: Option<i32>,
+    ) -> Result<swage_protocol::plugin::ConversationPosition, StorageError> {
+        let db = self.db.lock().await;
+        let cutoff = reply_position.map(|reply_position| {
+            db.messages
+                .iter()
+                .filter(|message| {
+                    message.thread_id == thread_id
+                        && current_turn_id.is_some()
+                        && message.turn_id == current_turn_id
+                })
+                .map(|message| message.position)
+                .min()
+                .unwrap_or(reply_position)
+        });
+        let mut prior_assistant_replies = 0;
+        let mut turns = std::collections::HashSet::new();
+        for message in db.messages.iter().filter(|message| {
+            message.thread_id == thread_id
+                && message.history == swage_storage::MessageHistory::Replay
+                && (current_turn_id.is_none() || message.turn_id != current_turn_id)
+                && cutoff.is_none_or(|cutoff| message.position < cutoff)
+        }) {
+            if message.role == Role::Assistant && !message.delivered {
+                prior_assistant_replies += 1;
+            }
+            turns.extend(message.turn_id);
+        }
+        let prior_compacted_turns = turns
+            .into_iter()
+            .filter(|id| {
+                db.snapshots.get(id).is_some_and(|(report, _)| {
+                    let report: serde_json::Value = serde_json::from_str(report).unwrap();
+                    report["compaction_applied"]
+                        .as_array()
+                        .is_some_and(|records| {
+                            records.iter().any(|record| {
+                                matches!(
+                                    record["element"].as_str(),
+                                    Some("history" | "agent_history")
+                                ) && record["messages_removed"]
+                                    .as_u64()
+                                    .is_some_and(|count| count > 0)
+                            })
+                        })
+                })
+            })
+            .count() as u32;
+        Ok(swage_protocol::plugin::ConversationPosition {
+            prior_assistant_replies,
+            prior_compacted_turns,
+        })
+    }
+
     async fn create_message(&self, message: NewMessage) -> Result<Message, StorageError> {
         let m = Message {
             id: Uuid::new_v4(),
@@ -3313,14 +3379,19 @@ impl PluginStore for MockStorage {
 
     async fn save_plugin_settings(
         &self,
-        _plugin_name: &str,
-        _section: &str,
-        _revision: u32,
-        _values: serde_json::Value,
-    ) -> Result<PluginSettingsRecord, StorageError> {
+        _: &str,
+        _: &str,
+        _: Option<(&str, &str)>,
+        _: u32,
+        _: Option<serde_json::Value>,
+        _: NewAuditEvent,
+    ) -> Result<(), StorageError> {
         Err(StorageError::QueryFailed(
-            "plugin settings are not exercised in turn tests".to_owned(),
+            "plugin settings are not exercised in turn tests".into(),
         ))
+    }
+    async fn prune_plugin_settings(&self, _: &str, _: Vec<String>) -> Result<(), StorageError> {
+        Ok(())
     }
     async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
         Ok(vec![])
@@ -3783,7 +3854,9 @@ impl swage_storage::store::AuditStore for MockStorage {
         &self,
         event: swage_storage::NewAuditEvent,
     ) -> Result<swage_storage::AuditEvent, StorageError> {
-        if self.fail_audit_writes.load(Ordering::SeqCst) {
+        if self.fail_audit_writes.load(Ordering::SeqCst)
+            || *self.fail_audit_writes_of_kind.lock().unwrap() == Some(event.event_kind.as_str())
+        {
             return Err(StorageError::QueryFailed(
                 "injected audit write failure".into(),
             ));

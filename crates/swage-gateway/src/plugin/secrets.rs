@@ -55,10 +55,11 @@ impl PluginService {
             let plugin = installed
                 .get(plugin_name)
                 .ok_or_else(|| PluginServiceError::NotFound(plugin_name.into()))?;
-            if plugin.active.revision != revision {
+            let active = plugin.require_active()?;
+            if active.record.revision != revision {
                 return Err(stale());
             }
-            if !plugin
+            if !active
                 .manifest
                 .secrets
                 .iter()
@@ -68,7 +69,7 @@ impl PluginService {
                     "This revision does not declare that secret.".into(),
                 ));
             }
-            if secret_id.is_some() && !matches!(plugin.execution, Ok(Execution::Isolate(_))) {
+            if secret_id.is_some() && !matches!(active.execution, Ok(Execution::Isolate(_))) {
                 return Err(PluginServiceError::Refused(
                     "Only a serving isolate can be granted a secret.".into(),
                 ));
