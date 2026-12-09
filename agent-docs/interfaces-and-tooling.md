@@ -131,7 +131,20 @@ fragment's message into view on load and outlines it.
 
 The operator history pane reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
-(`GET /api/operator/audit-events`).
+(`GET /api/operator/audit-events`). The audit API returns complete JSON
+metadata, including inline data URLs. Every Rust audit writer goes through
+`insert_audit_event_at` (`crates/swage-storage/src/sqlite/audit.rs`),
+directly with the time of the change it records or through
+`insert_audit_event`, which stamps the current time. The writer masks registered secrets and then shares base64 data URL payloads of at
+least 4 KiB by SHA-256 digest (`audit_payloads`), recording each
+reference's position and masked media type (`audit_payload_refs`) in the
+same transaction. It keeps an event inline instead when taking a body out
+would leave text the column's masking trigger would change. The schema's
+triggers (tool-call settlement and delivery included) insert into
+`audit_events` directly and stay inline whatever their size; the column's
+masking trigger covers them. Deleting a session removes its events, and the
+store removes a payload when its last event reference is deleted.
+Archiving a session retains its events.
 
 A configuration change names each setting it altered (`changes`, a list of
 `SettingChange`: the setting's `path` in the entity's recorded state, its
@@ -1362,10 +1375,10 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     `{filler, served, fallback}`.
 
   Each visit is recorded as a `turn_graph_step` audit event with the
-  revision, `site`, step, implementation, outcome and the input the step
-  received. A plugin step reads a secret its serving revision is granted
-  through `swage.readSecret`, as a slot body does, with each delivery
-  recorded; an ungranted secret is refused. After reading a secret, a
+  revision, `site`, step, implementation, outcome, input and result.
+  A plugin step reads a secret its serving revision is granted through
+  `swage.readSecret`, as a slot body does, with each delivery recorded.
+  An ungranted secret is refused. After reading a secret, a
   step before `tool_dispatch` must return the call unchanged, and a step
   after `model_call` must keep the reply's `tool_calls`. Workers of a
   workflow run that a session starts, and of the workflows it composes,
