@@ -19,6 +19,8 @@ use crate::tool::Tool;
 use crate::tool::workspace::{create_tool_output_artifact, tool_output_artifact_path};
 use crate::tool_executor::GatewayToolContext;
 
+mod act_definition;
+
 const TEXT_SECRET_KEYS: &[&str] = &["text"];
 
 pub fn browser_tools(browser: Option<Arc<BrowserTurn>>) -> Vec<Arc<dyn Tool>> {
@@ -66,14 +68,14 @@ impl Tool for BrowserNavigateTool {
     fn description(&self) -> &str {
         "Open a web page in the platform's browser and return a snapshot of it. A snapshot \
          is a text outline of what the page shows: its elements with their roles, names and \
-         states, each one that can be acted on carrying a ref, which the other `browser_*` \
-         tools take. The result also gives the page's `url` and `title`. An outline too long \
+         states, each one that can be acted on carrying a ref, which `browser_act` takes to \
+         act on it. The result also gives the page's `url` and `title`. An outline too long \
          to return whole is cut, and `full_snapshot` then names a file holding all of it, \
          which `file_read` opens. The browser keeps its logins from one session to the next, \
          so a site the operator has signed in to opens signed in. A snapshot says only what \
          an outline can: what an image shows, and anything drawn on a canvas, is not in it. \
-         The tools that act on a page can also return a screenshot of it under `images`, \
-         naming the file it is saved in. For a page that needs no login, script or \
+         `browser_act` can also return a screenshot of the page under `images`, naming the \
+         file it is saved in. For a page that needs no login, script or \
          interaction, `url_fetch` is lighter."
     }
 
