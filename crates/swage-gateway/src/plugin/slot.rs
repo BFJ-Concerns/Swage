@@ -827,14 +827,15 @@ impl PluginSlot {
                         return HookAction::Continue;
                     }
                 };
-                // A Stop interrupts the invocation, and the runtime's own
-                // answer says whether the handler had started: one stopped
-                // while it waited for the isolate never ran.
+                // A Stop interrupts the invocation, and the runtime says
+                // whether the handler was entered: one stopped while it
+                // waited for the isolate, or whose isolate could not be
+                // reloaded, never ran.
                 let invocation =
                     self.runtime
                         .invoke_hook(point, &event, &self.context, host.clone());
                 tokio::pin!(invocation);
-                let result = tokio::select! {
+                let invocation = tokio::select! {
                     biased;
                     () = super::invocation::cancelled(stop) => {
                         host.lifetime.interrupt("the turn was stopped".into());
@@ -843,20 +844,27 @@ impl PluginSlot {
                     answer = &mut invocation => answer,
                 };
                 let stopped = host.lifetime.finish().await.is_some();
-                match result {
-                    Err(PluginError::CancelledBeforeStart) => {
-                        self.record_admission(state, Err("the turn was stopped"))
-                            .await;
-                        return HookAction::Continue;
+                if !invocation.handler_ran {
+                    match &invocation.result {
+                        Err(PluginError::CancelledBeforeStart) => {
+                            self.record_admission(state, Err("the turn was stopped"))
+                                .await;
+                        }
+                        Err(error) => {
+                            let reason = format!("the handler could not start: {error}");
+                            self.record_admission(state, Err(&reason)).await;
+                            self.note_failure(&format!("the {point} hook"), error);
+                            self.record_hook_failure(point, &reason).await;
+                        }
+                        Ok(_) => {
+                            tracing::warn!(plugin = %self.plugin, point, "a hook answered without its handler being entered; the answer is not used");
+                        }
                     }
-                    Err(PluginError::Stopped) => {
-                        let reason = PluginError::Stopped.to_string();
-                        self.record_admission(state, Err(&reason)).await;
-                        self.record_hook_failure(point, &reason).await;
-                        return HookAction::Continue;
-                    }
+                    return HookAction::Continue;
+                }
+                self.record_admission(state, Ok(())).await;
+                match invocation.result {
                     Err(error) if stopped => {
-                        self.record_admission(state, Ok(())).await;
                         self.note_failure(&format!("the {point} hook"), &error);
                         self.record_hook_failure(
                             point,
@@ -865,10 +873,7 @@ impl PluginSlot {
                         .await;
                         return HookAction::Continue;
                     }
-                    result => {
-                        self.record_admission(state, Ok(())).await;
-                        result
-                    }
+                    result => result,
                 }
             }
             #[cfg(test)]
@@ -876,6 +881,7 @@ impl PluginSlot {
                 self.runtime
                     .invoke_hook(point, &event, &self.context, host.clone())
                     .await
+                    .result
             }
         };
         let answer = match result {

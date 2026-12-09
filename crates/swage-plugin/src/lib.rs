@@ -36,5 +36,6 @@ pub use process::{
     ProcessSpec, ServingProcess, SilentObserver,
 };
 pub use runtime::{
-    HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime, PluginRuntimeState,
+    HookInvocation, HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime,
+    PluginRuntimeState,
 };
