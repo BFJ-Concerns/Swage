@@ -1336,7 +1336,10 @@ collapsed. An action tool's screenshot, where the browser keeps one, is the
 result's image (see [Images in tool results](#images-in-tool-results)), so a
 model that reads images sees the page it is driving. Explicit tool grants
 and approval settings use `browser_act` for all four actions. The
-`browser_actions` bundle grants that tool.
+`browser_actions` bundle grants that tool. A remembered approval applies
+to the action shown on the approval card and within the scope you choose.
+For example, allowing clicks for the session leaves typing subject to its
+own review.
 
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
 `knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.

@@ -360,6 +360,10 @@ impl Tool for BrowserActTool {
         without_ignored_arguments(params, "action", act_definition::IGNORED)
     }
 
+    fn approval_action_argument(&self) -> Option<&'static str> {
+        Some("action")
+    }
+
     fn effect(&self, params: &Value) -> CallEffect {
         if params.get("action").and_then(Value::as_str) == Some("scroll") {
             CallEffect::Observe
@@ -726,6 +730,94 @@ mod tests {
             json!({"action": "scroll"}),
         ] {
             assert!(validate(&args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn remembered_browser_approvals_cover_only_the_same_action() {
+        use swage_tool::permission::{
+            PermissionCheckResult, PermissionConfig, RequireApprovalEntry,
+        };
+
+        let tool = BrowserActTool { browser: None };
+        let place = QuestionPlace {
+            session_id: uuid::Uuid::new_v4(),
+            topic_id: Some(uuid::Uuid::new_v4()),
+        };
+        let next_session = QuestionPlace {
+            session_id: uuid::Uuid::new_v4(),
+            topic_id: place.topic_id,
+        };
+        let next_topic = QuestionPlace {
+            session_id: uuid::Uuid::new_v4(),
+            topic_id: Some(uuid::Uuid::new_v4()),
+        };
+        let policy = SessionPolicy {
+            preset: PermissionPreset::Workspace,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        };
+        let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all(browser_tools(None));
+        let actions = [
+            json!({"action": "click", "ref": "button"}),
+            json!({"action": "type", "ref": "field", "text": "secret://fixture", "submit": true}),
+            json!({"action": "select", "ref": "menu", "option": "First"}),
+            json!({"action": "scroll", "direction": "down"}),
+        ];
+
+        for explicitly_reviewed in [true, false] {
+            let grants = PermissionConfig {
+                allow: vec![tool.name().into()],
+                require_approval: if explicitly_reviewed {
+                    vec![RequireApprovalEntry {
+                        tool_name: tool.name().into(),
+                        ..Default::default()
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            for (scope, included_place, outside_place) in [
+                (AnswerScope::Session, &place, Some(&next_session)),
+                (AnswerScope::Topic, &next_session, Some(&next_topic)),
+                (AnswerScope::Everywhere, &next_topic, None),
+            ] {
+                for approved in &actions {
+                    let subject = dispatcher.approval_subject(tool.name(), approved);
+                    let answer = RememberedAnswer::given(subject, scope, &place).unwrap();
+                    for args in &actions {
+                        let mut args = args.clone();
+                        if args.get("ref").is_some() {
+                            args["ref"] = json!("new-ref");
+                        }
+                        let permits = |at| {
+                            policy
+                                .check_call(
+                                    &grants,
+                                    &tool,
+                                    &args,
+                                    TurnAttendance::Attended,
+                                    explicitly_reviewed,
+                                    |asked| answer.covers(asked, at),
+                                )
+                                .unwrap()
+                                == PermissionCheckResult::Allowed
+                        };
+                        let scroll_without_review =
+                            !explicitly_reviewed && args["action"] == "scroll";
+                        assert_eq!(
+                            permits(included_place),
+                            args["action"] == approved["action"] || scroll_without_review,
+                            "approved {approved}, checking {args} at {scope:?}, explicit={explicitly_reviewed}"
+                        );
+                        if let Some(outside_place) = outside_place {
+                            assert_eq!(permits(outside_place), scroll_without_review);
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -218,6 +218,11 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
+- The built-in browser offers three tools. `browser_act` handles clicks,
+  typing, selections and scrolling alongside `browser_navigate` and
+  `browser_snapshot`. Explicit grants and approval settings use
+  `browser_act`. Remembered approvals apply to the action approved.
+
 - The capability bundle and the executable-per-call plugin tool are gone with `tools.plugin_directory`: a plugin is now an installed package running in an isolate (see Added).
 - Workflow scripts and context assemblies run on V8 through deno_core, one isolate per program, with a heap limit and a limit on how long a script may execute without yielding to the host; a run the isolate terminates fails with the reason, recorded in the audit trail as an `engine_terminated` event. The engine has no ambient capability: `eval`, `Date`, `Intl`, WebAssembly, shared memory and `Math.random` are absent or fail, so a run can be replayed. Durable runs record the engine as `v8-<version>`. The QuickJS engine is gone. The V8 static library the build links is pinned by version and checksum in `v8-archive.toml` and fetched by `just fetch-v8`, which every build and gate recipe runs first.
 - Swage is licensed under the GNU Affero General Public License, version 3 or any later version (`AGPL-3.0-or-later`), with the full text in `LICENSE` and the licence recorded in every crate and npm package manifest. Pull requests are welcome, contributed under the same licence.

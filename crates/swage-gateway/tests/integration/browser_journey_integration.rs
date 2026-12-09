@@ -1974,13 +1974,18 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     let approval = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
     assert_eq!(approval["tool_name"], "browser_act");
     assert_eq!(approval["tool_arguments"]["action"], "type");
+    assert_eq!(
+        approval["subject"],
+        json!({"kind": "tool_call", "tool": "browser_act", "action": "type"})
+    );
     let approval_id = approval["approval_id"].as_str().expect("approval id");
     ws_send(
         &mut ws_write,
         json!({
             "type": "approval_decision",
             "approval_id": approval_id,
-            "decision": "approved"
+            "decision": "approved",
+            "scope": "session"
         }),
     )
     .await;
@@ -2036,6 +2041,10 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     let approval = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
     assert_eq!(approval["tool_name"], "browser_act");
     assert_eq!(approval["tool_arguments"]["action"], "scroll");
+    assert_eq!(
+        approval["subject"],
+        json!({"kind": "tool_call", "tool": "browser_act", "action": "scroll"})
+    );
     ws_send(
         &mut ws_write,
         json!({
