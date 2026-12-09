@@ -130,8 +130,7 @@ pub trait PluginHost: Send + Sync {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
-    /// The isolate was terminated at a limit; the next invocation runs on a
-    /// fresh one.
+    /// The isolate was terminated during an invocation.
     #[error("the plugin's isolate was terminated: {0}")]
     Terminated(Termination),
     /// The script threw, at load or while serving a call.
@@ -172,7 +171,7 @@ impl From<IsolateError> for PluginError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginRuntimeState {
     Serving,
-    /// The last invocation ended the isolate; the next one rebuilds it.
+    /// The last invocation ended the isolate.
     Terminated(Termination),
 }
 
@@ -553,10 +552,10 @@ fn load_program(
     host_calls: &Arc<PluginHostCalls>,
     cancellation: &CancellationToken,
 ) -> Result<Program, PluginError> {
-    let mut program = Program::new(
+    let mut program = Program::with_retirement(
         manifest.limits.limits(),
         Some(Arc::clone(host_calls) as Arc<dyn HostCalls>),
-        Some(cancellation.child_token()),
+        cancellation.child_token(),
     )?;
     program.execute("swage:plugin-host", host_shim(manifest))?;
     program.execute("swage:plugin", script.to_owned())?;
@@ -1909,7 +1908,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_a_runtime_ends_an_in_flight_call_and_refuses_later_calls() {
+    async fn stopping_a_runtime_retires_its_in_flight_call_and_refuses_later_calls() {
         #[derive(Default)]
         struct WaitingHost(tokio::sync::Notify);
 
@@ -1946,7 +1945,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             call.await.unwrap(),
-            Err(PluginError::Terminated(Termination::Cancelled))
+            Err(PluginError::Terminated(Termination::Retired))
         ));
         assert!(matches!(
             runtime

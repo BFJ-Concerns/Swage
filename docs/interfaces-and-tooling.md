@@ -1547,7 +1547,9 @@ settles: work a handler starts and does not await still completes inside
 that call, and a failure in it is that call's failure. An isolate that
 crosses a limit is terminated, the termination recorded as
 `plugin_terminated` with what it was serving — a tool, a slot or a hook
-point — and the plugin starts afresh on its next call. The limits are the manifest's `[limits]`:
+point — and the plugin starts afresh on its next call. If removal interrupts
+a running isolate tool or reply control, its caller is told that the plugin
+was removed. The limits are the manifest's `[limits]`:
 `heap_mib` (64 by default, and at least 4, the least the engine starts in)
 and `continuous_execution_secs` (5 by default).
 
@@ -1616,7 +1618,8 @@ plugin is installed and that enabling it failed. The install and the
 enablement are each an audit event (`plugin_installed`, then
 `plugin_enabled`). `PUT /api/plugins/{name}/enablement` changes one scope's
 answer afterwards, and Settings → Plugins has a switch for the install and
-one for the selected topic.
+one for the selected topic. A decision for the general topic applies to
+sessions in that topic.
 
 `DELETE /api/plugins/{name}` removes the installed package and stops its
 execution. It returns HTTP 204 on success, 404 for a name that is not
@@ -1624,9 +1627,10 @@ installed, and 422 for a name with a shipped revision. Removal clears the
 plugin's enablement in every scope, its secret bindings and its saved
 settings. The secret inventory, revision history, archived package copies
 and earlier audit events remain available. The gateway records a
-`plugin_removed` audit event. Reinstalling the same name takes the next
-revision and uses the new package's defaults and the new install request's
-enablement.
+`plugin_removed` audit event with the cleared decisions, settings and bindings
+and their prior values. Registered secret material is masked. Reinstalling
+the same name takes the next revision and uses the new package's defaults
+and the new install request's enablement.
 
 The install response, each enablement change and `GET /api/plugins` give
 each plugin's `placements`: every placement its manifest declares (see
