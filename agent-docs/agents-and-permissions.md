@@ -191,7 +191,9 @@ Effort resolves through a three-step fallback:
 1. **Per-turn override** — an explicit `effort_override` passed by the
    caller (workflow dispatches, delegated turns).
 2. **Session metadata** — set at session creation via the `effort` field
-   of `CreateConversationRequest`. Stored in the session's metadata JSON
+   of `CreateConversationRequest` (in the web UI, the draft composer's
+   **Effort** menu, shown only while no conversation is open; its empty
+   option, **Model's default**, sends none). Stored in the session's metadata JSON
    and read back on each turn.
 3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
    the row's own `default_effort` (`ModelEndpointConfig` in config,

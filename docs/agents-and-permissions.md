@@ -182,9 +182,10 @@ Effort can be set in three places, checked in this order:
 
 1. **Per-turn override** — passed explicitly by workflow dispatches and
    delegated turns.
-2. **Session level** — the `effort` field in the session-creation request.
-   Stored in the session's metadata and used for every turn in that session
-   unless overridden.
+2. **Session level** — the `effort` field in the session-creation request,
+   which the draft composer's **Effort** menu sets before the first message
+   (**Model's default** leaves it unset). Stored in the session's metadata
+   and used for every turn in that session unless overridden.
 3. **Model default** — the `default_effort` field on a model's catalogue
    entry, or, where the entry sets none, the default level the provider's
    [model listing](interfaces-and-tooling.md#what-a-model-listing-declares)
