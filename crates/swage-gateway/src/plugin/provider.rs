@@ -406,9 +406,13 @@ pub async fn discover_models(
         base_url.trim_end_matches('/'),
         serving.declaration.models_path
     );
-    let mut get = reqwest::Client::new()
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(30));
+    let client = swage_provider::http::build_client_for(&url, reqwest::Client::builder).map_err(
+        |reason| ProviderError::ClientUnavailable {
+            provider: serving.declaration.name.clone(),
+            message: reason,
+        },
+    )?;
+    let mut get = client.get(&url).timeout(std::time::Duration::from_secs(30));
     if let Some(key) = api_key {
         get = get.bearer_auth(key);
     }

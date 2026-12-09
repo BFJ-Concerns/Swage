@@ -489,16 +489,12 @@ impl ResponsesProvider {
         }
     }
 
-    /// Apply low verbosity to the OpenAI models that accept it. A model
-    /// family name alone is insufficient: GPT-5 Chat accepts only medium.
-    fn text_options(&self, model: &str) -> Option<ResponsesTextOptions> {
-        let endpoint = reqwest::Url::parse(&self.config.base_url).ok()?;
-        (endpoint.host_str() == Some("api.openai.com")
-            && matches!(
-                model,
-                "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-5.6-luna"
-            ))
-        .then_some(ResponsesTextOptions { verbosity: "low" })
+    /// Low verbosity where the model's configuration answers that it is
+    /// asked for short replies (`ModelEndpointConfig::asks_for_short_replies`).
+    fn text_options(&self) -> Option<ResponsesTextOptions> {
+        self.config
+            .asks_for_short_replies
+            .then_some(ResponsesTextOptions { verbosity: "low" })
     }
 
     /// The reasoning item a finished output item carries, kept for sending
@@ -543,7 +539,7 @@ impl ResponsesProvider {
             parallel_tool_calls: false,
             store: false,
             include: self.reasoning_include(&model, reasoning.is_some()),
-            text: self.text_options(&model),
+            text: self.text_options(),
             model,
             reasoning,
             max_output_tokens: request.max_tokens,
@@ -576,7 +572,7 @@ impl ResponsesProvider {
             parallel_tool_calls: false,
             store: false,
             include: self.reasoning_include(&model, false),
-            text: self.text_options(&model),
+            text: self.text_options(),
             model,
             // ToolCompletionRequest has no per-call effort surface.
             reasoning: None,
@@ -1416,22 +1412,15 @@ mod tests {
     }
 
     #[test]
-    fn verbosity_is_only_sent_on_the_supported_openai_route() {
-        let mut config = local_provider_config();
-        config.base_url = "https://api.openai.com/v1".into();
-        let provider = ResponsesProvider::from_config(config);
-        for (model, verbosity) in [
-            ("gpt-5.6-luna", serde_json::json!("low")),
-            ("gpt-4.1-mini", Value::Null),
-            ("gpt-5-chat-latest", Value::Null),
-        ] {
-            let request = CompletionRequest {
-                model: Some(model.into()),
-                ..empty_completion_request()
-            };
-            let body = serde_json::to_value(provider.build_request(&request, true)).unwrap();
+    fn low_verbosity_is_sent_where_the_model_is_asked_for_short_replies() {
+        for (asked, verbosity) in [(true, serde_json::json!("low")), (false, Value::Null)] {
+            let provider =
+                ResponsesProvider::from_config(local_provider_config().with_short_replies(asked));
+            let body =
+                serde_json::to_value(provider.build_request(&empty_completion_request(), true))
+                    .unwrap();
             assert_eq!(body["text"]["verbosity"], verbosity);
-            assert_eq!(body.get("text").is_some(), !verbosity.is_null());
+            assert_eq!(body.get("text").is_some(), asked);
         }
     }
 

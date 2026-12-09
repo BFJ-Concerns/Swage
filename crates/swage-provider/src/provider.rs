@@ -274,6 +274,9 @@ pub struct ProviderConfig {
     /// Whether the model takes reasoning a step supplied on an assistant
     /// message; where it does not, the adapter leaves it out.
     accepts_supplied_reasoning: bool,
+    /// Whether requests ask the model for short replies, as the model's
+    /// configuration answers it.
+    pub(crate) asks_for_short_replies: bool,
 }
 
 impl ProviderConfig {
@@ -290,6 +293,7 @@ impl ProviderConfig {
             provider_id: None,
             reasoning_replay: None,
             accepts_supplied_reasoning: false,
+            asks_for_short_replies: false,
         }
     }
 
@@ -302,6 +306,7 @@ impl ProviderConfig {
             provider_id: None,
             reasoning_replay: None,
             accepts_supplied_reasoning: false,
+            asks_for_short_replies: false,
         }
     }
 
@@ -328,6 +333,14 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_supplied_reasoning(mut self, accepted: bool) -> Self {
         self.accepts_supplied_reasoning = accepted;
+        self
+    }
+
+    /// Set whether requests ask the model for short replies, as the
+    /// model's configuration answers it.
+    #[must_use]
+    pub fn with_short_replies(mut self, asked: bool) -> Self {
+        self.asks_for_short_replies = asked;
         self
     }
 
@@ -444,33 +457,15 @@ impl
             provider: format!("environment variable '{api_key_env}' is not set"),
         })?;
 
-        // Derive the provider base URL from the configured protocol.
-        let base_url = provider
-            .base_url
-            .clone()
-            .unwrap_or_else(|| default_base_url(provider.protocol.clone()).to_owned());
-
         Ok(Self {
             api_key: Some(api_key.into()),
             model: model.model_id.clone(),
-            base_url,
+            base_url: provider.request_base_url().to_owned(),
             provider_id: Some(model.provider_id.clone()),
             reasoning_replay: model.capabilities.reasoning_replay,
             accepts_supplied_reasoning: model.accepts_supplied_reasoning(&provider.protocol).answer,
+            asks_for_short_replies: model.asks_for_short_replies(provider).answer,
         })
-    }
-}
-
-fn default_base_url(protocol: swage_config::Protocol) -> &'static str {
-    match protocol {
-        swage_config::Protocol::OpenAi | swage_config::Protocol::OpenAiResponses => {
-            "https://api.openai.com/v1"
-        }
-        swage_config::Protocol::Anthropic => "https://api.anthropic.com",
-        swage_config::Protocol::Google => "https://generativelanguage.googleapis.com",
-        swage_config::Protocol::OpenRouter => "https://openrouter.ai/api/v1",
-        // Harness-backed providers never construct ProviderConfig.
-        swage_config::Protocol::Codex | swage_config::Protocol::Plugin => "",
     }
 }
 
@@ -1013,6 +1008,26 @@ mod tests {
         assert_eq!(cfg.api_key.as_deref(), Some("test-key-value"));
         assert_eq!(cfg.model, "claude-sonnet");
         assert_eq!(cfg.base_url, "http://127.0.0.1:11434/v1");
+        assert!(!cfg.asks_for_short_replies);
+
+        // A missing Base URL is the address a turn's requests go to, and the
+        // model is asked for short replies as its catalogue answer says.
+        let openai = swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAiResponses,
+            base_url: None,
+            ..provider.clone()
+        };
+        let gpt = swage_config::ModelEndpointConfig {
+            model_id: "gpt-5".into(),
+            ..model.clone()
+        };
+        let cfg = ProviderConfig::try_from((&openai, &gpt)).unwrap();
+        assert_eq!(cfg.base_url, openai.request_base_url());
+        assert_eq!(
+            cfg.asks_for_short_replies,
+            gpt.asks_for_short_replies(&openai).answer
+        );
+        assert!(cfg.asks_for_short_replies);
 
         unsafe { std::env::remove_var("TEVIK_TEST_API_KEY_XYZ") };
     }

@@ -304,6 +304,54 @@ async fn run_command_streams_response_from_argument_prompt() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "hello cli\n");
 }
 
+/// A machine with no certificate store still runs a prompt through a
+/// plain-HTTP gateway, and an HTTPS one fails with the cause in words.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn run_command_works_without_a_certificate_store() {
+    let addr = start_test_server(
+        MockProvider::new(vec![
+            StreamChunk::Delta {
+                content: "no store".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]),
+        None,
+    )
+    .await;
+    let root = crate::support::scratch_tempdir();
+    let ca_dir = root.path().join("empty-ca");
+    std::fs::create_dir(&ca_dir).unwrap();
+    let run = |url: &str| {
+        Command::new(env!("CARGO_BIN_EXE_swage"))
+            .args(["run", "--url", url, "Say hello"])
+            .env("SWAGE_HOME", root.path())
+            .env("SSL_CERT_DIR", &ca_dir)
+            .env("SSL_CERT_FILE", ca_dir.join("no-certificates.pem"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("run command should execute")
+    };
+
+    let output = run(&format!("http://{addr}"));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "no store\n");
+
+    let output = run(&format!("https://{addr}"));
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Cannot make a client for the gateway") && !stderr.contains("panicked"),
+        "{stderr}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn run_command_reads_prompt_from_stdin() {
     let addr = start_test_server(

@@ -277,6 +277,8 @@ All notable changes to Swage are documented in this file.
   `GET /api/plugins` show plugins with no active revision, including their
   saved history.
 
+- Every GPT model from GPT-5 on, other than the chat-tuned ones, is asked for short replies on OpenAI's own Responses endpoint, dated snapshots and newer models included, where only four named models were. A model's `short_replies` capability sets it either way.
+- On a machine with no certificate store, `swage run` reaches a plain-HTTP gateway, and model discovery in Settings and a plugin provider's model listing reach a plain-HTTP address, as they do elsewhere; an HTTPS address fails with the cause in words where discovery used to panic and `swage run` said only "builder error". A turn to a plain-HTTP provider works on such a machine too.
 - Failed workflow workers count their reported tokens against the run's
   budget, including when worktree completion fails. Workers that fail
   before calling a provider leave the budget complete.
