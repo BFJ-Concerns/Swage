@@ -255,6 +255,31 @@ async fn every_turn_a_queued_batch_ends_in_is_told_to_the_end_hook() {
         assert_eq!(turns.len(), 2, "{batch:?}: {turns:?}");
         let told = told_end(&state).await;
         assert_eq!(told.len(), 2, "{batch:?}: {told:?}");
+        // What the record says of each telling names the turn it told of.
+        let recorded: Vec<(serde_json::Value, String)> = state
+            .storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.event_kind == "plugin_hook_answer_unused"
+                    && event.metadata["point"] == "turn_end"
+            })
+            .map(|event| {
+                (
+                    event.metadata["turn_id"].clone(),
+                    event.metadata["problem"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        for (turn_id, problem) in &recorded {
+            let named = turn_id.as_str().expect("the record names a turn");
+            assert!(
+                problem.contains(&format!("ended {named} ")),
+                "{batch:?}: recorded against {named}, told {problem}"
+            );
+        }
         for turn in &turns {
             assert!(turn.state.is_terminal(), "{batch:?}: {turn:?}");
             let expected = format!(

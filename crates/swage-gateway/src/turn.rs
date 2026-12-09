@@ -962,11 +962,18 @@ async fn coordinate_turn(
             .await,
         )
         .await?;
-        // A refused message's own turn has ended; this turn's end hooks
-        // are told of it as of any other.
-        if let (Some(refused_turn), TurnEnd::Pending(hooks)) = (refused_turn, &*pending_turn_end) {
-            let final_state = recorded_ending(state, refused_turn).await;
-            observe_turn_end(hooks, session_id, refused_turn, final_state).await;
+        // A refused message's own turn has ended. Its end hooks are resolved
+        // for that turn, under the graph this one serves, so what they record
+        // names the turn they were told of.
+        if let Some(refused_turn) = refused_turn {
+            tell_turn_end(
+                state,
+                session_id,
+                refused_turn,
+                Some(Arc::clone(&active_graph)),
+                workflow_run_id,
+            )
+            .await;
         }
     }
     let inbound = match turn_refusal {
