@@ -71,12 +71,17 @@ describe("PluginsPanel", () => {
       revisions: [...inactive.revisions, { ...initial.revisions[0], revision: 2, version: "2.0.0" }],
     });
 
+    // The panel reads the list again after each change, so the list follows the gateway's answers.
+    let current = inactive;
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
-      if (url === "/api/plugins" && options?.method === "POST") return jsonResponse(installed);
-      if (url === "/api/plugins/echo/enablement") {
-        return jsonResponse({ ...installed, enabled_for_install: true, description: "Enabled by the gateway." });
+      if (url === "/api/plugins" && options?.method === "POST") {
+        current = installed;
+      } else if (url === "/api/plugins/echo/enablement") {
+        current = { ...installed, enabled_for_install: true, description: "Enabled by the gateway." };
+      } else {
+        return jsonResponse({ plugins: [current] });
       }
-      return jsonResponse({ plugins: [inactive] });
+      return jsonResponse(current);
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     const detail = () => document.querySelector('[aria-label="echo details"]');
