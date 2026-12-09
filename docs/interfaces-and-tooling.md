@@ -170,6 +170,20 @@ ran in. An entry with returned content shows it under **What it returned**.
 The configuration, variant selection and assembly sections follow the audit
 record.
 
+The local audit store can keep a single copy of each base64 data URL
+payload of at least 4 KiB, measured before base64 encoding, across events
+and conversations. It does this for the events Swage's own services
+record, such as each step of a turn. Events the database records itself
+when a record is written or changes state — a turn, approval, remembered
+answer, scheduled run, tool call, delivery or inbound channel message —
+keep their metadata whole, so an image in a tool result is stored there in
+full. An event is also kept whole when taking a payload out would leave its
+remaining text spelling a registered secret. Swage masks registered secrets
+in the metadata before storing it and restores the URLs when it serves the
+audit record. Deleting a conversation removes its audit events and any payloads
+those events held exclusively. Archived conversations retain their audit
+records.
+
 Each configuration change entry names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting
 of one provider or model appears under it — for example,
@@ -1373,9 +1387,19 @@ session's tools; `model`, to ask for a model completion with
 `swage.complete`; `context`, to compose a turn's context; `run_turn`, for a
 plugin that provides a slot, to run one agent turn with `swage.runTurn`), the secrets it
 holds and, optionally, the function it is a variant of. The host for slot
-and hook handlers refuses `swage.callTool` even with the `tools` grant. Each install is a new revision under the data root's `plugins/`
-directory; the revision serving now, every earlier one, and the install and
-enablement events are in the audit trail.
+and hook handlers refuses `swage.callTool` even with the `tools` grant.
+
+Each install takes the next revision number after the highest saved revision
+for that plugin name. The gateway copies the package to a fresh directory
+under the data root's `plugins/` directory. If the copy, load or revision
+write fails, the gateway tries to remove the attempted copy and never writes
+into an existing package. Install and enablement events are in the audit
+trail, and an install event names the directory the revision runs from.
+
+**Settings → Plugins** and `GET /api/plugins` list each plugin's saved
+history. A plugin with no active revision is marked **No active revision**.
+It serves nothing, and its enablement choices still apply when you install a
+package with the same name.
 
 A script plugin runs in a V8 isolate of its own inside the gateway,
 with its own heap and execution-time limits and no ambient access: it
@@ -1443,9 +1467,11 @@ the tool.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at
-startup once per shipped version. Startup keeps a custom active revision
-when that shipped version is already installed. Installing a new shipped
-version makes it active and preserves the existing enablement choice. A shipped plugin is governed,
+startup once per shipped version. Any saved revision of that shipped
+version counts as installed, including an inactive one. Startup keeps the
+custom active revision when that shipped version is already recorded. A
+new shipped version becomes active and preserves the existing enablement
+choice. A shipped plugin is governed,
 presented and invoked exactly as an installed one; its `provenance`
 (`shipped` rather than `installed`, on the plugin and on each revision) is
 the one thing that tells them apart in Settings → Plugins. Three ship now:
@@ -1509,6 +1535,43 @@ swage.provide.tool("echo", async (params, context) => {
   return { echoed: params.text };
 });
 ```
+
+#### Conversation position
+
+A conversation's tools, slot bodies, graph steps and hooks receive
+`context.conversationPosition` in their handler context. Process tools read
+the same field in the `invoke` message's `context`. It needs no host grant.
+The gateway reads the selected branch's stored history once at turn start.
+Every handler in that turn sees the same counts, including after a hook,
+step or context program rewrites messages, or a compaction changes what
+the model sees.
+
+- `priorAssistantReplies` counts earlier assistant messages retained as
+  replies on the branch, including replies represented by a summary in
+  model context. Zero means this turn is attempting the branch's first
+  reply. A stored partial reply or an empty assistant row that holds a
+  turn's tool effects counts as a reply. Individual tool rounds, delivered
+  material and messages kept only for the transcript do not count.
+- `priorCompactedTurns` counts earlier turns retained in the branch history
+  whose recorded history compaction removed at least one message. A turn
+  counts once even if it compacted several times. Zero means there is no
+  recorded history compaction on the retained prefix. The count describes
+  earlier turns, so compaction during the current turn leaves it unchanged.
+
+Editing a request or using **Ask again** starts a turn on a branch cut just
+before that request. The counts follow the copied prefix, including its
+compactions. The old reply and its turn's compaction, along with any later
+turns on the source thread, are outside the prefix. **Retry** on a failed
+turn resends on the same branch, so any stored partial reply stays in the
+count. A reply control sees the position before the turn that wrote its
+target reply, even if later
+replies exist. If the reply has no associated turn, the control counts
+history before the reply itself. A control that requests `fresh_reply`
+starts a turn that takes its own snapshot from the new branch before
+answering the request again.
+
+The field is absent for provider adapters, curation passes and other calls
+outside a conversation turn or reply control.
 
 #### Declared secrets
 

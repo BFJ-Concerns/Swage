@@ -35,6 +35,7 @@ fn typescript_bindings_are_regenerated() {
         PluginHandlerContext, ReplyControlInput, SuccessionSummary,
     };
     PluginHandlerContext::export_all(&cfg).expect("export plugin handler context");
+    plugin::PluginProcessCallContext::export_all(&cfg).expect("export plugin process context");
     ReplyControlInput::export_all(&cfg).expect("export reply control input");
     PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
     PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");

@@ -808,6 +808,16 @@ pub trait MessageStore: Send + Sync {
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
 
+    /// Count the retained history before a turn on this thread. For a
+    /// historical reply, cut before the first message of its turn (or the
+    /// reply itself if it has no turn).
+    async fn conversation_position(
+        &self,
+        thread_id: Uuid,
+        current_turn_id: Option<Uuid>,
+        reply_position: Option<i32>,
+    ) -> Result<swage_protocol::plugin::ConversationPosition, StorageError>;
+
     /// Fetch the most recent message in a session, across all its threads.
     ///
     /// Used for conversation summaries. Returns `None` if the session has
@@ -3180,6 +3190,15 @@ mod tests {
 
     #[async_trait]
     impl MessageStore for StubStorage {
+        async fn conversation_position(
+            &self,
+            _thread_id: Uuid,
+            _current_turn_id: Option<Uuid>,
+            _reply_position: Option<i32>,
+        ) -> Result<swage_protocol::plugin::ConversationPosition, StorageError> {
+            unimplemented!()
+        }
+
         async fn create_message(&self, _: NewMessage) -> Result<Message, StorageError> {
             unimplemented!()
         }

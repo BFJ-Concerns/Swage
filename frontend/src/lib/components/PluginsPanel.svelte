@@ -142,8 +142,15 @@
     return "A script in its own isolate";
   }
 
+  function revisionLabel(plugin: PluginSummary): string {
+    const label = plugin.service.state === "inactive" ? "last saved revision" : "revision";
+    return `v${plugin.version} · ${label} ${plugin.revision}`;
+  }
+
   function serviceLabel(plugin: PluginSummary): string {
     switch (plugin.service.state) {
+      case "inactive":
+        return "No active revision";
       case "serving":
         return "Serving";
       case "terminated":
@@ -197,7 +204,7 @@
             onclick={() => (selectedName = plugin.name)}
           >
             <span class="item-name">{plugin.name}</span>
-            <span class="meta">v{plugin.version} · revision {plugin.revision} · {provenanceLabel(plugin)}</span>
+            <span class="meta">{revisionLabel(plugin)} · {provenanceLabel(plugin)}</span>
             <span class="meta" class:warn={plugin.service.state !== "serving"}>{serviceLabel(plugin)}</span>
             {#if plugin.description}<span class="description">{plugin.description}</span>{/if}
           </button>
@@ -208,7 +215,7 @@
         <article class="catalogue-detail" aria-label={`${selected.name} details`}>
           <header>
             <div>
-              <p class="meta">v{selected.version} · revision {selected.revision}</p>
+              <p class="meta">{revisionLabel(selected)}</p>
               <h2>{selected.name}</h2>
             </div>
           </header>
@@ -247,7 +254,7 @@
           <dl>
             <div><dt>Description</dt><dd>{selected.description || "Not provided"}</dd></div>
             <div><dt>Provenance</dt><dd>{provenanceLabel(selected)}</dd></div>
-            <div><dt>Runs as</dt><dd>{runsAs(selected)}</dd></div>
+            {#if selected.profile}<div><dt>Runs as</dt><dd>{runsAs(selected)}</dd></div>{/if}
             <div><dt>Service</dt><dd>{serviceLabel(selected)}</dd></div>
             <div>
               <dt>Tools</dt>

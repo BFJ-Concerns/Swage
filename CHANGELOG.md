@@ -6,6 +6,17 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Conversation plugins can read `context.conversationPosition` in tools,
+  slots, graph steps, hooks and reply controls. It counts earlier assistant
+  replies and turns with recorded history compaction on the selected branch.
+
+- The local audit store keeps one copy of each large inline base64 payload
+  in the events Swage's services record, such as each step of a turn (events
+  the database records on a state change keep theirs whole, as does an event
+  whose text would spell a registered secret once a payload is taken out),
+  returns the full metadata in the audit API, and removes a payload when its
+  last event is deleted.
+
 - Plugins can declare settings that vary by catalogue model. Settings →
   Plugins and the `plugin_settings` tool edit the section defaults and
   individual model overrides, and isolate handlers receive the values for
@@ -223,6 +234,11 @@ All notable changes to Swage are documented in this file.
 - The conversation socket's `cancel` frame; clients stop a turn through `POST /api/conversations/{id}/cancel`.
 
 ### Fixed
+
+- Plugin installs use saved revision history to choose the next number and
+  preserve existing packages if an install fails. Settings → Plugins and
+  `GET /api/plugins` show plugins with no active revision, including their
+  saved history.
 
 - Failed workflow workers count their reported tokens against the run's
   budget, including when worktree completion fails. Workers that fail

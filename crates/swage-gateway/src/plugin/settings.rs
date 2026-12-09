@@ -10,7 +10,7 @@ use swage_protocol::client::plugin::{
 };
 use swage_storage::PluginSettingsRecord;
 
-use super::{InstalledPlugin, PluginService, PluginServiceError};
+use super::{ActivePlugin, InstalledPlugin, PluginService, PluginServiceError};
 use crate::config_change::{ConfigChange, ConfigChangeCaller, config_change_event};
 use crate::state::AppState;
 
@@ -75,13 +75,13 @@ pub(super) fn load_saved(plugin: &mut InstalledPlugin, row: &PluginSettingsRecor
 }
 
 fn section<'a>(
-    plugin: &'a InstalledPlugin,
+    active: &'a ActivePlugin,
     name: &str,
 ) -> Result<&'a PluginSettingsSection, PluginServiceError> {
-    plugin.settings_section(name).ok_or_else(|| {
+    active.settings_section(name).ok_or_else(|| {
         PluginServiceError::Refused(format!(
             "plugin '{}' declares no settings section '{name}'",
-            plugin.manifest.name,
+            active.manifest.name,
         ))
     })
 }
@@ -116,11 +116,12 @@ fn target<'a>(
 
 fn read_values(
     plugin: &InstalledPlugin,
+    active: &ActivePlugin,
     section: &PluginSettingsSection,
     target: Target<'_>,
 ) -> PluginSettingsSectionValues {
     PluginSettingsSectionValues {
-        revision: plugin.active.revision,
+        revision: active.record.revision,
         values: plugin
             .saved_settings
             .resolve(section, target.map(|(_, key)| key)),
@@ -174,8 +175,9 @@ impl PluginService {
             let plugin = installed
                 .get(name)
                 .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-            let declared = section(plugin, section_name)?;
-            read_values(plugin, declared, target(declared, selection)?)
+            let active = plugin.require_active()?;
+            let declared = section(active, section_name)?;
+            read_values(plugin, active, declared, target(declared, selection)?)
         };
         self.check_setting_secrets(&values.values).await?;
         Ok(values)
@@ -217,15 +219,16 @@ impl PluginService {
             let plugin = installed
                 .get(name)
                 .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-            if request.revision != plugin.active.revision {
+            let active = plugin.require_active()?;
+            if request.revision != active.record.revision {
                 return Err(PluginServiceError::Stale(format!(
                     "plugin '{name}' is now at revision {}; these settings were edited for revision {}. Reload them and save again",
-                    plugin.active.revision, request.revision
+                    active.record.revision, request.revision
                 )));
             }
-            let declared = section(plugin, section_name)?;
+            let declared = section(active, section_name)?;
             let target = target(declared, selection)?;
-            let current = read_values(plugin, declared, target);
+            let current = read_values(plugin, active, declared, target);
             let prior_origin = match current.overridden {
                 Some(true) => "override",
                 Some(false) => "defaults",

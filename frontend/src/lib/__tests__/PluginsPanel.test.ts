@@ -54,6 +54,54 @@ describe("PluginsPanel", () => {
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("gateway unavailable");
   });
 
+  it("shows inactive history and applies enablement to the reinstalled package", async () => {
+    const initial = plugin("echo");
+    const inactive = plugin("echo", {
+      service: { state: "inactive" },
+      profile: null,
+      provides: { tools: [] },
+      grants: [],
+      revisions: initial.revisions.map((revision) => ({ ...revision, active: false })),
+    });
+    const installed = plugin("echo", {
+      version: "2.0.0",
+      revision: 2,
+      revisions: [...inactive.revisions, { ...initial.revisions[0], revision: 2, version: "2.0.0" }],
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
+      if (url === "/api/plugins" && options?.method === "POST") return jsonResponse(installed);
+      if (url === "/api/plugins/echo/enablement") {
+        return jsonResponse({ ...installed, enabled_for_install: true, description: "Enabled by the gateway." });
+      }
+      return jsonResponse({ plugins: [inactive] });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const detail = () => document.querySelector('[aria-label="echo details"]');
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("No active revision"));
+    expect(detail()?.textContent).toContain("last saved revision 1");
+    expect(detail()?.textContent).toContain("from /src/plugin");
+    expect(detail()?.querySelector(".active")).toBeNull();
+    expect(detail()?.textContent).not.toContain("Runs as");
+
+    const form = document.querySelector<HTMLFormElement>('form[aria-label="Install a plugin"]')!;
+    const input = form.querySelector("input")!;
+    input.value = "/src/updated-plugin";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("v2.0.0 · revision 2"));
+    expect(detail()?.querySelector(".active")?.textContent).toBe("Active");
+    detail()?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/plugins/echo/enablement",
+      expect.objectContaining({ method: "PUT" }),
+    ));
+    const enablementCall = fetchSpy.mock.calls.find(([url]) => url === "/api/plugins/echo/enablement")!;
+    expect(JSON.parse(String(enablementCall[1]?.body))).toMatchObject({ enabled: true });
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("Enabled by the gateway."));
+    expect(detail()?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true);
+  });
+
   it("lists plugins with what each provides and where it is enabled", async () => {
     const echo = plugin("echo", {
       secrets: [{ name: "api_key", description: "The upstream key." }],

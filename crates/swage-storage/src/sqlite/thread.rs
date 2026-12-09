@@ -597,6 +597,17 @@ impl ThreadStore for SqliteStorage {
                             failure_message,
                         ],
                     )?;
+                    // A retained turn keeps its compaction fact whether or
+                    // not its reply, or every input of a batched request,
+                    // survives the cut: the fact belongs to the turn record
+                    // copied here, and the history it compacted precedes
+                    // the turn's first input, so it is in the prefix.
+                    tx.execute(
+                        "UPDATE turns SET history_compacted =
+                            (SELECT history_compacted FROM turns WHERE id = ?1)
+                         WHERE id = ?2",
+                        params![original_turn_id, &child_turn_id],
+                    )?;
 
                     // A reply anchors its tool rounds. A reply-less turn can
                     // also contribute rounds if its ending predates the cut.
@@ -1216,6 +1227,73 @@ mod tests {
             child_turns[0].failure_message.as_deref(),
             Some("the provider's stream broke")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_that_keeps_only_a_turns_request_keeps_its_compaction() {
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: parent.id,
+                agent_id: "agent-1".into(),
+                state: TurnState::Completed,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let request = storage
+            .create_message(NewMessage {
+                thread_id: parent.id,
+                attachments: Vec::new(),
+                turn_id: Some(turn.id),
+                role: Role::User,
+                origin: crate::model::MessageOrigin::User,
+                delivered: false,
+                content: "ask".into(),
+                position: 0,
+                agent_id: "agent-1".into(),
+            })
+            .await
+            .unwrap();
+        storage
+            .create_message(NewMessage {
+                thread_id: parent.id,
+                attachments: Vec::new(),
+                turn_id: Some(turn.id),
+                role: Role::Assistant,
+                origin: crate::model::MessageOrigin::Assistant,
+                delivered: false,
+                content: "answer".into(),
+                position: 1,
+                agent_id: "agent-1".into(),
+            })
+            .await
+            .unwrap();
+        crate::store::ContextSnapshotStore::store_snapshot(
+            &storage,
+            turn.id,
+            &serde_json::json!({
+                "compaction_applied": [{ "element": "history", "messages_removed": 3 }]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let branch = storage
+            .create_branch(parent.id, request.id, false)
+            .await
+            .unwrap();
+        let position = storage
+            .conversation_position(branch.child_thread_id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(position.prior_assistant_replies, 0);
+        assert_eq!(position.prior_compacted_turns, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

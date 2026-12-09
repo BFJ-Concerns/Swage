@@ -2596,6 +2596,7 @@ mod tests {
                 agent_id: "agent-a".into(),
                 call_id: None,
                 working_directory: "/work".into(),
+                conversation_position: None,
                 reply_request: None,
             },
         );

@@ -1082,6 +1082,7 @@ mod tests {
             agent_id: "agent-1".into(),
             call_id: Some("call-1".into()),
             working_directory: "/work".into(),
+            conversation_position: None,
             reply_request: None,
         }
     }

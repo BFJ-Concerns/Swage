@@ -214,7 +214,7 @@ pub struct StartedReply {
 }
 
 /// What a plugin provides, by kind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS, JsonSchema)]
 pub struct PluginProvides {
     pub tools: Vec<ProvidedTool>,
     /// Model provider adapters, by the name declared in the package.
@@ -306,10 +306,12 @@ pub struct PluginRevision {
     pub active: bool,
 }
 
-/// Whether the plugin's isolate is up.
+/// Whether an installed plugin has a revision available to serve calls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum PluginServiceState {
+    /// The plugin has saved revisions but none is active.
+    Inactive,
     /// The isolate serves calls — or, for a process plugin, the gateway
     /// starts a session's process on its first call.
     Serving,
@@ -326,8 +328,9 @@ pub enum PluginServiceState {
 pub struct PluginSummary {
     pub name: String,
     pub description: String,
-    /// The active revision's version.
+    /// The version of the active revision, or the latest saved revision.
     pub version: String,
+    /// The active revision number, or the highest saved revision number.
     pub revision: u32,
     pub provides: PluginProvides,
     /// The host grants the plugin asks for.
@@ -336,7 +339,7 @@ pub struct PluginSummary {
     /// Experimentation locations for the functions this package shares.
     /// Each entry names one independently selected function.
     pub variant_of: Vec<String>,
-    /// The active revision's provenance.
+    /// The provenance of the revision described by `revision`.
     pub provenance: PluginProvenance,
     /// Every recorded revision, oldest first.
     pub revisions: Vec<PluginRevision>,
@@ -349,7 +352,8 @@ pub struct PluginSummary {
     pub service: PluginServiceState,
     /// How the plugin runs: `isolate` (a script in a V8 isolate the kernel
     /// builds) or `process` (a process the gateway brokers per session).
-    pub profile: String,
+    /// Null when no revision is active.
+    pub profile: Option<String>,
     /// For a process plugin, the sessions with a process serving now.
     pub sessions: Vec<String>,
 }
