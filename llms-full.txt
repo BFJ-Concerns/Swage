@@ -192,21 +192,39 @@ Effort resolves through a three-step fallback:
 1. **Per-turn override** — an explicit `effort_override` passed by the
    caller (workflow dispatches, delegated turns).
 2. **Session metadata** — set at session creation via the `effort` field
-   of `CreateConversationRequest`. Stored in the session's metadata JSON
+   of `CreateConversationRequest` (in the web UI, the draft composer's
+   **Effort** menu, shown only while no conversation is open; its empty
+   option, **Model's default**, sends none). Stored in the session's metadata JSON
    and read back on each turn.
-3. **Model default** — `default_effort` on the model's catalogue entry
-   (`ModelEndpointConfig` in config, `ModelSettings` on the wire). When
-   set, every turn using that model inherits the default unless
+3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
+   the row's own `default_effort` (`ModelEndpointConfig` in config,
+   `ModelSettings` on the wire), else the listing's
+   `listed.default_effort`. Every turn using that model inherits it unless
    overridden above.
 
 When none of these supplies a value, the turn sends no effort control.
 
 When direct conversation creation omits `effort`, it stores the model's
-current `default_effort` in session metadata if set. The saved value takes
+current default effort in force (own, else listed) in session metadata if
+there is one. The saved value takes
 precedence over later changes to the model default.
 
-Settings → Providers exposes **Default effort** on each model entry, with
-all seven levels plus "No effort". It sets the catalogue's `default_effort`.
+Settings → Providers shows **Default effort** on a model row only where
+`SettingsResponse.model_effort_levels[<key>]` is non-empty or the row has
+its own `default_effort`. The options are those levels
+(`served_effort(protocol).levels_served_as_asked()`), a first option that
+clears the row's value (labelled `From listing (<level>)` where the
+listing declares a default, else `No effort`), and the row's own value as a
+disabled `(unavailable)` option when it is not among the levels. It sets
+the row's `default_effort`.
+
+A default effort is sent only where the model is served a control; over
+`None` it is sent as none and the turn's record says so. Load validation
+refuses `default_effort` only where `owner_effort` (the row's own
+`capabilities.effort`, as its protocol carries it) is `None`. A Settings
+save or `model_provider` update that sets or changes `default_effort` on a
+row whose `served_effort` is `None` is refused
+(`unserved_new_default_efforts`); an unchanged one is kept.
 
 Config example:
 
@@ -219,15 +237,18 @@ default_effort = "high"
 
 ### Resolution
 
-Each model declares an `EffortCapability` — either through the catalogue
-entry's `capabilities.effort` field (config or wire), or through the
-provider adapter's built-in declaration for models it serves. Three
-capability shapes:
+A model's `EffortCapability` is `ModelEndpointConfig::served_effort`:
+`declared_effort` (the row's `capabilities.effort`, else the listing's
+`listed.effort`) where the protocol carries it (`Protocol::carries_effort`),
+`None` where a declaration exists that it cannot carry, and the adapter's
+documented declaration (`documented_effort_capability`) where neither
+declares one. Four capability shapes (`control` on the wire):
 
 | Shape | Fields | Behaviour |
 |---|---|---|
 | `Levels` | `levels: [Effort]`, `can_disable: bool` | The control takes named levels from a fixed set. `can_disable` governs whether `off` sends the model's own disable or clamps to the lowest supported level. |
 | `Budget` | `min_tokens: u32`, `max_tokens: u32`, `can_disable: bool` | The control takes a numeric thinking budget. The six non-off levels spread monotonically across the declared range. |
+| `Switch` | — | Reasoning only on or off: `off` resolves to `Disabled`, every other level to `Enabled` with a note that no level was sent. Carried only by `openai`/`openrouter` with `effort_parameters.switch` set (own, else listed). |
 | `None` | — | No effort control; every intent is omitted from the request. |
 
 `resolve_effort` (`swage-core/src/effort.rs`) is the single resolution
@@ -258,8 +279,8 @@ The built-in adapters declare:
 | Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens; `can_disable: true`. Non-Flash Google models return `None`. |
 | Codex | Levels: `low`, `medium`, `high`, `xhigh`; `can_disable: false` (GPT-5.x models only; others return `None`) |
 
-A catalogue entry's `capabilities.effort` overrides the adapter's
-declaration for that model.
+A catalogue entry's `capabilities.effort` overrides the listing's and the
+adapter's declaration for that model.
 
 ### Audit trail
 
@@ -1092,6 +1113,9 @@ own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
 `turn.short_replies_default` (the short-replies answer for a model with no
 `short_replies` of its own; see
 [Short replies](interfaces-and-tooling.md#short-replies)),
+`turn.recent_result_images` (how many of the newest tool-result images a
+model that reads images is sent as images; see
+[Images in tool results](interfaces-and-tooling.md#images-in-tool-results)),
 `browser.snapshot_priority` (which subtrees an over-limit browser snapshot
 elides last) and `prompts.delivered_material_frame`
 (the frame around material another conversation wrote — a delegated agent's
@@ -1184,6 +1208,11 @@ way. A drawn answer is written into the turn's configuration for each model
 with no `short_replies` of its own
 (`turn::configuration::with_drawn_short_replies`), so the turn's provider is
 built with it; a model's own `short_replies` overrides it.
+`turn.recent_result_images` offers only `authored`
+(`swage_core::AUTHORED_RECENT_RESULT_IMAGES`, 3) and binds the same way. It
+is drawn only where `turn::configuration::recent_result_images_drawn` holds:
+the session model reads images and `[tools] recent_result_images` is unset,
+which overrides it.
 `browser.snapshot_priority` offers `page-outline` (default: subtrees holding
 a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved
@@ -1512,12 +1541,17 @@ Memory tab with that page selected. The `scope` parameter identifies
 whether the page belongs to the general memory or a specific topic;
 a reference alone does not identify a page across scopes.
 
-The curator cites a fact's source as `(conversation <uuid>, message <n>)`,
-`<n>` being the message's `position` (`transcript_brief` in
-`memory_curation.rs`). The Memory tab renders each citation in a page body
-as a link to `/conversations/<uuid>#message-<n>`. The conversation view
-gives each message of the conversation's root thread the id
-`message-<position>` (none while a branch is the active thread), scrolls a
+The curator cites a fact's source as `(conversation <uuid>, message <n>)`
+for a message on the conversation's root thread and as
+`(conversation <uuid>, branch <thread-uuid>, message <n>)` for a message on
+a branch, `<n>` being the message's `position` and `<thread-uuid>` the
+branch's thread id (`transcript_brief` in `memory_curation.rs`). The Memory
+tab renders each citation in a page body as a link: to
+`/conversations/<uuid>#message-<n>` for the root thread, and to
+`/conversations/<uuid>?branch=<thread-uuid>#branch-<thread-uuid>-message-<n>`
+for a branch. The conversation view opens the thread `?branch=` names, gives
+each message of the active thread the id `message-<position>` on the root
+thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
 fragment's message into view on load and outlines it.
 
 ## Operator history
@@ -2937,7 +2971,10 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     step, the body's visit is a `turn_graph_step` (`record_body_visit`):
     `implementation` is what served, `fallback` why the filler did not,
     `input` the `CuratorInput`, and `result` the `CuratorOutput` or
-    `failure` the reason, a throw or a contradicted answer included.
+    `failure` the reason, a throw or a contradicted answer included. A
+    revision with no live curator step (`curator` omitted, where only an
+    instruction pass runs) records no `turn_graph_step` for the body;
+    its `memory_curated` event is the pass's only record of what served.
 
   `StepFailurePlan` binds the caller's choices to a captured graph
   revision. It accepts the IDs of live added steps and rejects body and
@@ -3289,8 +3326,9 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   `{data}` entry is decoded (and loses `data`); a `{path}` entry is
   resolved once by `resolve_context_path`, the file tools' resolver, so the
   call's working directory, allowed and attached paths, tool output and
-  private places decide it exactly as for `file_read`, and read as a
-  regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote device
+  private places decide it exactly as for `file_read` (no tool grant is
+  consulted: a session without `file_read` still has the image read), and
+  read as a regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote device
   (`remote_device`) reads no named path: the entry is marked, as the file
   is on the device. `ResultImage::check` sniffs the bytes
   (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB), the copy is
@@ -3324,8 +3362,9 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   the escaped quotes of an envelope's preview). A result
   replayed as `REDACTED_SECRET` carries no images, and an image whose path
   now holds a registered secret is left out.
-- In the main agent loop only (not turn-graph tool steps or plugin slot
-  calls), `Agent::carry_recent_result_images` runs on the assembled context
+- In the main agent loop only (a turn-graph tool step returns its result
+  as text; a slot or hook handler's `swage.callTool` is refused by
+  `SlotHost`), `Agent::carry_recent_result_images` runs on the assembled context
   before the compaction threshold check (where `AgentConfig.reads_images` is
   false — `turn_reads_images`, the routed model answering no — the context
   is measured as `ChatMessage::without_images` instead), and in `consume_provider_stream`
@@ -3434,6 +3473,39 @@ inactive, including settings, secret bindings and reply control calls. An
 install of the same name activates a new revision using the saved enablement
 choices.
 
+`DELETE /api/plugins/{name}` (`handlers::plugins::remove_plugin` →
+`PluginService::remove`) answers 204; 404 for a name not installed; 422
+where any saved revision's provenance is `shipped`. One storage transaction
+(`remove_plugin`, `swage-storage/src/sqlite/plugin.rs`) deactivates the
+active revision, marks the newest revision `removed`, deletes the name's
+rows in `plugin_enablement`, `plugin_secret_grants` and `plugin_settings`,
+and writes a `plugin_removed` audit event (no session; metadata `revision`,
+`source: "operator_http"`, `prior_state` `{enablement, settings,
+secret_bindings}` as they stood, `new_state` with each list empty;
+registered secret values masked, refreshed first so a file-backed secret's
+current value is masked). The gateway then drops the plugin from the
+installed set and stops its active and retired executions: an isolate is
+stopped, a process plugin's processes with reason `removed`. Revision
+history, the package copies under `<data root>/plugins/<name>/`, the
+secret inventory and earlier audit events stay. A name whose newest
+revision is `removed` is not loaded at start and is absent from
+`GET /api/plugins`, unlike one with only inactive revisions. A later
+install of the name takes the next revision number with no saved
+enablement, settings or bindings, so its request's `enable` alone decides
+where it serves. A running isolate tool call or reply control that the
+removal cuts off fails, its message carrying `the plugin was removed while this was
+running, so it was stopped before it finished; the plugin is no longer
+installed` (`call_interruption::REMOVED`).
+
+Enablement (`InstalledPlugin::enabled_for`): a topic's own answer wins;
+with none, or with no topic ID, the install's answer applies.
+`PUT /api/plugins/{name}/enablement` with `topic_id` sets that topic's
+answer (an unknown ID is refused) and with none sets the install's. A
+session in the general scope carries the general scope's stored topic ID
+(`TopicStore::general_scope`), so an answer set under that ID governs it
+and the install's answer governs it otherwise. The topic list never shows
+that ID, and a general-scope session carries no `topic_id` on the wire.
+
 A script plugin loads in a V8 isolate during installation. A process plugin
 initialises a broker and starts its process on each session's first call. A
 scope that does not enable the plugin (`PUT /api/plugins/{name}/enablement`,
@@ -3476,7 +3548,12 @@ turn graph's placement rules). `[limits]`: `heap_mib` (default 64, at least 4) a
 `continuous_execution_secs` (default 5); an isolate crossing one is
 terminated, recorded as `plugin_terminated`, and restarts on its next call.
 `[process]`: `command` (relative to the package), `args`, `idle_secs`
-(default 300); a process plugin provides tools only.
+(default 300); a process plugin provides tools only. The gateway tells a
+process why it stops (`PluginProcessStopReason`): `session_closed`,
+`idle`, `gateway_stopping`, `superseded` (a newer revision installed),
+`removed` (the plugin removed) or `boundary_changed` (the session's turns
+now run under another sandbox boundary; the process starts again under
+it).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:
@@ -3502,8 +3579,12 @@ field. A completion's reply reports the provider-facing model ID, and its
 
 `swage.model()` needs no grant: `PluginHost::model` answers a
 `SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images }`
-for the model the conversation selects, which after a failover may differ
-from the one that answers (each `completion` event names that). Like every
+for the model the conversation selects. The conversation's requests name
+that model, and a request naming a configured model is tried only on the
+first provider configured for it (`route_to_requested_model`,
+`crates/swage-provider/src/failover.rs`), so failover never puts another
+model's answer under it; each `completion` event names the model that
+served. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
@@ -3951,8 +4032,11 @@ journalled as a write-ahead intent — with one deliberate exception:
 a reading the command loop refreshes as each agent call settles, not
 journalled commands. `budget.spent()` adds the settled spend of the
 fallback ledger and every configured route ledger; `budget.remaining()` is
-the fallback ledger's ceiling less its spend, as the snapshot's top-level
-`remaining` is, and never adds a route's unused allowance into it. They exist for
+the fallback ledger's `max_total_tokens` less its spend, and never adds a
+route's unused allowance into it. It equals the snapshot's top-level
+`remaining` only until a wind-down begins; during a wind-down the snapshot's
+`remaining` is the closing limit less spend, and `budget.remaining()` is
+still `max_total_tokens` less spend. They exist for
 informational display; branching on them is unsafe because replay sees
 end-state values. The journalled route for budget reads is
 `budgetSnapshot()`, which records the reading so replay returns the
