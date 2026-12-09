@@ -1655,9 +1655,11 @@ mod tests {
             vec!["the lookup step failed".to_owned()]
         );
 
-        // A turn that settles without a reply keeps its notices on a branch
-        // from a later message, and leaves them behind on a branch from its
-        // own request, which predates its ending.
+        // A turn that settles without a reply keeps its notices only on a
+        // branch from a message after its ending: a branch from its own
+        // request, or from a later message written while it still ran,
+        // leaves them behind. The anchors and the ending carry explicit
+        // times so the order does not rest on the clock.
         let unanswered = storage
             .create_turn(NewTurn {
                 thread_id: parent.id,
@@ -1668,23 +1670,20 @@ mod tests {
             })
             .await
             .unwrap();
+        storage
+            .append_step_failure_notice(unanswered.id, "the check step failed")
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(unanswered.id, TurnState::Failed)
+            .await
+            .unwrap();
         let mut later = Vec::new();
-        for (position, turn_id, content) in [
-            (2, unanswered.id, "ask again"),
-            (3, turn.id, "and once more"),
+        for (position, turn_id, content, stamp) in [
+            (2, unanswered.id, "ask again", "2026-12-01T10:00:00+00:00"),
+            (3, turn.id, "while it runs", "2026-12-01T10:01:00+00:00"),
+            (4, turn.id, "and once more", "2026-12-01T10:03:00+00:00"),
         ] {
-            if position == 3 {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                storage
-                    .append_step_failure_notice(unanswered.id, "the check step failed")
-                    .await
-                    .unwrap();
-                storage
-                    .update_turn_state(unanswered.id, TurnState::Failed)
-                    .await
-                    .unwrap();
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
             let message = storage
                 .create_message(NewMessage {
                     thread_id: parent.id,
@@ -1699,8 +1698,28 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            let id = message.id.to_string();
+            storage
+                .with_conn(move |conn| {
+                    conn.execute(
+                        "UPDATE messages SET created_at = ?1 WHERE id = ?2",
+                        params![stamp, id],
+                    )
+                })
+                .await
+                .unwrap();
             later.push(message.id);
         }
+        let unanswered_id = unanswered.id.to_string();
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE turns SET completed_at = '2026-12-01T10:02:00+00:00' WHERE id = ?1",
+                    params![unanswered_id],
+                )
+            })
+            .await
+            .unwrap();
         let unanswered_notices_on_branch_from = async |message_id| {
             let branch = storage
                 .create_branch(parent.id, message_id, false)
@@ -1720,6 +1739,10 @@ mod tests {
         );
         assert_eq!(
             unanswered_notices_on_branch_from(later[1]).await,
+            Some(Vec::new())
+        );
+        assert_eq!(
+            unanswered_notices_on_branch_from(later[2]).await,
             Some(vec!["the check step failed".to_owned()])
         );
     }
