@@ -778,6 +778,14 @@ impl PluginSlot {
 
     /// A hook over `event` at `point`, read against the attachment's `mode`:
     /// an action the mode does not allow is a warning and a `Continue`.
+    ///
+    /// What became of the hook is in the audit trail: at a variant location,
+    /// `plugin_hook_admitted` as its handler is invoked, or
+    /// `plugin_hook_skipped` with why it was not; and wherever it is
+    /// attached, `plugin_hook_failed` with why when the handler could not be
+    /// reached, threw, was terminated or was stopped with its turn, and
+    /// `plugin_hook_answer_unused` when its answer could not be used. Every
+    /// one of these leaves the event as it was.
     pub async fn hook(&self, point: &str, mode: HookMode, event: Value) -> HookAction {
         let result = match &self.host {
             SlotHostSource::Gateway { state, provider } => {
@@ -789,27 +797,29 @@ impl PluginSlot {
                         .read()
                         .get(&self.plugin)
                         .is_some_and(|plugin| plugin.enabled_for(hook.topic_id));
-                    if let Some(location) = &hook.location {
-                        record_hook_admission(
+                    if !serving {
+                        self.record_admission(
                             state,
-                            location,
-                            self.context.session_id.parse().ok(),
-                            hook.turn_id,
-                            hook.graph_revision,
-                            serving.then_some((&self.plugin, self.revision)),
+                            Err("its plugin is no longer enabled for the topic"),
                         )
                         .await;
-                    }
-                    if !serving {
                         return HookAction::Continue;
                     }
                 }
+                let stop = self
+                    .turn_scope
+                    .as_ref()
+                    .and_then(|scope| scope.stop.as_ref());
+                // A hook on a turn already stopped is not run, so it is not
+                // admitted either.
+                if stop.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                    self.record_admission(state, Err("the turn was stopped"))
+                        .await;
+                    return HookAction::Continue;
+                }
                 match self.gateway_host(state, provider, "hook", self.hook_label(point)) {
                     Ok(host) => {
-                        let stop = self
-                            .turn_scope
-                            .as_ref()
-                            .and_then(|scope| scope.stop.as_ref());
+                        self.record_admission(state, Ok(())).await;
                         let result = tokio::select! {
                             biased;
                             () = super::invocation::cancelled(stop) => {
@@ -821,7 +831,14 @@ impl PluginSlot {
                         host.lifetime.finish().await;
                         match result {
                             Some(answer) => answer,
-                            None => return HookAction::Continue,
+                            None => {
+                                self.record_hook_failure(
+                                    point,
+                                    "the turn was stopped while the handler ran",
+                                )
+                                .await;
+                                return HookAction::Continue;
+                            }
                         }
                     }
                     Err(error) => Err(error),
@@ -838,7 +855,7 @@ impl PluginSlot {
             Ok(answer) => answer,
             Err(error) => {
                 self.note_failure(&format!("the {point} hook"), &error);
-                tracing::warn!(plugin = %self.plugin, point, %error, "plugin hook failed; the event continues");
+                self.record_hook_failure(point, &error.to_string()).await;
                 return HookAction::Continue;
             }
         };
@@ -851,15 +868,83 @@ impl PluginSlot {
         }
     }
 
+    /// Record, at the hook's variant location, that its handler is invoked
+    /// (`Ok`) or why it is not (`Err`). A hook attached without a location
+    /// keeps no admission record.
+    async fn record_admission(&self, state: &AppState, admission: Result<(), &str>) {
+        let Some(scope) = &self.turn_scope else {
+            return;
+        };
+        let Some(location) = &scope.location else {
+            return;
+        };
+        record_hook_admission(
+            state,
+            location,
+            self.context.session_id.parse().ok(),
+            scope.turn_id,
+            scope.graph_revision,
+            admission.map(|()| (self.plugin.as_str(), self.revision)),
+        )
+        .await;
+    }
+
+    /// Tell the plugin's author, in the audit trail, that its hook at `point`
+    /// failed and why; the event goes on as it was.
+    async fn record_hook_failure(&self, point: &str, reason: &str) {
+        tracing::warn!(plugin = %self.plugin, point, reason, "plugin hook failed; the event continues");
+        self.record_hook_event(
+            point,
+            "plugin_hook_failed",
+            format!(
+                "Plugin {}'s {point} hook failed, so the event went on as it was: {reason}",
+                self.plugin
+            ),
+            json!({ "reason": reason }),
+        )
+        .await;
+    }
+
     /// Tell the plugin's author, in the audit trail, that its hook's answer
     /// at `point` was not used and why; the event goes on as it was.
     async fn record_unused_answer(&self, point: &str, problem: &str) {
         tracing::warn!(plugin = %self.plugin, point, problem, "plugin hook's answer was not used; the event continues");
+        self.record_hook_event(
+            point,
+            "plugin_hook_answer_unused",
+            format!(
+                "Plugin {}'s {point} hook answered in a shape the gateway cannot use, so the event went on as it was: {problem}",
+                self.plugin
+            ),
+            json!({ "problem": problem }),
+        )
+        .await;
+    }
+
+    /// An audit event about this plugin's hook at `point`: the point, where
+    /// it is attached, the revision that served and the turn it served,
+    /// with `detail`'s fields beside them.
+    async fn record_hook_event(
+        &self,
+        point: &str,
+        event_kind: &str,
+        summary: String,
+        detail: Value,
+    ) {
         let state = match &self.host {
             SlotHostSource::Gateway { state, .. } => state,
             #[cfg(test)]
             SlotHostSource::Test(_) => return,
         };
+        let mut metadata = json!({
+            "point": point,
+            "location": self.hook_label(point),
+            "revision": self.revision,
+            "turn_id": self.turn_scope.as_ref().and_then(|scope| scope.turn_id),
+        });
+        if let (Value::Object(metadata), Value::Object(detail)) = (&mut metadata, detail) {
+            metadata.extend(detail);
+        }
         if let Err(error) = state
             .storage
             .create_audit_event(NewAuditEvent {
@@ -867,21 +952,13 @@ impl PluginSlot {
                 session_id: self.context.session_id.parse().ok(),
                 entity_kind: "plugin".to_owned(),
                 entity_id: self.plugin.clone(),
-                event_kind: "plugin_hook_answer_unused".to_owned(),
-                summary: format!(
-                    "Plugin {}'s {point} hook answered in a shape the gateway cannot use, so the event went on as it was: {problem}",
-                    self.plugin
-                ),
-                metadata: json!({
-                    "point": point,
-                    "location": self.hook_label(point),
-                    "revision": self.revision,
-                    "problem": problem,
-                }),
+                event_kind: event_kind.to_owned(),
+                summary,
+                metadata,
             })
             .await
         {
-            tracing::warn!(plugin = %self.plugin, %error, "an unused hook answer could not be recorded");
+            tracing::warn!(plugin = %self.plugin, %error, event_kind, "a hook's outcome could not be recorded");
         }
     }
 }
@@ -1303,8 +1380,15 @@ pub(crate) async fn hooks_for_turn(
             });
         } else {
             if let Some(location) = location {
-                record_hook_admission(state, &location, session_id, turn_id, graph.revision, None)
-                    .await;
+                record_hook_admission(
+                    state,
+                    &location,
+                    session_id,
+                    turn_id,
+                    graph.revision,
+                    Err("no installed package serves it in the topic"),
+                )
+                .await;
             }
             hooks.skipped.push(attachment);
         }
@@ -1312,24 +1396,29 @@ pub(crate) async fn hooks_for_turn(
     hooks
 }
 
+/// Record what became of the hook at `location` for one turn: admitted,
+/// with the package that serves it, or skipped, with why.
 async fn record_hook_admission(
     state: &AppState,
     location: &str,
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
     graph_revision: u32,
-    serving: Option<(&str, u32)>,
+    outcome: Result<(&str, u32), &str>,
 ) {
-    let (event_kind, summary) = if serving.is_some() {
-        (
+    let (event_kind, summary, serving, reason) = match outcome {
+        Ok(serving) => (
             "plugin_hook_admitted",
             format!("Hook '{location}' was admitted"),
-        )
-    } else {
-        (
+            Some(serving),
+            None,
+        ),
+        Err(reason) => (
             "plugin_hook_skipped",
-            format!("Hook '{location}' had no serving implementation"),
-        )
+            format!("Hook '{location}' was skipped: {reason}"),
+            None,
+            Some(reason),
+        ),
     };
     if let Err(error) = state
         .storage
@@ -1345,6 +1434,7 @@ async fn record_hook_admission(
                 "graph_revision": graph_revision,
                 "plugin": serving.map(|(plugin, _)| plugin),
                 "revision": serving.map(|(_, revision)| revision),
+                "reason": reason,
             }),
         })
         .await
