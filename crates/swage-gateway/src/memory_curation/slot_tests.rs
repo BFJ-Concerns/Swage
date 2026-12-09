@@ -123,6 +123,7 @@ async fn install_curator(state: &AppState, root: &std::path::Path, script: &str,
             plugin: name.into(),
             mode: HookMode::Observe,
             function: None,
+            placed_by: None,
         });
     }
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -642,7 +643,7 @@ async fn a_pass_whose_curator_plugin_was_switched_off_after_admission_fails() {
         .await
         .unwrap();
 
-    let failed = run_curator_turn(&state, curator_session_id, "Read this.".into())
+    let failed = run_curator_turn(&state, curator_session_id, "Read this.".into(), None)
         .await
         .expect_err("the pass does not run");
 

@@ -53,6 +53,7 @@ pub(crate) fn message_view(
         turn_state,
         tool_calls,
         failure_message: None,
+        step_failure_notices: Vec::new(),
     })
 }
 
@@ -93,14 +94,14 @@ struct TurnAccounts {
     state: HashMap<Uuid, TurnState>,
     tool_calls: HashMap<Uuid, Vec<ToolCallView>>,
     failure_message: HashMap<Uuid, String>,
+    step_failure_notices: HashMap<Uuid, Vec<String>>,
+    last_reply: HashMap<Uuid, Uuid>,
     submitted_content: HashMap<Uuid, String>,
     /// Each turn's last message: it carries the failure explanation and,
     /// for a turn that ended without a reply, the tool calls an assistant
     /// message would otherwise carry — so the account is not lost with the
     /// reply that never came.
     last_message: HashMap<Uuid, Uuid>,
-    /// Turns with at least one assistant message.
-    replied: std::collections::HashSet<Uuid>,
 }
 
 impl TurnAccounts {
@@ -120,6 +121,11 @@ impl TurnAccounts {
             );
             if let Some(message) = turn.failure_message {
                 accounts.failure_message.insert(turn_id, message);
+            }
+            if !turn.step_failure_notices.is_empty() {
+                accounts
+                    .step_failure_notices
+                    .insert(turn_id, turn.step_failure_notices);
             }
             if let Some(audit) = turn.inbound_audit {
                 submitted_inputs.insert(turn_id, audit.submitted_inputs.into_iter());
@@ -141,7 +147,7 @@ impl TurnAccounts {
                 accounts.submitted_content.insert(message.id, text);
             }
             if message.role == Role::Assistant {
-                accounts.replied.insert(turn_id);
+                accounts.last_reply.insert(turn_id, message.id);
             }
         }
         Ok(accounts)
@@ -155,7 +161,7 @@ impl TurnAccounts {
         let is_last =
             turn_id.is_some_and(|turn_id| self.last_message.get(&turn_id) == Some(&message.id));
         let carries_tool_calls = message.role == Role::Assistant
-            || (is_last && turn_id.is_some_and(|turn_id| !self.replied.contains(&turn_id)));
+            || (is_last && turn_id.is_some_and(|turn_id| !self.last_reply.contains_key(&turn_id)));
         let tool_calls = turn_id
             .filter(|_| carries_tool_calls)
             .and_then(|turn_id| self.tool_calls.get(&turn_id).cloned())
@@ -165,6 +171,16 @@ impl TurnAccounts {
             .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
         let mut view = message_view(message, turn_state, tool_calls)?;
         view.failure_message = failure_message;
+        if let Some(turn_id) = turn_id
+            && self
+                .last_reply
+                .get(&turn_id)
+                .or_else(|| self.last_message.get(&turn_id))
+                == Some(&view.id)
+            && let Some(notices) = self.step_failure_notices.get(&turn_id)
+        {
+            view.step_failure_notices.clone_from(notices);
+        }
         view.submitted_content = self.submitted_content.get(&view.id).cloned();
         Ok(view)
     }

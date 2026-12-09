@@ -1333,6 +1333,8 @@ impl TurnIsolation {
 /// the token counts for billing and context management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
+    /// Added step failures reported while taking their site's fallback.
+    pub step_failure_notices: Vec<String>,
     pub id: Uuid,
     /// The thread that owns this turn.
     pub thread_id: Uuid,
@@ -1955,6 +1957,9 @@ pub enum PluginSecretGrantChange {
 pub struct PluginSettingsRecord {
     pub plugin_name: String,
     pub section: String,
+    /// Dimension name and catalogue key. Both are empty for section defaults.
+    pub dimension: String,
+    pub target_key: String,
     pub revision: u32,
     pub values: serde_json::Value,
     pub changed_at: DateTime<Utc>,
@@ -3581,6 +3586,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3640,6 +3646,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3673,6 +3680,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3709,6 +3717,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };
@@ -3743,6 +3752,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            step_failure_notices: Vec::new(),
             attribution: TurnAttribution::default(),
             resume_delegation: false,
         };

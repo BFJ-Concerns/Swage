@@ -43,6 +43,7 @@ async fn a_shadow_branch_is_absent_where_experimentation_is_off_for_its_location
             position: swage_protocol::client::turn_graph::StepPosition::Body,
             slot: TurnSlot::Succession,
             filler: StepFiller::Builtin,
+            placed_by: None,
         }],
     });
     let proposed = state

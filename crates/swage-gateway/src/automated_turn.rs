@@ -68,6 +68,7 @@ pub async fn run_placeholder_turn(
     turn_id: Uuid,
 ) -> Result<String, GatewayError> {
     let input: crate::turn::TurnInput = input.into();
+    let has_step_dependencies = input.step_failure_plan.is_some();
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
     let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
@@ -93,6 +94,17 @@ pub async fn run_placeholder_turn(
             "turn {turn_id} not found after automated execution"
         ))
     })?;
+    if has_step_dependencies
+        && !matches!(
+            turn.state,
+            swage_storage::TurnState::Completed | swage_storage::TurnState::Incomplete
+        )
+    {
+        return Err(GatewayError::RuntimeError(
+            turn.failure_message
+                .unwrap_or_else(|| format!("The turn ended as {}.", turn.state)),
+        ));
+    }
     turn.assistant_response.ok_or_else(|| {
         GatewayError::RuntimeError("automated turn completed without assistant response".into())
     })

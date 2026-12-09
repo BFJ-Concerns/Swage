@@ -413,6 +413,28 @@
       ],
       "type": "object"
     },
+    "ConversationPosition": {
+      "description": "The selected branch at the start of the turn a plugin serves.",
+      "properties": {
+        "priorAssistantReplies": {
+          "description": "Earlier assistant replies retained on the branch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "priorCompactedTurns": {
+          "description": "Earlier retained turns whose recorded history compaction removed messages.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "priorAssistantReplies",
+        "priorCompactedTurns"
+      ],
+      "type": "object"
+    },
     "CuratorInput": {
       "additionalProperties": false,
       "description": "What a curation pass starts from, handed to each step before the pass\nand to the slot's body. The host composes the brief from an attended\nconversation or an operator instruction.\n\nThe body runs the pass as one turn of the curator, which reads the brief\nas its message (`swage.runTurn`), and returns a [`CuratorOutput`]. The\ncurator's definition supplies the turn's tools, and its instructions\nunless the body names its own.",
@@ -762,6 +784,13 @@
         "data": {
           "default": null,
           "description": "Any JSON value; absent is null."
+        },
+        "on_step_failure": {
+          "additionalProperties": {
+            "$ref": "#/$defs/StepFailureAction"
+          },
+          "description": "How this reply handles failures of named added steps in its graph.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -779,6 +808,17 @@
         "mode": {
           "$ref": "#/$defs/HookMode",
           "description": "The most the selected hook may do at this position."
+        },
+        "placed_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacementSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The package whose manifest placed this hook, in the graph a turn\nserves. The gateway sets it; a proposed revision never carries it."
         },
         "plugin": {
           "description": "The package to run for a direct attachment, or the default for a shared function.",
@@ -990,6 +1030,24 @@
         }
       ]
     },
+    "PlacementSource": {
+      "description": "The installed package revision whose manifest declared a placement.",
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "plugin",
+        "revision"
+      ],
+      "type": "object"
+    },
     "PluginCompletionMessage": {
       "properties": {
         "content": {
@@ -1104,6 +1162,17 @@
                 "string",
                 "null"
               ]
+            },
+            "conversationPosition": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConversationPosition"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The stored branch position, present for conversation calls."
             },
             "replyRequest": {
               "anyOf": [
@@ -1888,6 +1957,20 @@
         "reads_images"
       ],
       "type": "object"
+    },
+    "StepFailureAction": {
+      "oneOf": [
+        {
+          "const": "report",
+          "description": "Show the failure and take the site's usual fallback.",
+          "type": "string"
+        },
+        {
+          "const": "stop",
+          "description": "Show the failure and end the reply as failed.",
+          "type": "string"
+        }
+      ]
     },
     "StepFiller": {
       "description": "What runs in a slot's place.",

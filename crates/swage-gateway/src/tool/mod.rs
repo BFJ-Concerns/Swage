@@ -20,6 +20,7 @@ pub mod memory;
 pub mod model_list;
 pub mod model_provider;
 pub mod nested_tool_runtime;
+pub mod plugin_package;
 pub mod plugin_settings;
 pub mod python_execute;
 pub(crate) mod result_images;

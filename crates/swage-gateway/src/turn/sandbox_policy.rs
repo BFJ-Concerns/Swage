@@ -581,6 +581,7 @@ mod tests {
                 session_id: None,
                 turn_id: Some(turn_id),
                 call_hook: None,
+                conversation_position: None,
             },
         )
         .await

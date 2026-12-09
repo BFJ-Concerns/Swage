@@ -1147,6 +1147,7 @@ async fn ptc_nested_call_meets_the_turns_tool_call_hook() {
         point: HookPoint::ToolCall,
         plugin: "shell-rewriter".into(),
         mode: HookMode::Rewrite,
+        placed_by: None,
     }];
     state.turn_graph.load().await.unwrap();
     let revision = state.turn_graph.propose(graph, None).await.unwrap();

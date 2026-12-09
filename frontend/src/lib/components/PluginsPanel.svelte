@@ -1,27 +1,37 @@
 <!--
-  Installed plugins: install a package, see what each plugin provides with
-  its grants, secrets, variant and revisions, enable it for the install or
-  for the topic selected in Settings, and edit the settings sections it
+  Installed plugins: install a package and enable it in the same act, see
+  what each plugin provides with its grants, secrets, variant and revisions
+  and where it places itself in the turn, enable it for the install or for
+  the topic selected in Settings, and edit the settings sections it
   declares.
 -->
 <script lang="ts">
   import { ApiError } from "../api/error";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
+  import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
+  import type { PluginPlacement } from "../protocol/PluginPlacement";
+  import type { SettingsResponse } from "../protocol/SettingsResponse";
   import type { PluginSummary } from "../protocol/PluginSummary";
   import type { SetPluginSecretBinding } from "../protocol/SetPluginSecretBinding";
   import PluginSecretBindings from "./PluginSecretBindings.svelte";
+  import ScopedPluginSettings from "./ScopedPluginSettings.svelte";
   import PluginSettingsSectionForm from "./PluginSettingsSectionForm.svelte";
 
   interface Props {
     topicId: string | null;
+    models?: SettingsResponse["models"];
   }
 
-  let { topicId }: Props = $props();
+  let { topicId, models = {} }: Props = $props();
   let plugins = $state<PluginSummary[]>([]);
   let selectedName = $state("");
   let loading = $state(false);
   let error = $state<string | null>(null);
+  /** Set while the list could not be re-read after a change, so other plugins' outcomes may be out of date. */
+  let refreshError = $state<string | null>(null);
   let sourcePath = $state("");
+  /** Where the install enables the package: the whole install unless the person picks otherwise. */
+  let enableIn = $state<"install" | "topic" | "unchanged">("install");
   let installing = $state(false);
   let changing = $state<string | null>(null);
   let bindingError = $state<{ plugin: string; message: string } | null>(null);
@@ -35,11 +45,7 @@
     error = null;
     void listPlugins()
       .then((loaded) => {
-        if (generation !== loadGeneration) return;
-        plugins = loaded;
-        if (!loaded.some((plugin) => plugin.name === selectedName)) {
-          selectedName = loaded[0]?.name ?? "";
-        }
+        if (generation === loadGeneration) show(loaded);
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;
@@ -50,9 +56,52 @@
       });
   });
 
+  // The topic choice goes with the topic selected in Settings.
+  $effect(() => {
+    if (!topicId && enableIn === "topic") enableIn = "install";
+  });
+
+  function installEnablement(): PluginInstallEnablement {
+    if (enableIn === "topic" && topicId) return { scope: "topic", topic_id: topicId };
+    if (enableIn === "unchanged") return { scope: "unchanged" };
+    return { scope: "install" };
+  }
+
+  /** Show a list read from the gateway, keeping the selection on a plugin it holds. */
+  function show(loaded: PluginSummary[]) {
+    plugins = loaded;
+    if (!loaded.some((plugin) => plugin.name === selectedName)) {
+      selectedName = loaded[0]?.name ?? "";
+    }
+  }
+
   function replace(updated: PluginSummary) {
     const index = plugins.findIndex((plugin) => plugin.name === updated.name);
     plugins = index === -1 ? [...plugins, updated] : plugins.map((plugin, i) => (i === index ? updated : plugin));
+  }
+
+  /**
+   * Re-read every plugin after a change that can alter the turn's
+   * composition: one plugin's install or enablement can place or refuse
+   * another's steps. The list read after the change is the newest answer,
+   * so it replaces every earlier one, the first load included. Where it
+   * cannot be read, `updated` — the gateway's answer for the changed
+   * plugin — still shows, and the panel says the rest may be out of date.
+   */
+  async function reload(updated?: PluginSummary) {
+    const generation = ++loadGeneration;
+    try {
+      const loaded = await listPlugins();
+      if (generation !== loadGeneration) return;
+      show(loaded);
+      refreshError = null;
+    } catch {
+      if (generation !== loadGeneration) return;
+      refreshError = "The plugin list could not be read again after the change, so other plugins may show out-of-date outcomes. Reopen Plugins to read it again.";
+      if (updated) replace(updated);
+    } finally {
+      if (generation === loadGeneration) loading = false;
+    }
   }
 
   async function install() {
@@ -61,12 +110,14 @@
     installing = true;
     error = null;
     try {
-      const installed = await installPlugin(path);
-      replace(installed);
+      const installed = await installPlugin(path, installEnablement());
+      await reload(installed);
       selectedName = installed.name;
       sourcePath = "";
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Failed to install the plugin.";
+      // A refused enablement can follow an install that stands.
+      await reload();
     } finally {
       installing = false;
     }
@@ -81,7 +132,7 @@
     changing = plugin.name;
     error = null;
     try {
-      replace(await setPluginEnablement(plugin.name, scope, enabled));
+      await reload(await setPluginEnablement(plugin.name, scope, enabled));
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Failed to change the plugin's enablement.";
       input.checked = !enabled;
@@ -100,7 +151,8 @@
       bindingError = { plugin: plugin.name, message: err instanceof Error ? err.message : "Failed to change the secret grant." };
       if (err instanceof ApiError && err.status === 409) {
         try {
-          plugins = await listPlugins();
+          show(await listPlugins());
+          refreshError = null;
         } catch {
           bindingError = { plugin: plugin.name, message: "The revision changed and could not be reloaded. Reopen Plugins to try again." };
         }
@@ -123,6 +175,29 @@
     return plugin.enabled_for_install ? "enabled by the install" : "not enabled";
   }
 
+  function placementLabel(placement: PluginPlacement): string {
+    const where = placement.placement;
+    return where.kind === "step" ? `step ${where.id} ${where.position} ${where.slot}` : `hook at ${where.point} — ${where.mode}`;
+  }
+
+  /** What became of a declared placement against the turn graph that serves. */
+  function placementOutcome(plugin: PluginSummary, placement: PluginPlacement): string {
+    switch (placement.outcome?.status) {
+      case undefined:
+        return plugin.service.state === "failed"
+          ? "Inactive: the plugin does not load"
+          : "Inactive: the plugin is enabled nowhere";
+      case "placed":
+        return "Placed";
+      case "taken_by_revision":
+        return "The turn graph places it itself";
+      case "declined":
+        return "Declined by the turn graph";
+      case "refused":
+        return `Refused: ${placement.outcome.reason}`;
+    }
+  }
+
   /** How the plugin runs, and for a process plugin which sessions have one. */
   // The one thing that tells a shipped part from an installed plugin.
   function provenanceLabel(plugin: PluginSummary): string {
@@ -139,8 +214,15 @@
     return "A script in its own isolate";
   }
 
+  function revisionLabel(plugin: PluginSummary): string {
+    const label = plugin.service.state === "inactive" ? "last saved revision" : "revision";
+    return `v${plugin.version} · ${label} ${plugin.revision}`;
+  }
+
   function serviceLabel(plugin: PluginSummary): string {
     switch (plugin.service.state) {
+      case "inactive":
+        return "No active revision";
       case "serving":
         return "Serving";
       case "terminated":
@@ -170,6 +252,14 @@
         spellcheck="false"
       />
     </label>
+    <label class="field scope">
+      <span class="key">Enable it for</span>
+      <select bind:value={enableIn}>
+        <option value="install">The whole install</option>
+        {#if topicId}<option value="topic">This topic</option>{/if}
+        <option value="unchanged">Leave enablement as it is</option>
+      </select>
+    </label>
     <button type="submit" class="btn" disabled={installing || changing !== null || !sourcePath.trim()}>
       {installing ? "Installing…" : "Install"}
     </button>
@@ -177,6 +267,9 @@
 
   {#if error}
     <p class="error" role="alert">{error}</p>
+  {/if}
+  {#if refreshError}
+    <p class="error" role="alert">{refreshError}</p>
   {/if}
 
   {#if loading}
@@ -194,7 +287,7 @@
             onclick={() => (selectedName = plugin.name)}
           >
             <span class="item-name">{plugin.name}</span>
-            <span class="meta">v{plugin.version} · revision {plugin.revision} · {provenanceLabel(plugin)}</span>
+            <span class="meta">{revisionLabel(plugin)} · {provenanceLabel(plugin)}</span>
             <span class="meta" class:warn={plugin.service.state !== "serving"}>{serviceLabel(plugin)}</span>
             {#if plugin.description}<span class="description">{plugin.description}</span>{/if}
           </button>
@@ -205,7 +298,7 @@
         <article class="catalogue-detail" aria-label={`${selected.name} details`}>
           <header>
             <div>
-              <p class="meta">v{selected.version} · revision {selected.revision}</p>
+              <p class="meta">{revisionLabel(selected)}</p>
               <h2>{selected.name}</h2>
             </div>
           </header>
@@ -234,13 +327,17 @@
           </div>
 
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
-            <PluginSettingsSectionForm plugin={selected.name} {section} />
+            {#if section.varies_by === "model"}
+              <ScopedPluginSettings plugin={selected.name} {section} keys={Object.keys(models).sort()} />
+            {:else}
+              <PluginSettingsSectionForm plugin={selected.name} {section} />
+            {/if}
           {/each}
 
           <dl>
             <div><dt>Description</dt><dd>{selected.description || "Not provided"}</dd></div>
             <div><dt>Provenance</dt><dd>{provenanceLabel(selected)}</dd></div>
-            <div><dt>Runs as</dt><dd>{runsAs(selected)}</dd></div>
+            {#if selected.profile}<div><dt>Runs as</dt><dd>{runsAs(selected)}</dd></div>{/if}
             <div><dt>Service</dt><dd>{serviceLabel(selected)}</dd></div>
             <div>
               <dt>Tools</dt>
@@ -279,6 +376,23 @@
                   <ul class="plain">
                     {#each selected.provides.hooks as hook (hook.point)}
                       <li><code>{hook.point}</code> — {hook.mode}</li>
+                    {/each}
+                  </ul>
+                {/if}
+              </dd>
+            </div>
+            <div>
+              <dt>Places in the turn</dt>
+              <dd>
+                {#if selected.placements.length === 0}
+                  None
+                {:else}
+                  <ul class="plain" aria-label="Placements in the turn">
+                    {#each selected.placements as placement, index (index)}
+                      <li>
+                        <code>{placementLabel(placement)}</code>
+                        <span class="meta" class:warn={placement.outcome?.status === "refused"}>{placementOutcome(selected, placement)}</span>
+                      </li>
                     {/each}
                   </ul>
                 {/if}
@@ -345,6 +459,8 @@
   .install { display: flex; gap: 12px; align-items: flex-end; border: 2px solid var(--ink); padding: 14px; }
   .field { display: flex; flex-direction: column; gap: 6px; flex: 1; }
   .key, .meta, .active { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
+  .field.scope { flex: 0 0 auto; }
+  .field select { font: inherit; padding: 8px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); }
   .field input { font: inherit; padding: 8px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); }
   .btn { font-family: var(--font-mono); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; padding: 9px 14px; border: 2px solid var(--ink); background: var(--ink); color: var(--paper); cursor: pointer; }
   .btn:disabled { opacity: .5; cursor: default; }

@@ -137,6 +137,7 @@ pub(super) struct RuntimeLaunch<'a> {
     /// The steps after each model call, when the turn's captured graph
     /// adds any.
     pub(super) model_call_steps: Option<Arc<dyn swage_agent::model_call::ModelCallSteps>>,
+    pub(super) step_failures: Option<Arc<crate::turn_graph::steps::StepFailurePolicy>>,
     pub(super) agent_config: AgentConfig,
     pub(super) dispatcher: ToolDispatcher,
     pub(super) compaction_focus: Option<String>,
@@ -171,6 +172,7 @@ pub(super) async fn launch_turn_runtime(
         assembled_messages,
         compaction_summariser,
         model_call_steps,
+        step_failures,
         agent_config,
         dispatcher,
         compaction_focus,
@@ -225,6 +227,7 @@ pub(super) async fn launch_turn_runtime(
             event_tx,
             cancellation: cancel_token,
             model_call_steps,
+            step_failures,
         };
         let codex_state = state.clone();
         tokio::spawn(async move {
@@ -267,6 +270,9 @@ pub(super) async fn launch_turn_runtime(
         }
         if let Some(steps) = model_call_steps.clone() {
             agent_builder = agent_builder.model_call_steps(steps);
+        }
+        if let Some(policy) = step_failures {
+            agent_builder = agent_builder.required_step_failure(policy.stop_reason());
         }
         let agent = match agent_builder.build() {
             Ok(agent) => agent,

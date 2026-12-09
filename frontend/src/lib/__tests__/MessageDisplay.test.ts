@@ -632,6 +632,23 @@ describe("settled partial responses", () => {
     expect(document.body.textContent).not.toContain("Response interrupted");
   });
 
+  it("shows a reported step failure beside a completed reply as plain text", () => {
+    const reason = "Preparation failed for <b>this request</b>.";
+    const store = makeConversationStore([{
+      ...makeAssistantMessage("The fallback reply."),
+      step_failure_notices: [reason],
+    }]);
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+
+    expect(document.body.textContent).toContain("The fallback reply.");
+    expect(document.body.textContent).toContain(reason);
+    expect(document.body.textContent).not.toContain("Response failed");
+    expect(document.body.querySelector(".interrupted-notice b")).toBeNull();
+  });
+
   it("distinguishes interrupted and failed responses for the user", () => {
     const store = makeConversationStore([
       makeAssistantMessage(
