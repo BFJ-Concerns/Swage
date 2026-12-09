@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 
 pub use swage_protocol::device::{SerializableToolContext, ToolOutputLocation, UserInfo};
 
+/// Where a call's tool output is kept, beneath its tool-output directory (or
+/// its working directory where it has none). Only this subtree of the
+/// directory is read as tool output.
+pub const TOOL_OUTPUT_ROOT: &str = ".swage/tool-output";
+
 /// Context passed to every tool execution.
 ///
 /// Provides the tool with access to agent and session identity, filesystem

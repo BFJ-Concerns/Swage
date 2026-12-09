@@ -177,6 +177,7 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
         "models.*.capabilities.drops_earlier_reasoning",
         "Reasoning before the last message",
     ),
+    ("models.*.capabilities.reads_images", "Reads images"),
     ("models.*.generation_preset", "Model compatibility"),
     ("generation_presets.*.max_tokens", "Max tokens"),
     ("generation_presets.*.temperature", "Temperature"),

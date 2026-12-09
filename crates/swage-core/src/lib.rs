@@ -15,6 +15,7 @@ pub mod error;
 pub mod message;
 pub mod message_rendering;
 pub mod messaging;
+pub mod model_images;
 pub mod output_limit;
 pub mod quoted_text;
 pub mod request;
@@ -56,12 +57,16 @@ pub use error::{
 };
 pub use message::{
     ChatMessage, ContentPart, IncompleteToolRound, NativeReasoning, NativeReasoningFormat, Role,
-    ToolReplayPart, incomplete_tool_round, step_message, step_message_value,
+    ToolReplayPart, ToolResultImage, incomplete_tool_round, step_message, step_message_value,
 };
 pub use message_rendering::{
     render_message_for_model_context, speaker_label_for_model_context, transcript_for_model_context,
 };
 pub use messaging::{ContextTransferMode, MessageKind, MessageStatus};
+pub use model_images::{
+    AUTHORED_RECENT_RESULT_IMAGES, ImageKind, carry_recent_result_images, image_token_estimate,
+    sniff_image,
+};
 pub use output_limit::{OutputLimitSource, ResolvedOutputLimit, resolve_output_limit};
 pub use request::{
     CompletionRequest, CompletionResponse, FinishReason, LlmRequest, LlmResponse,

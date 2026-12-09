@@ -851,6 +851,15 @@ export const settingsControls = [
         ],
         "type": "object"
       },
+      "recent_result_images": {
+        "description": "How many of the most recent images that tool results carry reach\na model that reads images as images; older ones reach it as the\ntext naming where each is saved. Zero sends none. Unset, three.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
       "require_approval": {
         "default": [],
         "description": "Tools that ask a person before each call: a tool name, or a table\nwith `tool` and its own `timeout` and `timeout_policy`.",

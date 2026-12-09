@@ -194,7 +194,7 @@ pub(crate) fn check_attachment_support(
     }
     for MessageAttachment::ImageUrl { url } in attachments {
         let reason = if !capabilities.vision() {
-            Some("the selected provider does not accept image attachments")
+            Some("the selected model does not read images")
         } else if !capabilities.accepts_image_reference(url) {
             Some(
                 "the selected provider cannot resolve this image reference: attach the image inline as a base64 data URL",
@@ -348,8 +348,7 @@ pub(crate) async fn admit_attachments(
     session_id: Uuid,
     attachments: &[MessageAttachment],
 ) -> Result<(), GatewayError> {
-    let workflow_capabilities =
-        crate::capabilities::WorkflowCapabilities::for_protocol(config.default_provider_protocol());
+    let workflow_capabilities = crate::capabilities::WorkflowCapabilities::for_config(config);
     if let Err(refusal) = check_attachment_support(
         &workflow_capabilities,
         &config.runtime.attachments,
@@ -465,7 +464,7 @@ mod tests {
         assert!(refusal.reason.contains("cannot resolve"));
         let refusal =
             check_attachment_support(&WorkflowCapabilities::default(), &policy, &http).unwrap_err();
-        assert!(refusal.reason.contains("does not accept image"));
+        assert!(refusal.reason.contains("does not read images"));
     }
 }
 

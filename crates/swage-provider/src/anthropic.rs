@@ -1267,7 +1267,23 @@ impl AnthropicProvider {
                     call_id,
                     content,
                     is_error,
+                    images,
                 } => {
+                    // Images the result carries go inside its content,
+                    // after the text that names where each is saved.
+                    let carried: Vec<serde_json::Value> = images
+                        .iter()
+                        .filter_map(|image| image.data_url())
+                        .map(|url| Self::image_block(&url))
+                        .collect();
+                    let content = if carried.is_empty() {
+                        serde_json::json!(content)
+                    } else {
+                        let mut blocks =
+                            vec![serde_json::json!({ "type": "text", "text": content })];
+                        blocks.extend(carried);
+                        serde_json::Value::Array(blocks)
+                    };
                     let mut block = serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": call_id,
@@ -1296,7 +1312,7 @@ impl AnthropicProvider {
         messages: &[ChatMessage],
         model: &str,
     ) -> (Option<String>, Vec<AnthropicMessage>) {
-        let messages = self.config.with_accepted_reasoning(messages);
+        let messages = self.config.messages_for_model(messages);
         Self::to_anthropic_messages(&messages, &|kept| {
             self.config.sends_back(
                 kept,
@@ -3155,6 +3171,31 @@ mod tests {
                 "signature": signature,
             }),
         }
+    }
+
+    /// The image a tool result carries goes inside its `tool_result` block,
+    /// after the result's text, for a model that reads images; an image read
+    /// as its reference alone, and every image for a model that reads none,
+    /// leaves the content as text.
+    #[test]
+    fn a_tool_result_image_goes_inside_the_tool_result_block() {
+        use crate::test_support::{RESULT_IMAGE, tool_result_image_body};
+        let read = tool_result_image_body(AnthropicProvider::from_config, true);
+        let result = &read["messages"][2]["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        let content = result["content"].as_array().expect("text and image blocks");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(
+            content[1],
+            serde_json::json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/png", "data": RESULT_IMAGE },
+            })
+        );
+        let unread = tool_result_image_body(AnthropicProvider::from_config, false);
+        assert!(unread["messages"][2]["content"][0]["content"].is_string());
+        assert!(!unread.to_string().contains(RESULT_IMAGE));
     }
 
     /// Reasoning a step supplied opens its assistant message as a thinking

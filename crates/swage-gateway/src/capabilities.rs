@@ -43,49 +43,42 @@ impl Default for WorkflowCapabilities {
 
 impl WorkflowCapabilities {
     /// What the adapter for a protocol actually puts on the wire. An image
-    /// claim is made only where the adapter maps `ContentPart::ImageUrl`,
-    /// and only for the references that adapter's provider can resolve: the
-    /// intake gate refuses everything else rather than letting the adapter
-    /// drop it or forward it unusable, so a claim here is a promise the
-    /// adapter's message conversion keeps.
+    /// claim is made only where the adapter maps `ContentPart::ImageUrl`
+    /// (`Protocol::carries_images`), and only for the references that
+    /// adapter's provider can resolve: the intake gate refuses everything
+    /// else rather than letting the adapter drop it or forward it unusable,
+    /// so a claim here is a promise the adapter's message conversion keeps.
     pub fn for_protocol(protocol: swage_config::Protocol) -> Self {
-        match protocol {
-            // Each adapter maps ContentPart::ImageUrl in its own native
-            // message representation; OpenRouter shares Chat Completions.
-            // These providers fetch an ordinary image URL themselves.
-            swage_config::Protocol::OpenAi
-            | swage_config::Protocol::OpenAiResponses
-            | swage_config::Protocol::OpenRouter
-            | swage_config::Protocol::Anthropic => Self {
-                text: true,
-                images: Some(ImageReferences::AnyUrl),
-                embeddings: false,
-                image_generation: false,
-            },
+        let images = protocol.carries_images().then(|| match protocol {
             // Gemini inlines a data URL as `inlineData`, but `fileData.fileUri`
             // addresses a resource already uploaded to the Google File API —
             // it is not a fetch instruction for an arbitrary web image.
-            swage_config::Protocol::Google => Self {
-                text: true,
-                images: Some(ImageReferences::InlineOrHostedFile {
-                    file_service_prefix: GOOGLE_FILE_SERVICE_PREFIX.to_string(),
-                }),
-                embeddings: false,
-                image_generation: false,
+            swage_config::Protocol::Google => ImageReferences::InlineOrHostedFile {
+                file_service_prefix: GOOGLE_FILE_SERVICE_PREFIX.to_string(),
             },
-            // The first App Server integration contributes assembled text;
-            // attachment projection is a separate wire capability.
-            swage_config::Protocol::Codex => Self::default(),
-            // A plugin adapter declares no image mapping, so images are
-            // refused at intake rather than handed to a script that may
-            // drop them.
-            swage_config::Protocol::Plugin => Self {
-                text: true,
-                images: None,
-                embeddings: false,
-                image_generation: false,
-            },
+            // The other adapters' providers fetch an ordinary image URL
+            // themselves.
+            _ => ImageReferences::AnyUrl,
+        });
+        Self {
+            images,
+            ..Self::default()
         }
+    }
+
+    /// What a turn under `config` can be given: its adapter's ceiling,
+    /// narrowed to no images where the model it is served by reads none.
+    /// A configuration naming no routed model falls back to its default
+    /// provider's protocol.
+    pub fn for_config(config: &swage_config::ResolvedConfig) -> Self {
+        let mut capabilities = Self::for_protocol(config.default_provider_protocol());
+        if config
+            .session_model()
+            .is_some_and(|model| !model.reads_images.answer)
+        {
+            capabilities.images = None;
+        }
+        capabilities
     }
 
     /// Whether the adapter maps image parts at all.
@@ -169,6 +162,43 @@ mod tests {
             !WorkflowCapabilities::for_protocol(Protocol::Codex).vision(),
             "Codex has no documented app-server image input"
         );
+    }
+
+    /// The per-model answer narrows the adapter's claim: a text-only model
+    /// behind an adapter that carries images is given none.
+    #[test]
+    fn a_model_that_reads_no_images_narrows_the_claim() {
+        use swage_config::{
+            ModelCapabilitiesConfig, ModelEndpointConfig, Protocol, ProviderEndpointConfig,
+            ResolvedConfig,
+        };
+        let config = |reads_images| {
+            let mut config = ResolvedConfig::default();
+            config.models.default = "m".into();
+            config.models.entries.insert(
+                "m".into(),
+                ModelEndpointConfig {
+                    provider_id: "p".into(),
+                    model_id: "m".into(),
+                    capabilities: ModelCapabilitiesConfig {
+                        reads_images,
+                        ..ModelCapabilitiesConfig::default()
+                    },
+                    ..ModelEndpointConfig::default()
+                },
+            );
+            config.providers.entries.insert(
+                "p".into(),
+                ProviderEndpointConfig {
+                    protocol: Protocol::OpenAi,
+                    ..ProviderEndpointConfig::default()
+                },
+            );
+            config
+        };
+        assert!(WorkflowCapabilities::for_config(&config(None)).vision());
+        assert!(WorkflowCapabilities::for_config(&config(Some(true))).vision());
+        assert!(!WorkflowCapabilities::for_config(&config(Some(false))).vision());
     }
 
     /// The claim covers the references the provider can actually resolve.

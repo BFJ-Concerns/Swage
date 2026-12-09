@@ -310,6 +310,9 @@ impl AppState {
         config_root: PathBuf,
     ) -> Self {
         let (broadcast, _) = broadcast::channel(16);
+        // The default provider's adapter ceiling, never narrowed by the
+        // default model's answer: each turn narrows it to its own model's.
+        // A protocol that carries no images refuses image uploads outright.
         let workflow_capabilities =
             WorkflowCapabilities::for_protocol(config.default_provider_protocol());
         let tool_dispatcher = Arc::new(tool_dispatcher);

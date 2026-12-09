@@ -255,7 +255,7 @@ async fn fresh_child_invalid_prompt_pin_returns_readable_tool_error() {
     );
     assert!(captured.lock().unwrap().iter().any(|request| request.messages.iter().any(|message|
         message.tool_replay().is_some_and(|parts| parts.iter().any(|part| matches!(part,
-            ToolReplayPart::ToolResult {call_id, content, is_error: true}
+            ToolReplayPart::ToolResult {call_id, content, is_error: true, ..}
                 if call_id == "invalid-pin" && content.contains("forced unknown variant") && content.contains("unregistered")))))),
         "delegating model receives the invalid prompt pin reason");
 }

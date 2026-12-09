@@ -750,6 +750,7 @@ mod tests {
             ..Default::default()
         };
         model.capabilities.accepts_supplied_reasoning = Some(true);
+        model.capabilities.reads_images = Some(false);
         config.models.entries.insert("house-model".into(), model);
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
@@ -819,6 +820,11 @@ mod tests {
             "This model's settings say so."
         );
         assert_eq!(answer["drops_earlier_reasoning"]["answer"], false);
+        assert_eq!(answer["reads_images"]["answer"], false);
+        assert_eq!(
+            answer["reads_images"]["why"],
+            "This model's settings say so."
+        );
 
         let refused = strategy(None)
             .execute(&tool, "inspect", &serde_json::json!({}), &ctx)

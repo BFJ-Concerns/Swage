@@ -150,7 +150,7 @@ async fn exercise_delegation_bound(
                 .tool_replay()
                 .is_some_and(|parts| {
                     parts.iter().any(|part| matches!(part,
-                ToolReplayPart::ToolResult { call_id, content, is_error: true }
+                ToolReplayPart::ToolResult { call_id, content, is_error: true, .. }
                     if call_id == &format!("depth-{expected_limit}") && content.contains(&reason)
             ))
                 }))),

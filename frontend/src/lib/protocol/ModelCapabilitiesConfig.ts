@@ -33,6 +33,14 @@ accepts_supplied_reasoning?: boolean | null,
  */
 drops_earlier_reasoning?: boolean | null,
 /**
+ * Whether the model reads images: those a person attaches, and those a
+ * tool returns with its result. Absent, the default for the provider's
+ * protocol applies, which is whether its adapter can carry images at
+ * all; a model cannot be set to read images over an adapter that
+ * cannot carry them.
+ */
+reads_images?: boolean | null,
+/**
  * Whether requests ask the model for short replies, in the form its
  * provider's API takes that preference (OpenAI's low verbosity);
  * absent, what is known of the model on its provider's endpoint
