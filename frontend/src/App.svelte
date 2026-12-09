@@ -474,6 +474,9 @@
       get activeConversationId() {
         return conversationStore.activeConversation?.id ?? null;
       },
+      get activeThreadId() {
+        return conversationStore.activeThreadId ?? null;
+      },
       checkConversationExists: async (id) => {
         await getConversation(id);
       },

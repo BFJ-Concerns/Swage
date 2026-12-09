@@ -88,6 +88,7 @@ export interface RouterOptions {
   // constructed and tested in isolation without a live store.
   conversationStore?: {
     readonly activeConversationId: string | null;
+    readonly activeThreadId?: string | null;
     checkConversationExists(id: string): Promise<void>;
     clearActiveConversation(): void;
     selectConversation(id: string, isCurrent: () => boolean, sourceThread?: string | null): Promise<void>;
@@ -224,16 +225,31 @@ export function createRouter(options?: RouterOptions): Router {
   // Seed from the current URL so the initial state is always consistent.
   let currentRoute: Route = parseRoute(currentLocation());
   let navigationGeneration = 0;
+  const store = options?.conversationStore;
 
   function updateRoute(route: Route): void {
     currentRoute = route;
     options?.onRouteChange?.(route);
   }
 
+  function activeThreadPath(): string {
+    const id = store?.activeConversationId;
+    return id ? conversationThreadPath(id, store.activeThreadId ?? null) : "/";
+  }
+
+  function restoreAddress(path: string): void {
+    if (currentLocation() === path) return;
+    writeAddress(path, true);
+    updateRoute(parseRoute(path));
+  }
+
   function addressesThread(route: Route, location: string): boolean {
     if (route.surfaceId !== null) return false;
-    return route.branchId !== null || /#message-[0-9]+$/.test(location) ||
-      (currentRoute.conversationId === route.conversationId && currentRoute.branchId !== null);
+    const branchInView = store?.activeConversationId === route.conversationId
+      ? store.activeThreadId ?? null
+      : null;
+    return route.branchId !== branchInView ||
+      /#(?:branch-.+-)?message-[0-9]+$/.test(location);
   }
 
   // Called on every URL change (pushState + popstate).
@@ -243,18 +259,17 @@ export function createRouter(options?: RouterOptions): Router {
     const selectThread = addressesThread(route, location);
     updateRoute(route);
 
-    if (route.conversationId && options?.conversationStore) {
-      const isActiveConversation =
-        route.conversationId === options.conversationStore.activeConversationId;
+    if (route.conversationId && store) {
+      const isActiveConversation = route.conversationId === store.activeConversationId;
       try {
         if (selectThread) {
-          await options.conversationStore.selectConversation(
+          await store.selectConversation(
             route.conversationId, () => generation === navigationGeneration, route.branchId,
           );
         } else if (isActiveConversation) {
-          await options.conversationStore.checkConversationExists(route.conversationId);
+          await store.checkConversationExists(route.conversationId);
         } else {
-          await options.conversationStore.selectConversation(
+          await store.selectConversation(
             route.conversationId, () => generation === navigationGeneration,
           );
         }
@@ -262,10 +277,10 @@ export function createRouter(options?: RouterOptions): Router {
         if (generation !== navigationGeneration) {
           return;
         }
-        const fallback = options.conversationStore.activeConversationId;
+        const fallback = store.activeConversationId;
         if (!(keepPreviousOnMissing && fallback) && error instanceof Error && isNotAConversation(error)) {
           if (isActiveConversation) {
-            options.conversationStore.clearActiveConversation();
+            store.clearActiveConversation();
           }
           // The ID in the URL is stale (conversation deleted or never existed).
           // Fall back to the root and flag the not-found state so the UI
@@ -273,17 +288,23 @@ export function createRouter(options?: RouterOptions): Router {
           updateRoute(rootRoute("/", true));
           window.history.replaceState(null, "", "/");
         } else if (isActiveConversation) {
-          // A transient existence-check failure must not evict a working
-          // conversation or reject from the asynchronous popstate listener.
-          return;
+          // The transcript in view survives a transient failure to read
+          // the destination or check that the session still exists.
+          if (selectThread && (store.activeThreadId ?? null) !== route.branchId) {
+            restoreAddress(activeThreadPath());
+          }
         } else if (options?.onNavigationError) {
           options.onNavigationError(error);
-          const fallbackPath = fallback ? conversationPath(fallback) : "/";
-          window.history.replaceState(null, "", fallbackPath);
-          updateRoute(parseRoute(fallbackPath));
+          restoreAddress(activeThreadPath());
         } else {
           throw error;
         }
+        return;
+      }
+      if (generation === navigationGeneration && selectThread &&
+          store.activeConversationId === route.conversationId &&
+          (store.activeThreadId ?? null) !== route.branchId) {
+        restoreAddress(activeThreadPath());
       }
     }
   }
@@ -294,12 +315,7 @@ export function createRouter(options?: RouterOptions): Router {
   function followLocation(generation: number, keepPreviousOnMissing = false): Promise<void> {
     return applyLocation(generation, keepPreviousOnMissing).catch(() => {
       if (generation !== navigationGeneration) return;
-      const activeConversationId = options?.conversationStore?.activeConversationId;
-      const fallbackPath = activeConversationId
-        ? conversationPath(activeConversationId)
-        : "/";
-      window.history.replaceState(null, "", fallbackPath);
-      updateRoute(parseRoute(fallbackPath));
+      restoreAddress(activeThreadPath());
     });
   }
 
@@ -322,10 +338,9 @@ export function createRouter(options?: RouterOptions): Router {
       if (currentLocation() !== path) writeAddress(path, replace);
       const route = parseRoute(path);
       if (
-        options?.conversationStore &&
+        store &&
         route.conversationId &&
-        (addressesThread(route, path) ||
-          route.conversationId !== options.conversationStore.activeConversationId)
+        (addressesThread(route, path) || route.conversationId !== store.activeConversationId)
       ) {
         await followLocation(navigationGeneration, keepPreviousOnMissing);
       } else {
@@ -338,7 +353,6 @@ export function createRouter(options?: RouterOptions): Router {
       // Listen for browser back/forward navigation.
       window.addEventListener("popstate", () => {
         const generation = ++navigationGeneration;
-        const store = options?.conversationStore;
         if (currentLocation() === "/" && store?.activeConversationId) {
           store.clearActiveConversation();
         }

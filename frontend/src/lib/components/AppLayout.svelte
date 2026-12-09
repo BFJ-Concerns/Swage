@@ -31,7 +31,7 @@
   import { openSharedWorkSurfaceChannel } from "../api/work-surface";
   import { ApiError } from "../api/error";
   import { fetchWorkflowRun } from "../api/workflow-runs";
-  import { conversationPath } from "../router";
+  import { conversationPath, conversationThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
   import type { Route, SettingsTab } from "../router";
   import type { DesktopRuntimeInfo } from "../runtime";
@@ -245,7 +245,9 @@
   );
 
   function closeSettings(): void {
-    onNavigate?.(activeConversation?.id ? conversationPath(activeConversation.id) : "/");
+    onNavigate?.(activeConversation
+      ? conversationThreadPath(activeConversation.id, conversationStore.activeThreadId ?? null)
+      : "/");
   }
 
   function closeLibrary(): void {
@@ -253,7 +255,8 @@
   }
 
   function selectSurface(next: Surface): void {
-    if (workflowRunId || libraryMode || settingsMode) {
+    if (settingsMode) closeSettings();
+    else if (workflowRunId || libraryMode) {
       onNavigate?.(activeConversation?.id ? conversationPath(activeConversation.id) : "/");
     }
     onSelectSurface(next);

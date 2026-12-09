@@ -508,6 +508,69 @@ describe("init with conversation store", () => {
     resolveSelection();
   });
 
+  it("restores the branch address if returning to the main thread fails", async () => {
+    window.history.replaceState(null, "", "/settings/providers");
+    const selectConversation = vi.fn().mockRejectedValue(new Error("gateway unavailable"));
+    const router = createRouter({
+      conversationStore: {
+        activeConversationId: "conv",
+        activeThreadId: "branch",
+        checkConversationExists: vi.fn(),
+        clearActiveConversation: vi.fn(),
+        selectConversation,
+      },
+    });
+
+    await router.navigate("/conversations/conv");
+
+    expect(selectConversation).toHaveBeenCalledWith("conv", expect.any(Function), null);
+    expect(window.location.search).toBe("?branch=branch");
+    expect(router.currentRoute.branchId).toBe("branch");
+  });
+
+  it("keeps the newly selected thread when an older branch read finishes", async () => {
+    const read = Promise.withResolvers<void>();
+    const selectConversation = vi.fn().mockReturnValue(read.promise);
+    const store = {
+      activeConversationId: "conv",
+      activeThreadId: null as string | null,
+      checkConversationExists: vi.fn(),
+      clearActiveConversation: vi.fn(),
+      selectConversation,
+    };
+    const router = createRouter({ conversationStore: store });
+
+    const navigation = router.navigate("/conversations/conv?branch=first");
+    const isCurrent = selectConversation.mock.calls[0]![1];
+    expect(isCurrent()).toBe(true);
+
+    store.activeThreadId = "second";
+    router.replaceConversationThread("conv", "second");
+    read.resolve();
+    await navigation;
+
+    expect(isCurrent()).toBe(false);
+    expect(window.location.search).toBe("?branch=second");
+    expect(router.currentRoute.branchId).toBe("second");
+  });
+
+  it("uses the main address when a branch link opens the main transcript", async () => {
+    const store = {
+      activeConversationId: null as string | null,
+      activeThreadId: null,
+      checkConversationExists: vi.fn(),
+      clearActiveConversation: vi.fn(),
+      selectConversation: vi.fn(async () => { store.activeConversationId = "conv"; }),
+    };
+    const router = createRouter({ conversationStore: store });
+
+    await router.navigate("/conversations/conv?branch=missing#branch-missing-message-1");
+
+    expect(window.location.pathname).toBe("/conversations/conv");
+    expect(window.location.search + window.location.hash).toBe("");
+    expect(router.currentRoute.branchId).toBeNull();
+  });
+
   it("does not clear a newer selection when an existence check reports 404", async () => {
     window.history.replaceState(null, "", "/conversations/first-conv");
     let rejectExistenceCheck: (error: Error) => void = () => {
