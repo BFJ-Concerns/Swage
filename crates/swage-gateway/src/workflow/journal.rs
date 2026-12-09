@@ -20,7 +20,9 @@ use uuid::Uuid;
 
 use crate::{state::AppState, websocket::ServerEvent};
 
-use super::budget::{FailedCallSpend, journal_entry_uses_fallback_budget};
+use super::budget::{
+    FailedCallSpend, journal_entry_uses_fallback_budget, recorded_failed_call_spend,
+};
 
 impl AppState {
     pub(super) async fn create_workflow_journal_intent(
@@ -175,6 +177,7 @@ pub(super) async fn failed_worker_spend(
             Ok(usage) => {
                 spend.tokens = spend.tokens.saturating_add(usage.tokens);
                 spend.incomplete |= usage.incomplete;
+                spend.reported_usage |= usage.reported_usage;
             }
             Err(error) => {
                 tracing::warn!(%turn_id, %error, "could not read worker turn spend");
@@ -218,6 +221,7 @@ async fn worker_turn_spend(
                             let tokens =
                                 u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
                             spend.tokens = spend.tokens.saturating_add(tokens);
+                            spend.reported_usage = true;
                         }
                         None => spend.incomplete = true,
                     }
@@ -234,7 +238,11 @@ async fn worker_turn_spend(
             (input.max(0) as u64).saturating_add(output.max(0) as u64),
         )));
     }
-    Ok(FailedCallSpend::from_usage(rounds.is_empty().then_some(0)))
+    Ok(if rounds.is_empty() {
+        FailedCallSpend::default()
+    } else {
+        FailedCallSpend::from_usage(None)
+    })
 }
 
 pub(super) async fn record_agent_call_refusal(
@@ -497,13 +505,6 @@ pub(super) fn journal_wire(
     } else {
         None
     };
-    let effect = entry
-        .idempotency_key
-        .map(|idempotency_key| WorkflowEffectDetail {
-            effect_kind: entry.effect_kind.unwrap_or_default(),
-            target_kind: entry.target_kind.unwrap_or_default(),
-            idempotency_key,
-        });
     let stored_result = entry.result.as_ref();
     let result = stored_result.and_then(|stored| {
         journal_result_from_storage(kind, stored)
@@ -546,12 +547,24 @@ pub(super) fn journal_wire(
                     entry.id
                 )
             })?,
-            None => agent_result.map_or(
-                WorkflowCallUsage::Unavailable {
-                    reason: WorkflowUsageUnavailableReason::CallDidNotSettle,
-                },
-                |(_, _, _, _, usage)| (*usage).clone(),
-            ),
+            None => {
+                let spend = recorded_failed_call_spend(&entry);
+                if status == WorkflowJournalEntryStatus::Failed
+                    && (spend.reported_usage || spend.tokens > 0)
+                {
+                    WorkflowCallUsage::RecordedSpend {
+                        tokens: spend.tokens,
+                        incomplete: spend.incomplete,
+                    }
+                } else {
+                    agent_result.map_or(
+                        WorkflowCallUsage::Unavailable {
+                            reason: WorkflowUsageUnavailableReason::CallDidNotSettle,
+                        },
+                        |(_, _, _, _, usage)| (*usage).clone(),
+                    )
+                }
+            }
         };
         let mut dispatch = entry
             .dispatch
@@ -622,6 +635,13 @@ pub(super) fn journal_wire(
     } else {
         None
     };
+    let effect = entry
+        .idempotency_key
+        .map(|idempotency_key| WorkflowEffectDetail {
+            effect_kind: entry.effect_kind.unwrap_or_default(),
+            target_kind: entry.target_kind.unwrap_or_default(),
+            idempotency_key,
+        });
     let label = entry
         .request
         .get("label")

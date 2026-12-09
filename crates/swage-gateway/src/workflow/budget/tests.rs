@@ -6,7 +6,7 @@ use serde_json::Value;
 use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget, WorkflowCallUsage,
     WorkflowJournalEntryKind, WorkflowJournalEntryStatus, WorkflowJournalResult, WorkflowRunEnding,
-    WorkflowRunState,
+    WorkflowRunState, WorkflowUsageUnavailableReason,
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowScript, SessionStore, SqliteStorage,
@@ -1891,6 +1891,188 @@ async fn terminal_budget_audit_failure_preserves_the_engine_outcome() {
         }
     };
     assert_eq!(event.entry.status, WorkflowJournalEntryStatus::Failed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_workflow_calls_project_recorded_spend_and_resolved_effort() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let mut config = fallback_test_config();
+    config
+        .models
+        .entries
+        .get_mut("pinned")
+        .unwrap()
+        .capabilities
+        .effort = Some(swage_core::EffortCapability::None);
+    config
+        .models
+        .entries
+        .get_mut("fallback")
+        .unwrap()
+        .capabilities
+        .effort = Some(swage_core::EffortCapability::Levels {
+        levels: vec![swage_core::Effort::Low],
+        can_disable: false,
+    });
+    let no_usage = vec![
+        swage_core::StreamChunk::Delta {
+            content: "not JSON".into(),
+        },
+        swage_core::StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: StdMutex::new(
+            [
+                scripted_text_output_with_usage("not JSON", 3, 1),
+                no_usage.clone(),
+                scripted_text_output_with_usage("not JSON", 2, 1),
+                no_usage,
+                scripted_text_output_with_usage("not JSON", 0, 0),
+            ]
+            .into(),
+        ),
+        requests: StdMutex::new(Vec::new()),
+    });
+    let inner: Arc<dyn swage_provider::LlmProvider> = provider.clone();
+    let recorded_provider = swage_provider::retry::RetryProvider::with_defaults(inner);
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(recorded_provider),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let mut events = state.broadcast.subscribe();
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                for (const [label, model, maxAttempts] of [
+                    ["known", "pinned", 1], ["unknown", "fallback", 1],
+                    ["partial", "pinned", 2], ["zero", "pinned", 1]
+                ]) {
+                    await agent(label, {
+                        label, model, maxAttempts, effort: "high",
+                        schema: {type: "object"}
+                    });
+                }
+                return await budgetSnapshot();
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start workflow");
+    let read_worker_events = async {
+        let mut broadcasts = std::collections::HashMap::new();
+        while broadcasts.len() < 4 {
+            if let ServerEvent::WorkflowEntryCompleted { event } =
+                events.recv().await.expect("workflow broadcast")
+                && event.run_id == started.id
+                && event.entry.kind == WorkflowJournalEntryKind::AgentCall
+            {
+                broadcasts.insert(event.entry.id, event.entry);
+            }
+        }
+        broadcasts
+    };
+    let (_, broadcasts) = tokio::join!(
+        wait_for_terminal(&state, started.id),
+        tokio::time::timeout(std::time::Duration::from_secs(45), read_worker_events),
+    );
+    let broadcasts = broadcasts.expect("four worker settlement events");
+
+    let Json(detail) = get_run(State(state), Path(started.id))
+        .await
+        .expect("run detail");
+    assert_eq!(
+        detail.run.state,
+        WorkflowRunState::Completed,
+        "{:?}",
+        detail.run.error_message
+    );
+    let budget = detail.run.final_output.expect("workflow budget snapshot");
+    assert_eq!(budget["spent"], 7);
+    assert_eq!(budget["usage_unavailable_calls"], 2);
+
+    for (label, expected_usage, effort) in [
+        (
+            "known",
+            WorkflowCallUsage::RecordedSpend {
+                tokens: 4,
+                incomplete: false,
+            },
+            None,
+        ),
+        (
+            "unknown",
+            WorkflowCallUsage::Unavailable {
+                reason: WorkflowUsageUnavailableReason::CallDidNotSettle,
+            },
+            Some(swage_core::Effort::Low),
+        ),
+        (
+            "partial",
+            WorkflowCallUsage::RecordedSpend {
+                tokens: 3,
+                incomplete: true,
+            },
+            None,
+        ),
+        (
+            "zero",
+            WorkflowCallUsage::RecordedSpend {
+                tokens: 0,
+                incomplete: false,
+            },
+            None,
+        ),
+    ] {
+        let entry = detail
+            .journal
+            .iter()
+            .find(|entry| entry.label.as_deref() == Some(label))
+            .expect("worker journal entry");
+        assert_eq!(entry.status, WorkflowJournalEntryStatus::Failed);
+        let worker = entry.agent_call.as_ref().expect("worker details");
+        assert_eq!(worker.usage, expected_usage, "{label}");
+        let dispatch = worker.dispatch.as_ref().expect("dispatch");
+        assert_eq!(dispatch.requested_effort, Some(swage_core::Effort::High));
+        assert_eq!(dispatch.attempts.len(), 1);
+        assert!(
+            dispatch
+                .attempts
+                .iter()
+                .all(|attempt| attempt.turn_id.is_some() && attempt.effort == effort)
+        );
+        let broadcast = &broadcasts[&entry.id];
+        assert_eq!(broadcast.status, WorkflowJournalEntryStatus::Failed);
+        assert_eq!(
+            broadcast.agent_call.as_ref().unwrap().usage,
+            expected_usage,
+            "{label}"
+        );
+    }
+
+    let requests = provider.requests.lock().expect("provider requests");
+    assert_eq!(requests.len(), 5);
+    assert_eq!(
+        requests[0].effort.as_ref().unwrap().control,
+        swage_core::EffortControl::Omitted
+    );
+    assert_eq!(
+        requests[1].effort.as_ref().unwrap().control,
+        swage_core::EffortControl::Level {
+            level: swage_core::Effort::Low
+        }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
