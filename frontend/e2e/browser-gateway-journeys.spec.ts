@@ -799,8 +799,16 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   await expect(page.getByLabel("Assistant message")).toHaveCount(0);
 
   await navigation.getByRole("button", { name: "Conversation", exact: true }).click();
-  await expect(page).toHaveURL(conversationAddress + branchQuery);
+  await expect(surfaces).toBeHidden();
+  await expect(page).toHaveURL(second);
   await expect(threads).toHaveValue(branchId);
+  await navigation.getByRole("button", { name: "Surfaces", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Branch draft", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(second);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Branch draft", exact: true })).toBeVisible();
+  await expect(threads).toHaveValue(branchId);
+  await navigation.getByRole("button", { name: "Conversation", exact: true }).click();
   await navigation.getByRole("button", { name: "Library", exact: true }).click();
   await page.getByRole("button", { name: "Close library" }).click();
   await expect(page).toHaveURL(conversationAddress + branchQuery);

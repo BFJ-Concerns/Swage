@@ -692,6 +692,14 @@ mod tests {
             })
             .await
             .unwrap();
+        storage
+            .create_tool_call(new_call(
+                parent_turn.id,
+                "call_1",
+                Some("full copied branch result".into()),
+            ))
+            .await
+            .unwrap();
         let assistant_message = storage
             .create_message(NewMessage {
                 thread_id: parent_thread.id,
@@ -704,14 +712,6 @@ mod tests {
                 position: 1,
                 agent_id: "agent-a".into(),
             })
-            .await
-            .unwrap();
-        storage
-            .create_tool_call(new_call(
-                parent_turn.id,
-                "call_1",
-                Some("full copied branch result".into()),
-            ))
             .await
             .unwrap();
 

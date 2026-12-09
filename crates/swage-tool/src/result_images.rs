@@ -2,7 +2,8 @@
 //!
 //! Any tool — built in, a plugin's script or a plugin's process — returns
 //! images through its ordinary JSON result: an object whose `images` field
-//! lists them. Each entry is either
+//! lists them, each as the wire contract publishes it
+//! ([`swage_protocol::plugin::ReturnedImage`]). Each entry is either
 //!
 //! - `{ "path": "<file>" }`, an image the tool saved, which the host reads
 //!   once, when the call returns, with that call's own file access; or
@@ -10,7 +11,9 @@
 //!   holds in memory.
 //!
 //! The host saves a copy of each among the call's tool output and the entry
-//! then names that copy, with the image's media type and size. Every later
+//! then names that copy, with the image's media type and size. An entry a
+//! step after the call adds to its result is saved the same way once the
+//! step has run. Every later
 //! request reads the image from its copy alone, so a model is shown what the
 //! tool returned, whatever happens to the file it was read from.
 //!
@@ -78,8 +81,20 @@ impl ResultImage {
 /// result's `images`. Each entry loses its `data`, so the bytes never reach
 /// the result's text; an entry with neither data nor a path is left as it is.
 pub fn result_image_sources(result: &mut Value) -> Vec<(usize, ResultImageSource)> {
+    result_image_sources_except(result, |_| false)
+}
+
+/// [`result_image_sources`] for the entries `settled` does not pick out,
+/// which are left as they are.
+pub fn result_image_sources_except(
+    result: &mut Value,
+    settled: impl Fn(&Map<String, Value>) -> bool,
+) -> Vec<(usize, ResultImageSource)> {
     let mut sources = Vec::new();
     for (index, entry) in result_image_entries(result).enumerate() {
+        if settled(entry) {
+            continue;
+        }
         if let Some(data) = entry.remove("data") {
             let decoded = data
                 .as_str()
@@ -276,6 +291,37 @@ mod tests {
                 .iter()
                 .all(|entry| entry.get("data").is_none())
         );
+    }
+
+    /// The entries the published contract defines are the ones read here,
+    /// each as the source its shape names.
+    #[test]
+    fn the_published_entry_shapes_are_the_ones_read() {
+        use swage_protocol::plugin::ReturnedImage;
+        let entries = [
+            ReturnedImage::Data {
+                data: BASE64.encode(png(2, 2)),
+                media_type: Some("image/png".into()),
+            },
+            ReturnedImage::Data {
+                data: BASE64.encode(png(2, 2)),
+                media_type: None,
+            },
+            ReturnedImage::Path {
+                path: "shot.png".into(),
+            },
+        ];
+        let mut result = json!({ "images": entries });
+
+        let sources = result_image_sources(&mut result);
+
+        assert_eq!(sources.len(), 3);
+        for source in &sources[..2] {
+            assert!(
+                matches!(source, (_, ResultImageSource::Data(Ok(bytes))) if *bytes == png(2, 2))
+            );
+        }
+        assert!(matches!(&sources[2], (2, ResultImageSource::Path(path)) if path == "shot.png"));
     }
 
     /// Bytes are an image by their own kind and size, whatever a tool says.

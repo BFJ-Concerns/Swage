@@ -113,6 +113,7 @@ async fn reach_site(
     browser: &BrowserTurn,
     tool_name: &str,
     url: &str,
+    reported_url: &str,
     ctx: &dyn ToolContext,
 ) -> Result<SiteReach, ToolError> {
     use swage_tool::session_policy::Reach;
@@ -182,7 +183,7 @@ async fn reach_site(
             swage_tool::question::ToolQuestion {
                 subject,
                 tool_name: tool_name.into(),
-                arguments: json!({ "url": url }),
+                arguments: json!({ "url": reported_url }),
                 prompt: format!("Allow the browser to open {host}?"),
                 context: None,
                 timeout_secs: None,
@@ -205,7 +206,7 @@ pub(crate) async fn decide_site(
     url: &str,
     ctx: &dyn ToolContext,
 ) -> Result<(), ToolError> {
-    match reach_site(browser, tool_name, url, ctx).await? {
+    match reach_site(browser, tool_name, url, url, ctx).await? {
         SiteReach::Decided => Ok(()),
         SiteReach::Ask(question) => ctx.ask(*question).await.map(drop),
     }
@@ -246,40 +247,44 @@ async fn with_site_decisions<T>(
     };
     let (asker, mut requests) =
         tokio::sync::mpsc::unbounded_channel::<crate::browser::SiteRequest>();
-    let decisions = async {
-        while let Some(request) = requests.recv().await {
-            let question = match reach_site(browser, tool_name, &request.url, ctx).await {
-                Ok(SiteReach::Decided) => {
-                    request.answer(Ok(()));
+    let decisions =
+        async {
+            while let Some(request) = requests.recv().await {
+                let question =
+                    match reach_site(browser, tool_name, &request.url, &request.reported_url, ctx)
+                        .await
+                    {
+                        Ok(SiteReach::Decided) => {
+                            request.answer(Ok(()));
+                            continue;
+                        }
+                        Err(error) => {
+                            request.answer(Err(refusal_reason(error)));
+                            continue;
+                        }
+                        Ok(SiteReach::Ask(question)) => question,
+                    };
+                let Some(person) = ctx.questions() else {
+                    request.answer(Err(QuestionError::Unavailable.to_string()));
                     continue;
-                }
-                Err(error) => {
-                    request.answer(Err(refusal_reason(error)));
-                    continue;
-                }
-                Ok(SiteReach::Ask(question)) => question,
-            };
-            let Some(person) = ctx.questions() else {
-                request.answer(Err(QuestionError::Unavailable.to_string()));
-                continue;
-            };
-            // The answer is awaited apart from this call: a question whose
-            // timer ends the turn, and with it this call, still tells the
-            // page that nobody answered, where a dropped request would read
-            // as cancelled.
-            let answering = tokio::spawn(async move {
-                match person.ask(*question).await {
-                    Ok(_) => request.answer(Ok(())),
-                    Err(QuestionError::Expired) => request.unanswered(),
-                    // Nothing is left to answer: the turn was stopped.
-                    Err(QuestionError::Unavailable) => drop(request),
-                    Err(error) => request.answer(Err(error.to_string())),
-                }
-            });
-            let _ = answering.await;
-        }
-        std::future::pending::<std::convert::Infallible>().await
-    };
+                };
+                // The answer is awaited apart from this call: a question whose
+                // timer ends the turn, and with it this call, still tells the
+                // page that nobody answered, where a dropped request would read
+                // as cancelled.
+                let answering = tokio::spawn(async move {
+                    match person.ask(*question).await {
+                        Ok(_) => request.answer(Ok(())),
+                        Err(QuestionError::Expired) => request.unanswered(),
+                        // Nothing is left to answer: the turn was stopped.
+                        Err(QuestionError::Unavailable) => drop(request),
+                        Err(error) => request.answer(Err(error.to_string())),
+                    }
+                });
+                let _ = answering.await;
+            }
+            std::future::pending::<std::convert::Infallible>().await
+        };
     tokio::select! {
         biased;
         result = action(SiteDecisions::Ask { asker, fresh, policy }) => result,
@@ -573,10 +578,10 @@ impl Tool for BrowserScrollTool {
 async fn finish_read_call(
     tool_name: &str,
     ctx: &dyn ToolContext,
-    mut observation: BrowserObservation,
+    observation: BrowserObservation,
     kind: BrowserActionKind,
 ) -> Result<Value, ToolError> {
-    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_mut()).await?;
+    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_deref()).await?;
     write_audit_event(
         tool_name,
         ctx,
@@ -598,10 +603,10 @@ async fn finish_action_call(
     tool_name: &str,
     ctx: &dyn ToolContext,
     browser: &BrowserTurn,
-    mut observation: BrowserObservation,
+    observation: BrowserObservation,
     audit: BrowserActionAudit,
 ) -> Result<Value, ToolError> {
-    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_mut()).await?;
+    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_deref()).await?;
     let screenshot = write_screenshot(tool_name, ctx, browser, &audit).await?;
     write_audit_event(
         tool_name,
@@ -621,14 +626,11 @@ async fn finish_action_call(
 
 async fn write_full_snapshot(
     ctx: &dyn ToolContext,
-    full: Option<&mut String>,
+    full: Option<&str>,
 ) -> Result<Option<String>, ToolError> {
     let Some(full) = full else {
         return Ok(None);
     };
-    if let Some(gateway) = ctx.as_any().downcast_ref::<GatewayToolContext>() {
-        gateway.storage().registered_secret_values().mask(full);
-    }
     let path = tool_output_artifact_path(ctx, "snapshot.txt");
     let mut file = create_tool_output_artifact(ctx, &path.absolute)
         .await

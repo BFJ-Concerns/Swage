@@ -22,11 +22,11 @@ use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig, ToolPermissionCon
 use swage_core::{FinishReason, StreamChunk};
 use swage_gateway::browser::{BrowserConfig, BrowserHost, BrowserTurn, render_snapshot};
 use swage_gateway::fixtures::ChannelProvider;
-use swage_gateway::secret::{CreateSecretRequest, SecretManager};
+use swage_gateway::secret::{CreateSecretRequest, RotateSecretRequest, SecretManager};
 use swage_gateway::{server::build_router, state::AppState};
 use swage_provider::LlmProvider;
 use swage_storage::SqliteStorage;
-use swage_storage::store::{AuditStore, ToolCallStore, TopicStore};
+use swage_storage::store::{AuditStore, SecretStore, ToolCallStore, TopicStore};
 use swage_tool::permission::{PermissionConfig, check_permission};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -811,6 +811,50 @@ async fn cancelling_a_site_question_preserves_the_current_document() {
     assert_eq!(page.url, form_url);
     assert!(extract_ref_for_name(&page.output, "Send").is_some());
     assert_eq!(fixture.landed(), 0, "the form was never submitted");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_read_question_leaves_the_page_usable() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let allowed = host.turn("stopped-question");
+    let form_url = fixture.url("/form");
+    allowed.navigate(&form_url).await.expect("open the form");
+
+    let mut settings = host.settings.clone();
+    settings.allow_hosts.clear();
+    let questioning = BrowserTurn::new(host.host.clone(), "stopped-question".into(), &settings);
+
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let hold = host.hold_sites("stopped-question", asker, true, unrestricted());
+    let question = {
+        let read = questioning.snapshot();
+        tokio::pin!(read);
+        tokio::select! {
+            result = &mut read => panic!("the read finished without asking: {result:?}"),
+            request = requests.recv() => request.expect("site question"),
+        }
+    };
+    drop(hold);
+
+    // The cancelled future owned the wait. A new action can settle even
+    // while the question's receiver still holds its request.
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        allowed.scroll(Some("down"), None),
+    )
+    .await
+    .expect("the next action settled")
+    .expect("the next action used the same page");
+    assert_eq!(next.0.url, form_url);
+    drop(question);
+
     host.shutdown().await;
 }
 
@@ -1799,7 +1843,9 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     );
     browser_config.max_snapshot_bytes = 700;
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
-    let secret = SecretManager::new(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>)
+    let secrets =
+        SecretManager::new(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>);
+    let secret = secrets
         .create_secret(CreateSecretRequest {
             name: "Fixture password".into(),
             material_kind: "password".into(),
@@ -1813,6 +1859,20 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         })
         .await
         .expect("create secret");
+    secrets
+        .create_secret(CreateSecretRequest {
+            name: "Overlapping secret".into(),
+            material_kind: "password".into(),
+            owner_kind: "user".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "gateway".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some("resolved-fixture-password-longer".into()),
+            external_reference: None,
+        })
+        .await
+        .expect("register the longer secret");
     let (tx1, rx1) = tokio::sync::mpsc::channel(8);
     let (tx2, rx2) = tokio::sync::mpsc::channel(8);
     let (tx3, rx3) = tokio::sync::mpsc::channel(8);
@@ -1892,11 +1952,39 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     .await;
     assert_no_secret("browser_type tool_end event", &type_end.to_string());
 
-    // The field still holds the secret, so the scroll writes no screenshot.
+    let marker = swage_core::REDACTED_SECRET;
+    assert_eq!(
+        type_end["result"]["url"],
+        format!("{}?echo={marker}", fixture.url("/long-login"))
+    );
+    let echo_ref = extract_ref_for_name(
+        type_end["result"]["output"].as_str().expect("type output"),
+        &format!("Echoed in button {marker}"),
+    )
+    .expect("the redacted button still has its reference");
+    secrets
+        .rotate_secret(
+            secret.id,
+            RotateSecretRequest {
+                value: Some("resolved-fixture".into()),
+                external_reference: None,
+                metadata: None,
+            },
+        )
+        .await
+        .expect("rotate the secret to a shorter value");
+    assert!(
+        !storage
+            .registered_secret_values()
+            .current()
+            .contains(&"resolved-fixture-password".to_owned())
+    );
+
+    // The page still holds the old value, so the scroll writes no screenshot.
     tx3.send(StreamChunk::ToolUse {
         call_id: "browser-scroll-after-secret".into(),
         name: "browser_scroll".into(),
-        arguments: json!({"direction": "down"}),
+        arguments: json!({"ref": echo_ref}),
     })
     .await
     .expect("send scroll chunk");
@@ -1911,6 +1999,15 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     })
     .await;
     assert_eq!(scroll_end["status"], "success", "{scroll_end}");
+    assert_eq!(
+        scroll_end["result"]["url"],
+        format!("{}?echo={marker}", fixture.url("/long-login"))
+    );
+    assert_eq!(
+        scroll_end["result"]["title"],
+        format!("Echoed in title {marker}")
+    );
+    assert_no_secret("browser_scroll tool_end event", &scroll_end.to_string());
 
     tx4.send(StreamChunk::Delta {
         content: "Done".into(),
@@ -1968,6 +2065,22 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         type_audit.metadata["title_after"],
         format!("Echoed in title {}", swage_core::REDACTED_SECRET)
     );
+    let scroll_audit = audits
+        .iter()
+        .find(|event| event.entity_kind == "browser" && event.event_kind == "browser_scroll")
+        .expect("browser_scroll audit event");
+    assert_eq!(
+        scroll_audit.metadata["target_name"],
+        format!("Echoed in button {marker}")
+    );
+    assert_eq!(
+        scroll_audit.metadata["url_before"],
+        scroll_end["result"]["url"]
+    );
+    assert_eq!(
+        scroll_audit.metadata["url_after"],
+        scroll_end["result"]["url"]
+    );
     for audit in &audits {
         assert_no_secret(
             "audit row",
@@ -1995,7 +2108,9 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         .expect("read spilled snapshot artifact");
     assert_no_secret("snapshot artifact", &artifact);
     assert!(artifact.contains(&format!("Echoed in body {}", swage_core::REDACTED_SECRET)));
-    assert!(artifact.contains(&format!("Echoed in title {}", swage_core::REDACTED_SECRET)));
+    assert!(artifact.contains(&format!("Echoed in title {marker}")));
+    assert!(artifact.contains(&format!("Echoed longer {marker}")));
+    assert!(!artifact.contains(&format!("Echoed longer {marker}-longer")));
 
     browser_host.shutdown().await;
 }
@@ -2755,11 +2870,14 @@ async fn help_page() -> Html<&'static str> {
 // exercises the full-snapshot spill path.
 async fn long_login_page() -> Html<String> {
     Html(format!(
-        r#"{}<p id="echo"></p><section><p>{}</p></section>
+        r#"{}<p id="echo"></p><button id="echo-button"></button><p id="longer"></p><section><p>{}</p></section>
         <script>
           document.querySelector('[name=password]').addEventListener('input', event => {{
             document.title = 'Echoed in title ' + event.target.value;
             document.querySelector('#echo').textContent = 'Echoed in body ' + event.target.value;
+            document.querySelector('#echo-button').textContent = 'Echoed in button ' + event.target.value;
+            document.querySelector('#longer').textContent = 'Echoed longer ' + event.target.value + '-longer';
+            history.replaceState(null, '', '?echo=' + encodeURIComponent(event.target.value));
           }});
         </script>"#,
         login_page().await.0,

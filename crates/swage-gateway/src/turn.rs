@@ -1354,7 +1354,12 @@ async fn coordinate_turn(
         &tool_root,
         allowed_paths,
     );
-    let output_directory = managed_scratch_workspace(&state.config_root, &scope, session.id);
+    let output_directory = configuration::session_tool_output_directory(
+        &state.config_root,
+        &scope,
+        session.id,
+        session.metadata.as_ref(),
+    );
     agent_config.closing_account_request = closing_account_request.to_owned();
     if let Some(model) = config.models.default_model() {
         agent_config.reasoning_replay =

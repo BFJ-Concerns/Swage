@@ -110,8 +110,8 @@ impl ToolCallStore for SqliteStorage {
                  (id, turn_id, agent_id, call_id, tool, arguments,
                   result, model_result, status,
                   duration_ms, truncated, total_bytes, provider_round, position, created_at,
-                  parent_call_id, display_summary, execution)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                  parent_call_id, display_summary, execution, settled_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, CASE WHEN ?9 IS NOT NULL OR ?7 IS NOT NULL OR ?8 IS NOT NULL THEN ?15 END)",
                 params![
                     id.to_string(),
                     tool_call.turn_id.to_string(),
@@ -224,7 +224,7 @@ impl ToolCallStore for SqliteStorage {
             let updated = conn.execute(
                 "UPDATE tool_calls
                  SET result=?1, model_result=?2, status=?3, duration_ms=?4, truncated=?5,
-                     total_bytes=?6, execution=?8, admitted_tool=?9, admitted_arguments=?10
+                     total_bytes=?6, execution=?8, admitted_tool=?9, admitted_arguments=?10, settled_at=?11
                  WHERE id=?7",
                 params![
                     &result,
@@ -242,6 +242,7 @@ impl ToolCallStore for SqliteStorage {
                         )))?,
                     &admitted_tool,
                     &admitted_arguments,
+                    Utc::now().to_rfc3339(),
                 ],
             )?;
             if updated != 1 {

@@ -495,6 +495,22 @@ mod tests {
         assert_eq!(cfg.default_model_id(), "env-model");
     }
 
+    /// A relative `SWAGE_HOME` names the root as an absolute path, so what is
+    /// recorded beneath it — a saved image's path among them — is absolute.
+    #[test]
+    fn a_relative_root_from_the_environment_is_made_absolute() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _env_guard = EnvVarGuard::set("SWAGE_HOME", "relative-swage-home");
+
+        let root = crate::discovery::effective_root_path();
+
+        assert!(root.is_absolute(), "{}", root.display());
+        assert_eq!(
+            root,
+            std::env::current_dir().unwrap().join("relative-swage-home")
+        );
+    }
+
     #[test]
     fn search_config_rejects_unused_fields_at_load() {
         let tmp = TempDir::new().unwrap();

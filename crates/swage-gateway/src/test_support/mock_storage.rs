@@ -2646,6 +2646,7 @@ impl TurnStore for MockStorage {
             execution_isolation: None,
             failure_message: None,
             step_failure_notices: Vec::new(),
+            branch_source_turn_id: None,
             attribution,
             resume_delegation: false,
         };

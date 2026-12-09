@@ -708,20 +708,6 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         })
         .await
         .expect("create parent user message");
-    let assistant_message = storage
-        .create_message(NewMessage {
-            thread_id: parent_thread.id,
-            attachments: Vec::new(),
-            turn_id: Some(parent_turn.id),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: "Echo complete".to_string(),
-            position: 1,
-            agent_id: "gateway".to_string(),
-        })
-        .await
-        .expect("create parent assistant message");
     storage
         .create_tool_call(NewToolCall {
             execution: None,
@@ -747,6 +733,20 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         })
         .await
         .expect("create parent tool call");
+    let assistant_message = storage
+        .create_message(NewMessage {
+            thread_id: parent_thread.id,
+            attachments: Vec::new(),
+            turn_id: Some(parent_turn.id),
+            role: Role::Assistant,
+            origin: swage_storage::MessageOrigin::Assistant,
+            delivered: false,
+            content: "Echo complete".to_string(),
+            position: 1,
+            agent_id: "gateway".to_string(),
+        })
+        .await
+        .expect("create parent assistant message");
 
     let branch = storage
         .create_branch(parent_thread.id, assistant_message.id, false)

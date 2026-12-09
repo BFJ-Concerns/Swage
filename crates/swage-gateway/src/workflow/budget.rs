@@ -11,7 +11,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use swage_protocol::client::workflow::{WorkflowBudget, WorkflowCallUsage, WorkflowRouteBudget};
+use swage_protocol::client::workflow::{
+    WorkflowBudget, WorkflowBudgetLedger, WorkflowCallUsage, WorkflowJournalResult,
+    WorkflowRouteBudget,
+};
 use swage_storage::{NewWorkflowJournalIntent, WorkflowJournalRecord};
 use swage_workflow::{AgentCallRequest, WorkflowHostError, journal_args_hash};
 use tokio::sync::Mutex;
@@ -57,10 +60,57 @@ pub(super) struct RouteTokenBudgetState {
     pub(super) ledgers: std::collections::BTreeMap<String, TokenBudgetState>,
 }
 
+#[derive(Default)]
+pub(super) struct LiveBudgetReading {
+    pub(super) spent: u64,
+    pub(super) remaining: Option<u64>,
+}
+
 impl RouteTokenBudgetState {
     pub(super) fn ledger_mut(&mut self, route: &str) -> &mut TokenBudgetState {
         self.ledgers.entry(route.to_string()).or_default()
     }
+
+    /// What a script's synchronous `budget.spent()` and `budget.remaining()`
+    /// read. `spent` adds every ledger's settled spend, routed calls
+    /// included, since spend is a fact about the run. `remaining` is the
+    /// fallback ledger's alone, the same figure `budgetSnapshot().remaining`
+    /// reports: route ceilings are separate allowances and are never summed,
+    /// so a route's headroom is read from that route's own entry in
+    /// `budgetSnapshot().per_route`.
+    pub(super) fn live_reading(&self, budget: &WorkflowBudget) -> LiveBudgetReading {
+        let spent = budget
+            .per_route
+            .keys()
+            .filter_map(|route| self.ledgers.get(route))
+            .fold(self.default.spent, |spent, ledger| {
+                spent.saturating_add(ledger.spent)
+            });
+        let remaining = budget
+            .max_total_tokens
+            .filter(|_| self.default.usage_unavailable_calls == 0)
+            .map(|limit| limit.saturating_sub(self.default.spent));
+        LiveBudgetReading { spent, remaining }
+    }
+}
+
+pub(super) fn wind_down_reading(route: Option<&str>, spent: u64, reserve: u64) -> Value {
+    let ledger = match route {
+        Some(route) => WorkflowBudgetLedger::ProviderRoute {
+            provider_route: route.into(),
+        },
+        None => WorkflowBudgetLedger::Fallback,
+    };
+    serde_json::to_value(WorkflowJournalResult::WindDown {
+        ledger,
+        spent,
+        remaining: 0,
+        working_remaining: 0,
+        closing_remaining: reserve,
+        closing_limit: route.map(|_| spent.saturating_add(reserve)),
+        winding_down: true,
+    })
+    .expect("wind-down reading serialises")
 }
 
 impl std::ops::Deref for RouteTokenBudgetState {

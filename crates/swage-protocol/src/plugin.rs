@@ -279,6 +279,7 @@ pub enum PluginProcessMessage {
     Result {
         id: String,
         #[ts(type = "unknown")]
+        #[schemars(with = "ToolResultValue")]
         value: Value,
     },
     /// The invocation `id` failed.
@@ -298,6 +299,48 @@ pub enum PluginProcessMessage {
         #[ts(type = "unknown")]
         payload: Value,
     },
+}
+
+/// An image a tool returns with its result, listed in the result's
+/// `images`. The gateway saves a copy of each when the call returns, and the
+/// entry then names that copy, with its media type and size; an image it
+/// cannot take is marked `not_attached` with why, and the call still stands.
+/// An image is a PNG, JPEG, GIF or WebP, judged by its own bytes, of at most
+/// 5 MiB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(untagged)]
+pub enum ReturnedImage {
+    /// An image the tool holds in memory.
+    Data {
+        /// The image's bytes, base64-encoded.
+        data: String,
+        /// The image's media type, where the tool states it; the gateway
+        /// reads the type from the bytes either way.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+    },
+    /// An image the tool saved as a file, read once when the call returns
+    /// with the call's own file access: relative to the call's working
+    /// directory, or absolute within a place the call may read.
+    Path { path: String },
+}
+
+/// What a tool returns: any JSON value. A result that is an object may list
+/// the images it returns under `images`; its other fields are the tool's own.
+pub struct ToolResultValue;
+
+impl JsonSchema for ToolResultValue {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ToolResultValue".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let images = generator.subschema_for::<Vec<ReturnedImage>>();
+        schemars::json_schema!({
+            "description": "What a tool returns: any JSON value. A result that is an object may list the images it returns under `images`; its other fields are the tool's own.",
+            "properties": { "images": images },
+        })
+    }
 }
 
 #[derive(JsonSchema)]

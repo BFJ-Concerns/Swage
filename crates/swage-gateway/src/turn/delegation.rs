@@ -2,15 +2,15 @@ use super::{
     AgentError, AppState, Arc, AssemblySettings, BuildAuditOwner, CancellationToken,
     ContextProgram, DELEGATED_CHILDREN_METADATA_KEY, DelegationExecutor, DelegationHandler,
     DispatchContextComposition, GatewayDispatcherRequest, NewAgentMessage, ResolvedToolRoot,
-    ToolDispatcher, Uuid, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
-    WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
-    WORKER_PLACEMENT_CWD_METADATA_KEY, apply_dispatch_bounds, apply_dispatch_task_bounds,
-    apply_workflow_call_tools, available_skills_for_agent, build_agent_config_for_topic_workspace,
-    build_approval_registrar, build_assembly_elements,
-    build_gateway_dispatcher_for_unattended_execution, build_session_environment,
-    configuration_hierarchy, dispatch_bounds_for_turn, effective_tool_permissions_record,
-    load_active_skills_for_agent, load_agent_config, load_session_config,
-    load_trusted_workspace_policy, mpsc, operator_guidance_rules,
+    TOOL_OUTPUT_DIRECTORY_METADATA_KEY, ToolDispatcher, Uuid,
+    WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY, WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY,
+    WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY, WORKER_PLACEMENT_CWD_METADATA_KEY,
+    apply_dispatch_bounds, apply_dispatch_task_bounds, apply_workflow_call_tools,
+    available_skills_for_agent, build_agent_config_for_topic_workspace, build_approval_registrar,
+    build_assembly_elements, build_gateway_dispatcher_for_unattended_execution,
+    build_session_environment, configuration_hierarchy, dispatch_bounds_for_turn,
+    effective_tool_permissions_record, load_active_skills_for_agent, load_agent_config,
+    load_session_config, load_trusted_workspace_policy, mpsc, operator_guidance_rules,
     resolve_authorised_worker_directory, resolve_requested_skills_for_agent, resolve_swage_root,
     select_context_assembly, shutdown_sandbox_guard, worker_placement_path,
 };
@@ -1451,6 +1451,16 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await;
         target_agent_config.model_id = Some(selection.model_id.clone());
+        // The child's tool output is saved where its configuration puts it,
+        // made before the child's session exists; recorded with the session,
+        // a later turn in the child's conversation reads the images its tools
+        // saved from there.
+        if existing_named_child.is_none()
+            && let Some(directory) = &target_agent_config.tool_output_directory
+        {
+            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
+                serde_json::Value::String(directory.to_string_lossy().into_owned());
+        }
         let mut worktree_owner_id = None;
         let placement = if existing_named_child.is_some() {
             reauthorise_named_child_placement(

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use swage_core::secret_masking::mask_record_text;
 use swage_protocol::client::workflow::{
-    WorkflowAttemptCause, WorkflowJournalEntry, WorkflowJournalResult,
+    WorkflowAttemptCause, WorkflowBudgetLedger, WorkflowJournalEntry, WorkflowJournalResult,
     WorkflowProviderRoundOutcome, WorkflowRun, WorkflowRunEnding, WorkflowRunHandover,
     WorkflowWorkerTermination,
 };
@@ -210,11 +210,15 @@ fn mask_result(result: &mut WorkflowJournalResult, secrets: &[String]) {
             mask_record_text(content, secrets);
             mask_optional_text(verdict, secrets);
         }
+        WorkflowJournalResult::WindDown { ledger, .. } => {
+            if let WorkflowBudgetLedger::ProviderRoute { provider_route } = ledger {
+                mask_record_text(provider_route, secrets);
+            }
+        }
         WorkflowJournalResult::Log
         | WorkflowJournalResult::Phase
         | WorkflowJournalResult::Timer { .. }
-        | WorkflowJournalResult::EventDelivery { .. }
-        | WorkflowJournalResult::WindDown { .. } => {}
+        | WorkflowJournalResult::EventDelivery { .. } => {}
     }
 }
 

@@ -188,7 +188,7 @@ const SESSION_ACTIVITY_JOIN: &str = "
                ) AS recency
         FROM turns
         JOIN threads ON threads.id = turns.thread_id
-        WHERE turns.state != 'request_only'
+        WHERE turns.state != 'branch_prefix'
         WINDOW active_first AS (
             PARTITION BY threads.session_id
             ORDER BY (turns.state IN ('pending', 'processing', 'delegating', 'awaiting_approval')) DESC,

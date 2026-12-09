@@ -250,7 +250,7 @@
   }
 
   function selectSurface(next: Surface): void {
-    if (workflowRunId || libraryMode || settingsMode || (routedSurfaceId && next === "conversation")) {
+    if (workflowRunId || libraryMode || settingsMode) {
       returnToThread();
     }
     onSelectSurface(next);
