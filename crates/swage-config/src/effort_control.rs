@@ -28,16 +28,18 @@ impl Protocol {
 
     /// The effort control a request on this protocol carries for `model`:
     /// the model's declared control where the adapter puts that shape in a
-    /// request, else none; without a declaration, the control the adapter
+    /// request (through `parameters`, where the model names its own
+    /// fields), else none; without a declaration, the control the adapter
     /// documents for the model. [`EffortCapability::None`] means no turn on
     /// the model sends an effort.
     pub fn served_effort_capability(
         &self,
         model: &str,
         declared: Option<EffortCapability>,
+        parameters: Option<&crate::EffortParameters>,
     ) -> EffortCapability {
         match declared {
-            Some(declared) if self.carries_effort(&declared) => Some(declared),
+            Some(declared) if self.carries_effort(&declared, parameters) => Some(declared),
             Some(_) => None,
             None => self.documented_effort_capability(model),
         }

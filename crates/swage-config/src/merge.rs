@@ -3,9 +3,9 @@ use crate::model::AccessGateMode;
 use crate::model::Protocol;
 use crate::model::{
     ChannelsConfig, ExperimentLocationConfig, ExperimentationConfig, GenerationConfig,
-    GenerationPresetConfig, LogLevel, LoggingConfig, ModelCapabilitiesConfig, ModelCatalogConfig,
-    ModelEndpointConfig, OutputConfig, ProviderCatalogConfig, ProviderEndpointConfig,
-    ResolvedConfig, SandboxConfig, SchedulingConfig, ServerConfig, TelegramChannelConfig,
+    GenerationPresetConfig, LogLevel, LoggingConfig, ModelCatalogConfig, ModelEndpointConfig,
+    OutputConfig, ProviderCatalogConfig, ProviderEndpointConfig, ResolvedConfig, SandboxConfig,
+    SchedulingConfig, ServerConfig, TelegramChannelConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -140,6 +140,12 @@ pub struct PartialConfig {
     /// Mirrors `ResolvedConfig::permission_preset`.
     #[serde(default)]
     pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
+    /// What each provider's listing offers. Never read from or written to a
+    /// configuration file: the global load takes it from the saved listings
+    /// ([`crate::model_listing`]), and a resolved configuration carries it
+    /// back.
+    #[serde(skip)]
+    pub model_listings: Option<crate::model_listing::ModelListings>,
 }
 
 // ---------------------------------------------------------------------------
@@ -189,10 +195,10 @@ impl From<ResolvedConfig> for PartialConfig {
             models: Some(PartialModelCatalogConfig {
                 default: Some(models.default),
                 default_model_id: None,
-                entries: if models.entries.is_empty() {
+                entries: if models.entries.is_empty() && models.withheld.is_empty() {
                     None
                 } else {
-                    Some(models.entries)
+                    Some(models.entries.into_iter().chain(models.withheld).collect())
                 },
             }),
             sandbox: Some(PartialSandboxConfig {
@@ -255,6 +261,7 @@ impl From<ResolvedConfig> for PartialConfig {
             }),
             dangerously_skip_permissions: Some(dangerously_skip_permissions),
             permission_preset: Some(permission_preset),
+            model_listings: Some(models.listings),
         }
     }
 }
@@ -431,6 +438,7 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
             .dangerously_skip_permissions
             .or(base.dangerously_skip_permissions),
         permission_preset: overlay.permission_preset.or(base.permission_preset),
+        model_listings: overlay.model_listings.or(base.model_listings),
     }
 }
 
@@ -470,6 +478,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
     if let Some(entries) = models.entries {
         model_catalog.entries.extend(entries);
     }
+    model_catalog.listings = partial.model_listings.clone().unwrap_or_default();
     if let Some(model_id) = default_model_id_override {
         if model_catalog.default.is_empty() {
             model_catalog.default = "default".to_string();
@@ -477,17 +486,11 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         let model = model_catalog
             .entries
             .entry(model_catalog.default.clone())
-            .or_insert_with(|| ModelEndpointConfig {
-                provider_id: String::new(),
-                model_id: String::new(),
-                aliases: Vec::new(),
-                context_window: None,
-                generation_preset: None,
-                default_effort: None,
-                capabilities: ModelCapabilitiesConfig::default(),
-            });
+            .or_default();
         model.model_id = model_id;
+        model.from_listing = false;
     }
+    model_catalog.serve(&provider_catalog);
 
     ResolvedConfig {
         server: ServerConfig {
@@ -594,6 +597,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
 mod tests {
     use super::*;
     use crate::model::ContextTransferField;
+    use crate::model::ModelCapabilitiesConfig;
     use swage_core::ApprovalTimeoutPolicy;
     use swage_core::QuestionTimer;
     use swage_protocol::client::question::QuestionKind;
@@ -794,6 +798,10 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
+                        offered: true,
+                        from_listing: false,
                     },
                 )])),
                 ..Default::default()
@@ -826,6 +834,10 @@ mod tests {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         )]);
 
@@ -863,6 +875,10 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
+                        offered: true,
+                        from_listing: false,
                     },
                 )])),
             }),
@@ -881,6 +897,10 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
+                        offered: true,
+                        from_listing: false,
                     },
                 )])),
                 ..Default::default()
@@ -910,6 +930,10 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
+                        offered: true,
+                        from_listing: false,
                     },
                 )])),
             }),
@@ -927,6 +951,10 @@ mod tests {
                         generation_preset: None,
                         default_effort: None,
                         capabilities: ModelCapabilitiesConfig::default(),
+                        listed: Default::default(),
+                        missing_from_listing: false,
+                        offered: true,
+                        from_listing: false,
                     },
                 )])),
                 ..Default::default()

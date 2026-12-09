@@ -17,6 +17,10 @@ pub struct ProviderVisibleSummary {
     pub effort: Option<ResolvedEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_limit: Option<ResolvedOutputLimit>,
+    /// Where the turn's model takes no tools: that answer, where it comes
+    /// from and why. The turn was offered no tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_withheld: Option<crate::plugin::isolate::ModelAnswer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub requests: Vec<ProviderRequestCapture>,

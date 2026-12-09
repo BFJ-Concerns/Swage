@@ -35,6 +35,8 @@
   let selectedProvider = $state("");
   let modelQuery = $state("");
   let discoveredModels = $state<DiscoveredModel[]>([]);
+  // Whether the listing of the endpoint last asked has answered.
+  let discovered = $state(false);
   let signInByProvider = $state<Record<string, ProviderSignInState>>({});
   let deviceCode = $state<{ code: string; verificationUrl: string } | null>(null);
   const signInPolls = new Map<string, ReturnType<typeof setTimeout>>();
@@ -111,21 +113,9 @@
     }
   }
   const providerIds = $derived(Object.keys(settings.providers).sort());
-  const modelIds = $derived(Object.keys(settings.models).sort());
+  // The models a default can be chosen from: those offered.
+  const modelIds = $derived(Object.keys(settings.models).filter((id) => settings.models[id].offered !== false).sort());
   const defaultModel = $derived(settings.models[settings.default_model] ?? null);
-  // Discovered models that have already been added under this provider — used
-  // to mark the chip as ADDED rather than silently overwriting on re-click.
-  const addedModelIds = $derived(
-    settings && selectedProvider
-      ? new Set(
-          Object.values(settings.models)
-            .filter((model) => model.provider_id === selectedProvider)
-            .map((model) => model.model_id),
-        )
-      : new Set<string>(),
-  );
-
-
   onMount(() => {
     void loadAdapters();
     const focused = focusProvider && settings.providers[focusProvider] ? focusProvider : null;
@@ -172,15 +162,20 @@
     const provider = settings.providers[id];
     if (!provider || id in baseUrlDrafts || discoveryWaitingForSave(id)) return "";
     if (provider.protocol === "codex" && savedProviders[id] && !codexModelsUsable(id)) return "";
-    return JSON.stringify([id, discoveryFields(provider), providerCredentialRevisions[id] ?? 0]);
+    // Whether the provider is saved: only a saved provider's listing becomes
+    // the models it offers, so saving it reads the listing again.
+    return JSON.stringify([id, discoveryFields(provider), providerCredentialRevisions[id] ?? 0, id in savedProviders]);
   }
   let discoveredFrom = $state<string | null>(null);
-  const offeredModels = $derived(discoveredFrom === discoverySource(selectedProvider) ? discoveredModels : []);
-  // Discover again after Settings accepts a changed endpoint or credential.
+  const listedCount = $derived(discoveredFrom === discoverySource(selectedProvider) && discovered ? discoveredModels.length : null);
+  // Discover again after Settings accepts a changed endpoint or credential,
+  // and as soon as a first provider is saved, so its models are offered
+  // without anyone asking for its listing.
   $effect(() => {
     const source = discoverySource(selectedProvider);
     untrack(() => {
-      if (discoveredFrom !== null && source && source !== discoveredFrom) void loadModels();
+      const asked = discoveredFrom !== null || selectedProvider in savedProviders;
+      if (asked && source && source !== discoveredFrom) void loadModels();
     });
   });
 
@@ -188,6 +183,7 @@
     const request = ++discoveryRequest;
     const source = discoverySource(selectedProvider);
     discoveredModels = [];
+    discovered = false;
     discoveredFrom = source;
     if (!source) return;
     const provider = settings.providers[selectedProvider];
@@ -207,9 +203,12 @@
           } : {}),
         };
     try {
-      const response = await discoverModels(selectedProvider, modelQuery, discoveryDraft);
+      // Reading a saved provider's listing offers every model it names; the
+      // gateway's change notice then brings them into this page.
+      const response = await discoverModels(selectedProvider, undefined, discoveryDraft);
       if (request !== discoveryRequest || source !== discoverySource(selectedProvider)) return;
       discoveredModels = response.models;
+      discovered = true;
       error = null;
     } catch (err) {
       // Discovery failures are non-fatal — leave the chip row empty and
@@ -282,22 +281,6 @@
     } catch (err) {
       error = err instanceof Error ? err.message : "Failed to sign out provider.";
     }
-  }
-
-  function addDiscoveredModel(model: DiscoveredModel): void {
-    if (!offeredModels.some((offered) => offered.id === model.id)) return;
-    const id = `${selectedProvider}:${model.id}`;
-    if (settings.models[id]) return; // Already added — chip shows ADDED.
-    settings.models[id] = {
-      provider_id: selectedProvider,
-      model_id: model.id,
-      aliases: [],
-      context_window: model.context_window,
-      generation_preset: null,
-      default_effort: undefined,
-    };
-    settings.default_model ||= id;
-    settings.default_provider ||= selectedProvider;
   }
 
   function providerModels(providerId: string): [string, ModelSettings][] {
@@ -399,6 +382,16 @@
       error = `Model '${id}' already exists.`;
       return error;
     }
+    // The model may already be here under its listing's key, or switched
+    // off: a second row would offer it again beside that one.
+    const existing = Object.keys(settings.models).sort().find((key) =>
+      settings.models[key].provider_id === providerId && settings.models[key].model_id === modelId);
+    if (existing) {
+      error = settings.models[existing].offered === false
+        ? `Model '${modelId}' is already here as '${existing}', switched off. Switch it on to offer it.`
+        : `Model '${modelId}' is already here as '${existing}'.`;
+      return error;
+    }
     settings.models[id] = {
       provider_id: providerId,
       model_id: modelId,
@@ -419,9 +412,8 @@
   }
 
   function updateModelQuery(id: string, query: string): void {
-    selectedProvider = id;
+    if (selectedProvider !== id) selectProvider(id);
     modelQuery = query;
-    void loadModels();
   }
 
   function refreshModels(id: string): void {
@@ -452,9 +444,9 @@
   <ProviderConfiguration
     {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortLevels}
     defaultModel={settings.default_model} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-    {deviceCode} selected={selectedProvider === id} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} discoveredModels={offeredModels} {addedModelIds} {isPersisting}
+    {deviceCode} selected={selectedProvider === id} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} {isPersisting}
     onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
-    onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels} ondiscoveradd={addDiscoveredModel}
+    onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels}
     onbegin={beginSignIn} oncheck={loadSignInState} oncopy={copyDeviceCode} onend={endSignIn}
   />
 {:else}

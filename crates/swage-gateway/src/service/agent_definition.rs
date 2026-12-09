@@ -467,6 +467,10 @@ mod validation_tests {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: swage_config::model::ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         );
         *state.runtime_config.write().unwrap() = config;

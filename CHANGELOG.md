@@ -6,6 +6,37 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- A model takes its capabilities from what its provider's model listing
+  declares: display name, context window, output limit, whether it reads
+  images, whether it takes tools, its effort levels, default level and
+  off switch with the request fields they go in, and how far its earlier
+  reasoning is sent back. Swage reads llama-swap's `meta.llamaswap` model
+  metadata, OpenRouter's listing fields and the plain OpenAI-compatible
+  ones, and a plugin adapter's `models()` declares the same answers. Each
+  value comes from the model's own setting, else the listing, else the
+  protocol's default; Settings, the `model_provider` tool and
+  `swage.model()` say which. What a listing declares is kept in
+  `model-listings.json` beside `config.toml` and followed as it changes:
+  from Settings, at gateway start and hourly, with each change recorded in
+  the audit trail. Media cost tables are not read.
+- Every model a provider's listing names is offered without anyone adding
+  it, under the key `<provider>/<model>`, and leaves when the listing drops
+  it unless something is set on it. Each model has an **Offered** switch in
+  Settings: a model switched off (`offered = false`) is offered nowhere a
+  model is chosen and keeps everything set on it. A model with a row in
+  `config.toml` stays when the listing drops it, marked as missing from it.
+  A Google provider reads the Gemini API's model listing. The Discover
+  section's add step is gone; **Read listing** reads a listing again now.
+- The composer names its effort and model menus beside them.
+- A model says whether it takes tools (`supports_tools`, also from its
+  listing); a turn on a model that takes none runs with no tools offered,
+  and its record says the tools were withheld and why.
+- A model can name the request fields its effort goes in, at the top level
+  of a Chat Completions request or inside `chat_template_kwargs`, with a
+  separate field that switches its reasoning on or off
+  (`capabilities.effort_parameters`). A model whose reasoning is only on or
+  off takes the new `switch` effort control. A turn's effort record names
+  the fields the model names for its effort.
 - Each model says whether it reads images: `reads_images` in a model's
   `capabilities`, set in Settings (the model row's **Reads images**, shown
   where its provider can carry images) or through the `model_provider` tool,

@@ -451,6 +451,13 @@ impl GatewayDelegatedContextAssembler {
             serde_json::json!({ "sessionId": session.id, "turnId": turn_id }),
         )
         .await;
+        // A child on a model that takes no tools is offered none, and its
+        // context names none.
+        let tools_withheld = super::runtime_launch::tools_withheld(&self.config);
+        let dispatcher = match tools_withheld {
+            Some(_) => Some(ToolDispatcher::allow_all(Vec::new())),
+            None => dispatcher,
+        };
         let offered_tools = dispatcher
             .as_ref()
             .map_or_else(|| self.offered_tools.clone(), ToolDispatcher::offered);
@@ -629,6 +636,9 @@ impl GatewayDelegatedContextAssembler {
             tracing::warn!(%error, "failed to serialise delegated assembly report");
             serde_json::json!({ "error": "serialisation failed" })
         });
+        if let Some(supports_tools) = &tools_withheld {
+            super::record_tools_withheld_snapshot(&mut report, supports_tools);
+        }
         if let Some(selection) = &session.delegated_selection {
             report["selection"] = serde_json::to_value(selection)
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
@@ -1122,21 +1132,27 @@ impl GatewayDelegationHandler {
 }
 
 /// The effort a new delegated child starts at: the default effort of the
-/// model its configuration selects, resolved against what the provider that
-/// serves that model supports. Every entry point that starts a delegated
-/// child reads it here, so a conversation's delegation and one sent through
-/// the messages API run the same model at the same effort.
+/// model its configuration selects (the model's own, else its listing's),
+/// resolved as an ordinary turn's is against what that model and the
+/// provider that serves it support, with the request fields the model names.
+/// Every entry point that starts a delegated child reads it here, so a
+/// conversation's delegation and one sent through the messages API run the
+/// same model at the same effort.
 pub(crate) fn default_delegated_effort(
     resolved: &swage_config::ResolvedConfig,
     provider: &dyn swage_provider::LlmProvider,
 ) -> Option<swage_core::ResolvedEffort> {
-    let requested = resolved.models.default_model()?.default_effort?;
-    let capability = super::runtime_launch::effort_capability_for_model(
+    let requested = resolved
+        .models
+        .default_model()?
+        .default_effort_in_force()?
+        .value;
+    Some(super::runtime_launch::resolve_turn_effort(
         resolved,
         &resolved.models.default,
         Some(provider),
-    );
-    Some(swage_core::resolve_effort(requested, &capability))
+        requested,
+    ))
 }
 
 pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
@@ -1352,7 +1368,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut selection = match fixed_selection {
             Some(selection) => selection,
             None => {
-                let model = target_resolved.models.default_model().cloned();
+                let model = target_resolved
+                    .models
+                    .default_model()
+                    .cloned()
+                    .map(Box::new);
                 DelegatedSelection {
                     model_key: target_resolved.models.default.clone(),
                     model_id: if target_resolved.default_model_id().is_empty() {
@@ -1376,7 +1396,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             target_resolved
                 .models
                 .entries
-                .insert(selection.model_key.clone(), model.clone());
+                .insert(selection.model_key.clone(), model.as_ref().clone());
             if let Some(id) = &model.generation_preset {
                 target_resolved.generation.presets.remove(id);
                 if let Some(preset) = &selection.preset {

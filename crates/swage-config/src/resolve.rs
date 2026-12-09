@@ -185,6 +185,24 @@ fn resolve_layers(
         }
     }
 
+    // A full load serves the catalogue with the listings saved beside the
+    // global file; a running base carries its own. The listings are the
+    // gateway's record of what each endpoint last offered, read again as it
+    // starts: one it cannot read is taken as none, and the gateway says so
+    // (`ModelListings::load`), rather than refusing a configuration that
+    // stands without it.
+    if !has_base {
+        config_chain.insert(
+            0,
+            PartialConfig {
+                model_listings: Some(
+                    crate::model_listing::ModelListings::load(root).unwrap_or_default(),
+                ),
+                ..PartialConfig::default()
+            },
+        );
+    }
+
     // Fail fast if any file had errors — report everything collected.
     if !problems.is_empty() {
         return Err(ConfigError::new(problems));

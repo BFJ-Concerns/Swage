@@ -576,6 +576,10 @@ mod tests {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         );
         let provider = Arc::new(MockProvider::new(vec![]));

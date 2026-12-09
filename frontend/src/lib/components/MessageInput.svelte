@@ -467,29 +467,35 @@
       <div class="field-toolbar">
         {#if canSelectAgent}
           <AgentPicker definitions={agentDefinitions} bind:selectedAgentId disabled={!store || isStreamingHere} />
-          <select bind:value={selectedEffort} aria-label="Effort" disabled={!store || isStreamingHere}>
-            <option value="">Model default</option>
-            <option value="off">Reasoning off</option>
-            <option value="minimal">Minimal effort</option>
-            <option value="low">Low effort</option>
-            <option value="medium">Medium effort</option>
-            <option value="high">High effort</option>
-            <option value="xhigh">Extra-high effort</option>
-            <option value="max">Maximum effort</option>
-          </select>
+          <label class="toolbar-choice">
+            <span class="toolbar-choice-name" aria-hidden="true">Effort</span>
+            <select class="toolbar-select" bind:value={selectedEffort} aria-label="Effort" disabled={!store || isStreamingHere}>
+              <option value="">Model's default</option>
+              <option value="off">Reasoning off</option>
+              <option value="minimal">Minimal effort</option>
+              <option value="low">Low effort</option>
+              <option value="medium">Medium effort</option>
+              <option value="high">High effort</option>
+              <option value="xhigh">Extra-high effort</option>
+              <option value="max">Maximum effort</option>
+            </select>
+          </label>
         {/if}
         {#if modelOptions.length > 0}
-          <select
-            class="model-select"
-            value={selectedModel}
-            onchange={(event) => { modelOverride = event.currentTarget.value; }}
-            aria-label="Model"
-            disabled={!store || isStreamingHere}
-          >
-            {#each modelOptions as modelId (modelId)}
-              <option value={modelId}>{modelId}</option>
-            {/each}
-          </select>
+          <label class="toolbar-choice">
+            <span class="toolbar-choice-name" aria-hidden="true">Model</span>
+            <select
+              class="toolbar-select model-select"
+              value={selectedModel}
+              onchange={(event) => { modelOverride = event.currentTarget.value; }}
+              aria-label="Model"
+              disabled={!store || isStreamingHere}
+            >
+              {#each modelOptions as modelId (modelId)}
+                <option value={modelId}>{modelId}</option>
+              {/each}
+            </select>
+          </label>
         {/if}
       </div>
     {/if}
@@ -611,16 +617,44 @@
     min-width: 0;
   }
 
+  /* The menus shrink to the field before any of them leaves it, and wrap
+     onto another line where even that is too narrow. */
   .field-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     padding: 6px 14px;
     border-top: 1px dotted var(--rule-soft);
-    gap: 1rem;
+    gap: 6px 1rem;
+    min-width: 0;
   }
 
-  .model-select {
-    max-width: min(34vw, 18rem);
+  /* Each menu is named beside it, so effort and model read apart. */
+  .toolbar-choice {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  /* Named as the agent picker beside them names itself. */
+  .toolbar-choice-name {
+    flex: none;
+    color: var(--ink-soft);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+  }
+
+  .toolbar-select.model-select {
+    max-width: min(34vw, 18rem, 100%);
+  }
+
+  .toolbar-select {
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 auto;
+    text-overflow: ellipsis;
     border: 1px solid var(--rule-soft);
     background: var(--paper);
     color: var(--ink-soft);

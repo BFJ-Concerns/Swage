@@ -1588,7 +1588,7 @@ mod tests {
             .provider_models("probe", &json!({ "ids": ["m1"] }), None)
             .await
             .expect("lists");
-        assert_eq!(models[0].name, "m1-saved");
+        assert_eq!(models[0].listed.name.as_deref(), Some("m1-saved"));
         use swage_core::message::{ChatMessage, ContentPart, Role, ToolReplayPart};
         let messages = vec![
             ChatMessage::new_parts(
@@ -2213,6 +2213,7 @@ mod tests {
     /// name, which the script can catch.
     #[tokio::test]
     async fn a_step_reads_the_session_model_from_its_host() {
+        use swage_protocol::client::settings::CapabilitySource;
         use swage_protocol::plugin::isolate::{ModelAnswer, SessionModel};
 
         struct ServingHost(SessionModel);
@@ -2248,15 +2249,23 @@ mod tests {
             model: "house".into(),
             accepts_supplied_reasoning: ModelAnswer {
                 answer: true,
+                source: CapabilitySource::Model,
                 why: "This model's settings say so.".into(),
             },
             drops_earlier_reasoning: ModelAnswer {
                 answer: false,
+                source: CapabilitySource::Model,
                 why: "This model's settings say so.".into(),
             },
             reads_images: ModelAnswer {
                 answer: true,
+                source: CapabilitySource::ProtocolDefault,
                 why: "The default for its provider's protocol.".into(),
+            },
+            supports_tools: ModelAnswer {
+                answer: true,
+                source: CapabilitySource::Listing,
+                why: "Its provider's model listing says so.".into(),
             },
         };
         let read = runtime

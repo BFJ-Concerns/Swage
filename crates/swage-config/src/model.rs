@@ -132,7 +132,11 @@ impl ProviderCatalogConfig {
 }
 
 /// Model identity and metadata separate from provider connection settings.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+///
+/// As written in `config.toml` a row is what the owner decided about a
+/// model; in a served catalogue it also carries what the model's listing
+/// declares (see [`crate::model_listing`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelEndpointConfig {
     pub provider_id: String,
     pub model_id: String,
@@ -146,25 +150,270 @@ pub struct ModelEndpointConfig {
     pub default_effort: Option<swage_protocol::client::settings::Effort>,
     #[serde(default, skip_serializing_if = "ModelCapabilitiesConfig::is_empty")]
     pub capabilities: ModelCapabilitiesConfig,
+    /// Whether the model is offered wherever a model is chosen. One the
+    /// owner switched off keeps everything set on it.
+    #[serde(
+        default = "offered_by_default",
+        skip_serializing_if = "offered_as_by_default"
+    )]
+    pub offered: bool,
+    /// What the provider's model listing last declared about the model;
+    /// each of the model's own settings overrides it. Taken from the saved
+    /// listings when the catalogue is served, never written to the
+    /// configuration.
+    #[serde(skip)]
+    pub listed: ListedCapabilities,
+    /// Whether the provider's listing, when last read, did not name the
+    /// model.
+    #[serde(skip)]
+    pub missing_from_listing: bool,
+    /// Whether the row is offered by its provider's listing alone, with
+    /// nothing the owner set on it.
+    #[serde(skip)]
+    pub from_listing: bool,
 }
 
-pub use swage_protocol::client::settings::{ModelCapabilitiesConfig, ReasoningReplay};
+fn offered_by_default() -> bool {
+    true
+}
+
+// serde hands `skip_serializing_if` the field by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn offered_as_by_default(offered: &bool) -> bool {
+    *offered
+}
+
+impl Default for ModelEndpointConfig {
+    fn default() -> Self {
+        Self {
+            provider_id: String::new(),
+            model_id: String::new(),
+            aliases: Vec::new(),
+            context_window: None,
+            generation_preset: None,
+            default_effort: None,
+            capabilities: ModelCapabilitiesConfig::default(),
+            offered: true,
+            listed: ListedCapabilities::default(),
+            missing_from_listing: false,
+            from_listing: false,
+        }
+    }
+}
+
+pub use swage_protocol::client::settings::{
+    CapabilitySource, EffortParameters, ListedCapabilities, ModelCapabilitiesConfig,
+    ReasoningReplay,
+};
 
 impl ModelEndpointConfig {
-    /// How far this model's earlier reasoning is sent back on this protocol.
-    /// A session can supply a default for a model with no override.
+    /// How far this model's earlier reasoning is sent back on this protocol:
+    /// the model's own setting, else what its provider's listing declares,
+    /// else the session's drawn default, else the protocol's default.
     pub fn reasoning_replay(
         &self,
         protocol: &Protocol,
         drawn: Option<ReasoningReplay>,
     ) -> ReasoningReplay {
-        if !protocol.supports_reasoning_replay() {
-            return ReasoningReplay::Off;
-        }
+        self.reasoning_replay_in_force(protocol, drawn).value
+    }
+
+    /// How far the model's earlier reasoning is sent back where the model
+    /// or its listing decides it: the model's own setting, else what its
+    /// provider's listing declares. `None` leaves it to the adapter.
+    pub fn declared_reasoning_replay(&self) -> Option<ReasoningReplay> {
         self.capabilities
             .reasoning_replay
-            .or(drawn)
-            .unwrap_or_else(|| protocol.default_reasoning_replay())
+            .or(self.listed.reasoning_replay)
+    }
+
+    /// [`Self::reasoning_replay`] with where it comes from. A drawn default
+    /// is reported as the protocol's, since neither the model nor its
+    /// listing decided it.
+    pub fn reasoning_replay_in_force(
+        &self,
+        protocol: &Protocol,
+        drawn: Option<ReasoningReplay>,
+    ) -> Sourced<ReasoningReplay> {
+        if !protocol.supports_reasoning_replay() {
+            return Sourced::protocol(ReasoningReplay::Off);
+        }
+        Sourced::first(
+            self.capabilities.reasoning_replay,
+            self.listed.reasoning_replay,
+        )
+        .unwrap_or_else(|| {
+            Sourced::protocol(drawn.unwrap_or_else(|| protocol.default_reasoning_replay()))
+        })
+    }
+
+    /// The model's context window: its own setting, else its listing's.
+    pub fn context_window_in_force(&self) -> Option<Sourced<u32>> {
+        Sourced::first(self.context_window, self.listed.context_window)
+    }
+
+    /// The most output tokens one response may carry: the model's own
+    /// setting, else its listing's; `None` leaves it to the adapter.
+    pub fn output_limit_in_force(&self) -> Option<Sourced<u32>> {
+        Sourced::first(self.capabilities.output_limit, self.listed.output_limit)
+    }
+
+    /// The effort a turn on the model asks for when its caller and session
+    /// name none: the model's own default, else its listing's.
+    pub fn default_effort_in_force(&self) -> Option<Sourced<swage_core::Effort>> {
+        Sourced::first(self.default_effort, self.listed.default_effort)
+    }
+
+    /// The effort control the model declares: its own setting, else its
+    /// listing's. `None` leaves it to what the protocol documents.
+    pub fn declared_effort(&self) -> Option<swage_core::EffortCapability> {
+        self.capabilities
+            .effort
+            .clone()
+            .or_else(|| self.listed.effort.clone())
+    }
+
+    /// Where a request on `protocol` puts the model's effort level and
+    /// switch: the model's own setting, else its listing's, and `None`
+    /// over an adapter that cannot put them anywhere but its own field.
+    pub fn effort_parameters(&self, protocol: &Protocol) -> Option<EffortParameters> {
+        if !protocol.carries_effort_parameters() {
+            return None;
+        }
+        self.capabilities
+            .effort_parameters
+            .clone()
+            .or_else(|| self.listed.effort_parameters.clone())
+    }
+
+    /// Whether the row declares an effort switch and leaves the request
+    /// field it goes in to its provider's listing, which on a provider that
+    /// puts effort in fields a model names (Chat Completions) may name it.
+    /// Until a listing does, the model is served no effort control.
+    pub fn leaves_switch_field_to_listing(&self, protocol: &Protocol) -> bool {
+        self.capabilities.effort == Some(swage_core::EffortCapability::Switch)
+            && self.capabilities.effort_parameters.is_none()
+            && protocol.carries_effort_parameters()
+    }
+
+    /// The effort control the owner's own row gives the model on
+    /// `protocol`, judged without anything its provider's listing
+    /// declares: `None` where the row declares no control or leaves its
+    /// switch's field to the listing ([`Self::leaves_switch_field_to_listing`]).
+    pub fn owner_effort(&self, protocol: &Protocol) -> Option<swage_core::EffortCapability> {
+        if self.leaves_switch_field_to_listing(protocol) {
+            return None;
+        }
+        let declared = self.capabilities.effort.clone()?;
+        Some(protocol.served_effort_capability(
+            &self.model_id,
+            Some(declared),
+            self.capabilities.effort_parameters.as_ref(),
+        ))
+    }
+
+    /// The effort control a request on `protocol` carries for the model,
+    /// weighing its declaration (own, else listed) against what the
+    /// adapter puts in a request.
+    pub fn served_effort(&self, protocol: &Protocol) -> swage_core::EffortCapability {
+        protocol.served_effort_capability(
+            &self.model_id,
+            self.declared_effort(),
+            self.effort_parameters(protocol).as_ref(),
+        )
+    }
+}
+
+impl From<swage_protocol::client::settings::ModelSettings> for ModelEndpointConfig {
+    fn from(model: swage_protocol::client::settings::ModelSettings) -> Self {
+        let swage_protocol::client::settings::ModelSettings {
+            provider_id,
+            model_id,
+            aliases,
+            context_window,
+            generation_preset,
+            default_effort,
+            capabilities,
+            offered,
+            listed,
+            missing_from_listing,
+            from_listing,
+        } = model;
+        Self {
+            provider_id,
+            model_id,
+            aliases,
+            context_window,
+            generation_preset,
+            default_effort,
+            capabilities,
+            offered,
+            listed,
+            missing_from_listing,
+            from_listing,
+        }
+    }
+}
+
+impl From<ModelEndpointConfig> for swage_protocol::client::settings::ModelSettings {
+    fn from(model: ModelEndpointConfig) -> Self {
+        let ModelEndpointConfig {
+            provider_id,
+            model_id,
+            aliases,
+            context_window,
+            generation_preset,
+            default_effort,
+            capabilities,
+            offered,
+            listed,
+            missing_from_listing,
+            from_listing,
+        } = model;
+        Self {
+            provider_id,
+            model_id,
+            aliases,
+            context_window,
+            generation_preset,
+            default_effort,
+            capabilities,
+            offered,
+            listed,
+            missing_from_listing,
+            from_listing,
+        }
+    }
+}
+
+/// A value a model is served with, and where it comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sourced<T> {
+    pub value: T,
+    pub source: CapabilitySource,
+}
+
+impl<T> Sourced<T> {
+    /// The model's own setting where it has one, else the listing's.
+    pub fn first(own: Option<T>, listed: Option<T>) -> Option<Self> {
+        match (own, listed) {
+            (Some(value), _) => Some(Self {
+                value,
+                source: CapabilitySource::Model,
+            }),
+            (None, Some(value)) => Some(Self {
+                value,
+                source: CapabilitySource::Listing,
+            }),
+            (None, None) => None,
+        }
+    }
+
+    pub fn protocol(value: T) -> Self {
+        Self {
+            value,
+            source: CapabilitySource::ProtocolDefault,
+        }
     }
 }
 
@@ -237,11 +486,20 @@ impl Protocol {
     /// with no off switch; a plugin's adapter is handed the resolved control
     /// whatever its shape. A capability the adapter would drop is one the
     /// product cannot honour.
-    pub fn carries_effort(&self, capability: &swage_core::EffortCapability) -> bool {
+    /// A switch-only control is carried by a Chat Completions adapter
+    /// where `parameters` name the field that switches it.
+    pub fn carries_effort(
+        &self,
+        capability: &swage_core::EffortCapability,
+        parameters: Option<&EffortParameters>,
+    ) -> bool {
         use swage_core::EffortCapability;
 
         match (self, capability) {
             (_, EffortCapability::None) | (Self::Plugin, _) => true,
+            (Self::OpenAi | Self::OpenRouter, EffortCapability::Switch) => {
+                parameters.is_some_and(|parameters| parameters.switch.is_some())
+            }
             (
                 Self::OpenAi | Self::OpenAiResponses | Self::Anthropic | Self::OpenRouter,
                 EffortCapability::Levels { .. },
@@ -250,6 +508,23 @@ impl Protocol {
             (Self::Codex, EffortCapability::Levels { can_disable, .. }) => !can_disable,
             _ => false,
         }
+    }
+
+    /// Whether this protocol's adapter can put an effort level and an
+    /// on/off switch under fields a model names: the Chat Completions
+    /// adapter, which also serves OpenRouter.
+    pub fn carries_effort_parameters(&self) -> bool {
+        matches!(self, Self::OpenAi | Self::OpenRouter)
+    }
+
+    /// Whether a model this protocol serves takes tools when neither its
+    /// settings nor its provider's listing say, and what that rests on.
+    pub fn supports_tools(&self) -> (bool, &'static str) {
+        (
+            true,
+            "Swage offers tools to every model unless its settings or its provider's \
+             listing say it takes none",
+        )
     }
 
     pub fn default_reasoning_replay(&self) -> ReasoningReplay {
@@ -261,12 +536,22 @@ impl Protocol {
     }
 }
 
-/// Configured LLM models keyed by app-level model id.
+/// The model catalogue keyed by app-level model id: what is offered, the
+/// owner's rows switched off, and the listings both draw on
+/// ([`ModelCatalogConfig::serve`]).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelCatalogConfig {
     pub default: String,
+    /// The models offered wherever a model is chosen.
     #[serde(default)]
     pub entries: HashMap<String, ModelEndpointConfig>,
+    /// The owner's rows switched off: offered nowhere, kept with all that
+    /// was set on them.
+    #[serde(skip)]
+    pub withheld: HashMap<String, ModelEndpointConfig>,
+    /// What each provider's listing offered when last read.
+    #[serde(skip)]
+    pub listings: crate::model_listing::ModelListings,
 }
 
 impl ModelCatalogConfig {
@@ -358,6 +643,7 @@ impl ProviderRoute<'_> {
                 .drops_earlier_reasoning(&self.endpoint.protocol)
                 .into(),
             reads_images: self.model.reads_images(&self.endpoint.protocol),
+            supports_tools: self.model.supports_tools(&self.endpoint.protocol),
         }
     }
 }
@@ -369,6 +655,7 @@ impl ModelEndpointConfig {
     pub fn accepts_supplied_reasoning(&self, protocol: &Protocol) -> SettledAnswer {
         settled(
             self.capabilities.accepts_supplied_reasoning,
+            None,
             protocol.accepts_supplied_reasoning(),
         )
     }
@@ -379,36 +666,54 @@ impl ModelEndpointConfig {
     pub fn drops_earlier_reasoning(&self, protocol: &Protocol) -> SettledAnswer {
         settled(
             self.capabilities.drops_earlier_reasoning,
+            None,
             protocol.drops_earlier_reasoning(),
         )
     }
 
     /// Whether this model reads images when `protocol` serves it: the
-    /// model's own setting, or, where it sets none, the protocol's default.
-    /// Over an adapter that cannot carry images the answer is no, whatever
-    /// the model's setting says.
+    /// model's own setting, else what its provider's listing declares,
+    /// else the protocol's default. Over an adapter that cannot carry
+    /// images the answer is no, whatever the setting or listing says.
     pub fn reads_images(&self, protocol: &Protocol) -> ModelAnswer {
         let default = protocol.reads_images();
         if !protocol.carries_images() {
             return ModelAnswer {
                 answer: false,
+                source: CapabilitySource::ProtocolDefault,
                 why: format!(
                     "Its provider's protocol cannot carry images: {}.",
                     default.1
                 ),
             };
         }
-        settled(self.capabilities.reads_images, default).into()
+        settled(
+            self.capabilities.reads_images,
+            self.listed.reads_images,
+            default,
+        )
+        .into()
     }
-}
 
-impl ModelEndpointConfig {
+    /// Whether this model takes tools when `protocol` serves it: the
+    /// model's own setting, else what its provider's listing declares,
+    /// else the protocol's default.
+    pub fn supports_tools(&self, protocol: &Protocol) -> ModelAnswer {
+        settled(
+            self.capabilities.supports_tools,
+            self.listed.supports_tools,
+            protocol.supports_tools(),
+        )
+        .into()
+    }
+
     /// Whether requests ask this model for short replies when `provider`
     /// serves it: the model's own setting, or, where it sets none, what is
     /// known of the model on that provider's endpoint.
     pub fn asks_for_short_replies(&self, provider: &ProviderEndpointConfig) -> SettledAnswer {
         settled(
             self.capabilities.short_replies,
+            None,
             short_replies_default(provider, &self.model_id),
         )
     }
@@ -472,30 +777,23 @@ fn gpt_generation(model: &str) -> Option<u32> {
 }
 
 /// One of the answers a model gives about how it is served, and what
-/// decides it: the model's own setting, or the default where it sets none.
+/// decides it: the model's own setting, what its provider's listing
+/// declares, or the default where neither says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettledAnswer {
     pub answer: bool,
-    pub source: AnswerSource,
+    pub source: CapabilitySource,
     /// What the default rests on, kept whichever decides.
     grounds: &'static str,
-}
-
-/// What decides a [`SettledAnswer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnswerSource {
-    /// The model's own setting.
-    Model,
-    /// The default for a model that sets nothing.
-    Default,
 }
 
 impl SettledAnswer {
     /// Why the answer is what it is, in words a plugin's author reads.
     pub fn why(&self) -> String {
         match self.source {
-            AnswerSource::Model => "This model's settings say so.".to_owned(),
-            AnswerSource::Default => {
+            CapabilitySource::Model => "This model's settings say so.".to_owned(),
+            CapabilitySource::Listing => "Its provider's model listing says so.".to_owned(),
+            CapabilitySource::ProtocolDefault => {
                 format!("The default for its provider's protocol: {}.", self.grounds)
             }
         }
@@ -506,37 +804,28 @@ impl From<SettledAnswer> for ModelAnswer {
     fn from(settled: SettledAnswer) -> Self {
         Self {
             answer: settled.answer,
+            source: settled.source,
             why: settled.why(),
         }
     }
 }
 
-fn settled(setting: Option<bool>, (default, grounds): (bool, &'static str)) -> SettledAnswer {
-    match setting {
-        Some(answer) => SettledAnswer {
-            answer,
-            source: AnswerSource::Model,
+fn settled(
+    setting: Option<bool>,
+    listed: Option<bool>,
+    (default, grounds): (bool, &'static str),
+) -> SettledAnswer {
+    match Sourced::first(setting, listed) {
+        Some(Sourced { value, source }) => SettledAnswer {
+            answer: value,
+            source,
             grounds,
         },
         None => SettledAnswer {
             answer: default,
-            source: AnswerSource::Default,
+            source: CapabilitySource::ProtocolDefault,
             grounds,
         },
-    }
-}
-
-impl From<&swage_protocol::client::settings::ModelSettings> for ModelEndpointConfig {
-    fn from(model: &swage_protocol::client::settings::ModelSettings) -> Self {
-        Self {
-            provider_id: model.provider_id.clone(),
-            model_id: model.model_id.clone(),
-            aliases: model.aliases.clone(),
-            context_window: model.context_window,
-            generation_preset: model.generation_preset.clone(),
-            default_effort: model.default_effort,
-            capabilities: model.capabilities.clone(),
-        }
     }
 }
 
@@ -1030,6 +1319,10 @@ impl ResolvedConfig {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             });
         model.model_id = model_id;
     }
@@ -1252,6 +1545,166 @@ mod tests {
         );
     }
 
+    /// Each value a model is served with comes from its own setting, else
+    /// what its provider's listing declares, else the protocol's default,
+    /// and says which; clearing the own setting falls back to the listing.
+    #[test]
+    fn a_model_setting_wins_over_its_listing_which_wins_over_the_protocol() {
+        use swage_core::{Effort, EffortCapability};
+        use swage_protocol::client::settings::{ParameterPlacement, RequestParameter};
+
+        let listed = ListedCapabilities {
+            context_window: Some(262_144),
+            output_limit: Some(32_768),
+            reads_images: Some(false),
+            supports_tools: Some(false),
+            effort: Some(EffortCapability::Switch),
+            default_effort: Some(Effort::Medium),
+            effort_parameters: Some(EffortParameters {
+                level: None,
+                switch: Some(RequestParameter {
+                    key: "enable_thinking".into(),
+                    placement: ParameterPlacement::ChatTemplateKwargs,
+                }),
+                off_level: None,
+            }),
+            reasoning_replay: Some(ReasoningReplay::ToolRounds),
+            ..ListedCapabilities::default()
+        };
+        let model = ModelEndpointConfig {
+            model_id: "local".into(),
+            listed,
+            ..ModelEndpointConfig::default()
+        };
+        let chat = Protocol::OpenAi;
+
+        assert_eq!(
+            model.context_window_in_force(),
+            Some(Sourced {
+                value: 262_144,
+                source: CapabilitySource::Listing
+            })
+        );
+        assert_eq!(model.output_limit_in_force().unwrap().value, 32_768);
+        assert_eq!(
+            model.default_effort_in_force().unwrap().value,
+            Effort::Medium
+        );
+        let images = model.reads_images(&chat);
+        assert!(!images.answer);
+        assert_eq!(images.source, CapabilitySource::Listing);
+        assert_eq!(images.why, "Its provider's model listing says so.");
+        let tools = model.supports_tools(&chat);
+        assert!(!tools.answer);
+        assert_eq!(tools.source, CapabilitySource::Listing);
+        assert_eq!(
+            model.reasoning_replay_in_force(&chat, Some(ReasoningReplay::Off)),
+            Sourced {
+                value: ReasoningReplay::ToolRounds,
+                source: CapabilitySource::Listing
+            }
+        );
+        // A switch is served where the listing names the field that switches it.
+        assert_eq!(model.served_effort(&chat), EffortCapability::Switch);
+        // The Responses adapter puts effort only in its own field, so the
+        // listing's fields are not used and a switch cannot be served.
+        assert_eq!(model.effort_parameters(&Protocol::OpenAiResponses), None);
+        assert_eq!(
+            model.served_effort(&Protocol::OpenAiResponses),
+            EffortCapability::None
+        );
+
+        let mut own = model.clone();
+        own.context_window = Some(8192);
+        own.default_effort = Some(Effort::High);
+        own.capabilities.reads_images = Some(true);
+        own.capabilities.supports_tools = Some(true);
+        own.capabilities.reasoning_replay = Some(ReasoningReplay::Off);
+        own.capabilities.effort = Some(EffortCapability::Levels {
+            levels: vec![Effort::Low],
+            can_disable: true,
+        });
+        assert_eq!(
+            own.context_window_in_force(),
+            Some(Sourced {
+                value: 8192,
+                source: CapabilitySource::Model
+            })
+        );
+        assert_eq!(own.default_effort_in_force().unwrap().value, Effort::High);
+        assert_eq!(own.reads_images(&chat).source, CapabilitySource::Model);
+        assert!(own.supports_tools(&chat).answer);
+        assert_eq!(
+            own.reasoning_replay_in_force(&chat, None).source,
+            CapabilitySource::Model
+        );
+        assert!(matches!(
+            own.served_effort(&chat),
+            EffortCapability::Levels { .. }
+        ));
+
+        let unlisted = ModelEndpointConfig::default();
+        let tools = unlisted.supports_tools(&chat);
+        assert!(tools.answer);
+        assert_eq!(tools.source, CapabilitySource::ProtocolDefault);
+        assert_eq!(unlisted.context_window_in_force(), None);
+        assert_eq!(
+            unlisted.reasoning_replay_in_force(&chat, Some(ReasoningReplay::Off)),
+            Sourced::protocol(ReasoningReplay::Off)
+        );
+    }
+
+    /// The configuration file holds what the owner decided about a model,
+    /// a switched-off model included, and nothing a listing declared: the
+    /// listings are saved apart and taken again when the catalogue is
+    /// served.
+    #[test]
+    fn a_row_writes_what_the_owner_decided_and_no_listing() {
+        let model = ModelEndpointConfig {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            aliases: vec!["em".into()],
+            offered: false,
+            listed: ListedCapabilities {
+                name: Some("Model M".into()),
+                supports_tools: Some(false),
+                ..ListedCapabilities::default()
+            },
+            missing_from_listing: true,
+            from_listing: true,
+            ..ModelEndpointConfig::default()
+        };
+        let body = toml::to_string(&model).unwrap();
+        assert!(body.contains("offered = false"), "{body}");
+        assert!(
+            !body.contains("Model M") && !body.contains("missing"),
+            "{body}"
+        );
+        let read: ModelEndpointConfig = toml::from_str(&body).unwrap();
+        assert_eq!(
+            read,
+            ModelEndpointConfig {
+                listed: ListedCapabilities::default(),
+                missing_from_listing: false,
+                from_listing: false,
+                ..model
+            }
+        );
+
+        let offered = ModelEndpointConfig {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            ..ModelEndpointConfig::default()
+        };
+        let body = toml::to_string(&offered).unwrap();
+        assert!(!body.contains("offered"), "{body}");
+        assert!(
+            toml::from_str::<ModelEndpointConfig>(&body)
+                .unwrap()
+                .offered
+        );
+    }
+
     /// A session's model is named by its catalogue key and answered from
     /// its provider's protocol; a session whose model names no configured
     /// provider has none to read.
@@ -1278,6 +1731,7 @@ mod tests {
         let mut models = ModelCatalogConfig {
             default: "house".into(),
             entries: HashMap::new(),
+            ..Default::default()
         };
         models.entries.insert(
             "house".into(),
@@ -1289,6 +1743,10 @@ mod tests {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         );
         models.entries.insert(
@@ -1301,6 +1759,10 @@ mod tests {
                 generation_preset: None,
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
+                listed: Default::default(),
+                missing_from_listing: false,
+                offered: true,
+                from_listing: false,
             },
         );
 

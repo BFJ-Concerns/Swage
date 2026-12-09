@@ -1488,6 +1488,7 @@ async fn workflow_dispatch_re_resolves_and_applies_named_tasks() {
             ]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
         runtime: swage_protocol::client::runtime_settings::RuntimeSettings {
             tools: swage_config::ToolConfig {

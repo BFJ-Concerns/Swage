@@ -222,6 +222,8 @@ async fn process_turn_resolves_effort_against_the_declared_capability_and_record
                 accepts_supplied_reasoning: None,
                 drops_earlier_reasoning: None,
                 reads_images: None,
+                effort_parameters: None,
+                supports_tools: None,
                 short_replies: None,
             },
             ..Default::default()
@@ -455,4 +457,194 @@ async fn process_turn_carries_the_declared_output_limit_and_records_its_source()
         report["provider_visible"]["output_limit"]["source"],
         "catalogue"
     );
+}
+
+/// What a turn on a model whose provider listing declares its capabilities
+/// sends: the listing's default effort in the fields the listing names, the
+/// listing's output limit with that source, and no tools where the listing
+/// says the model takes none — which the snapshot records. With tools
+/// allowed again by the model's own setting, the agent's tools are offered.
+#[tokio::test]
+async fn a_turn_follows_what_the_models_listing_declares() {
+    use swage_protocol::client::settings::{
+        EffortParameters, ListedCapabilities, ParameterPlacement, RequestParameter,
+    };
+
+    async fn run(
+        capabilities: swage_config::ModelCapabilitiesConfig,
+    ) -> (swage_core::CompletionRequest, serde_json::Value) {
+        let chunks = vec![
+            StreamChunk::Delta {
+                content: "Hello".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ];
+        let (provider, captured_request) = CapturingProvider::new(chunks);
+        let (storage, session_id) = make_storage_with_session().await;
+        let mut config = swage_config::ResolvedConfig::default();
+        config.models.default = "local".into();
+        config.models.entries.insert(
+            "local".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: "local-model".into(),
+                capabilities,
+                listed: ListedCapabilities {
+                    output_limit: Some(32_768),
+                    supports_tools: Some(false),
+                    effort: Some(swage_core::EffortCapability::Levels {
+                        levels: vec![swage_core::Effort::Low, swage_core::Effort::Medium],
+                        can_disable: true,
+                    }),
+                    default_effort: Some(swage_core::Effort::Medium),
+                    effort_parameters: Some(EffortParameters {
+                        level: Some(RequestParameter {
+                            key: "reasoning_strength".into(),
+                            placement: ParameterPlacement::ChatTemplateKwargs,
+                        }),
+                        switch: None,
+                        off_level: None,
+                    }),
+                    ..ListedCapabilities::default()
+                },
+                ..Default::default()
+            },
+        );
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+            Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+            Arc::new(provider) as Arc<dyn LlmProvider>,
+            crate::test_support::with_mock_provider_entries(config),
+            crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
+                crate::test_support::NamedTool::new("probe"),
+            )
+                as Arc<dyn crate::tool::Tool>]),
+            None,
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::from("hi"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .expect("turn ok");
+        let request = captured_request
+            .lock()
+            .unwrap()
+            .take()
+            .expect("provider request");
+        let snapshot = storage
+            .db
+            .lock()
+            .await
+            .snapshots
+            .values()
+            .next()
+            .map(|(report, _)| report.clone())
+            .expect("context snapshot recorded");
+        (request, serde_json::from_str(&snapshot).unwrap())
+    }
+
+    let (request, report) = run(swage_config::ModelCapabilitiesConfig::default()).await;
+    let effort = request.effort.expect("the listing's default effort");
+    assert_eq!(effort.requested, swage_core::Effort::Medium);
+    assert_eq!(
+        effort.control,
+        swage_core::EffortControl::Level {
+            level: swage_core::Effort::Medium
+        }
+    );
+    let listed_field = RequestParameter {
+        key: "reasoning_strength".into(),
+        placement: ParameterPlacement::ChatTemplateKwargs,
+    };
+    assert_eq!(
+        effort.parameters.as_deref().and_then(|p| p.level.as_ref()),
+        Some(&listed_field)
+    );
+    assert_eq!(
+        report["provider_visible"]["effort"]["parameters"]["level"],
+        serde_json::json!({"key": "reasoning_strength", "placement": "chat_template_kwargs"})
+    );
+    assert_eq!(request.max_tokens, Some(32_768));
+    assert_eq!(
+        report["provider_visible"]["output_limit"]["source"],
+        "listing"
+    );
+    assert!(request.tool_definitions.is_empty());
+    let withheld = &report["provider_visible"]["tools_withheld"];
+    assert_eq!(withheld["answer"], false);
+    assert_eq!(withheld["source"], "listing");
+    // The turn inspector's typed report carries the answer too.
+    let typed: swage_protocol::client::context::AssemblyReport =
+        serde_json::from_value(report.clone()).unwrap();
+    let typed = typed
+        .provider_visible
+        .and_then(|summary| summary.tools_withheld)
+        .expect("the typed report names the withheld tools");
+    assert!(!typed.answer);
+    assert_eq!(
+        typed.source,
+        swage_protocol::client::settings::CapabilitySource::Listing
+    );
+
+    let (request, report) = run(swage_config::ModelCapabilitiesConfig {
+        supports_tools: Some(true),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(request.tool_definitions.len(), 1);
+    assert!(report["provider_visible"].get("tools_withheld").is_none());
+}
+
+/// A delegated child starts at its model's default effort as an ordinary
+/// turn would: the listing's default where the model sets none, carried in
+/// the fields the listing names.
+#[test]
+fn a_delegated_child_starts_at_its_models_listed_default_effort() {
+    use swage_protocol::client::settings::{
+        EffortParameters, ListedCapabilities, ParameterPlacement, RequestParameter,
+    };
+
+    let parameters = EffortParameters {
+        level: Some(RequestParameter {
+            key: "reasoning_strength".into(),
+            placement: ParameterPlacement::ChatTemplateKwargs,
+        }),
+        switch: None,
+        off_level: None,
+    };
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "local".into();
+    config.models.entries.insert(
+        "local".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "local".into(),
+            model_id: "local-model".into(),
+            listed: ListedCapabilities {
+                effort: Some(swage_core::EffortCapability::Levels {
+                    levels: vec![swage_core::Effort::Low, swage_core::Effort::Medium],
+                    can_disable: true,
+                }),
+                default_effort: Some(swage_core::Effort::Medium),
+                effort_parameters: Some(parameters.clone()),
+                ..ListedCapabilities::default()
+            },
+            ..Default::default()
+        },
+    );
+    let config = crate::test_support::with_mock_provider_entries(config);
+
+    let effort = crate::turn::default_delegated_effort(&config, &MockProvider::new(vec![]))
+        .expect("the listing declares a default effort");
+
+    assert_eq!(effort.requested, swage_core::Effort::Medium);
+    assert_eq!(effort.parameters.as_deref(), Some(&parameters));
 }

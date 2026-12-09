@@ -138,7 +138,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so the provider's default applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer so the protocol's default applies; refused for no protocol), `reads_images` (the same, with `true` refused for a provider whose protocol cannot carry images) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `reasoning_replay` in force and its `reasoning_replay_source` (`model` or `provider_default`), and its `accepts_supplied_reasoning`, `drops_earlier_reasoning` and `reads_images` in force, each with a `<name>_source` (`model` or `protocol_default`). A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `provider_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer so the protocol's default applies; refused for no protocol), `reads_images` (the same, with `true` refused for a provider whose protocol cannot carry images), `supports_tools` (`true`, `false`, or `null` to clear) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
@@ -1759,7 +1759,8 @@ model's answer.
 (`models.<id>.capabilities.reads_images`), resolved by
 `ModelEndpointConfig::reads_images(protocol)` (`swage-config/src/model.rs`)
 to a `ModelAnswer` like the supplied-reasoning answers: the model's own
-value, else `Protocol::reads_images` (true where `carries_images`). The
+value, else its listing's (`listed.reads_images`), else
+`Protocol::reads_images` (true where `carries_images`). The
 protocol is the ceiling: over a protocol that cannot carry images
 (`codex`, `plugin`) the answer is false whatever is set, and
 `validation.rs` refuses `reads_images = true` there. Consumers:
@@ -1770,7 +1771,7 @@ protocol is the ceiling: over a protocol that cannot carry images
   Settings model row shows a **Reads images** choice only where the
   protocol carries images.
 - `model_provider` — `list`/`update` report `reads_images` and
-  `reads_images_source`; `update` sets or clears it (action
+  `reads_images_source` (`model`, `listing`, `protocol_default`); `update` sets or clears it (action
   `set_model_reads_images`) and refuses `true` for a provider that cannot
   carry images.
 - `ProviderConfig::reads_images` (`with_images_read`, set from
@@ -1779,6 +1780,95 @@ protocol is the ceiling: over a protocol that cannot carry images
   reads none is sent text even when the turn's model reads images.
 - `turn_recent_result_images` (`turn/configuration.rs`) — zero for a model
   that reads none (see *Images in tool results*).
+
+### Model listing capabilities
+
+`ListedCapabilities` (`swage-protocol/src/client/settings.rs`) is what a
+provider's model listing declares about one model: `name`,
+`context_window`, `output_limit`, `reads_images`, `supports_tools`,
+`effort` (`EffortCapability`), `default_effort`, `effort_parameters`
+(`EffortParameters`) and `reasoning_replay`, each optional.
+`DiscoveredModel` is `{ id, ..ListedCapabilities }` (flattened), the shape
+Settings discovery and a plugin adapter's `models()` both return.
+
+- Readers: `settings/model_listing.rs`. `READERS` maps one OpenAI-shaped
+  listing entry to `ListedCapabilities` per format — llama-swap's
+  `meta.llamaswap`, OpenRouter's `architecture`/`top_provider`/
+  `supported_parameters`/`reasoning`, then plain `name` and
+  `context_length`/`context_window`/`max_model_len`; earlier readers win
+  (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
+  what cannot be honoured. A new format is a new entry in `READERS`.
+- Storage: `ModelListings` (`swage-config/src/model_listing.rs`), saved by
+  the gateway alone in `model-listings.json` beside the global `config.toml`:
+  per provider, the `ListingEndpoint` it was read from (protocol, base URL,
+  adapter, credential reference) and each model id's `ListedModel`
+  (`listed`, `missing`). `config.toml` rows hold only what the owner
+  decided, `offered` (default true, written only as `offered = false`)
+  included; `listed`, `missing_from_listing` and `from_listing` on
+  `ModelEndpointConfig` are `#[serde(skip)]` and filled when the catalogue
+  is served. All are mirrored on `ModelSettings`, where a save ignores the
+  three served fields. `ModelSettings` ↔ `ModelEndpointConfig` convert with
+  `From`.
+- Catalogue: `ModelCatalogConfig::serve` (run by `merge::resolve`, so by
+  every load and overlay; idempotent) combines owner rows with the listings
+  that still match their provider's endpoint. Owner rows take `listed` by
+  `(provider_id, model_id)`; offered ones go to `entries`, switched-off ones
+  to `withheld`. Each non-missing listed model no row names is added to
+  `entries` as `listing_key(provider, model)` = `<provider>/<model>` with
+  `from_listing = true`; a missing one is dropped. `every_row()` is
+  `entries` then `withheld`. Everything that chooses or resolves a model
+  reads `entries`, so a withheld model is offered nowhere. Validation
+  judges every row and refuses a withheld default by name.
+- Writing: `settings::change_catalogue` (behind `change_settings`) edits the
+  Settings document and the listings together, writes `config.toml` then
+  `model-listings.json`, applies and records them. A row served
+  `from_listing` that `sets_nothing_of_its_own` and is not named as the
+  default or a diagnosis model is not written; every written row is the
+  owner's. `ModelListings::retain_current` drops a listing whose provider
+  is gone or reaches another endpoint.
+- Precedence: `ModelEndpointConfig` resolves each value as own setting →
+  `listed` → protocol default and reports the source (`Sourced<T>`,
+  `CapabilitySource` `model`/`listing`/`protocol_default`; `ModelAnswer`
+  carries `source`): `context_window_in_force`, `output_limit_in_force`,
+  `default_effort_in_force`, `declared_effort`, `effort_parameters`,
+  `served_effort`, `reasoning_replay_in_force` (listing before the drawn
+  session variant), `reads_images`, `supports_tools`. Load validation checks
+  only owner-written contradictions (`owner_effort`,
+  `leaves_switch_field_to_listing`): a `default_effort` is refused only
+  where the row's own `effort` serves no control, and a switch-only
+  `effort` naming no fields takes its switch from the listing. A save that
+  sets or changes a `default_effort` on a row served no control as the
+  catalogue then stands is refused (`unserved_new_default_efforts` in
+  `settings.rs`). Per-model plugin settings are kept for
+  `ModelCatalogConfig::keys_with_settings`: every row, withheld included,
+  and every model a saved listing has named. An unreadable listings file
+  loads as none, and start-up warns.
+- Refresh: `settings/listing_refresh.rs`. `follow_listing` takes a read
+  listing through `ModelListings::follow` (models it no longer names are
+  marked `missing`; another endpoint's listing is replaced) inside
+  `change_catalogue` (`ConfigChangeCaller::MODEL_LISTING`, action
+  `follow_model_listing`, `SettingsEntity::ModelProvider`), writes nothing
+  when nothing changed, and gives an install with an empty `default_model`
+  the first listed model as a written row. Triggers: `discover_models` for
+  a saved endpoint (no draft, or a draft naming the saved endpoint and
+  credential), and `spawn_periodic_refresh` (at start, then hourly, every
+  non-Codex provider; started in `startup.rs`, aborted at shutdown). A
+  failed read logs and changes nothing. Google reads `GET /v1beta/models`
+  (`settings/google_discovery.rs`), paged, keeping models whose
+  `supportedGenerationMethods` include `generateContent`.
+- Tools: `supports_tools` false → `runtime_launch::tools_offered` swaps the
+  turn's dispatcher for an empty one and records `tools_withheld` (the
+  `ModelAnswer`) in the provider-visible snapshot.
+- Effort fields: `EffortParameters { level, switch }` of
+  `RequestParameter { key, placement: body | chat_template_kwargs }`, carried
+  by `Protocol::carries_effort_parameters` (`openai`, `openrouter`).
+  `EffortCapability::Switch` resolves to `EffortControl::Disabled` for `off`
+  and `EffortControl::Enabled` otherwise; `carries_effort` admits it only
+  with a switch field. `runtime_launch::resolve_turn_effort` puts the
+  fields on `ResolvedEffort.parameters` for a control that sends something;
+  `openai.rs` `chat_effort_fields` writes them (default level field
+  `reasoning_effort`; `off` without a switch field is level `none`).
+- Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
 
 ### Storage
 
@@ -1840,12 +1930,14 @@ Anthropic and Google base URLs precede the protocol paths the adapter adds
 (`/v1/messages` and `/v1beta/models/...`, respectively). **OpenAI compatible** selects Chat Completions; it does
 not select Responses. Native OpenAI kinds default to `https://api.openai.com/v1`.
 
-After the credential is stored, use **Discover → Refresh** and add a model,
-or enter the upstream model ID beside **Add model**. Use **Use** on its row
-(or the **Default model** selector) to choose the default; wait for autosave
-confirmation. OpenAI-family discovery with a custom base URL uses saved
-credentials for an existing provider. Other kinds may return built-in lists
-or use a public catalogue; discovery does not prove a credential works.
+After the provider is saved, every model its listing names is offered
+without being added (key `<provider>/<model>`); **Read listing** reads it
+again now, and a model the listing does not name can be entered by its
+upstream ID beside **Add model**. Each row's **Offered** switch withholds a
+model everywhere a model is chosen while keeping what is set on it. Use
+**Use** on a row (or the **Default model** selector) to choose the default;
+wait for autosave confirmation. Discovery reads the saved credential;
+an endpoint that lists without one does not prove a credential works.
 Successful Settings saves apply provider/model changes to new turns without
 a gateway restart. Restart the gateway after hand-editing `config.toml`.
 
@@ -1886,15 +1978,18 @@ reasoning** on rows for providers that support replay.
 
 | Value | Settings choice | Sent back |
 |---|---|---|
-| absent | Provider default | `every_request` for protocols `openai`, `openai-responses`, `anthropic`, `google`, `openrouter`; `off` for `codex` and `plugin` (`Protocol::default_reasoning_replay`) |
+| absent | Provider default | The listing's `reasoning_replay` where it declares one; otherwise `every_request` for protocols `openai`, `openai-responses`, `anthropic`, `google`, `openrouter`; `off` for `codex` and `plugin` (`Protocol::default_reasoning_replay`) |
 | `every_request` | Sent back | On requests after a tool result and on every later turn |
 | `tool_rounds` | Within a turn only | Only within the producing turn, on requests after its tool results |
 | `off` | Not sent back | Never |
 
 - Resolution per turn (`turn_reasoning_replay` in
   `turn/configuration.rs`): `off` for Codex, plugin and missing providers.
-  For the other providers, use the model's own value, then the session's
-  draw at `turn.reasoning_replay_default`, then the protocol default.
+  For the other providers, use the model's own value, then its listing's
+  (`listed.reasoning_replay`), then the session's draw at
+  `turn.reasoning_replay_default`, then the protocol default.
+  `ModelEndpointConfig::declared_reasoning_replay` (own, then listing)
+  is also what the provider adapter is built with.
 - Reasoning is kept as `NativeReasoning` (`format`, `provider`, `model`,
   `item`) and goes back only where all three match the turn's model entry's
   provider id, upstream `model_id` and protocol form. Another model's
@@ -1912,7 +2007,7 @@ reasoning** on rows for providers that support replay.
 - A Settings save or a `model_provider` `update` applies from each
   session's next turn; a hand edit of `config.toml` needs a restart.
 - `model_provider` gives a model on a `codex` or `plugin` provider as `off`
-  from `provider_default` and refuses a `reasoning_replay` argument for it,
+  from `protocol_default` and refuses a `reasoning_replay` argument for it,
   `null` included; on the other protocols `null` clears the model's own
   value (see
   [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
@@ -1923,10 +2018,11 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 (`swage-protocol/src/client/settings.rs`), resolved by
 `ModelEndpointConfig::accepts_supplied_reasoning` and
 `::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
-`SettledAnswer { answer, source }` (`source`: `Model` or `Default`; `why()`
-words it, and it converts to the `ModelAnswer { answer, why }` that
-`swage.model()` gives): the model's own value, else
-`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`. The
+`SettledAnswer { answer, source }` (`source`: `Model`, `Listing` or
+`ProtocolDefault`; `why()` words it, and it converts to the
+`ModelAnswer { answer, source, why }` that `swage.model()` gives): the
+model's own value, else `Protocol::accepts_supplied_reasoning` /
+`::drops_earlier_reasoning`. A model listing declares neither. The
 `model_provider` tool reads its `_source` fields from the same resolution.
 
 | Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
@@ -3455,7 +3551,8 @@ answer, and passes it to `reply`; model discovery GETs
 (`plugin::provider::discover_models`). Shapes: the `plugin-provider` schema
 (`swage_protocol::plugin::provider`: `ProviderInput`, `ProviderReply`,
 `ProviderOutput` `text`/`reasoning`/`tool_call`); `models` returns
-`DiscoveredModel` (`id`, `name`, `context_window`). Example:
+`DiscoveredModel` (`id` with a flattened `ListedCapabilities`), held to
+`ListedCapabilities::validated` as a listing Swage reads itself is. Example:
 `crates/swage-plugin/examples/catalogue-provider/`.
 
 `PluginEndpointTranslator` resolves the adapter at every round, for the

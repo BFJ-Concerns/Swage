@@ -40,8 +40,10 @@
       ]
     },
     "DiscoveredModel": {
+      "description": "One model a provider's listing names, by the provider's own id for it,\nwith what the listing declares about it.",
       "properties": {
         "context_window": {
+          "description": "The most tokens of context the model takes.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -49,16 +51,84 @@
             "null"
           ]
         },
+        "default_effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The level the model reasons at when a request names none."
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model's reasoning control: its levels and whether it can be\nswitched off."
+        },
+        "effort_parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a request puts the level and the on/off switch."
+        },
         "id": {
           "type": "string"
         },
         "name": {
-          "type": "string"
+          "description": "The name the listing shows the model under.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_limit": {
+          "description": "The most output tokens one response may carry.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reads_images": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "reasoning_replay": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningReplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How far the model's earlier reasoning is sent back to it."
+        },
+        "supports_tools": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
-        "id",
-        "name"
+        "id"
       ],
       "type": "object"
     },
@@ -80,6 +150,91 @@
           "const": "off",
           "description": "No reasoning at all — a true disable where the model has one.",
           "type": "string"
+        }
+      ]
+    },
+    "EffortCapability": {
+      "description": "What a model's provider actually accepts as an effort control, declared\nper model in the catalogue or supplied by the provider adapter for the\nmodels it serves. The declaration is bound to the provider's documented\ncontrol: it must admit every level the control accepts and must not\ncollapse levels the control distinguishes.",
+      "oneOf": [
+        {
+          "description": "The control takes a named level from a fixed set. `can_disable`\nsays whether the model can switch reasoning off entirely.",
+          "properties": {
+            "can_disable": {
+              "type": "boolean"
+            },
+            "control": {
+              "const": "levels",
+              "type": "string"
+            },
+            "levels": {
+              "description": "The levels the control accepts, in any order; never `off`,\nwhich is expressed through `can_disable`.",
+              "items": {
+                "$ref": "#/$defs/Effort"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "control",
+            "levels",
+            "can_disable"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The control takes only a numeric thinking budget, in tokens.",
+          "properties": {
+            "can_disable": {
+              "type": "boolean"
+            },
+            "control": {
+              "const": "budget",
+              "type": "string"
+            },
+            "max_tokens": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_tokens": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "control",
+            "min_tokens",
+            "max_tokens",
+            "can_disable"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The control only switches reasoning on or off: the model takes no\nlevel, so every level but `off` switches it on at the model's own\ndepth, and `off` switches it off.",
+          "properties": {
+            "control": {
+              "const": "switch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "control"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model has no effort control; every intent is omitted.",
+          "properties": {
+            "control": {
+              "const": "none",
+              "type": "string"
+            }
+          },
+          "required": [
+            "control"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -136,6 +291,19 @@
           "type": "object"
         },
         {
+          "description": "Reasoning switched on, for a model whose control is only a switch:\nit reasons at its own depth, since it takes no level.",
+          "properties": {
+            "kind": {
+              "const": "enabled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "No control sent: the model declares none.",
           "properties": {
             "kind": {
@@ -149,6 +317,42 @@
           "type": "object"
         }
       ]
+    },
+    "EffortParameters": {
+      "additionalProperties": false,
+      "description": "Where a request puts a model's effort: the field its level goes in and\nthe field that switches its reasoning on or off. A model that names\nneither takes its level in its adapter's own field (`reasoning_effort`\non Chat Completions) and is switched off through that field's `none`.",
+      "properties": {
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field the level's name is sent in; absent, the adapter's own."
+        },
+        "off_level": {
+          "description": "With no switch, the name the level's field is sent to switch\nreasoning off, as the model's listing spells it; absent, `none`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "switch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
+        }
+      },
+      "type": "object"
     },
     "FinishReason": {
       "description": "Reason the model stopped generating tokens.",
@@ -232,6 +436,21 @@
         {
           "const": "google_generate_content",
           "description": "A `thoughtSignature` of the Gemini API, with the function call it\ncame on (`call_id`), or, where it came on a text part, that part's\n`text` and `text_from_end`, how many bytes from the part's start to\nthe end of the response's text.",
+          "type": "string"
+        }
+      ]
+    },
+    "ParameterPlacement": {
+      "description": "Where a request field sits.",
+      "oneOf": [
+        {
+          "const": "body",
+          "description": "At the top level of the request body.",
+          "type": "string"
+        },
+        {
+          "const": "chat_template_kwargs",
+          "description": "Inside the body's `chat_template_kwargs` object, which a server\nrunning an open model's chat template passes to the template.",
           "type": "string"
         }
       ]
@@ -462,6 +681,43 @@
       "required": [
         "output",
         "finish_reason"
+      ],
+      "type": "object"
+    },
+    "ReasoningReplay": {
+      "description": "How much of a model's earlier reasoning is sent back to it, in its\nprovider's own form: signed thinking blocks on Anthropic Messages,\nreasoning items on OpenAI Responses, thought signatures on Gemini, and the\nreasoning fields a Chat Completions provider returned, in the fields it\nreturned them in. Reasoning goes back only to the model on the provider\nthat produced it.\n\nA model that sets none takes its provider's default: `every_request`\nwherever Swage knows the form the provider takes reasoning in, and `off`\nwhere it does not, as for Codex or a provider a plugin serves. On OpenAI\nResponses a setting other than `off` also asks for the encrypted\nreasoning that is sent back, which the default asks for only of a model\nthe gateway knows to reason or one with an effort set.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Reasoning is never sent back.",
+          "type": "string"
+        },
+        {
+          "const": "tool_rounds",
+          "description": "Sent back only within the turn that produced it: on the requests\nthat follow its tool results, and not on later turns. For providers\nthat want earlier turns' reasoning left out.",
+          "type": "string"
+        },
+        {
+          "const": "every_request",
+          "description": "Sent back after a tool result and on every later turn.",
+          "type": "string"
+        }
+      ]
+    },
+    "RequestParameter": {
+      "additionalProperties": false,
+      "description": "One field of a request body, named by its key and where it sits.",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "placement": {
+          "$ref": "#/$defs/ParameterPlacement"
+        }
+      },
+      "required": [
+        "key",
+        "placement"
       ],
       "type": "object"
     },

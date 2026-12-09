@@ -1,0 +1,1093 @@
+//! Following each provider's model listing.
+//!
+//! What a listing offers is kept in the saved listings beside the
+//! configuration ([`swage_config::model_listing`]), apart from what the
+//! owner wrote about any model, so a gateway that cannot reach the listing
+//! still serves its models with what was last listed. The catalogue is the
+//! two combined: every model a listing names is offered without anyone
+//! adding it, and the owner's rows set what is offered and how. A listing
+//! is read again:
+//!
+//! - when Settings discovers a saved provider's models;
+//! - as the gateway starts, in the background, and every
+//!   [`REFRESH_INTERVAL`] after that, for every provider.
+//!
+//! Following a listing rewrites only the saved listings, never what the
+//! owner wrote. A model the listing no longer names is marked missing and
+//! leaves the catalogue unless an owner row names it, in which case the row
+//! stays with what was last listed; either comes back when the listing
+//! names the model again. Each change is written through
+//! [`super::change_catalogue`], which records the provider's models before
+//! and after in the audit trail. A listing that cannot be read changes
+//! nothing, and the failure is logged.
+//!
+//! A Codex provider's listing comes from its App Server, which a refresh
+//! does not start; it is followed when Settings discovers its models.
+
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+
+use swage_config::model_listing::ListingChange;
+use swage_protocol::client::settings::DiscoveredModel;
+
+use super::{SettingsEdit, SettingsEntity, change_catalogue, provider_for_discovery};
+use crate::config_change::ConfigChangeCaller;
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// How often every provider's listing is read again.
+pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+fn listing_entries(listing: &[DiscoveredModel]) -> Vec<(String, swage_config::ListedCapabilities)> {
+    listing
+        .iter()
+        .map(|model| (model.id.clone(), model.listed.clone()))
+        .collect()
+}
+
+/// Take what `listing` offers as `provider_id`'s, recording the change in
+/// the audit trail. `queried` is the provider entry the listing was read
+/// from: where the saved provider no longer reaches the same endpoint by
+/// the time the listing is saved, it describes another endpoint's models
+/// and is dropped. Returns whether anything changed; a listing that matches
+/// what was saved writes nothing.
+pub(crate) async fn follow_listing(
+    state: &AppState,
+    provider_id: &str,
+    queried: &swage_config::ProviderEndpointConfig,
+    listing: &[DiscoveredModel],
+) -> Result<bool, ApiError> {
+    let mut unchanged = state.active_config().models.listings;
+    if unchanged
+        .follow(provider_id, queried, listing_entries(listing))
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let mut superseded = false;
+    let mut changed = false;
+    let followed = change_catalogue(
+        state,
+        ConfigChangeCaller::MODEL_LISTING,
+        SettingsEntity::ModelProvider(provider_id),
+        |document, listings| {
+            let saved = document
+                .providers
+                .get(provider_id)
+                .cloned()
+                .map(super::save_provider_into_endpoint_config)
+                .transpose()?;
+            if !saved.is_some_and(|saved| super::same_endpoint(&saved, queried)) {
+                superseded = true;
+                return Err(ApiError::conflict(format!(
+                    "provider {provider_id} changed while its listing was read"
+                )));
+            }
+            let changes: Vec<String> = listings
+                .follow(provider_id, queried, listing_entries(listing))
+                .into_iter()
+                .map(|change| match change {
+                    ListingChange::Added(model) => format!("lists model {model}"),
+                    ListingChange::Declared(model) => {
+                        format!("declares something new about model {model}")
+                    }
+                    ListingChange::Missing(model) => format!("no longer lists model {model}"),
+                    ListingChange::FirstRead => {
+                        "was read from its endpoint for the first time".to_owned()
+                    }
+                })
+                .collect();
+            changed = !changes.is_empty();
+            // An install with no default model takes the first model the
+            // listing offers as the save settles its default, which passes
+            // over a switched-off model and keeps the owner's rows as they are.
+            Ok(SettingsEdit {
+                action: "follow_model_listing",
+                summary: format!(
+                    "Provider {provider_id}'s model listing changed: {}",
+                    changes.join("; ")
+                ),
+            })
+        },
+    )
+    .await;
+    match followed {
+        Ok(_) => Ok(changed),
+        Err(_) if superseded => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read every provider's listing, and follow each one that could be read.
+/// `shutdown` abandons a listing still being read, and the providers not
+/// yet reached; a listing already being written is finished and recorded
+/// first.
+pub(crate) async fn refresh_every_listing(state: &AppState, shutdown: &CancellationToken) {
+    let config = state.active_config();
+    let mut provider_ids: Vec<&String> = config
+        .providers
+        .entries
+        .iter()
+        .filter(|(_, provider)| provider.protocol != swage_config::Protocol::Codex)
+        .map(|(id, _)| id)
+        .collect();
+    provider_ids.sort();
+    for provider_id in provider_ids {
+        let read = tokio::select! {
+            () = shutdown.cancelled() => return,
+            read = fetch_listing(state, provider_id) => read,
+        };
+        if let Err(error) = match read {
+            Ok((provider, listing)) => follow_listing(state, provider_id, &provider, &listing)
+                .await
+                .map(|_| ()),
+            Err(error) => Err(error),
+        } {
+            tracing::warn!(
+                provider = %provider_id,
+                %error,
+                "following the provider's model listing failed"
+            );
+        }
+    }
+}
+
+async fn fetch_listing(
+    state: &AppState,
+    provider_id: &str,
+) -> Result<(swage_config::ProviderEndpointConfig, Vec<DiscoveredModel>), ApiError> {
+    let config = state.active_config();
+    let provider =
+        provider_for_discovery(&state.config_root, &config.providers, provider_id).await?;
+    let listing = super::list_models(state, provider_id, &provider, None).await?;
+    Ok((provider, listing))
+}
+
+/// Follow every provider's listing as the gateway starts, then every
+/// [`REFRESH_INTERVAL`], until `shutdown`.
+pub(crate) fn spawn_periodic_refresh(
+    state: AppState,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    crate::background_loop::spawn_periodic_loop(
+        REFRESH_INTERVAL,
+        shutdown.clone(),
+        "model listing refresh failed",
+        move || {
+            let state = state.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                refresh_every_listing(&state, &shutdown).await;
+                Ok(())
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::change_settings;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use swage_config::ListedCapabilities;
+    use swage_core::ScopeLocation;
+    use swage_storage::{SqliteStorage, Storage, TopicStore};
+
+    use crate::test_support::SwageHomeGuard;
+
+    /// An OpenAI-compatible endpoint whose listing the test changes as it
+    /// goes; `None` answers 500.
+    async fn listing_endpoint(
+        listing: Arc<Mutex<Option<Value>>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let endpoint = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(move || {
+                let listing = listing.lock().unwrap().clone();
+                async move {
+                    match listing {
+                        Some(body) => axum::response::IntoResponse::into_response(axum::Json(body)),
+                        None => axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        ),
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        (base_url, server)
+    }
+
+    async fn configured(base_url: &str) -> (AppState, SwageHomeGuard) {
+        let home = SwageHomeGuard::new();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            storage as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let document = serde_json::from_value(json!({
+            "default_provider": "local",
+            "providers": {"local": {"protocol": "openai", "base_url": base_url}},
+            "default_model": "local:vision",
+            "models": {
+                "local:vision": {
+                    "provider_id": "local", "model_id": "vision", "aliases": [],
+                    "capabilities": {"reads_images": false}
+                }
+            },
+            "generation_presets": {},
+        }))
+        .unwrap();
+        crate::settings::save_settings(&state, document)
+            .await
+            .unwrap();
+        (state, home)
+    }
+
+    async fn listing_changes(state: &AppState) -> Vec<swage_storage::AuditEvent> {
+        state
+            .storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.metadata["source"] == "model_listing")
+            .collect()
+    }
+
+    fn read_config_file(home: &SwageHomeGuard) -> String {
+        std::fs::read_to_string(home.path().join("config.toml")).unwrap()
+    }
+
+    /// Discovery of a saved provider saves what its listing offers apart
+    /// from the configuration file: the owner's row takes what the listing
+    /// declares with its own setting standing over it, every other model
+    /// the listing names is offered with nobody adding it, and the change
+    /// is recorded. A periodic refresh that finds a model dropped keeps the
+    /// owner's row marked and takes the listing's own model out, and a
+    /// listing that cannot be read changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_is_followed_without_touching_the_owners_settings() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [
+            {
+                "id": "vision",
+                "meta": {"llamaswap": {
+                    "input": ["text", "image"], "context": 65536, "tools": false,
+                    "reasoning_toggle": "enable_thinking"
+                }}
+            },
+            {"id": "coder"}
+        ]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, home) = configured(&base_url).await;
+        let written = read_config_file(&home);
+
+        let response = crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(response.models.len(), 2);
+
+        let config = state.active_config();
+        let row = &config.models.entries["local:vision"];
+        assert_eq!(row.listed.context_window, Some(65536));
+        assert_eq!(row.listed.reads_images, Some(true));
+        assert_eq!(row.listed.supports_tools, Some(false));
+        assert_eq!(
+            row.listed.effort,
+            Some(swage_core::EffortCapability::Switch)
+        );
+        // The owner's own answer stands over the listing's.
+        assert_eq!(row.capabilities.reads_images, Some(false));
+        let protocol = swage_config::Protocol::OpenAi;
+        assert!(!row.reads_images(&protocol).answer);
+        assert_eq!(
+            row.supports_tools(&protocol).source,
+            swage_config::CapabilitySource::Listing
+        );
+        // A model nobody added is offered under its provider's name.
+        let coder = &config.models.entries["local/coder"];
+        assert!(coder.from_listing && coder.offered);
+        assert!(!config.models.entries.contains_key("local/vision"));
+
+        // What the owner wrote is untouched; the listing is saved apart and
+        // serves the same catalogue when the configuration is loaded again.
+        assert_eq!(read_config_file(&home), written);
+        let reloaded = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .unwrap();
+        assert_eq!(reloaded.models.entries["local:vision"].listed, row.listed);
+        assert!(reloaded.models.entries.contains_key("local/coder"));
+
+        let changes = listing_changes(&state).await;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].entity_id, "local");
+        assert_eq!(changes[0].metadata["action"], "follow_model_listing");
+        // The record holds the provider's models before and after.
+        let mentions_listing = |state: &Value| state.to_string().contains("65536");
+        assert!(!mentions_listing(&changes[0].metadata["prior_state"]));
+        assert!(mentions_listing(&changes[0].metadata["new_state"]));
+        assert!(
+            changes[0].metadata["new_state"]
+                .to_string()
+                .contains("local/coder")
+        );
+
+        // The same listing again writes and records nothing.
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(listing_changes(&state).await.len(), 1);
+
+        // A search follows the whole listing, so a model it filters out
+        // is not marked missing.
+        let searched =
+            crate::settings::discover_models(&state, "local".into(), Some("nothing".into()), None)
+                .await
+                .unwrap();
+        assert!(searched.models.is_empty());
+        assert!(!state.active_config().models.entries["local:vision"].missing_from_listing);
+        assert_eq!(listing_changes(&state).await.len(), 1);
+
+        // A listing that cannot be read leaves every model as it stands.
+        *listing.lock().unwrap() = None;
+        refresh_every_listing(&state, &CancellationToken::new()).await;
+        let config = state.active_config();
+        assert!(!config.models.entries["local:vision"].missing_from_listing);
+        assert!(config.models.entries.contains_key("local/coder"));
+        assert_eq!(listing_changes(&state).await.len(), 1);
+
+        // A listing that names neither model keeps the owner's row, marked,
+        // and takes out the model the listing alone offered.
+        *listing.lock().unwrap() = Some(json!({"data": []}));
+        refresh_every_listing(&state, &CancellationToken::new()).await;
+        let config = state.active_config();
+        let row = &config.models.entries["local:vision"];
+        assert!(row.missing_from_listing);
+        assert_eq!(row.listed.context_window, Some(65536));
+        assert!(!config.models.entries.contains_key("local/coder"));
+        let changes = listing_changes(&state).await;
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes.iter().any(|change| change.metadata["new_state"]
+                .to_string()
+                .contains("\"missing_from_listing\":true")),
+            "the record shows the owner's model marked missing"
+        );
+
+        // Named again, the listing's model comes back.
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "coder"}]}));
+        refresh_every_listing(&state, &CancellationToken::new()).await;
+        assert!(
+            state
+                .active_config()
+                .models
+                .entries
+                .contains_key("local/coder")
+        );
+        server.abort();
+    }
+
+    /// A model switched off is offered nowhere and keeps what the owner set
+    /// on it, through the listing dropping it and naming it again; switched
+    /// back on, it is offered once more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_model_switched_off_keeps_its_settings_while_the_listing_comes_and_goes() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [{"id": "coder"}]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, home) = configured(&base_url).await;
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+
+        let switch = |offered: bool| {
+            move |document: &mut swage_protocol::client::settings::SaveSettingsRequest| {
+                let row = document.models.get_mut("local/coder").unwrap();
+                row.offered = offered;
+                row.aliases = vec!["c".into()];
+                Ok(super::super::SettingsEdit {
+                    action: "update_model",
+                    summary: "switched".into(),
+                })
+            }
+        };
+        let settings = change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            switch(false),
+        )
+        .await
+        .unwrap();
+        assert!(!settings.models["local/coder"].offered);
+        let config = state.active_config();
+        assert!(!config.models.entries.contains_key("local/coder"));
+        assert_eq!(config.models.withheld["local/coder"].aliases, ["c"]);
+        assert!(read_config_file(&home).contains("offered = false"));
+
+        *listing.lock().unwrap() = Some(json!({"data": []}));
+        refresh_every_listing(&state, &CancellationToken::new()).await;
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "coder"}]}));
+        refresh_every_listing(&state, &CancellationToken::new()).await;
+        let config = state.active_config();
+        assert!(!config.models.entries.contains_key("local/coder"));
+        assert_eq!(config.models.withheld["local/coder"].aliases, ["c"]);
+
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            switch(true),
+        )
+        .await
+        .unwrap();
+        let config = state.active_config();
+        assert_eq!(config.models.entries["local/coder"].aliases, ["c"]);
+        assert!(config.models.withheld.is_empty());
+        server.abort();
+    }
+
+    /// Saving Settings as served writes no row the listing alone offers,
+    /// unless the document names it as the default model.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_writes_a_listed_model_only_once_the_owner_decides_something_about_it() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [{"id": "coder"}]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, home) = configured(&base_url).await;
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+
+        let unchanged = |document: &mut swage_protocol::client::settings::SaveSettingsRequest| {
+            assert!(document.models.contains_key("local/coder"));
+            Ok(super::super::SettingsEdit {
+                action: "save_settings",
+                summary: "saved".into(),
+            })
+        };
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            unchanged,
+        )
+        .await
+        .unwrap();
+        assert!(!read_config_file(&home).contains("coder"));
+        assert!(
+            state
+                .active_config()
+                .models
+                .entries
+                .contains_key("local/coder")
+        );
+
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                document.default_model = "local/coder".into();
+                Ok(super::super::SettingsEdit {
+                    action: "save_settings",
+                    summary: "default".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert!(read_config_file(&home).contains("[models.entries.\"local/coder\"]"));
+
+        // The default stays when the listing drops it.
+        *listing.lock().unwrap() = Some(json!({"data": []}));
+        refresh_every_listing(&state, &CancellationToken::new()).await;
+        let config = state.active_config();
+        assert!(config.models.entries["local/coder"].missing_from_listing);
+        assert_eq!(config.models.default, "local/coder");
+        server.abort();
+    }
+
+    /// An install with no model yet takes the first model a listing offers
+    /// as its default, and keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_listing_of_an_install_with_no_models_gives_it_a_default() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "b"}, {"id": "a"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, home) = configured(&base_url).await;
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                document.models.clear();
+                document.default_model.clear();
+                Ok(super::super::SettingsEdit {
+                    action: "save_settings",
+                    summary: "emptied".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local/a");
+        assert!(config.models.entries.contains_key("local/b"));
+        assert!(read_config_file(&home).contains("[models.entries.\"local/a\"]"));
+        server.abort();
+    }
+
+    /// A listing that changes while every model it names is switched off
+    /// offers none of them again and leaves what is set on each as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_listing_leaves_switched_off_models_off_and_their_settings_kept() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [
+            {"id": "alpha", "name": "Alpha"}, {"id": "beta"}
+        ]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, _home) = configured(&base_url).await;
+        save_edit(&state, |document| {
+            document.models.clear();
+            document.default_model.clear();
+        })
+        .await
+        .unwrap();
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        save_edit(&state, |document| {
+            let alpha = document.models.get_mut("local/alpha").unwrap();
+            alpha.capabilities.supports_tools = Some(false);
+            alpha.offered = false;
+            document.models.get_mut("local/beta").unwrap().offered = false;
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.active_config().models.default, "");
+
+        *listing.lock().unwrap() = Some(json!({"data": [
+            {"id": "alpha", "name": "Alpha renamed"}, {"id": "beta"}
+        ]}));
+        let changed = crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        assert!(!changed.models.is_empty());
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "");
+        assert!(config.models.entries.is_empty());
+        let alpha = &config.models.withheld["local/alpha"];
+        assert_eq!(alpha.capabilities.supports_tools, Some(false));
+        assert_eq!(alpha.listed.name.as_deref(), Some("Alpha renamed"));
+        assert!(config.models.withheld.contains_key("local/beta"));
+        server.abort();
+    }
+
+    /// Switching off a default the listing alone offers moves the default to
+    /// another model the listing offers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_off_a_default_the_listing_alone_offers_moves_the_default() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [
+            {"id": "alpha"}, {"id": "beta"}
+        ]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, _home) = configured(&base_url).await;
+        save_edit(&state, |document| {
+            document.models.clear();
+            document.default_model.clear();
+        })
+        .await
+        .unwrap();
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(state.active_config().models.default, "local/alpha");
+
+        save_edit(&state, |document| {
+            document.models.get_mut("local/alpha").unwrap().offered = false;
+        })
+        .await
+        .expect("switching the default off is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local/beta");
+        assert!(config.models.withheld.contains_key("local/alpha"));
+        server.abort();
+    }
+
+    /// A listing that names a model the owner added by hand and switched off
+    /// offers it under no second key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_naming_a_switched_off_row_added_by_hand_offers_no_second_row() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [{"id": "manual"}]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        save_edit(&state, |document| {
+            document.models.clear();
+            document.default_model.clear();
+            let mut manual = second_row(false);
+            manual.model_id = "manual".into();
+            document.models.insert("local:manual".into(), manual);
+            document.providers.get_mut("local").unwrap().base_url = Some(base_url.clone());
+        })
+        .await
+        .unwrap();
+
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "");
+        assert!(config.models.entries.is_empty());
+        assert!(config.models.withheld.contains_key("local:manual"));
+        server.abort();
+    }
+
+    /// Remove on the owner's row for the default clears what the owner set
+    /// on it, and the model its provider still lists is offered again and
+    /// stays the default, as Settings does when it leaves no default.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_the_default_a_listing_still_offers_keeps_it_offered_and_default() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [{"id": "only"}]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, home) = configured(&base_url).await;
+        let emptied = |document: &mut swage_protocol::client::settings::SaveSettingsRequest| {
+            document.models.clear();
+            document.default_model.clear();
+            Ok(super::super::SettingsEdit {
+                action: "save_settings",
+                summary: "emptied".into(),
+            })
+        };
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            emptied,
+        )
+        .await
+        .unwrap();
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                document.models.get_mut("local/only").unwrap().aliases = vec!["o".into()];
+                Ok(super::super::SettingsEdit {
+                    action: "update_model",
+                    summary: "alias".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        // What the page sends on Remove: the row gone and no default left.
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                document.models.remove("local/only");
+                document.default_model.clear();
+                document.default_provider.clear();
+                Ok(super::super::SettingsEdit {
+                    action: "save_settings",
+                    summary: "removed".into(),
+                })
+            },
+        )
+        .await
+        .expect("the removal is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local/only");
+        assert_eq!(config.providers.default, "local");
+        assert!(config.models.entries["local/only"].aliases.is_empty());
+        assert!(!read_config_file(&home).contains("aliases"));
+        server.abort();
+    }
+
+    /// A save of the document with one edit to it, as the page sends.
+    async fn save_edit(
+        state: &AppState,
+        edit: impl FnOnce(&mut swage_protocol::client::settings::SaveSettingsRequest),
+    ) -> Result<(), ApiError> {
+        change_settings(
+            state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                edit(document);
+                Ok(super::super::SettingsEdit {
+                    action: "save_settings",
+                    summary: "edited".into(),
+                })
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    fn second_row(offered: bool) -> swage_protocol::client::settings::ModelSettings {
+        serde_json::from_value(json!({
+            "provider_id": "local", "model_id": "other", "aliases": [], "offered": offered
+        }))
+        .unwrap()
+    }
+
+    /// Remove on the one offered model, the default, beside a model that is
+    /// switched off leaves no default and keeps the switched-off model.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_the_only_offered_default_beside_a_switched_off_model_leaves_no_default() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        save_edit(&state, |document| {
+            document
+                .models
+                .insert("local:other".into(), second_row(false));
+        })
+        .await
+        .unwrap();
+
+        save_edit(&state, |document| {
+            document.models.remove("local:vision");
+            document.default_model.clear();
+            document.default_provider.clear();
+        })
+        .await
+        .expect("the removal is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "");
+        assert!(config.models.entries.is_empty());
+        assert!(config.models.withheld.contains_key("local:other"));
+    }
+
+    /// Switching the default off moves the default to a model still offered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_the_default_off_moves_the_default_to_a_model_still_offered() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        save_edit(&state, |document| {
+            document
+                .models
+                .insert("local:other".into(), second_row(true));
+        })
+        .await
+        .unwrap();
+
+        save_edit(&state, |document| {
+            document.models.get_mut("local:vision").unwrap().offered = false;
+        })
+        .await
+        .expect("switching the default off is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local:other");
+        assert!(config.models.withheld.contains_key("local:vision"));
+    }
+
+    /// Switching off the only model, the default, leaves no default and keeps
+    /// what is set on the model; switching it back on is saved as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_the_only_model_off_leaves_no_default_and_keeps_its_settings() {
+        let (state, home) = configured("http://127.0.0.1:9/v1").await;
+
+        save_edit(&state, |document| {
+            document.models.get_mut("local:vision").unwrap().offered = false;
+        })
+        .await
+        .expect("switching the only model off is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "");
+        assert!(config.models.entries.is_empty());
+        assert_eq!(
+            config.models.withheld["local:vision"]
+                .capabilities
+                .reads_images,
+            Some(false)
+        );
+        assert!(read_config_file(&home).contains("offered = false"));
+
+        save_edit(&state, |document| {
+            document.models.get_mut("local:vision").unwrap().offered = true;
+        })
+        .await
+        .expect("switching it back on is saved");
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local:vision");
+        assert_eq!(
+            config.models.entries["local:vision"]
+                .capabilities
+                .reads_images,
+            Some(false)
+        );
+    }
+
+    /// Discovery for a draft naming another endpoint reads that endpoint
+    /// but saves nothing for the provider.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_for_another_endpoint_is_not_followed() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [{
+            "id": "vision", "meta": {"llamaswap": {"tools": false}}
+        }]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        let draft = serde_json::from_value(json!({
+            "protocol": "openai", "base_url": base_url
+        }))
+        .unwrap();
+        let response = crate::settings::discover_models(&state, "local".into(), None, Some(draft))
+            .await
+            .unwrap();
+        assert_eq!(response.models[0].listed.supports_tools, Some(false));
+        let config = state.active_config();
+        assert!(config.models.entries["local:vision"].listed.is_empty());
+        assert!(config.models.listings.providers.is_empty());
+        assert!(listing_changes(&state).await.is_empty());
+        server.abort();
+    }
+
+    /// A listing read from an endpoint the saved provider no longer reaches
+    /// — the provider was edited while the listing was read — is dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_from_an_endpoint_since_replaced_is_dropped() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        let mut queried = state.active_config().providers.entries["local"].clone();
+        queried.base_url = Some("http://127.0.0.1:10/v1".into());
+        let listing = vec![DiscoveredModel {
+            id: "vision".into(),
+            listed: listed("Vision"),
+        }];
+
+        let changed = follow_listing(&state, "local", &queried, &listing)
+            .await
+            .unwrap();
+
+        assert!(!changed);
+        let config = state.active_config();
+        assert!(config.models.entries["local:vision"].listed.is_empty());
+        assert!(config.models.listings.providers.is_empty());
+        assert!(listing_changes(&state).await.is_empty());
+    }
+
+    /// What a listing offers stays with the endpoint it was read from: a
+    /// provider saved with another address serves none of it, and its
+    /// listing is read afresh.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_provider_moved_to_another_endpoint_drops_what_was_listed() {
+        let (state, home) = configured("http://127.0.0.1:9/v1").await;
+        let queried = state.active_config().providers.entries["local"].clone();
+        let listing = vec![
+            DiscoveredModel {
+                id: "vision".into(),
+                listed: listed("Vision"),
+            },
+            DiscoveredModel {
+                id: "coder".into(),
+                listed: listed("Coder"),
+            },
+        ];
+        assert!(
+            follow_listing(&state, "local", &queried, &listing)
+                .await
+                .unwrap()
+        );
+        assert!(
+            swage_config::ModelListings::load(home.path())
+                .unwrap()
+                .providers
+                .contains_key("local")
+        );
+
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            |document| {
+                document.providers.get_mut("local").unwrap().base_url =
+                    Some("http://127.0.0.1:10/v1".into());
+                Ok(super::super::SettingsEdit {
+                    action: "update_provider",
+                    summary: "moved".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        let config = state.active_config();
+        let row = &config.models.entries["local:vision"];
+        assert!(row.listed.is_empty(), "{:?}", row.listed);
+        assert!(!row.missing_from_listing);
+        assert!(!config.models.entries.contains_key("local/coder"));
+        assert!(
+            swage_config::ModelListings::load(home.path())
+                .unwrap()
+                .providers
+                .is_empty()
+        );
+    }
+
+    /// What a listing declares is for the model it was read for: a row
+    /// saved naming another upstream model takes that model's listing, and
+    /// the model it named before is offered from the listing again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_renamed_to_another_upstream_model_takes_that_models_listing() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        let queried = state.active_config().providers.entries["local"].clone();
+        let listing = vec![
+            DiscoveredModel {
+                id: "vision".into(),
+                listed: listed("Vision"),
+            },
+            DiscoveredModel {
+                id: "other".into(),
+                listed: listed("Other"),
+            },
+        ];
+        assert!(
+            follow_listing(&state, "local", &queried, &listing)
+                .await
+                .unwrap()
+        );
+
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            |document| {
+                document.models.remove("local/other");
+                document.models.get_mut("local:vision").unwrap().model_id = "other".into();
+                Ok(super::super::SettingsEdit {
+                    action: "update_model",
+                    summary: "renamed".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        let config = state.active_config();
+        let row = &config.models.entries["local:vision"];
+        assert_eq!(row.listed, listed("Other"));
+        assert!(!config.models.entries.contains_key("local/other"));
+        assert!(config.models.entries["local/vision"].from_listing);
+    }
+
+    /// A default effort the owner chose from the levels a listing named
+    /// stays through the listing ceasing to name them, the provider moving
+    /// and the listings file going: each is written or loaded, and the
+    /// effort is sent as none until a listing names levels again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_effort_resting_on_listed_levels_never_refuses_a_change_of_listing() {
+        let (state, home) = configured("http://127.0.0.1:9/v1").await;
+        let queried = state.active_config().providers.entries["local"].clone();
+        let with_levels = |levels: bool| {
+            vec![DiscoveredModel {
+                id: "vision".into(),
+                listed: ListedCapabilities {
+                    effort: levels.then(|| swage_core::EffortCapability::Levels {
+                        levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                        can_disable: false,
+                    }),
+                    ..listed("Vision")
+                },
+            }]
+        };
+        follow_listing(&state, "local", &queried, &with_levels(true))
+            .await
+            .unwrap();
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            |document| {
+                document
+                    .models
+                    .get_mut("local:vision")
+                    .unwrap()
+                    .default_effort = Some(swage_core::Effort::High);
+                Ok(super::super::SettingsEdit {
+                    action: "update_model",
+                    summary: "effort".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            follow_listing(&state, "local", &queried, &with_levels(false))
+                .await
+                .unwrap(),
+            "the listing that drops the levels is written"
+        );
+        let config = state.active_config();
+        let row = &config.models.entries["local:vision"];
+        assert_eq!(row.default_effort, Some(swage_core::Effort::High));
+        assert_eq!(
+            row.served_effort(&swage_config::Protocol::OpenAi),
+            swage_core::EffortCapability::None
+        );
+
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            |document| {
+                document.providers.get_mut("local").unwrap().base_url =
+                    Some("http://127.0.0.1:10/v1".into());
+                Ok(super::super::SettingsEdit {
+                    action: "update_provider",
+                    summary: "moved".into(),
+                })
+            },
+        )
+        .await
+        .expect("the provider's move is saved");
+
+        std::fs::write(swage_config::ModelListings::path(home.path()), "not json").unwrap();
+        let reloaded = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .expect("the configuration loads without the listings");
+        assert_eq!(
+            reloaded.models.entries["local:vision"].default_effort,
+            Some(swage_core::Effort::High)
+        );
+    }
+
+    fn listed(name: &str) -> ListedCapabilities {
+        ListedCapabilities {
+            name: Some(name.into()),
+            supports_tools: Some(false),
+            ..ListedCapabilities::default()
+        }
+    }
+}

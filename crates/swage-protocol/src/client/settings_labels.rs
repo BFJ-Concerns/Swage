@@ -178,6 +178,16 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
         "Reasoning before the last message",
     ),
     ("models.*.capabilities.reads_images", "Reads images"),
+    ("models.*.capabilities.supports_tools", "Takes tools"),
+    (
+        "models.*.capabilities.effort_parameters",
+        "Effort request fields",
+    ),
+    ("models.*.listed", "Provider listing"),
+    (
+        "models.*.missing_from_listing",
+        "Missing from the provider's listing",
+    ),
     ("models.*.generation_preset", "Model compatibility"),
     ("generation_presets.*.max_tokens", "Max tokens"),
     ("generation_presets.*.temperature", "Temperature"),

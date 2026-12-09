@@ -112,6 +112,7 @@
       case "level": return control.level;
       case "budget": return `${control.tokens} thinking tokens`;
       case "disabled": return "Disabled";
+      case "enabled": return "Switched on";
       case "omitted": return "No effort control sent";
     }
   }

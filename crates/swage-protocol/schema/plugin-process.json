@@ -150,6 +150,26 @@
       ],
       "type": "object"
     },
+    "CapabilitySource": {
+      "description": "Where the value a model is served with comes from.",
+      "oneOf": [
+        {
+          "const": "model",
+          "description": "The model's own settings.",
+          "type": "string"
+        },
+        {
+          "const": "listing",
+          "description": "What the provider's model listing declares.",
+          "type": "string"
+        },
+        {
+          "const": "protocol_default",
+          "description": "The default for the provider's protocol, where neither says.",
+          "type": "string"
+        }
+      ]
+    },
     "CompactionRecord": {
       "properties": {
         "actual_strategy": {
@@ -712,6 +732,19 @@
           "type": "object"
         },
         {
+          "description": "Reasoning switched on, for a model whose control is only a switch:\nit reasons at its own depth, since it takes no level.",
+          "properties": {
+            "kind": {
+              "const": "enabled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "No control sent: the model declares none.",
           "properties": {
             "kind": {
@@ -725,6 +758,42 @@
           "type": "object"
         }
       ]
+    },
+    "EffortParameters": {
+      "additionalProperties": false,
+      "description": "Where a request puts a model's effort: the field its level goes in and\nthe field that switches its reasoning on or off. A model that names\nneither takes its level in its adapter's own field (`reasoning_effort`\non Chat Completions) and is switched off through that field's `none`.",
+      "properties": {
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field the level's name is sent in; absent, the adapter's own."
+        },
+        "off_level": {
+          "description": "With no switch, the name the level's field is sent to switch\nreasoning off, as the model's listing spells it; absent, `none`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "switch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestParameter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
+        }
+      },
+      "type": "object"
     },
     "ElementReport": {
       "properties": {
@@ -857,6 +926,28 @@
         }
       ]
     },
+    "ModelAnswer": {
+      "description": "One answer about a model, with where it comes from and why it is so.",
+      "properties": {
+        "answer": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/CapabilitySource",
+          "description": "The model's own settings, its provider's model listing, or the\ndefault for its provider's protocol."
+        },
+        "why": {
+          "description": "Why, in a sentence a plugin may show a person: the model's own\nsetting, the provider's listing, or what the default for its\nprovider's protocol rests on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer",
+        "source",
+        "why"
+      ],
+      "type": "object"
+    },
     "NamedAssemblyReport": {
       "properties": {
         "assembly_name": {
@@ -944,8 +1035,28 @@
           "type": "string"
         },
         {
+          "const": "listing",
+          "description": "What the provider's model listing declares for the model.",
+          "type": "string"
+        },
+        {
           "const": "adapter",
           "description": "The provider adapter's account of the model's documented limit.",
+          "type": "string"
+        }
+      ]
+    },
+    "ParameterPlacement": {
+      "description": "Where a request field sits.",
+      "oneOf": [
+        {
+          "const": "body",
+          "description": "At the top level of the request body.",
+          "type": "string"
+        },
+        {
+          "const": "chat_template_kwargs",
+          "description": "Inside the body's `chat_template_kwargs` object, which a server\nrunning an open model's chat template passes to the template.",
           "type": "string"
         }
       ]
@@ -1659,8 +1770,36 @@
             "$ref": "#/$defs/ProviderResponseCapture"
           },
           "type": "array"
+        },
+        "tools_withheld": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the turn's model takes no tools: that answer, where it comes\nfrom and why. The turn was offered no tools."
         }
       },
+      "type": "object"
+    },
+    "RequestParameter": {
+      "additionalProperties": false,
+      "description": "One field of a request body, named by its key and where it sits.",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "placement": {
+          "$ref": "#/$defs/ParameterPlacement"
+        }
+      },
+      "required": [
+        "key",
+        "placement"
+      ],
       "type": "object"
     },
     "RequireApprovalEntry": {
@@ -1727,6 +1866,17 @@
             "string",
             "null"
           ]
+        },
+        "parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The fields the model names for its effort, where it names any; the\ncontrol decides which of them the request writes. Absent, the\nadapter's own field carried the control."
         },
         "requested": {
           "$ref": "#/$defs/Effort",

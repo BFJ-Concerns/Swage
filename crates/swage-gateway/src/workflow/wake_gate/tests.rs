@@ -118,6 +118,7 @@ async fn configured_event_gate_fixture() -> (
             ]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
         providers: swage_config::ProviderCatalogConfig {
             default: "default-provider".into(),

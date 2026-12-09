@@ -9,6 +9,7 @@ pub mod instructions;
 mod masked_string;
 pub mod merge;
 pub mod model;
+pub mod model_listing;
 mod preset_file;
 pub mod prompt_rule;
 pub mod resolve;
@@ -27,18 +28,20 @@ pub const RESERVED_WORKFLOW_AGENT_ID: &str = "__workflow_ephemeral__";
 // Resolved config types
 pub use masked_string::MaskedString;
 pub use model::{
-    AccessGateMode, AnswerSource, AttachmentsConfig, BrowserScreenshotPolicy, BrowserToolConfig,
-    ChannelsConfig, CommunicationConfig, ContextConfig, ContextTransferConfig,
-    ContextTransferField, ContextTransferMode, ContextTransferTargetConfig, GenerationConfig,
-    GenerationPresetConfig, HierarchyLevel, HitlConfig, JudgeConfig, LogLevel, LoggingConfig,
-    MemoryConfig, ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig, ModelPricing,
-    ObservabilityConfig, OutputConfig, PlaintextCredentialPolicy, PricingConfig, Protocol,
-    ProviderCatalogConfig, ProviderEndpointConfig, ProviderRoute, PythonExecuteToolConfig,
-    PythonRuntimePolicy, QuestionTimers, ReasoningReplay, RequireApprovalEntry, ResolvedConfig,
-    SandboxConfig, SandboxNetwork, SearchProviderConfig, ServerConfig, SessionsConfig,
-    SettledAnswer, TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig,
-    resolve_provider_route,
+    AccessGateMode, AttachmentsConfig, BrowserScreenshotPolicy, BrowserToolConfig,
+    CapabilitySource, ChannelsConfig, CommunicationConfig, ContextConfig, ContextTransferConfig,
+    ContextTransferField, ContextTransferMode, ContextTransferTargetConfig, EffortParameters,
+    GenerationConfig, GenerationPresetConfig, HierarchyLevel, HitlConfig, JudgeConfig,
+    ListedCapabilities, LogLevel, LoggingConfig, MemoryConfig, ModelCapabilitiesConfig,
+    ModelCatalogConfig, ModelEndpointConfig, ModelPricing, ObservabilityConfig, OutputConfig,
+    PlaintextCredentialPolicy, PricingConfig, Protocol, ProviderCatalogConfig,
+    ProviderEndpointConfig, ProviderRoute, PythonExecuteToolConfig, PythonRuntimePolicy,
+    QuestionTimers, ReasoningReplay, RequireApprovalEntry, ResolvedConfig, SandboxConfig,
+    SandboxNetwork, SearchProviderConfig, ServerConfig, SessionsConfig, SettledAnswer, Sourced,
+    TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig, resolve_provider_route,
 };
+
+pub use model_listing::{ListingEndpoint, ModelListings, listing_key};
 
 // Error types
 pub use error::{ConfigError, ConfigProblem, ConfigProblemKind};

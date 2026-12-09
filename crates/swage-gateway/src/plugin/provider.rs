@@ -435,7 +435,15 @@ pub async fn discover_models(
         .provider_models(&serving.declaration.name, &listing, serving.host()?)
         .await
     {
-        Ok(models) => Ok(models),
+        // What the adapter declares is held to what Swage can honour, as a
+        // listing Swage reads itself is.
+        Ok(models) => Ok(models
+            .into_iter()
+            .map(|model| DiscoveredModel {
+                listed: model.listed.validated(),
+                ..model
+            })
+            .collect()),
         Err(error) => Err(serving.failed("read the model listing", error).await),
     }
 }

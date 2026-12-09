@@ -488,7 +488,7 @@ impl
             model: model.model_id.clone(),
             base_url: provider.request_base_url().to_owned(),
             provider_id: Some(model.provider_id.clone()),
-            reasoning_replay: model.capabilities.reasoning_replay,
+            reasoning_replay: model.declared_reasoning_replay(),
             accepts_supplied_reasoning: model.accepts_supplied_reasoning(&provider.protocol).answer,
             reads_images: model.reads_images(&provider.protocol).answer,
             asks_for_short_replies: model.asks_for_short_replies(provider).answer,
@@ -994,6 +994,10 @@ mod tests {
             generation_preset: None,
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
+            listed: Default::default(),
+            missing_from_listing: false,
+            offered: true,
+            from_listing: false,
         };
 
         // Safety: unsafe needed in edition 2024 for env mutation; only in tests.
@@ -1026,6 +1030,10 @@ mod tests {
             generation_preset: None,
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
+            listed: Default::default(),
+            missing_from_listing: false,
+            offered: true,
+            from_listing: false,
         };
 
         // Safety: unsafe needed in edition 2024 for env mutation; only in tests.

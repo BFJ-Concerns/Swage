@@ -32,7 +32,17 @@ drops_earlier_reasoning: ProtocolDefault,
  */
 carries_images: boolean,
 /**
- * Whether a model on the provider reads images, where its row sets
- * nothing.
+ * Whether a model on the provider reads images, where neither its row
+ * nor the provider's model listing says.
  */
-reads_images: ProtocolDefault, };
+reads_images: ProtocolDefault,
+/**
+ * Whether a model on the provider takes tools, where neither its row
+ * nor the provider's model listing says.
+ */
+supports_tools: ProtocolDefault,
+/**
+ * Whether the provider's adapter can put a row's effort level and
+ * on/off switch under fields of the row's choosing.
+ */
+carries_effort_parameters: boolean, };

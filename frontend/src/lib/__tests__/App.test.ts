@@ -16,6 +16,7 @@ import type { ServerEvent } from "../types";
 import App from "../../App.svelte";
 import { abandonThread, createConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
 import { listTopics } from "../api/topics";
+import { fetchSettings } from "../api/settings";
 import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
 import * as operatorApi from "../api/operator";
@@ -183,6 +184,18 @@ describe("ambient channel control path", () => {
     vi.useRealTimers();
     document.body.replaceChildren();
     window.history.replaceState({}, "", "/");
+  });
+
+  it("offers no model switched off in Settings in the composer's model menu", async () => {
+    vi.mocked(fetchSettings).mockResolvedValue({
+      models: { "test-model": {}, "switched-off": { offered: false }, "listed/model": { from_listing: true } },
+      default_model: "test-model",
+    } as unknown as Awaited<ReturnType<typeof fetchSettings>>);
+    await mountAppOnConversation();
+    await vi.waitFor(() => {
+      const menu = document.querySelector<HTMLSelectElement>('select[aria-label="Model"]');
+      expect(Array.from(menu?.options ?? [], (option) => option.value).sort()).toEqual(["listed/model", "test-model"]);
+    });
   });
 
   it("keeps the conversation socket when the user moves to the work surface", async () => {

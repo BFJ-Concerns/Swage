@@ -261,7 +261,11 @@ fn anthropic_effort_controls(
                 display: None,
             }),
         ),
-        EffortControl::Budget { .. } | EffortControl::Omitted => (None, None),
+        // A switch-only control is never served to this adapter
+        // (`Protocol::carries_effort`).
+        EffortControl::Budget { .. } | EffortControl::Enabled | EffortControl::Omitted => {
+            (None, None)
+        }
     }
 }
 

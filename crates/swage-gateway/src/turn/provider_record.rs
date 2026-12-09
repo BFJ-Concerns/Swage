@@ -389,6 +389,15 @@ pub(super) fn record_effort_snapshot(
     provider_visible(report_json)["effort"] = capture_value(resolved);
 }
 
+/// Record that the turn's model was offered no tools because it takes
+/// none, with where that answer comes from and why.
+pub(super) fn record_tools_withheld_snapshot(
+    report_json: &mut serde_json::Value,
+    supports_tools: &swage_protocol::plugin::isolate::ModelAnswer,
+) {
+    provider_visible(report_json)["tools_withheld"] = capture_value(supports_tools);
+}
+
 /// Record the output limit the turn's request carries beside the effort:
 /// the tokens sent and which source named them. Absent from the snapshot
 /// when no source declared one — the adapter's protocol floor then applies,

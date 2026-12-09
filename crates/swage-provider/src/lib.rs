@@ -54,6 +54,7 @@ pub fn model_listing_url(protocol: &swage_config::Protocol, base_url: &str) -> O
         Protocol::OpenAi | Protocol::OpenAiResponses | Protocol::OpenRouter => {
             Some(format!("{base_url}/models"))
         }
-        Protocol::Google | Protocol::Codex | Protocol::Plugin => None,
+        Protocol::Google => Some(format!("{base_url}/v1beta/models")),
+        Protocol::Codex | Protocol::Plugin => None,
     }
 }
