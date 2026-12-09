@@ -2879,13 +2879,17 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `reason`) when the handler cannot be reached, throws, is terminated or
   is stopped mid-run, and `plugin_hook_answer_unused` (`problem`) for an
   unusable answer; at a `function` position, `plugin_hook_admitted` only
-  as the handler is invoked, otherwise `plugin_hook_skipped` with `reason`
-  (no serving package, plugin switched off, turn already stopped). Every
+  once the handler has run, otherwise `plugin_hook_skipped` with `reason`
+  (no serving package, plugin switched off, host not begun, or the turn
+  stopped before the isolate took the call: `PluginError::CancelledBeforeStart`,
+  which the invocation is awaited for rather than dropped on Stop). Every
   outcome but a used answer continues the event. `turn_end` hooks are
-  resolved without the turn's stop token and are told of every turn whose
-  `turn_start` hooks were: `coordinate_turn` hands them to its caller
+  resolved without the turn's stop token; as soon as they are resolved
+  `coordinate_turn` hands them to its caller
   (`process_turn_with_composition_and_focus`), which tells them of a turn
-  that returned early, with the state it was settled in.
+  that returned early, inbound vetoes included, with the state it was
+  settled in. Exits before hook resolution (variant draws, tool root,
+  served graph, conversation position) reach no hook.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.

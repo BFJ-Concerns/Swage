@@ -15,7 +15,8 @@ use crate::test_support::EmptyPendingProvider;
 
 /// A gateway whose turn graph attaches a `turn_end` hook that answers with
 /// an action no hook may give, naming the turn and the state it was handed,
-/// so the audit trail keeps what the hook was told.
+/// so the audit trail keeps what the hook was told; and an inbound hook
+/// that vetoes the message `Veto me`.
 async fn gateway_with_end_hook(
     root: &std::path::Path,
     provider: Arc<dyn LlmProvider>,
@@ -45,12 +46,14 @@ async fn gateway_with_end_hook(
     std::fs::create_dir(&package).unwrap();
     std::fs::write(
         package.join("plugin.toml"),
-        "name = \"end-hook\"\nversion = \"1\"\ndescription = \"Reports each turn's end.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n",
+        "name = \"end-hook\"\nversion = \"1\"\ndescription = \"Reports each turn's end.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"veto\"\n",
     )
     .unwrap();
     std::fs::write(
         package.join("plugin.js"),
-        r#"swage.provide.hook("turn_end", (event) => ({ action: `ended ${event.turnId} ${event.state}` }));"#,
+        r#"swage.provide.hook("turn_end", (event) => ({ action: `ended ${event.turnId} ${event.state}` }));
+        swage.provide.hook("message_inbound", (event) =>
+            event.content === "Veto me" ? { action: "veto", reason: "not this one" } : { action: "continue" });"#,
     )
     .unwrap();
     state.plugins.install(&package, &[], None).await.unwrap();
@@ -63,13 +66,22 @@ async fn gateway_with_end_hook(
     for step in &mut graph.steps {
         step.filler = StepFiller::Builtin;
     }
-    graph.hooks = vec![HookAttachment {
-        plugin: "end-hook".into(),
-        point: HookPoint::TurnEnd,
-        mode: HookMode::Observe,
-        function: None,
-        placed_by: None,
-    }];
+    graph.hooks = vec![
+        HookAttachment {
+            plugin: "end-hook".into(),
+            point: HookPoint::MessageInbound,
+            mode: HookMode::Veto,
+            function: None,
+            placed_by: None,
+        },
+        HookAttachment {
+            plugin: "end-hook".into(),
+            point: HookPoint::TurnEnd,
+            mode: HookMode::Observe,
+            function: None,
+            placed_by: None,
+        },
+    ];
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
     assert_eq!(revision.activation, RevisionActivation::Active);
     (state, session.id)
@@ -169,6 +181,35 @@ async fn a_turn_that_ended_before_its_agent_ran_is_told_to_the_end_hook() {
         matches!(&result, Err(GatewayError::ConfigError(message)) if message.contains("session effort")),
         "{result:?}"
     );
+
+    let turn = only_turn(&state, session_id).await;
+    assert_eq!(turn.state, TurnState::Failed);
+    let told = told_end(&state).await;
+    let expected = format!("ended {} failed", turn.id);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&expected), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_an_inbound_hook_vetoed_is_told_to_the_end_hook() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = gateway_with_end_hook(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+    )
+    .await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let result = process_turn(
+        &state,
+        session_id,
+        None,
+        "Veto me".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+    assert!(result.is_err(), "the veto refuses the message: {result:?}");
 
     let turn = only_turn(&state, session_id).await;
     assert_eq!(turn.state, TurnState::Failed);

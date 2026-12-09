@@ -247,9 +247,8 @@ pub(super) async fn process_turn_with_composition_and_focus(
         Some(owner) => turn_release::hand_off(state, owner, result.as_ref().err()).await,
         None => None,
     };
-    // A turn whose `turn_start` hooks were told of it and that returned
-    // early tells its `turn_end` hooks here, with the state it was settled
-    // in above.
+    // A turn that returned early once its hooks were resolved tells its
+    // `turn_end` hooks here, with the state it was settled in above.
     if let (Some(hooks), Some(turn_id)) = (turn_end_hooks, prepared_turn_id) {
         let final_state = match state.storage.get_turn(turn_id).await {
             Ok(Some(turn)) => turn.state,
@@ -319,10 +318,10 @@ async fn served_graph(
 /// its session (from the start for a caller's own turn), so the caller can
 /// settle and hand on a turn that fails after that point. A turn that ends
 /// on its own publishes its ending, clears `prepared_turn_slot` and takes
-/// `held` to hand its session on. Once the hooks at `turn_start` are told of
-/// the turn, `turn_end_hooks` holds the hooks at `turn_end` until they are
-/// told of its end: a turn that ends on its own tells them and takes them,
-/// and the caller tells them of a turn that returned early.
+/// `held` to hand its session on. Once the turn's hooks are resolved,
+/// `pending_turn_end` holds the hooks at `turn_end` until they are told of
+/// its end: a turn that ends on its own tells them and takes them, and the
+/// caller tells them of a turn that returned early.
 #[allow(clippy::too_many_arguments)]
 async fn coordinate_turn(
     state: &AppState,
@@ -743,7 +742,9 @@ async fn coordinate_turn(
     let inbound_plugin_hooks = note(Box::pin(hooks_at(HookPoint::MessageInbound)).await);
     let turn_start_hooks = note(Box::pin(hooks_at(HookPoint::TurnStart)).await);
     let call_hooks = note(Box::pin(hooks_at(HookPoint::ToolCall)).await);
-    let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
+    // From here on the turn's end reaches its `turn_end` hooks, however it
+    // ends: an inbound veto included.
+    *pending_turn_end = Some(note(Box::pin(hooks_at(HookPoint::TurnEnd)).await));
     // What the steps after the turn's model calls change of the calls, read
     // where the calls are dispatched.
     let model_choices = crate::turn_graph::model_call::ModelChoices::default();
@@ -905,7 +906,6 @@ async fn coordinate_turn(
         serde_json::json!({ "sessionId": session_id, "turnId": prepared_turn_id }),
     ))
     .await;
-    *pending_turn_end = Some(turn_end_hooks);
 
     if !before_inbound.modified_by_hooks.is_empty() {
         if awaiting_admission.is_empty() && origin == swage_storage::MessageOrigin::User {

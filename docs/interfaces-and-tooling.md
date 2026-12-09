@@ -1989,14 +1989,19 @@ plugin, the point and what was wrong. A hook whose handler cannot be
 reached, throws, is terminated at a limit or is stopped with its turn also
 leaves the event as it was, and a `plugin_hook_failed` audit event names
 the plugin, the point, the turn and why. A hook at a shared-function
-position is recorded as `plugin_hook_admitted` only when its handler is
+position is recorded as `plugin_hook_admitted` only once its handler has
 run; one not run is `plugin_hook_skipped`, with why: no package serves it
-in the topic, its plugin was switched off, or the turn was already stopped.
+in the topic, its plugin was switched off, its plugin could not be
+reached, or the turn was stopped before the handler started, while it
+waited for the plugin to finish another call included.
 
-The hooks at `turn_end` are told of every turn the hooks at `turn_start`
-were told of, with the state it ended in: one that ran to its end, one the
-person stopped, and one that ended early on a failure before or after its
-agent ran. Stopping a turn does not stop its `turn_end` hooks.
+The hooks at `turn_end` are told of every turn that ended once its hooks
+were resolved, with the state it ended in: one that ran to its end, one
+the person stopped, one an inbound hook vetoed, and one that ended early
+on a failure before or after its agent ran. Stopping a turn does not stop
+its `turn_end` hooks. A turn that fails while its hooks are still being
+resolved, on a variant draw, its tool root, its turn graph or its place in
+the conversation, ends before any hook is attached to it.
 
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its
