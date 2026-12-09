@@ -236,8 +236,11 @@ A control takes one of four shapes:
   or clamps to the minimum budget otherwise.
 - **Switch** — the control only switches reasoning on or off: every level
   but `off` switches it on at the model's own depth, and `off` switches it
-  off. It needs a request field that carries the switch (see
-  [Where a request carries effort](interfaces-and-tooling.md#where-a-request-carries-effort)).
+  off. On an OpenAI-compatible or OpenRouter provider it needs a request
+  field that carries the switch (see
+  [Where a request carries effort](interfaces-and-tooling.md#where-a-request-carries-effort));
+  a plugin adapter is handed the switch as it is. Other providers cannot
+  carry it.
 - **None** — no effort control exists; the intent is omitted.
 
 The resolution rules are:
@@ -256,8 +259,8 @@ The resolution rules are:
 
 | Adapter | Levels | Can disable |
 |---|---|---|
-| Anthropic | `low`, `medium`, `high`, `max` | Yes (Claude models only) |
-| Chat Completions (OpenAI) | `minimal`, `low`, `medium`, `high`, `xhigh` | Yes (reasoning models only; non-reasoning models declare no control) |
+| Anthropic | Per model, as Anthropic documents it: `low` to `max` with `xhigh` on Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2, Opus 5 and 5.5, Sonnet 5 and 5.5, Haiku 5.5, and Opus 4.7 and 4.8; `low` to `max` without `xhigh` on Mythos Preview, Opus 4.6 and Sonnet 4.6; `low` to `high` on Opus 4.5. A Claude model not on Anthropic's list has no control | Yes, except on Fable, Mythos (Preview included), Opus 5.5 and Sonnet 5.5 |
+| Chat Completions (OpenAI), OpenRouter | `minimal`, `low`, `medium`, `high`, `xhigh` | Yes (OpenAI's reasoning models only: ids starting `gpt-5`, `gpt-6`, `o1`, `o3` or `o4`; other models declare no control) |
 | Responses (OpenAI) | Same as Chat Completions | Same |
 | Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens | Yes (Flash families only; other Google models declare no control) |
 | Codex | `low`, `medium`, `high`, `xhigh` | No (GPT-5.x models only; others declare no control) |

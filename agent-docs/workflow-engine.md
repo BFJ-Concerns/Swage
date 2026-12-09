@@ -146,12 +146,15 @@ when opened.
 
 `agent()` and `agentStart()` accept `minEffort`, the least effort the call
 accepts being served at, in the `effort` vocabulary. `session()` and `send()`
-do not take it. Before the call's worker exists, `refuse_below_effort_floor`
-(`crates/swage-gateway/src/workflow/agent_call.rs`) resolves the call's effort
-against the model it would run on and fails the call with `EffortFloorError`,
-naming the shortfall, in three cases: the requested level clamps to one below the
-floor, the call sets no effort and its model's catalogue entry has no
-`default_effort`, or the model declares no effort control. The refusal is
+do not take it. Before the call's worker exists, `check_agent_effort_floor`
+(`crates/swage-gateway/src/workflow/agent_call.rs`) takes the call's effort
+(`requested_effort`: the call's `effort`, else a continued session's recorded
+effort, else the model's `default_effort_in_force`, its own `default_effort`
+or else its listing's), resolves it against the model it would run on, and
+fails the call with `EffortFloorError`, naming the shortfall, in three cases:
+the level the model would serve (the requested level, or what it clamps to)
+is below the floor, whether or not it was clamped; no effort is found; or the
+model is served no effort control. The refusal is
 journalled with the call and no provider request is made. A call served by
 its declared `fallbackModel` is not checked against the floor.
 

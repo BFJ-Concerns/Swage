@@ -221,9 +221,11 @@ resolve their model when opened.
 accepts being served at, in the same vocabulary as `effort`. The gateway
 resolves the call's effort against the model it would run on before any worker
 starts, and refuses the call with an `EffortFloorError` naming the shortfall
-where that model would serve it below the floor: the requested level is one
-the model lacks and clamps to a lower one, the call sets no effort and its
-model has no default, or the model takes no effort setting at all. The refusal
+in three cases. The level the model would serve is below the floor: the
+level asked for is itself lower, or the model lacks it and clamps it to a
+lower one. No effort is found: the call sets none, a continued worker's
+session recorded none, and the model has no default effort, of its own or
+from its provider's listing. Or the model takes no effort setting at all. The refusal
 is journalled with the call, and no provider request is made. The
 `model_list` tool gives each catalogue model's `effort_levels`, the levels it
 serves as asked. A declared `fallbackModel` that serves the call is not
