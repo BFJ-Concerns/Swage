@@ -589,20 +589,34 @@ async fn step_failure_reports_on_the_reply_and_preserves_the_fallback() {
     let requests = conversation.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
     // The failed step's fallback is the input it was handed, so the model
-    // sees the conversation and what the earlier steps added, the same as
-    // without a policy.
-    let texts = |request: &swage_core::CompletionRequest| {
-        request
-            .messages
+    // sees the conversation, what the earlier steps added and the tools, the
+    // same as without a policy; only the control's own two messages differ.
+    let (ordinary_sent, reply_sent) = (&requests[0], &requests[1]);
+    assert_eq!(reply_sent.messages.len(), ordinary_sent.messages.len());
+    let kept = reply_sent.messages.len() - 2;
+    // Each request builds its messages afresh, so their ids and times, and
+    // the clock reading the context carries, differ.
+    let sent = |request: &swage_core::CompletionRequest| {
+        request.messages[..kept]
             .iter()
-            .map(|message| (message.role(), message.text_content()))
+            .map(|message| {
+                if message.text_content().starts_with("Current time: ") {
+                    return json!("the current time");
+                }
+                let mut message = serde_json::to_value(message).unwrap();
+                let fields = message.as_object_mut().unwrap();
+                fields.remove("id");
+                fields.remove("created_at");
+                message
+            })
             .collect::<Vec<_>>()
     };
-    let (ordinary_sent, reply_sent) = (texts(&requests[0]), texts(&requests[1]));
-    assert_eq!(reply_sent.len(), ordinary_sent.len());
-    assert_eq!(
-        reply_sent[..reply_sent.len() - 2],
-        ordinary_sent[..ordinary_sent.len() - 2]
+    assert_eq!(sent(reply_sent), sent(ordinary_sent));
+    assert_eq!(reply_sent.tool_definitions, ordinary_sent.tool_definitions);
+    assert!(
+        reply_sent.messages[kept..]
+            .iter()
+            .all(|message| message.role() == Role::User)
     );
     assert_eq!(
         told(&requests[1]),
