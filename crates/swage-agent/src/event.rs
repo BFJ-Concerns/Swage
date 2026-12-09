@@ -444,6 +444,7 @@ mod tests {
             agent_id: "a".to_string(),
             subject: QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
+                action: None,
             },
             offered: vec![AnswerScope::Once],
             tool_name: Some("bash".to_string()),
@@ -672,6 +673,7 @@ mod tests {
             agent_id: "agent-1".to_string(),
             subject: QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
+                action: None,
             },
             offered: vec![AnswerScope::Once],
             tool_name: Some("bash".to_string()),
@@ -703,7 +705,8 @@ mod tests {
             assert_eq!(
                 subject,
                 QuestionSubject::ToolCall {
-                    tool: "shell".to_string()
+                    tool: "shell".to_string(),
+                    action: None,
                 }
             );
             assert_eq!(offered, [AnswerScope::Once]);
@@ -728,6 +731,7 @@ mod tests {
             agent_id: "agent-2".to_string(),
             subject: QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
+                action: None,
             },
             offered: vec![AnswerScope::Once],
             tool_name: None,
@@ -816,6 +820,7 @@ mod tests {
             agent_id: "a".to_string(),
             subject: QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
+                action: None,
             },
             offered: vec![AnswerScope::Once],
             tool_name: None,
@@ -856,6 +861,7 @@ mod tests {
             agent_id: "a".to_string(),
             subject: QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
+                action: None,
             },
             offered: vec![AnswerScope::Once],
             tool_name: Some("bash".to_string()),

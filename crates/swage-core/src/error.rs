@@ -334,6 +334,13 @@ pub enum ToolError {
         /// the one the model raised. An approval is of this call, and the
         /// approved dispatch runs it.
         arguments: serde_json::Value,
+        /// What the person is asked to allow, and what a remembered answer
+        /// must have allowed for the call to run unasked: the dispatcher
+        /// works it out from the tool and `arguments`. Whoever holds the
+        /// review asks about this subject and never makes one from `name`,
+        /// which stays the registered name for the question's text and for
+        /// dispatching the approved call. Boxed to keep the error small.
+        subject: Box<swage_protocol::client::question::QuestionSubject>,
         /// Optional timeout in seconds; `None` means wait indefinitely.
         timeout_secs: Option<u64>,
         /// Policy applied if the timeout elapses without a decision.
@@ -758,6 +765,13 @@ impl GatewayError {
 mod tests {
     use super::*;
 
+    fn whole_tool(name: &str) -> swage_protocol::client::question::QuestionSubject {
+        swage_protocol::client::question::QuestionSubject::ToolCall {
+            tool: name.to_string(),
+            action: None,
+        }
+    }
+
     // -- Provider errors ------------------------------------------------------
 
     #[test]
@@ -1036,14 +1050,15 @@ mod tests {
         let err = ToolError::RequiresApproval {
             name: "deploy".to_string(),
             arguments: serde_json::json!({}),
+            subject: Box::new(whole_tool("deploy")),
             timeout_secs: Some(300),
             timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
         };
         if let ToolError::RequiresApproval {
             name,
-            arguments: _,
             timeout_secs,
             timeout_policy,
+            ..
         } = &err
         {
             assert_eq!(name, "deploy");
@@ -1059,6 +1074,7 @@ mod tests {
         let err = ToolError::RequiresApproval {
             name: "bash".to_string(),
             arguments: serde_json::json!({}),
+            subject: Box::new(whole_tool("bash")),
             timeout_secs: None,
             timeout_policy: None,
         };
@@ -1081,6 +1097,7 @@ mod tests {
         let err = ToolError::RequiresApproval {
             name: "deploy".to_string(),
             arguments: serde_json::json!({}),
+            subject: Box::new(whole_tool("deploy")),
             timeout_secs: Some(60),
             timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
         };
@@ -1095,6 +1112,7 @@ mod tests {
         let err = ToolError::RequiresApproval {
             name: "deploy".to_string(),
             arguments: serde_json::json!({}),
+            subject: Box::new(whole_tool("deploy")),
             timeout_secs: Some(300),
             timeout_policy: None,
         };
@@ -1386,6 +1404,7 @@ mod tests {
         let err = ToolError::RequiresApproval {
             name: "shell".to_string(),
             arguments: serde_json::json!({}),
+            subject: Box::new(whole_tool("shell")),
             timeout_secs: None,
             timeout_policy: None,
         };
@@ -1397,6 +1416,7 @@ mod tests {
         let err = ToolError::RequiresApproval {
             name: "shell".to_string(),
             arguments: serde_json::json!({}),
+            subject: Box::new(whole_tool("shell")),
             timeout_secs: Some(30),
             timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
         };
@@ -1408,6 +1428,7 @@ mod tests {
         let err = ToolError::RequiresApproval {
             name: "shell".to_string(),
             arguments: serde_json::json!({}),
+            subject: Box::new(whole_tool("shell")),
             timeout_secs: None,
             timeout_policy: None,
         };
@@ -1424,6 +1445,7 @@ mod tests {
         let err = ToolError::RequiresApproval {
             name: "write_file".to_string(),
             arguments: serde_json::json!({}),
+            subject: Box::new(whole_tool("write_file")),
             timeout_secs: Some(60),
             timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
         };

@@ -1300,6 +1300,7 @@ async fn pending_approval_re_emitted_on_connect() {
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "write_file".to_string(),
+                    action: None,
                 },
                 offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("write_file".to_string()),
@@ -1402,6 +1403,7 @@ async fn approvals_for_other_session_not_re_emitted_on_connect() {
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "read_file".to_string(),
+                    action: None,
                 },
                 offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("read_file".to_string()),
@@ -1439,6 +1441,7 @@ async fn allow_tools_everywhere(storage: &SqliteStorage, tools: &[&str]) {
                 RememberedAnswer {
                     subject: QuestionSubject::ToolCall {
                         tool: tool.to_string(),
+                        action: None,
                     },
                     remembered_for: RememberedFor::Everywhere,
                 },

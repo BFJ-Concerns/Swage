@@ -334,6 +334,30 @@ impl ToolDispatcher {
         crate::tool::display_summary(&tool.display_hints(), arguments)
     }
 
+    /// What a person is asked to allow before a call of `tool_name` with
+    /// `arguments` runs, for a gate that asks before `dispatch` has the
+    /// call: `dispatch` reports the subject of a call it pauses itself
+    /// (`ToolError::RequiresApproval`). The arguments are put in the tool's
+    /// canonical form first, as `dispatch` would put them. A name the
+    /// registry does not hold is asked about as a whole; its dispatch then
+    /// fails as not found.
+    pub fn approval_subject(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> swage_protocol::client::question::QuestionSubject {
+        match self.registry.get(tool_name) {
+            Some(tool) => crate::approval_subject::approval_subject(
+                tool.as_ref(),
+                &tool.normalise_call(arguments.clone()),
+            ),
+            None => swage_protocol::client::question::QuestionSubject::ToolCall {
+                tool: tool_name.to_owned(),
+                action: None,
+            },
+        }
+    }
+
     /// The question a person is asked before a held call of `tool_name`
     /// with `arguments` runs: the standard line, `qualifier` after the tool's
     /// name where the call needs telling apart, and the tool's note on what
@@ -532,6 +556,10 @@ impl ToolDispatcher {
             } => {
                 return Err(ToolError::RequiresApproval {
                     name: tool_name.to_owned(),
+                    subject: Box::new(crate::approval_subject::approval_subject(
+                        tool.as_ref(),
+                        &params,
+                    )),
                     arguments: params,
                     timeout_secs,
                     timeout_policy,
@@ -1163,6 +1191,7 @@ mod tests {
                 arguments,
                 timeout_secs,
                 timeout_policy,
+                ..
             } => {
                 assert_eq!(name, "echo");
                 assert_eq!(arguments, json!({"text": "hi"}));

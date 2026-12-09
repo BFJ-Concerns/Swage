@@ -66,8 +66,22 @@ pub struct ReplyActionRef {
 pub enum QuestionSubject {
     /// A call of a tool the session is granted and is asked about before it
     /// runs. The call's arguments are shown with the question and are not
-    /// part of its subject: an answer is about the tool.
-    ToolCall { tool: String },
+    /// part of its subject: an answer is about the tool, or about one
+    /// action of it.
+    // The dispatcher works a call's subject out from the tool and the
+    // call's arguments (`swage_tool::approval_subject`); nothing else makes
+    // one for a call.
+    ToolCall {
+        /// The name the tool is registered under, whatever the action.
+        tool: String,
+        /// The action the call takes, for a tool whose actions are asked
+        /// about one at a time: an answer then allows that action alone.
+        /// Absent for a tool asked about as a whole, where an answer allows
+        /// every call of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        action: Option<String>,
+    },
     /// Reaching a directory outside the session's granted locations, for
     /// reading or for writing. `path` is the directory as the asker resolved
     /// it, absolute and canonical.
@@ -325,10 +339,21 @@ impl QuestionSubject {
 
     /// Whether an answer allowing `self` also allows `asked`. An answer
     /// covers what was asked, with the access that was asked, and never a
-    /// question of another kind.
+    /// question of another kind. Two questions about a tool are the same
+    /// question only where they name the same tool and the same action.
     pub fn covers(&self, asked: &QuestionSubject) -> bool {
         match (self, asked) {
-            (Self::ToolCall { tool }, Self::ToolCall { tool: asked }) => tool == asked,
+            // The same tool and the same action, or the whole tool on both
+            // sides. An answer for a whole tool allows no action of a tool
+            // asked about action by action, and an answer for one action
+            // allows neither another action nor the whole tool.
+            (
+                Self::ToolCall { tool, action },
+                Self::ToolCall {
+                    tool: asked,
+                    action: asked_action,
+                },
+            ) => tool == asked && action == asked_action,
             (
                 Self::Location { path, access },
                 Self::Location {
@@ -369,6 +394,14 @@ mod tests {
     fn tool(name: &str) -> QuestionSubject {
         QuestionSubject::ToolCall {
             tool: name.to_string(),
+            action: None,
+        }
+    }
+
+    fn action(tool: &str, action: &str) -> QuestionSubject {
+        QuestionSubject::ToolCall {
+            tool: tool.to_string(),
+            action: Some(action.to_string()),
         }
     }
 
@@ -390,6 +423,7 @@ mod tests {
     fn an_answer_never_covers_a_question_of_another_kind() {
         let subjects = [
             tool("shell"),
+            action("shell", "run"),
             location("/srv/data", LocationAccess::Write),
             QuestionSubject::Site {
                 host: "example.org".to_string(),
@@ -434,6 +468,48 @@ mod tests {
     fn a_tool_answer_covers_that_tool_alone() {
         assert!(tool("shell").covers(&tool("shell")));
         assert!(!tool("shell").covers(&tool("file_write")));
+    }
+
+    #[test]
+    fn an_answer_for_one_action_of_a_tool_covers_that_action_alone() {
+        let click = action("page_act", "click");
+        assert!(click.covers(&action("page_act", "click")));
+        assert!(!click.covers(&action("page_act", "type")));
+        assert!(!click.covers(&action("other_act", "click")));
+    }
+
+    #[test]
+    fn an_answer_for_a_whole_tool_and_one_for_an_action_never_cover_each_other() {
+        let whole = tool("page_act");
+        let click = action("page_act", "click");
+        assert!(!whole.covers(&click));
+        assert!(!click.covers(&whole));
+    }
+
+    #[test]
+    fn an_action_answer_is_remembered_and_offered_as_a_tool_answer_is() {
+        let click = action("page_act", "click");
+        assert_eq!(click.kind(), QuestionKind::ToolCall);
+        assert_eq!(
+            click.offered_scopes(&in_topic()),
+            tool("page_act").offered_scopes(&in_topic())
+        );
+        for scope in [
+            AnswerScope::Session,
+            AnswerScope::Topic,
+            AnswerScope::Everywhere,
+        ] {
+            let remembered = RememberedAnswer::given(click.clone(), scope, &in_topic()).unwrap();
+            assert!(remembered.covers(&click, &in_topic()), "{scope:?}");
+            assert!(
+                !remembered.covers(&action("page_act", "type"), &in_topic()),
+                "{scope:?}"
+            );
+            assert!(
+                !remembered.covers(&tool("page_act"), &in_topic()),
+                "{scope:?}"
+            );
+        }
     }
 
     #[test]
@@ -546,5 +622,19 @@ mod tests {
         );
         let json = serde_json::to_value(RememberedFor::Everywhere).unwrap();
         assert_eq!(json, serde_json::json!({"scope": "everywhere"}));
+    }
+
+    #[test]
+    fn a_whole_tool_subject_carries_no_action_on_the_wire() {
+        let whole = serde_json::json!({"kind": "tool_call", "tool": "shell"});
+        assert_eq!(serde_json::to_value(tool("shell")).unwrap(), whole);
+        assert_eq!(
+            serde_json::from_value::<QuestionSubject>(whole).unwrap(),
+            tool("shell")
+        );
+        assert_eq!(
+            serde_json::to_value(action("page_act", "click")).unwrap(),
+            serde_json::json!({"kind": "tool_call", "tool": "page_act", "action": "click"})
+        );
     }
 }

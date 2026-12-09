@@ -924,6 +924,7 @@ fn server_event_approval_required_serialises() {
         agent_id: "gateway".to_string(),
         subject: swage_protocol::client::question::QuestionSubject::ToolCall {
             tool: "shell".to_string(),
+            action: None,
         },
         offered: vec![
             swage_protocol::client::question::AnswerScope::Once,
@@ -1145,6 +1146,7 @@ async fn approval_decision_already_decided_sends_error() {
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".to_string(),
+                action: None,
             },
             offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".to_string()),
@@ -1207,6 +1209,7 @@ async fn approval_decision_after_expiry_reports_expired_instead_of_confirmed() {
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "write_file".to_string(),
+                action: None,
             },
             offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("write_file".to_string()),
@@ -1261,6 +1264,7 @@ async fn approval_decision_after_expiry_drops_the_waiting_channel() {
             agent_id: "gateway".to_string(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "deploy".to_string(),
+                action: None,
             },
             offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("deploy".to_string()),

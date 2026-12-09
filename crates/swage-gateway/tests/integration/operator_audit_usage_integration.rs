@@ -213,6 +213,7 @@ async fn operator_search_queries_sessions_messages_approvals_runs_and_deliveries
             agent_id: "gateway".into(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".into(),
+                action: None,
             },
             offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".into()),
@@ -338,6 +339,7 @@ async fn audit_trail_survives_restart_for_approvals_deliveries_and_runs() {
             agent_id: "gateway".into(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".into(),
+                action: None,
             },
             offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".into()),

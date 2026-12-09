@@ -15,3 +15,11 @@ allow-expect-in-tests = true
 # keeps the lint for what it exists to catch (a future that is tens of
 # kilobytes) without boxing every handler for a layout change.
 future-size-threshold = 24576
+
+# `result_large_err` bound. `ToolError::RequiresApproval` carries a paused
+# call whole: its name, its arguments (a `serde_json::Value`, 72 bytes under
+# `preserve_order`), its timer and, boxed, the subject its question is about.
+# That is 128 bytes, clippy's default bound exactly. The bound below admits
+# it without splitting the call across a second box, and still catches an
+# error that carries a record inline.
+large-error-threshold = 136

@@ -147,7 +147,13 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
             ..
         } => {
             match subject {
-                QuestionSubject::ToolCall { tool } => mask_record_text(tool, secrets),
+                QuestionSubject::ToolCall { tool, action } => {
+                    // The action is an argument's value, as the model sent it.
+                    let action_masked = action
+                        .as_mut()
+                        .is_some_and(|action| mask_record_text(action, secrets));
+                    mask_record_text(tool, secrets) || action_masked
+                }
                 QuestionSubject::Location { path, .. } => mask_record_text(path, secrets),
                 QuestionSubject::Site { host } => mask_record_text(host, secrets),
                 QuestionSubject::Unsandboxed | QuestionSubject::Unrestricted => false,

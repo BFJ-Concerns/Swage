@@ -493,15 +493,16 @@ impl ReplyAction {
                 Err(swage_core::ToolError::RequiresApproval {
                     name: gated_name,
                     arguments: gated_arguments,
+                    subject,
                     timeout_secs,
                     timeout_policy,
                 }) if !tool_allowed => {
-                    // The approval is of the call as the gates saw it.
+                    // The approval is of the call as the gates saw it, and
+                    // is asked about the subject they gave it.
                     name = gated_name;
                     arguments = gated_arguments;
                     let prompt = format!("Run tool: {name}");
-                    let subject = QuestionSubject::ToolCall { tool: name.clone() };
-                    (subject, prompt, timeout_secs, timeout_policy)
+                    (*subject, prompt, timeout_secs, timeout_policy)
                 }
                 Err(swage_core::ToolError::RequiresLocationApproval {
                     path,

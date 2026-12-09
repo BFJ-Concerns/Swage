@@ -234,6 +234,7 @@ mod approval_tests {
     fn shell_question() -> QuestionSubject {
         QuestionSubject::ToolCall {
             tool: "shell".into(),
+            action: None,
         }
     }
 
@@ -1038,6 +1039,7 @@ mod approval_tests {
                 &execution,
                 QuestionSubject::ToolCall {
                     tool: "file_write".into(),
+                    action: None,
                 },
                 Some("file_write".into()),
                 None,
@@ -2260,10 +2262,9 @@ impl Agent {
                                     // A hook's request is a review of a call
                                     // the session is granted: the same
                                     // question the tool's own approval
-                                    // requirement asks.
-                                    let subject = QuestionSubject::ToolCall {
-                                        tool: call.name.clone(),
-                                    };
+                                    // requirement asks, about the same
+                                    // subject.
+                                    let subject = self.approval_subject(call);
                                     if approval_scope.passes_review(&subject) {
                                         // The person already allowed this
                                         // tool, or the turn is unattended and
@@ -4127,6 +4128,21 @@ impl Agent {
             .display_summary(&call.name, &call.arguments)
     }
 
+    /// What a person is asked to allow before `call` runs, for a gate that
+    /// asks before the dispatcher has the call (a pre-tool hook's request).
+    /// A call the dispatcher pauses carries its own subject
+    /// (`ToolError::RequiresApproval`). With no dispatcher no call runs,
+    /// and the question is about the tool as named.
+    fn approval_subject(&self, call: &ToolCall) -> QuestionSubject {
+        match &self.tool_dispatcher {
+            Some(dispatcher) => dispatcher.approval_subject(&call.name, &call.arguments),
+            None => QuestionSubject::ToolCall {
+                tool: call.name.clone(),
+                action: None,
+            },
+        }
+    }
+
     /// A tool's result with the images it returns taken out for the model
     /// (`swage_tool::result_images`): the result as text, each image entry
     /// naming the copy its image was saved at, and the images. A result
@@ -4242,6 +4258,7 @@ impl Agent {
             Err(swage_core::ToolError::RequiresApproval {
                 name: gated_name,
                 arguments: gated_arguments,
+                subject,
                 timeout_secs,
                 timeout_policy,
             }) => {
@@ -4260,10 +4277,9 @@ impl Agent {
                     arguments: gated_arguments.clone(),
                     ..call.clone()
                 };
-                let subject = QuestionSubject::ToolCall {
-                    tool: gated_name.clone(),
-                };
-
+                // The question is about the subject the dispatcher gave
+                // the paused call, never one made here from its name.
+                let subject = *subject;
                 if approval_scope.passes_review(&subject) {
                     match self
                         .race_tool_dispatch(
