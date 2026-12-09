@@ -288,6 +288,20 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A tool result's image reaches the model in more of the places it should.
+  An image upload is judged by the model the conversation's next turn would
+  use, as Settings now has it, rather than by the provider configured when
+  the gateway started. Images a delegated agent's tools saved are shown
+  again when a person carries on that agent's conversation. A relative
+  `SWAGE_HOME` no longer makes saved images vanish from requests. An image
+  a plugin's step after a tool call adds to the result is saved and shown
+  as one the tool returned is. A delegation's stored message no longer
+  holds the bytes of images the delegated agent never sees. The process
+  plugin schema publishes the `images` entries a tool result may carry.
+- A token threshold for compaction counts tool calls and their results
+  where the provider gives no token count, so a conversation made mostly of
+  tool output is compacted on a local OpenAI-compatible model as it is on
+  one that counts tokens.
 - Plugin installs use saved revision history to choose the next number and
   preserve existing packages if an install fails. Settings → Plugins and
   `GET /api/plugins` show plugins with no active revision, including their
