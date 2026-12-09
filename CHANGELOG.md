@@ -6,6 +6,22 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Each model says whether it reads images: `reads_images` in a model's
+  `capabilities`, set in Settings (the model row's **Reads images**, shown
+  where its provider can carry images) or through the `model_provider` tool,
+  defaults to what the provider's protocol can carry and cannot exceed it.
+  An image attachment for a model that reads none is refused at intake, and
+  `swage.model()` answers it as `reads_images`.
+- Any tool, built-in or a plugin's, can return images through an `images`
+  array in its JSON result, naming a file or carrying inline data; when the
+  call returns, the gateway saves a copy of each among the call's tool
+  output, reading a named file once with the call's own file access. A model that reads images is
+  sent the most recent ones in its provider's own form (three by default;
+  `[tools] recent_result_images` sets the count, and an unset count is drawn
+  through the experimentation seam); older ones, and every one for a model
+  that reads none, reach it as the text naming where each is saved. The
+  context budget counts each image carried by its size. Browser action
+  tools return their after-action screenshot this way.
 - Conversation plugins can read `context.conversationPosition` in tools,
   slots, graph steps, hooks and reply controls. It counts earlier assistant
   replies and turns with recorded history compaction on the selected branch.

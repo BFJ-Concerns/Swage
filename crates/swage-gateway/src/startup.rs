@@ -1268,6 +1268,9 @@ struct EntryServing {
     /// names the entry, so the record of reasoning left out names the
     /// entry the request was made under.
     refused_reasoning: Option<crate::completion_record::RefusedReasoning>,
+    /// Whether the entry's model reads images, and so is sent the images
+    /// tool results carry.
+    reads_images: bool,
     short_replies: bool,
 }
 
@@ -1287,6 +1290,7 @@ impl EntryServing {
                     why: accepts.why(),
                 }
             }),
+            reads_images: model.reads_images(&provider.protocol).answer,
         }
     }
 }
@@ -1490,6 +1494,7 @@ async fn recorded_completion_adapter(
                 .with_provider_id(provider_id)
                 .with_reasoning_replay(serving.reasoning_replay)
                 .with_supplied_reasoning(serving.refused_reasoning.is_none())
+                .with_images_read(serving.reads_images)
                 .with_short_replies(serving.short_replies),
             plugin_host,
             config,

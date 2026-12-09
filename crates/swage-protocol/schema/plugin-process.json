@@ -1234,6 +1234,11 @@
           "type": "string"
         },
         {
+          "const": "removed",
+          "description": "The plugin was removed from the installation.",
+          "type": "string"
+        },
+        {
           "const": "boundary_changed",
           "description": "The session's turns now place processes under another boundary — a\nsandbox switched on or off, or a different filesystem policy — so\nthe process is started again under the new one.",
           "type": "string"
@@ -2090,6 +2095,13 @@
             "content": {
               "type": "string"
             },
+            "images": {
+              "description": "Images the tool returned with its result. `content` names where\neach is saved, so a model that is not sent an image still reads\nthat reference.",
+              "items": {
+                "$ref": "#/$defs/ToolResultImage"
+              },
+              "type": "array"
+            },
             "is_error": {
               "type": "boolean"
             },
@@ -2106,6 +2118,48 @@
           "type": "object"
         }
       ]
+    },
+    "ToolResultImage": {
+      "description": "An image a tool returned with its result, saved as a file.\n\nThe image travels to the model only while `data` holds its bytes: a model\nthat reads images is sent the most recent ones in its provider's own form,\nand every other image is read as the text in the result naming `path`.",
+      "properties": {
+        "data": {
+          "description": "The image's bytes, base64-encoded, while it is carried to the model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "media_type": {
+          "description": "`image/png`, `image/jpeg`, `image/gif` or `image/webp`, read from the\nfile's own bytes.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where the image is saved, as the tool's result names it.",
+          "type": "string"
+        },
+        "width": {
+          "description": "The image's size in pixels, where its header gives it.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "media_type"
+      ],
+      "type": "object"
     },
     "ToolScope": {
       "properties": {

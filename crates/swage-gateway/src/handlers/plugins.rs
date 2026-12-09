@@ -1,8 +1,9 @@
-//! Installed plugins (`/api/plugins`): listing them, installing a package,
+//! Installed plugins (`/api/plugins`): listing, installing, removing,
 //! enabling one for the install or a topic and keeping its settings; and a
 //! plugin's control invoked on a conversation's reply.
 
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 
 use swage_core::GatewayError;
 use swage_protocol::client::error::ErrorCode;
@@ -49,6 +50,20 @@ pub async fn install_plugin(
     .await
     .map(Json)
     .map_err(plugin_service_error)
+}
+
+/// `DELETE /api/plugins/{name}` — remove the package and stop its execution.
+pub async fn remove_plugin(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    // Finish stopping the package even if the request disconnects after the
+    // durable removal is recorded.
+    tokio::spawn(async move { state.plugins.remove(&name).await })
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(plugin_service_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `PUT /api/plugins/{name}/enablement` — enable or disable a plugin for the
@@ -158,6 +173,7 @@ pub async fn invoke_reply_control(
 fn reply_control_error(error: crate::plugin::reply_control::ReplyControlError) -> ApiError {
     use crate::plugin::reply_control::ReplyControlError;
     match error {
+        ReplyControlError::NotFound("plugin", name) => plugin_not_installed(&name),
         ReplyControlError::NotFound(entity, id) => ApiError::not_found_str(entity, &id),
         ReplyControlError::Refused(message) => ApiError::validation(message),
         ReplyControlError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
@@ -170,11 +186,18 @@ fn plugin_service_error(error: crate::plugin::PluginServiceError) -> ApiError {
     use crate::plugin::PluginServiceError;
     match error {
         PluginServiceError::Refused(message) => ApiError::validation(message),
-        PluginServiceError::NotFound(name) => ApiError::not_found_str("plugin", &name),
+        PluginServiceError::NotFound(name) => plugin_not_installed(&name),
         PluginServiceError::Storage(error) => ApiError::from(GatewayError::Storage(error)),
         PluginServiceError::Unrecorded(message) => ApiError::internal(message),
         PluginServiceError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
         PluginServiceError::TopicNotFound(id) => ApiError::from(GatewayError::TopicNotFound { id }),
         PluginServiceError::Incomplete(message) => ApiError::internal(message),
     }
+}
+
+fn plugin_not_installed(name: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::NotFound,
+        format!("Plugin '{name}' is not installed."),
+    )
 }

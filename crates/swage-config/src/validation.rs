@@ -779,6 +779,20 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
+        if let Some(protocol) = protocol
+            && model.capabilities.reads_images == Some(true)
+            && !protocol.carries_images()
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.capabilities.reads_images")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "model '{model_id}' is set to read images, but its provider cannot carry images; remove the setting"
+                    ),
+                },
+            ));
+        }
         if let (Some(protocol), Some(effort)) = (protocol, model.capabilities.effort.as_ref())
             && !protocol.carries_effort(effort)
         {
@@ -2600,6 +2614,7 @@ message_ttl_secs = 86400
                     output_limit: None,
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
+                    reads_images: None,
                     short_replies: None,
                 },
                 ..Default::default()
@@ -2660,6 +2675,21 @@ message_ttl_secs = 86400
             ["models.entries.m.capabilities.reasoning_replay"]
         );
         assert!(problems_for_model_on(crate::Protocol::Anthropic, replay()).is_empty());
+    }
+
+    #[test]
+    fn reading_images_is_refused_where_the_provider_cannot_carry_them() {
+        let reads = |answer| crate::ModelCapabilitiesConfig {
+            reads_images: Some(answer),
+            ..Default::default()
+        };
+        assert_eq!(
+            problems_for_model_on(crate::Protocol::Plugin, reads(true)),
+            ["models.entries.m.capabilities.reads_images"]
+        );
+        assert!(problems_for_model_on(crate::Protocol::Plugin, reads(false)).is_empty());
+        assert!(problems_for_model_on(crate::Protocol::OpenAi, reads(true)).is_empty());
+        assert!(problems_for_model_on(crate::Protocol::OpenAi, reads(false)).is_empty());
     }
 
     #[test]

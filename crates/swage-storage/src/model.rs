@@ -58,6 +58,8 @@ pub enum TurnState {
     Cancelled,
     /// Turn was interrupted without a cancellation decision.
     Interrupted,
+    /// A branch retains the request without the turn's execution outcome.
+    RequestOnly,
     /// Turn is suspended, waiting for human review of a tool call or
     /// hook-triggered approval request.
     ///
@@ -93,7 +95,8 @@ impl TurnState {
             | Self::Incomplete
             | Self::Failed
             | Self::Interrupted
-            | Self::Cancelled => true,
+            | Self::Cancelled
+            | Self::RequestOnly => true,
             Self::Pending | Self::Processing | Self::AwaitingApproval | Self::Delegating => false,
         }
     }
@@ -109,6 +112,7 @@ impl std::fmt::Display for TurnState {
             TurnState::Incomplete => "incomplete",
             TurnState::Failed => "failed",
             TurnState::Interrupted => "interrupted",
+            TurnState::RequestOnly => "request_only",
             TurnState::Cancelled => "cancelled",
             TurnState::AwaitingApproval => "awaiting_approval",
             TurnState::Delegating => "delegating",
@@ -129,6 +133,7 @@ impl FromStr for TurnState {
             "incomplete" => Ok(TurnState::Incomplete),
             "failed" => Ok(TurnState::Failed),
             "interrupted" => Ok(TurnState::Interrupted),
+            "request_only" => Ok(TurnState::RequestOnly),
             "cancelled" => Ok(TurnState::Cancelled),
             "awaiting_approval" => Ok(TurnState::AwaitingApproval),
             "delegating" => Ok(TurnState::Delegating),
@@ -1880,6 +1885,8 @@ pub struct PluginRevisionRecord {
     pub install_dir: String,
     pub installed_at: DateTime<Utc>,
     pub active: bool,
+    /// This revision was the latest when the plugin was removed.
+    pub removed: bool,
 }
 
 /// Input for recording an installed revision. The caller chooses the revision

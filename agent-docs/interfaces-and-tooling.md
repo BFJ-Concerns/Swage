@@ -306,8 +306,11 @@ carrying a URL (https or `data:` inline).
 `check_attachment_support` (`turn/turn_input.rs`) runs before anything is
 persisted, against capabilities derived from the turn's selected model: the
 request's model, else the session's, applied through
-`effective_session_config`, then `WorkflowCapabilities::for_protocol` on that
-configuration's provider protocol. It makes two passes:
+`effective_session_config`, then `WorkflowCapabilities::for_config`: the
+claim `for_protocol` makes for that configuration's provider protocol,
+narrowed to no images where the session model's
+`reads_images` answer is false (see *Models that read images*). It makes
+two passes:
 
 1. **Scheme policy.** Every `image_url` must use a scheme listed in the
    `[attachments]` setting `accepted_schemes` (default `["https", "data"]`,
@@ -317,7 +320,7 @@ configuration's provider protocol. It makes two passes:
    scheme. This pass runs over all references before the provider is
    consulted, so a refused scheme is the refusal given.
 2. **Provider capability.** An `image_url` when `vision()` is `false` is
-   refused; one whose URL form the provider cannot resolve
+   refused (`the selected model does not read images`); one whose URL form the provider cannot resolve
    (`WorkflowCapabilities::accepts_image_reference`) is refused with a
    message advising a base64 `data:` URL instead.
 
@@ -344,11 +347,43 @@ accepts:
 | `Plugin` | No | — | No image mapping |
 
 Vision is claimed only where the adapter's message conversion maps
-`ContentPart::ImageUrl` to the wire body. Turn admission resolves the
+`ContentPart::ImageUrl` to the wire body (`Protocol::carries_images`). Turn admission resolves the
 capability per turn from the selected model's provider (see *Intake check*).
-The copy resolved at startup from the default provider's protocol and held
-in `AppState.workflow_capabilities` serves the capabilities route and
-material-attachment classification (`attachment.rs`), not image admission.
+The copy resolved at startup from the default provider's protocol
+(`for_protocol`, the adapter's ceiling, never narrowed by one model's
+answer) and held in `AppState.workflow_capabilities` serves the
+capabilities route and material-attachment classification
+(`attachment.rs`), not image admission. An image upload is therefore not
+refused because the default model reads no images, but it is refused
+where the default provider's protocol carries none (Codex, a plugin),
+whatever model a session selects.
+
+### Models that read images
+
+`ModelCapabilitiesConfig.reads_images: Option<bool>`
+(`models.<id>.capabilities.reads_images`), resolved by
+`ModelEndpointConfig::reads_images(protocol)` (`swage-config/src/model.rs`)
+to a `ModelAnswer` like the supplied-reasoning answers: the model's own
+value, else `Protocol::reads_images` (true where `carries_images`). The
+protocol is the ceiling: over a protocol that cannot carry images
+(`codex`, `plugin`) the answer is false whatever is set, and
+`validation.rs` refuses `reads_images = true` there. Consumers:
+
+- `WorkflowCapabilities::for_config` — image attachments refused at intake.
+- `SessionModel.reads_images` — `swage.model()`.
+- `ProviderCapabilitiesResponse.carries_images` / `.reads_images` — the
+  Settings model row shows a **Reads images** choice only where the
+  protocol carries images.
+- `model_provider` — `list`/`update` report `reads_images` and
+  `reads_images_source`; `update` sets or clears it (action
+  `set_model_reads_images`) and refuses `true` for a provider that cannot
+  carry images.
+- `ProviderConfig::reads_images` (`with_images_read`, set from
+  `EntryServing` in `startup.rs`) — `messages_for_model` strips tool-result
+  image data before the adapter builds its body, so a failover target that
+  reads none is sent text even when the turn's model reads images.
+- `turn_recent_result_images` (`turn/configuration.rs`) — zero for a model
+  that reads none (see *Images in tool results*).
 
 ### Storage
 
@@ -1747,6 +1782,77 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `docs_read` | `docs_read.rs` — list or read the gateway's hosted documentation; see [Hosted documentation](#hosted-documentation) |
 
+### Images in tool results
+
+Contract (`swage-tool/src/result_images.rs`): a tool's JSON result object
+may carry `images`, an array of `{path}` or `{data, media_type}` entries.
+
+- `GatewayExecutionStrategy::execute` (`tool_executor.rs`) builds the
+  call's `GatewayToolContext` (`refresh_attachment_roots` included), runs
+  the call under it, and then calls `save_result_images`
+  (`tool/result_images.rs`) with that same context, for every call,
+  built-in or plugin. `result_image_sources` takes each entry's source: a
+  `{data}` entry is decoded (and loses `data`); a `{path}` entry is
+  resolved once by `resolve_context_path`, the file tools' resolver, so the
+  call's working directory, allowed and attached paths, tool output and
+  private places decide it exactly as for `file_read`, and read as a
+  regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote device
+  (`remote_device`) reads no named path: the entry is marked, as the file
+  is on the device. `ResultImage::check` sniffs the bytes
+  (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB), the copy is
+  written through `create_pending_tool_output_artifact` as
+  `image-<n>.<ext>` in the call's tool-output directory, and
+  `settle_result_image` rewrites the entry to `{path, media_type, width?,
+  height?}` naming the copy's absolute path; a refused entry keeps the
+  tool's path and gains `not_attached: <reason>`. A write that fails or is
+  dropped removes its file where it can (`PendingToolOutput`'s drop); a
+  gateway killed mid-write leaves it.
+- The agent loop (`swage-agent/src/agent.rs`, `take_result_images`) takes
+  the settled entries with `settled_result_images` (an entry still holding
+  `data` is marked `not saved`). The result is the stored record and the
+  `ToolEnd` content; a record that cannot be settled drops the call's
+  images with its result. Each image becomes a `ToolResultImage` on the
+  round's `ToolReplayPart::ToolResult` (`images`, `data: None`), attached
+  by `ChatMessage::with_result_images`.
+- History rebuild (`turn/history.rs`, `record_result_images`) recovers the
+  same entries from each stored record's result, and `with_image_paths`
+  names on a line before the replay any path its stored preview cut off
+  (`names_path`: the path as a whole JSON string, quoted plainly or with
+  the escaped quotes of an envelope's preview). A result
+  replayed as `REDACTED_SECRET` carries no images, and an image whose path
+  now holds a registered secret is left out.
+- In the main agent loop only (not turn-graph tool steps or plugin slot
+  calls), `Agent::carry_recent_result_images` runs on the assembled context
+  before the compaction threshold check (where `AgentConfig.reads_images` is
+  false — `turn_reads_images`, the routed model answering no — the context
+  is measured as `ChatMessage::without_images` instead), and in `consume_provider_stream`
+  on the messages each request sends, after the before-model steps. It
+  calls `swage_core::carry_recent_result_images`, which loads the newest
+  `AgentConfig.recent_result_images` images (`load_saved_result_image`:
+  read only where the path, links resolved, lies under the turn's
+  `<tool_output_directory or working_directory>/.swage/tool-output`, as a
+  regular file opened with `O_NONBLOCK`, size cap, re-sniff) as base64
+  `data` and clears `data` on the rest. The count is
+  `turn_recent_result_images`: zero where the session model reads none,
+  else `[tools] recent_result_images`, else the session's draw at
+  `turn.recent_result_images` (`LOCATION_RECENT_RESULT_IMAGES`, only the
+  authored variant `AUTHORED_RECENT_RESULT_IMAGES` = 3 registered), drawn
+  only where `recent_result_images_drawn` says the count is open.
+- `ProviderConfig::messages_for_model` gives a model that reads no images
+  `ChatMessage::without_images`: attached `ImageUrl` parts become the
+  `IMAGE_NOT_SENT` note and result images lose their `data`.
+- Adapters emit only images with `data`: Anthropic image blocks after a
+  text block in `tool_result.content`; Responses `FunctionOutput::Parts`
+  (`input_text` then `input_image`); Gemini `functionResponse.parts`
+  (`inlineData`); Chat Completions (`openai`, `openrouter`) a user message
+  after the round's tool messages (`tool_result_images_message`) with a text
+  part naming each call, then its `image_url` parts.
+- Budget: `ChatMessage::image_token_estimate` (`image_token_estimate`:
+  scaled to ≤ 1568 px long edge and ≈ 1.15 MP, `ceil(pixels / 750)`, 1600
+  when size is unknown) counts attachments and carried result images, in
+  `swage-context` `count_messages` and agent compaction's
+  `estimated_tokens`.
+
 ### Workspace tool output
 
 Local gateway sessions store tool artefacts in managed session scratch,
@@ -1779,7 +1885,8 @@ other text — and reports the artefact even when the body fits inline.
 
 The local tool result reports the artefact's full path. `file_read` can open text
 artefacts directly; it refuses binary content, so screenshots are not
-readable through `file_read`. The `<turn_id>/<call_id>` structure prevents
+readable through `file_read`; a browser action's screenshot is its result's
+`images` entry instead (see Images in tool results). The `<turn_id>/<call_id>` structure prevents
 repeated calls from overwriting each other.
 
 On first write, the gateway creates `.swage/tool-output/` in session scratch
@@ -1883,7 +1990,7 @@ field. A completion's reply reports the provider-facing model ID, and its
 `provider_id`.
 
 `swage.model()` needs no grant: `PluginHost::model` answers a
-`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning }`
+`SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images }`
 for the model the conversation selects, which after a failover may differ
 from the one that answers (each `completion` event names that). Like every
 host call, it is refused once the invocation has read a secret. It answers

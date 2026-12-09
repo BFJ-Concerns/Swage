@@ -25,4 +25,14 @@ accepts_supplied_reasoning: ProtocolDefault,
  * Whether the provider drops reasoning from replies before the latest
  * user message, where a row sets nothing.
  */
-drops_earlier_reasoning: ProtocolDefault, };
+drops_earlier_reasoning: ProtocolDefault,
+/**
+ * Whether the provider's adapter can carry images at all, and so
+ * whether a row may be set to read them.
+ */
+carries_images: boolean,
+/**
+ * Whether a model on the provider reads images, where its row sets
+ * nothing.
+ */
+reads_images: ProtocolDefault, };

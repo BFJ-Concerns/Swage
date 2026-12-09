@@ -130,8 +130,7 @@ pub trait PluginHost: Send + Sync {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
-    /// The isolate was terminated at a limit; the next invocation runs on a
-    /// fresh one.
+    /// The isolate was terminated during an invocation.
     #[error("the plugin's isolate was terminated: {0}")]
     Terminated(Termination),
     /// The script threw, at load or while serving a call.
@@ -172,7 +171,7 @@ impl From<IsolateError> for PluginError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginRuntimeState {
     Serving,
-    /// The last invocation ended the isolate; the next one rebuilds it.
+    /// The last invocation ended the isolate.
     Terminated(Termination),
 }
 
@@ -237,10 +236,11 @@ pub struct PluginRuntime {
     name: String,
     invocations: mpsc::UnboundedSender<QueuedInvocation>,
     state: Arc<Mutex<PluginRuntimeState>>,
-    /// Cancelled when the last owner drops: an invocation waiting on a host
+    /// Cancelled on removal or when the last owner drops. An invocation waiting on a host
     /// that has not answered ends, the isolate goes with it, and the host
     /// work it was waiting on is abandoned.
     cancellation: CancellationToken,
+    stopped: CancellationToken,
 }
 
 impl Drop for PluginRuntime {
@@ -269,11 +269,14 @@ impl PluginRuntime {
         let thread_state = Arc::clone(&state);
         let cancellation = CancellationToken::new();
         let thread_cancellation = cancellation.clone();
+        let stopped = CancellationToken::new();
+        let on_exit = stopped.clone().drop_guard();
         let name = manifest.name.clone();
         let settings = InvocationSettings::new(manifest.provides.settings_sections.clone());
         std::thread::Builder::new()
             .name(format!("plugin-{name}"))
             .spawn(move || {
+                let _on_exit = on_exit;
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -297,12 +300,25 @@ impl PluginRuntime {
                                 return;
                             }
                         };
-                    while let Some(queued) = queue.recv().await {
+                    loop {
+                        let queued = tokio::select! {
+                            biased;
+                            () = thread_cancellation.cancelled() => break,
+                            queued = queue.recv() => match queued {
+                                Some(queued) => queued,
+                                None => break,
+                            },
+                        };
                         if queued.ready.send(()).is_err() {
                             continue;
                         }
-                        let Ok(invocation) = queued.invocation.await else {
-                            continue;
+                        let invocation = tokio::select! {
+                            biased;
+                            () = thread_cancellation.cancelled() => break,
+                            invocation = queued.invocation => match invocation {
+                                Ok(invocation) => invocation,
+                                Err(_) => continue,
+                            },
                         };
                         let stop = invocation.stop;
                         if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
@@ -387,7 +403,14 @@ impl PluginRuntime {
             invocations,
             state,
             cancellation,
+            stopped,
         }))
+    }
+
+    /// Retire this isolate, including outstanding calls and references.
+    pub async fn stop(&self) {
+        self.cancellation.cancel();
+        self.stopped.cancelled().await;
     }
 
     /// Publish the saved values to subsequent invocations of this revision.
@@ -488,6 +511,9 @@ impl PluginRuntime {
         host: Option<Arc<dyn PluginHost>>,
         entered: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<T, PluginError> {
+        if self.cancellation.is_cancelled() {
+            return Err(PluginError::Stopped);
+        }
         let (reply, response) = oneshot::channel();
         let (ready, wait_for_isolate) = oneshot::channel();
         let (handoff, invocation) = oneshot::channel();
@@ -564,10 +590,10 @@ fn load_program(
     host_calls: &Arc<PluginHostCalls>,
     cancellation: &CancellationToken,
 ) -> Result<Program, PluginError> {
-    let mut program = Program::new(
+    let mut program = Program::with_retirement(
         manifest.limits.limits(),
         Some(Arc::clone(host_calls) as Arc<dyn HostCalls>),
-        Some(cancellation.child_token()),
+        cancellation.child_token(),
     )?;
     program.execute("swage:plugin-host", host_shim(manifest))?;
     program.execute("swage:plugin", script.to_owned())?;
@@ -1591,6 +1617,7 @@ mod tests {
                     call_id: "call-1".into(),
                     content: "readable".into(),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             ),
         ];
@@ -1920,6 +1947,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_a_runtime_retires_its_in_flight_call_and_refuses_later_calls() {
+        #[derive(Default)]
+        struct WaitingHost(tokio::sync::Notify);
+
+        #[async_trait]
+        impl PluginHost for WaitingHost {
+            async fn call_tool(&self, _: &str, _: Value) -> Result<Value, HostCallFailure> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+
+            fn log(&self, _: &str) {}
+        }
+
+        let (runtime, _) = probe(
+            "\"tools\"",
+            r#"swage.provide.tool("probe", () => swage.callTool("hold", {}));"#,
+        )
+        .await;
+        let host = Arc::new(WaitingHost::default());
+        let call = tokio::spawn({
+            let runtime = runtime.clone();
+            let host = host.clone();
+            async move {
+                runtime
+                    .invoke_tool("probe", &json!({}), &context(), host)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), host.0.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), runtime.stop())
+            .await
+            .unwrap();
+        assert!(matches!(
+            call.await.unwrap(),
+            Err(PluginError::Terminated(Termination::Retired))
+        ));
+        assert!(matches!(
+            runtime
+                .invoke_tool("probe", &json!({}), &context(), host)
+                .await,
+            Err(PluginError::Stopped)
+        ));
+    }
+
+    #[tokio::test]
     async fn a_failed_handler_cannot_resume_its_completion_chain_with_the_next_host() {
         #[derive(Default)]
         struct CompletionHost {
@@ -2178,6 +2253,10 @@ mod tests {
             drops_earlier_reasoning: ModelAnswer {
                 answer: false,
                 why: "This model's settings say so.".into(),
+            },
+            reads_images: ModelAnswer {
+                answer: true,
+                why: "The default for its provider's protocol.".into(),
             },
         };
         let read = runtime

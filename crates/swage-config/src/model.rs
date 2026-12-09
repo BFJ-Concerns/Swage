@@ -184,6 +184,41 @@ impl ProviderEndpointConfig {
 }
 
 impl Protocol {
+    /// Whether this protocol's adapter can put an image on its provider's
+    /// wire at all: the ceiling on what any model it serves may be set to
+    /// read.
+    pub fn carries_images(&self) -> bool {
+        self.reads_images().0
+    }
+
+    /// Whether a model this protocol serves reads images when the model
+    /// sets nothing, and what that rests on: every adapter that can carry
+    /// an image assumes its model reads one, and a text-only model behind
+    /// such an adapter says so in its own setting.
+    pub fn reads_images(&self) -> (bool, &'static str) {
+        match self {
+            Self::OpenAi => (
+                true,
+                "the Chat Completions adapter carries images as image_url parts",
+            ),
+            Self::OpenAiResponses => (
+                true,
+                "the Responses adapter carries images as input_image parts",
+            ),
+            Self::Anthropic => (true, "the Messages adapter carries images as image blocks"),
+            Self::Google => (true, "the Gemini adapter carries images as inline data"),
+            Self::OpenRouter => (
+                true,
+                "the OpenRouter adapter carries images as image_url parts",
+            ),
+            Self::Codex => (false, "Swage's Codex integration sends text only"),
+            Self::Plugin => (
+                false,
+                "a plugin's adapter declares no way to carry an image",
+            ),
+        }
+    }
+
     /// Whether Swage can send this protocol's earlier reasoning back.
     pub fn supports_reasoning_replay(&self) -> bool {
         match self {
@@ -309,8 +344,8 @@ pub fn resolve_provider_route<'a>(
 use swage_protocol::plugin::isolate::{ModelAnswer, SessionModel};
 
 impl ProviderRoute<'_> {
-    /// The route's model as `swage.model()` answers it: its catalogue name
-    /// and what is known of how it takes reasoning.
+    /// The route's model as `swage.model()` answers it: its catalogue name,
+    /// what is known of how it takes reasoning, and whether it reads images.
     pub fn session_model(&self) -> SessionModel {
         SessionModel {
             model: self.model_key.to_owned(),
@@ -322,6 +357,7 @@ impl ProviderRoute<'_> {
                 .model
                 .drops_earlier_reasoning(&self.endpoint.protocol)
                 .into(),
+            reads_images: self.model.reads_images(&self.endpoint.protocol),
         }
     }
 }
@@ -345,6 +381,24 @@ impl ModelEndpointConfig {
             self.capabilities.drops_earlier_reasoning,
             protocol.drops_earlier_reasoning(),
         )
+    }
+
+    /// Whether this model reads images when `protocol` serves it: the
+    /// model's own setting, or, where it sets none, the protocol's default.
+    /// Over an adapter that cannot carry images the answer is no, whatever
+    /// the model's setting says.
+    pub fn reads_images(&self, protocol: &Protocol) -> ModelAnswer {
+        let default = protocol.reads_images();
+        if !protocol.carries_images() {
+            return ModelAnswer {
+                answer: false,
+                why: format!(
+                    "Its provider's protocol cannot carry images: {}.",
+                    default.1
+                ),
+            };
+        }
+        settled(self.capabilities.reads_images, default).into()
     }
 }
 
@@ -1148,6 +1202,56 @@ mod tests {
         }
     }
 
+    /// Unset, a model reads images wherever its protocol's adapter can carry
+    /// them; its own setting stands there, and over an adapter that cannot
+    /// carry images the answer is no whatever the setting says.
+    #[test]
+    fn image_reading_defaults_to_the_adapter_and_cannot_exceed_it() {
+        let unset = ModelEndpointConfig::default();
+        for (protocol, reads) in [
+            (Protocol::OpenAi, true),
+            (Protocol::OpenAiResponses, true),
+            (Protocol::Anthropic, true),
+            (Protocol::Google, true),
+            (Protocol::OpenRouter, true),
+            (Protocol::Codex, false),
+            (Protocol::Plugin, false),
+        ] {
+            assert_eq!(protocol.carries_images(), reads, "{protocol:?}");
+            let answer = unset.reads_images(&protocol);
+            assert_eq!(answer.answer, reads, "{protocol:?}");
+        }
+        let unset_answer = unset.reads_images(&Protocol::OpenAi);
+        assert!(
+            unset_answer
+                .why
+                .starts_with("The default for its provider's protocol: "),
+            "{}",
+            unset_answer.why
+        );
+
+        let set = |reads| ModelEndpointConfig {
+            capabilities: ModelCapabilitiesConfig {
+                reads_images: Some(reads),
+                ..ModelCapabilitiesConfig::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let text_only = set(false).reads_images(&Protocol::OpenAi);
+        assert!(!text_only.answer);
+        assert_eq!(text_only.why, "This model's settings say so.");
+
+        let beyond_the_adapter = set(true).reads_images(&Protocol::Plugin);
+        assert!(!beyond_the_adapter.answer);
+        assert!(
+            beyond_the_adapter
+                .why
+                .starts_with("Its provider's protocol cannot carry images: "),
+            "{}",
+            beyond_the_adapter.why
+        );
+    }
+
     /// A session's model is named by its catalogue key and answered from
     /// its provider's protocol; a session whose model names no configured
     /// provider has none to read.
@@ -1163,6 +1267,7 @@ mod tests {
         assert_eq!(model.model, "house");
         assert!(!model.accepts_supplied_reasoning.answer);
         assert!(!model.drops_earlier_reasoning.answer);
+        assert!(model.reads_images.answer);
 
         let mut unrouted = config.clone();
         unrouted.providers.entries.clear();
@@ -1723,6 +1828,7 @@ timeout_policy = "reject"
             shell_timeout_secs: 60,
             python_execute: PythonExecuteToolConfig::default(),
             max_output_bytes: 50_000,
+            recent_result_images: Some(1),
             search: None,
             browser: BrowserToolConfig::default(),
             permissions: ToolPermissionConfig {

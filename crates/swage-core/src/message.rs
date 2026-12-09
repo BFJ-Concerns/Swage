@@ -11,6 +11,7 @@ use uuid::Uuid;
 use swage_protocol::provider::message::ProviderMessage;
 pub use swage_protocol::provider::message::{
     ContentPart, NativeReasoning, NativeReasoningFormat, Role, RoleParseError, ToolReplayPart,
+    ToolResultImage,
 };
 
 /// A conversation message, with constructors for valid content and tool replay.
@@ -286,6 +287,48 @@ impl ChatMessage {
 
     pub fn tool_replay(&self) -> Option<&[ToolReplayPart]> {
         self.0.tool_replay.as_deref()
+    }
+
+    /// This message's content, open to change.
+    pub(crate) fn content_mut(&mut self) -> &mut Vec<ContentPart> {
+        &mut self.0.content
+    }
+
+    /// The images this message's tool results carry, oldest first, open to
+    /// change.
+    pub(crate) fn result_images_mut(
+        &mut self,
+    ) -> impl DoubleEndedIterator<Item = &mut swage_protocol::provider::message::ToolResultImage>
+    {
+        self.0
+            .tool_replay
+            .iter_mut()
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolResult { images, .. } => Some(images),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    /// The images of the result of tool call `call_id`, where this message
+    /// carries that result.
+    pub(crate) fn result_images_of_mut(
+        &mut self,
+        call_id: &str,
+    ) -> Option<&mut Vec<swage_protocol::provider::message::ToolResultImage>> {
+        self.0
+            .tool_replay
+            .iter_mut()
+            .flatten()
+            .find_map(|part| match part {
+                ToolReplayPart::ToolResult {
+                    call_id: answered,
+                    images,
+                    ..
+                } if answered == call_id => Some(images),
+                _ => None,
+            })
     }
 
     /// The reasoning that led to this message, as its provider returned it.

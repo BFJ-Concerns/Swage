@@ -10,7 +10,9 @@
 
 use std::path::Path;
 
-use swage_protocol::client::plugin::{PluginInstallEnablement, PluginListResponse, PluginSummary};
+use swage_protocol::client::plugin::{
+    PluginInstallEnablement, PluginListResponse, PluginProvenance, PluginSummary,
+};
 use swage_protocol::client::turn_graph::DeclaredPlacement;
 use uuid::Uuid;
 
@@ -54,12 +56,16 @@ pub async fn install(
         PluginInstallEnablement::Unchanged => None,
     };
     let reserved = super::built_in_tool_names(state);
-    let installed = state.plugins.install(source, &reserved, session_id).await?;
+    let installing = state.plugins.install_lock.lock().await;
+    let installed = state
+        .plugins
+        .install_from(source, &reserved, session_id, PluginProvenance::Installed)
+        .await?;
     let summary = match scope {
         None => installed,
         Some(topic_id) => state
             .plugins
-            .set_enablement(&installed.name, topic_id, true, session_id)
+            .set_enablement_locked(&installed.name, topic_id, true, session_id)
             .await
             .map_err(|error| {
                 PluginServiceError::Incomplete(format!(
@@ -70,6 +76,7 @@ pub async fn install(
                 ))
             })?,
     };
+    drop(installing);
     Ok(with_placements(state, summary).await)
 }
 
@@ -83,6 +90,9 @@ pub async fn set_enablement(
     session_id: Option<Uuid>,
 ) -> Result<PluginSummary, PluginServiceError> {
     if let Some(topic_id) = topic_id {
+        if !state.plugins.read().contains_key(name) {
+            return Err(PluginServiceError::NotFound(name.to_owned()));
+        }
         require_topic(state, topic_id).await?;
     }
     let summary = state

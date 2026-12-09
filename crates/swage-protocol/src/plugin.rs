@@ -219,6 +219,8 @@ pub enum PluginProcessStopReason {
     GatewayStopping,
     /// A newer revision of the plugin was installed.
     Superseded,
+    /// The plugin was removed from the installation.
+    Removed,
     /// The session's turns now place processes under another boundary — a
     /// sandbox switched on or off, or a different filesystem policy — so
     /// the process is started again under the new one.

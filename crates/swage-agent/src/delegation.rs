@@ -941,6 +941,7 @@ mod tests {
                 call_id: "fetch".into(),
                 content: "Fetched page".into(),
                 is_error: false,
+                images: Vec::new(),
             }],
         );
         let history = build_delegated_history(&[tool_result], "Read the page");
@@ -1044,29 +1045,28 @@ mod tests {
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
 
-        let result = executor
-            .execute_delegation(
-                &delegate_message,
-                None,
-                None,
-                topic.id,
-                config,
-                swage_config::ContextTransferConfig::default(),
-                None,
-                serde_json::json!({}),
-                swage_storage::SessionRuntime {
-                    dispatch_bounds: swage_storage::SessionDispatchBounds::default()
-                        .for_child("agent-a"),
-                    ..Default::default()
-                },
-                tokio_util::sync::CancellationToken::new(),
-                Some(started_tx),
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("a child that cannot be built still answers with its Result");
+        let result = Box::pin(executor.execute_delegation(
+            &delegate_message,
+            None,
+            None,
+            topic.id,
+            config,
+            swage_config::ContextTransferConfig::default(),
+            None,
+            serde_json::json!({}),
+            swage_storage::SessionRuntime {
+                dispatch_bounds:
+                    swage_storage::SessionDispatchBounds::default().for_child("agent-a"),
+                ..Default::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+            Some(started_tx),
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("a child that cannot be built still answers with its Result");
         let error = result.payload["error"]
             .as_str()
             .expect("the Result carries the construction failure")
@@ -1173,31 +1173,30 @@ mod tests {
         };
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
 
-        let result = executor
-            .execute_delegation(
-                &delegate_message,
-                None,
-                None,
-                topic.id,
-                config,
-                swage_config::ContextTransferConfig::default(),
-                None,
-                serde_json::json!({}),
-                swage_storage::SessionRuntime {
-                    dispatch_bounds: swage_storage::SessionDispatchBounds {
-                        agent_ids: vec!["agent-a".into()],
-                        ..Default::default()
-                    },
+        let result = Box::pin(executor.execute_delegation(
+            &delegate_message,
+            None,
+            None,
+            topic.id,
+            config,
+            swage_config::ContextTransferConfig::default(),
+            None,
+            serde_json::json!({}),
+            swage_storage::SessionRuntime {
+                dispatch_bounds: swage_storage::SessionDispatchBounds {
+                    agent_ids: vec!["agent-a".into()],
                     ..Default::default()
                 },
-                tokio_util::sync::CancellationToken::new(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("a failed child still answers with its Result");
+                ..Default::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("a failed child still answers with its Result");
         let error = result.payload["error"]
             .as_str()
             .expect("the Result carries the failure")
@@ -1263,29 +1262,28 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
         };
-        let result = executor
-            .execute_delegation(
-                &delegate_message,
-                None,
-                None,
-                topic.id,
-                AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]),
-                swage_config::ContextTransferConfig::default(),
-                None,
-                serde_json::json!({}),
-                swage_storage::SessionRuntime {
-                    dispatch_bounds: swage_storage::SessionDispatchBounds::default()
-                        .for_child("agent-a"),
-                    ..Default::default()
-                },
-                tokio_util::sync::CancellationToken::new(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("an unrecorded delegated task answers with its failure");
+        let result = Box::pin(executor.execute_delegation(
+            &delegate_message,
+            None,
+            None,
+            topic.id,
+            AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]),
+            swage_config::ContextTransferConfig::default(),
+            None,
+            serde_json::json!({}),
+            swage_storage::SessionRuntime {
+                dispatch_bounds:
+                    swage_storage::SessionDispatchBounds::default().for_child("agent-a"),
+                ..Default::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("an unrecorded delegated task answers with its failure");
         let error = result.payload["error"]
             .as_str()
             .expect("the Result carries the failure");

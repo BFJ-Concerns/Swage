@@ -70,9 +70,11 @@ impl Tool for BrowserNavigateTool {
          tools take. The result also gives the page's `url` and `title`. An outline too long \
          to return whole is cut, and `full_snapshot` then names a file holding all of it, \
          which `file_read` opens. The browser keeps its logins from one session to the next, \
-         so a site the operator has signed in to opens signed in. Only what an outline can \
-         say is seen: what an image shows, and anything drawn on a canvas, is not. For a \
-         page that needs no login, script or interaction, `url_fetch` is lighter."
+         so a site the operator has signed in to opens signed in. A snapshot says only what \
+         an outline can: what an image shows, and anything drawn on a canvas, is not in it. \
+         The tools that act on a page can also return a screenshot of it under `images`, \
+         naming the file it is saved in. For a page that needs no login, script or \
+         interaction, `url_fetch` is lighter."
     }
 
     fn parameters(&self) -> Value {
@@ -726,14 +728,19 @@ fn observation_json(
     screenshot: Option<String>,
     _kind: BrowserActionKind,
 ) -> Value {
-    json!({
+    let mut result = json!({
         "output": observation.output,
         "url": observation.url,
         "title": observation.title,
         "snapshot": observation.snapshot_seq,
         "full_snapshot": full_snapshot,
-        "screenshot": screenshot,
-    })
+    });
+    // The screenshot travels as the result's image, which a model that
+    // reads images is shown (`swage_tool::result_images`).
+    if let Some(path) = screenshot {
+        result[swage_tool::result_images::RESULT_IMAGES_FIELD] = json!([{ "path": path }]);
+    }
+    result
 }
 
 fn ref_schema() -> Value {
@@ -784,6 +791,37 @@ mod tests {
 
     use super::*;
     use crate::tool_executor::GatewayToolContext;
+
+    /// A screenshot taken after an action travels as the result's image,
+    /// named by the file it is saved in, so a model that reads images is
+    /// shown it; a result with none lists no images.
+    #[test]
+    fn a_screenshot_is_returned_as_the_results_image() {
+        let observation = || BrowserObservation {
+            output: "page".into(),
+            url: "https://example.test/".into(),
+            title: "Example".into(),
+            snapshot_seq: 1,
+            full_snapshot: None,
+            refs: Default::default(),
+        };
+        let shot = observation_json(
+            observation(),
+            None,
+            Some("/out/shot.png".into()),
+            BrowserActionKind::Action,
+        );
+        assert_eq!(
+            shot[swage_tool::result_images::RESULT_IMAGES_FIELD],
+            json!([{"path": "/out/shot.png"}])
+        );
+        assert!(shot.get("screenshot").is_none(), "{shot}");
+        let none = observation_json(observation(), None, None, BrowserActionKind::Action);
+        assert!(
+            none.get(swage_tool::result_images::RESULT_IMAGES_FIELD)
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn scroll_with_an_empty_ref_is_refused_before_browser_work() {

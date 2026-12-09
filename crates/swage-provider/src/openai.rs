@@ -466,7 +466,7 @@ impl OpenAiProvider {
     /// it, unless the model is set to have none sent back, or the reasoning
     /// a step supplied where the model accepts it.
     fn wire_messages(&self, messages: &[ChatMessage], model: &str) -> Vec<OpenAiMessage> {
-        let messages = self.config.with_accepted_reasoning(messages);
+        let messages = self.config.messages_for_model(messages);
         Self::convert_messages(&messages, &|kept| {
             self.config
                 .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
@@ -621,7 +621,7 @@ impl OpenAiProvider {
                 }])
             }
             Role::User => {
-                let tool_result_messages: Vec<OpenAiMessage> = replay
+                let mut tool_result_messages: Vec<OpenAiMessage> = replay
                     .iter()
                     .filter_map(|part| match part {
                         ToolReplayPart::ToolResult {
@@ -641,11 +641,52 @@ impl OpenAiProvider {
                 if tool_result_messages.is_empty() {
                     None
                 } else {
+                    tool_result_messages.extend(Self::tool_result_images_message(replay));
                     Some(tool_result_messages)
                 }
             }
             Role::System | Role::Tool => None,
         }
+    }
+
+    /// The images a round's tool results carry, as one user message after
+    /// the round's tool messages. A Chat Completions tool message carries
+    /// text only, so the images follow in the message the providers behind
+    /// this adapter read images in, each result's images introduced by the
+    /// call they answer; `None` where no result carries an image.
+    fn tool_result_images_message(replay: &[ToolReplayPart]) -> Option<OpenAiMessage> {
+        let mut parts = Vec::new();
+        for part in replay {
+            let ToolReplayPart::ToolResult {
+                call_id, images, ..
+            } = part
+            else {
+                continue;
+            };
+            let urls: Vec<String> = images
+                .iter()
+                .filter_map(swage_core::ToolResultImage::data_url)
+                .collect();
+            if urls.is_empty() {
+                continue;
+            }
+            parts.push(OpenAiContentPart::Text {
+                text: format!(
+                    "Images returned by tool call {call_id}, in the order its result lists them:"
+                ),
+            });
+            parts.extend(urls.into_iter().map(|url| OpenAiContentPart::ImageUrl {
+                image_url: OpenAiImageUrl { url },
+            }));
+        }
+        (!parts.is_empty()).then(|| OpenAiMessage {
+            role: "user".to_string(),
+            content: Some(OpenAiContent::Parts(parts)),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning: ChatReasoning::default(),
+        })
     }
 
     /// Build the request body for a text-only completion.
@@ -1344,13 +1385,16 @@ mod tests {
         );
     }
 
+    /// An image attached to a message reaches a model that reads images,
+    /// and a model that reads none is told one was attached instead.
     #[test]
     fn a_request_carrying_an_image_puts_it_on_the_wire_body() {
-        let provider = OpenAiProvider::from_config(ProviderConfig::new(
-            "https://api.openai.com/v1",
-            "key",
-            "gpt-4o",
-        ));
+        let provider = |reads_images| {
+            OpenAiProvider::from_config(
+                ProviderConfig::new("https://api.openai.com/v1", "key", "gpt-4o")
+                    .with_images_read(reads_images),
+            )
+        };
         let request = CompletionRequest {
             messages: vec![ChatMessage::new_parts(
                 Role::User,
@@ -1371,11 +1415,22 @@ mod tests {
             metadata: None,
             tool_definitions: vec![],
         };
-        let body = serde_json::to_value(provider.build_request(&request, false))
+        let body = serde_json::to_value(provider(true).build_request(&request, false))
             .expect("serialise request body");
         assert_eq!(
             body["messages"][0]["content"][1]["image_url"]["url"],
             "data:image/png;base64,AAAA"
+        );
+
+        let body = serde_json::to_value(provider(false).build_request(&request, false))
+            .expect("serialise request body");
+        let content = body["messages"][0]["content"]
+            .as_str()
+            .expect("text content");
+        assert!(content.starts_with("Describe it"), "{content}");
+        assert!(
+            content.ends_with(swage_core::model_images::IMAGE_NOT_SENT),
+            "{content}"
         );
     }
 
@@ -1676,6 +1731,89 @@ mod tests {
             model: model.into(),
             item,
         }
+    }
+
+    /// A tool message carries text only, so the image a result carries
+    /// follows the round's tool messages in a user message, introduced by
+    /// the call it answers; a model that reads no images is sent none.
+    #[test]
+    fn a_tool_result_image_follows_the_tool_messages_in_a_user_message() {
+        use crate::test_support::{RESULT_IMAGE, tool_result_image_body};
+        let read = tool_result_image_body(OpenAiProvider::from_config, true);
+        let messages = read["messages"].as_array().expect("messages");
+        assert_eq!(messages[2]["role"], "tool");
+        assert!(messages[2]["content"].is_string());
+        assert_eq!(messages[3]["role"], "user");
+        assert_eq!(
+            messages[3]["content"],
+            serde_json::json!([
+                { "type": "text", "text": "Images returned by tool call call-1, in the order its result lists them:" },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{RESULT_IMAGE}") } },
+            ])
+        );
+        assert_eq!(messages.len(), 4);
+        let unread = tool_result_image_body(OpenAiProvider::from_config, false);
+        assert_eq!(unread["messages"].as_array().expect("messages").len(), 3);
+        assert!(!unread.to_string().contains(RESULT_IMAGE));
+    }
+
+    /// The images of a round with several calls follow all of its tool
+    /// messages in one user message, each call's introduced by its id.
+    #[test]
+    fn sibling_calls_images_follow_every_tool_message() {
+        let image = |path: &str, data: &str| swage_core::ToolResultImage {
+            path: path.into(),
+            media_type: "image/png".into(),
+            width: Some(10),
+            height: Some(10),
+            data: Some(data.into()),
+        };
+        let call = |id: &str| swage_core::ToolCall {
+            call_id: id.into(),
+            name: "browser_click".into(),
+            arguments: serde_json::json!({}),
+        };
+        let result = |id: &str| swage_core::ToolResult {
+            call_id: id.into(),
+            content: "{}".into(),
+            is_error: false,
+        };
+        let mut messages = vec![ChatMessage::new(Role::User, "Click both.")];
+        messages.extend(swage_core::build_tool_round_messages(
+            &[call("call-1"), call("call-2")],
+            &[result("call-1"), result("call-2")],
+            "",
+        ));
+        let results = messages
+            .pop()
+            .expect("results")
+            .with_result_images("call-1", vec![image("/out/one.png", "b25l")])
+            .with_result_images("call-2", vec![image("/out/two.png", "dHdv")]);
+        messages.push(results);
+        let request = CompletionRequest {
+            messages,
+            ..crate::test_support::empty_completion_request()
+        };
+        let body = OpenAiProvider::from_config(
+            crate::test_support::local_provider_config().with_images_read(true),
+        )
+        .provider_request_snapshot(&request, false)["body"]
+            .clone();
+        let messages = body["messages"].as_array().expect("messages");
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "user"]);
+        assert_eq!(
+            messages[4]["content"],
+            serde_json::json!([
+                { "type": "text", "text": "Images returned by tool call call-1, in the order its result lists them:" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,b25l" } },
+                { "type": "text", "text": "Images returned by tool call call-2, in the order its result lists them:" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,dHdv" } },
+            ])
+        );
     }
 
     /// Reasoning a step supplied goes on its assistant message in

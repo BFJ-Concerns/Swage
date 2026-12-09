@@ -191,6 +191,8 @@ pub(crate) fn build_agent_config_with_workspace(
     if let Some(schema) = output_schema_override.or_else(|| config.output.schema.clone()) {
         agent_config = agent_config.with_output_schema(schema, config.output.max_retries);
     }
+    agent_config.recent_result_images = turn_recent_result_images(config, None);
+    agent_config.reads_images = turn_reads_images(config);
     if let Some(model) = config.models.default_model() {
         agent_config.reasoning_replay = turn_reasoning_replay(config, model, None);
         if let Some(preset_id) = model.generation_preset.as_deref()
@@ -225,6 +227,46 @@ pub(crate) fn turn_reasoning_replay(
         .map_or(swage_core::ReasoningReplay::Off, |provider| {
             model.reasoning_replay(&provider.protocol, drawn)
         })
+}
+
+/// Whether a session's draw can decide how many tool-result images a turn
+/// `config` runs sends: its model reads images and no count is configured.
+pub(crate) fn recent_result_images_drawn(config: &swage_config::ResolvedConfig) -> bool {
+    reads_images(config) && config.runtime.tools.recent_result_images.is_none()
+}
+
+fn reads_images(config: &swage_config::ResolvedConfig) -> bool {
+    config
+        .session_model()
+        .is_some_and(|model| model.reads_images.answer)
+}
+
+/// Whether a turn `config` runs sends its model images: false only where
+/// the routed model answers that it reads none. With no routed model the
+/// adapter alone decides what it sends.
+pub(crate) fn turn_reads_images(config: &swage_config::ResolvedConfig) -> bool {
+    config
+        .session_model()
+        .is_none_or(|model| model.reads_images.answer)
+}
+
+/// How many of the most recent tool-result images a turn `config` runs
+/// sends its model as images: none where the model reads no images; else the
+/// configured count; where none is configured, the count a session's draw
+/// names (`drawn`); otherwise the authored count.
+pub(crate) fn turn_recent_result_images(
+    config: &swage_config::ResolvedConfig,
+    drawn: Option<u32>,
+) -> u32 {
+    if !reads_images(config) {
+        return 0;
+    }
+    config
+        .runtime
+        .tools
+        .recent_result_images
+        .or(drawn)
+        .unwrap_or(swage_core::AUTHORED_RECENT_RESULT_IMAGES)
 }
 
 /// `config` with the short-replies answer a session drew given to every
@@ -908,6 +950,55 @@ pub(super) fn ensure_selected_model_available(
 mod tests {
     use super::*;
     use swage_config::RESERVED_WORKFLOW_AGENT_ID;
+
+    /// A model that reads no images is sent none; otherwise a configured
+    /// count wins over a draw, a draw over the authored count.
+    #[test]
+    fn recent_result_images_follow_the_model_then_the_setting_then_a_draw() {
+        let config = |reads_images, configured| {
+            let mut config = swage_config::ResolvedConfig::default();
+            config.providers.entries.insert(
+                "house".into(),
+                swage_config::ProviderEndpointConfig {
+                    protocol: swage_config::Protocol::Anthropic,
+                    ..Default::default()
+                },
+            );
+            config.models.default = "m".into();
+            config.models.entries.insert(
+                "m".into(),
+                swage_config::ModelEndpointConfig {
+                    provider_id: "house".into(),
+                    model_id: "m".into(),
+                    capabilities: swage_config::ModelCapabilitiesConfig {
+                        reads_images,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            config.runtime.tools.recent_result_images = configured;
+            config
+        };
+        assert_eq!(
+            turn_recent_result_images(&config(None, None), None),
+            swage_core::AUTHORED_RECENT_RESULT_IMAGES
+        );
+        assert_eq!(turn_recent_result_images(&config(None, None), Some(1)), 1);
+        assert_eq!(
+            turn_recent_result_images(&config(None, Some(5)), Some(1)),
+            5
+        );
+        assert_eq!(
+            turn_recent_result_images(&config(Some(false), Some(5)), Some(1)),
+            0
+        );
+        assert_eq!(
+            turn_recent_result_images(&swage_config::ResolvedConfig::default(), None),
+            0,
+            "a turn with no routed model is sent no images"
+        );
+    }
 
     /// A model's own setting decides how far its reasoning is sent back,
     /// whatever a session's draw names; a draw decides only for a model that

@@ -577,11 +577,14 @@ impl ThreadStore for SqliteStorage {
                             .is_some_and(|ended_at| ended_at <= source_created_at);
                     // A reply anchors what the turn kept on it. A reply-less
                     // turn's ending can also be kept if it predates the cut.
-                    let keeps_turn_outcome = turn_ids_with_assistant_messages
-                        .contains(original_turn_id.as_str())
-                        || ended_before_branch_point;
-                    // Step failure notices sit on the reply they were raised
-                    // for, so a cut that leaves the reply behind leaves them too.
+                    let keeps_turn_outcome = recorded_state != TurnState::RequestOnly
+                        && (turn_ids_with_assistant_messages.contains(original_turn_id.as_str())
+                            || ended_before_branch_point);
+                    let child_state = if keeps_turn_outcome {
+                        recorded_state
+                    } else {
+                        TurnState::RequestOnly
+                    };
                     let step_failure_notices = if keeps_turn_outcome {
                         step_failure_notices
                     } else {
@@ -599,16 +602,16 @@ impl ThreadStore for SqliteStorage {
                             agent_id,
                             user_input,
                             inbound_audit,
-                            assistant_response,
-                            input_tokens,
-                            output_tokens,
-                            state,
+                            assistant_response.filter(|_| keeps_turn_outcome),
+                            input_tokens.filter(|_| keeps_turn_outcome),
+                            output_tokens.filter(|_| keeps_turn_outcome),
+                            child_state.to_string(),
                             created_at,
-                            completed_at,
-                            cost_microcents,
-                            structured_output,
-                            parent_turn_id,
-                            failure_message,
+                            completed_at.filter(|_| keeps_turn_outcome),
+                            cost_microcents.filter(|_| keeps_turn_outcome),
+                            structured_output.filter(|_| keeps_turn_outcome),
+                            parent_turn_id.filter(|_| keeps_turn_outcome),
+                            failure_message.filter(|_| keeps_turn_outcome),
                             step_failure_notices,
                         ],
                     )?;
@@ -1241,7 +1244,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_branch_that_keeps_only_a_turns_request_keeps_its_compaction() {
+    async fn a_branch_at_a_request_keeps_compaction_without_the_turn_outcome() {
         let (storage, _, session_id) = make_session().await;
         let parent = ThreadStore::create(&storage, new_thread(session_id))
             .await
@@ -1250,7 +1253,7 @@ mod tests {
             .create_turn(NewTurn {
                 thread_id: parent.id,
                 agent_id: "agent-1".into(),
-                state: TurnState::Completed,
+                state: TurnState::Processing,
                 user_input: Some("ask".into()),
                 parent_turn_id: None,
             })
@@ -1295,10 +1298,49 @@ mod tests {
         .await
         .unwrap();
 
+        storage.update_response(turn.id, "answer").await.unwrap();
+        storage.update_tokens(turn.id, 8, 4).await.unwrap();
+        storage.update_cost(turn.id, 50).await.unwrap();
+        storage
+            .update_structured_output(turn.id, &serde_json::json!({"answer": true}))
+            .await
+            .unwrap();
+        storage
+            .record_turn_failure_message(turn.id, "the provider's stream broke")
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Failed)
+            .await
+            .unwrap();
+
         let branch = storage
             .create_branch(parent.id, request.id, false)
             .await
             .unwrap();
+        let messages = storage
+            .list_messages_by_thread(branch.child_thread_id)
+            .await
+            .unwrap();
+        let [message] = messages.as_slice() else {
+            panic!("the branch should hold only the request");
+        };
+        assert_eq!(message.content, "ask");
+        let copied = storage
+            .get_turn(message.turn_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied.state, TurnState::RequestOnly);
+        assert_eq!(copied.user_input.as_deref(), Some("ask"));
+        assert!(copied.assistant_response.is_none());
+        assert!(copied.failure_message.is_none());
+        assert!(copied.completed_at.is_none());
+        assert!(copied.input_tokens.is_none());
+        assert!(copied.output_tokens.is_none());
+        assert!(copied.cost_microcents.is_none());
+        assert!(copied.structured_output.is_none());
+
         let position = storage
             .conversation_position(branch.child_thread_id, None, None)
             .await

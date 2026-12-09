@@ -556,8 +556,9 @@ fn estimated_tokens(messages: &[ChatMessage]) -> usize {
             message.reasoning_token_estimate() + message.supplied_reasoning_token_estimate()
         })
         .sum();
+    let images: usize = messages.iter().map(ChatMessage::image_token_estimate).sum();
 
-    character_count / 4 + reasoning
+    character_count / 4 + reasoning + images
 }
 
 fn compaction_record(

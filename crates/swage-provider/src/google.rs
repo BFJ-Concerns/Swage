@@ -268,6 +268,17 @@ struct GeminiFunctionResponse {
     id: Option<String>,
     name: String,
     response: serde_json::Value,
+    /// Images the function's result carries, as the multimodal function
+    /// responses of the Gemini API take them: inline data beside `response`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<GeminiFunctionResponsePart>,
+}
+
+/// One image within a function response.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct GeminiFunctionResponsePart {
+    inline_data: GeminiBlob,
 }
 
 /// Generation configuration (temperature, max tokens, stop sequences).
@@ -731,7 +742,10 @@ impl GoogleProvider {
                     }]
                 }
                 ToolReplayPart::ToolResult {
-                    call_id, content, ..
+                    call_id,
+                    content,
+                    images,
+                    ..
                 } => vec![GeminiPart {
                     text: None,
                     inline_data: None,
@@ -745,6 +759,17 @@ impl GoogleProvider {
                             .unwrap_or(call_id)
                             .to_owned(),
                         response: serde_json::json!({ "result": content }),
+                        parts: images
+                            .iter()
+                            .filter_map(|image| {
+                                Some(GeminiFunctionResponsePart {
+                                    inline_data: GeminiBlob {
+                                        mime_type: image.media_type.clone(),
+                                        data: image.data.clone()?,
+                                    },
+                                })
+                            })
+                            .collect(),
                     }),
                     thought_signature: None,
                     thought: None,
@@ -793,7 +818,7 @@ impl GoogleProvider {
 
     /// Build the request body for a text-only completion.
     fn build_request(&self, request: &CompletionRequest) -> GenerateContentRequest {
-        let messages = self.config.with_accepted_reasoning(&request.messages);
+        let messages = self.config.messages_for_model(&request.messages);
         let (system_instruction, remaining) = Self::extract_system(&messages);
         let contents = self.wire_contents(
             &remaining,
@@ -860,7 +885,7 @@ impl GoogleProvider {
 
     /// Build the request body for a tool-calling completion.
     fn build_tool_request(&self, request: &ToolCompletionRequest) -> GenerateContentRequest {
-        let messages = self.config.with_accepted_reasoning(&request.messages);
+        let messages = self.config.messages_for_model(&request.messages);
         let (system_instruction, remaining) = Self::extract_system(&messages);
         let contents = self.wire_contents(
             &remaining,
@@ -2210,6 +2235,29 @@ mod tests {
                 {"text": "Last part.", "thoughtSignature": "sig-last"},
             ])
         );
+    }
+
+    /// The image a tool result carries goes inside its function response as
+    /// inline data, for a model that reads images; for one that reads none
+    /// the response carries the result's text alone.
+    #[test]
+    fn a_tool_result_image_goes_inside_the_function_response() {
+        use crate::test_support::{RESULT_IMAGE, tool_result_image_body};
+        let read = tool_result_image_body(GoogleProvider::from_config, true);
+        let response = read["contents"]
+            .as_array()
+            .expect("contents")
+            .iter()
+            .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
+            .find_map(|part| part.get("functionResponse").cloned())
+            .expect("the call's response");
+        assert_eq!(
+            response["parts"],
+            serde_json::json!([{ "inlineData": { "mimeType": "image/png", "data": RESULT_IMAGE } }])
+        );
+        assert!(response["response"]["result"].is_string());
+        let unread = tool_result_image_body(GoogleProvider::from_config, false);
+        assert!(!unread.to_string().contains(RESULT_IMAGE));
     }
 
     /// Reasoning a step supplied opens the model's turn as a thought part

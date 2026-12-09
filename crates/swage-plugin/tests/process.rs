@@ -483,3 +483,58 @@ async fn a_command_that_cannot_run_fails_the_start_with_the_reason() {
         .expect_err("refused");
     assert!(matches!(error, PluginError::Process(_)), "{error}");
 }
+
+#[tokio::test]
+async fn closing_a_keeper_waits_for_an_in_progress_start_and_stops_it() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    use swage_plugin::{Held, ProcessKeeper};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct StartingProcess(Mutex<Option<PluginProcessStopReason>>);
+
+    #[async_trait]
+    impl Held for StartingProcess {
+        async fn stop(&self, reason: PluginProcessStopReason) {
+            *self.0.lock().unwrap() = Some(reason);
+        }
+    }
+
+    let keeper = Arc::new(ProcessKeeper::new(Duration::from_secs(60)));
+    let process = Arc::new(StartingProcess::default());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let start = tokio::spawn({
+        let (keeper, process, entered, release) = (
+            keeper.clone(),
+            process.clone(),
+            entered.clone(),
+            release.clone(),
+        );
+        async move {
+            keeper
+                .get_or_start(
+                    "session",
+                    || async {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(process)
+                    },
+                    || PluginError::Stopped,
+                )
+                .await
+        }
+    });
+    entered.notified().await;
+    let close = keeper.stop_all(PluginProcessStopReason::Removed);
+    tokio::pin!(close);
+    assert!(poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx).is_pending())).await);
+    release.notify_one();
+    assert_eq!(close.await, ["session"]);
+    assert!(matches!(start.await.unwrap(), Err(PluginError::Stopped)));
+    assert_eq!(
+        *process.0.lock().unwrap(),
+        Some(PluginProcessStopReason::Removed)
+    );
+}

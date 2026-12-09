@@ -45,7 +45,7 @@ fn parse_json(s: &str) -> rusqlite::Result<serde_json::Value> {
 }
 
 const REVISION_COLUMNS: &str = "id, plugin_name, revision, version, description, manifest, \
-     installed_from, install_dir, installed_at, active, provenance";
+     installed_from, install_dir, installed_at, active, provenance, removed";
 
 fn row_to_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginRevisionRecord> {
     let id: String = row.get(0)?;
@@ -71,6 +71,7 @@ fn row_to_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginRevisionRe
         install_dir: row.get(7)?,
         installed_at: parse_dt(&installed_at)?,
         active: active == 1,
+        removed: row.get(11)?,
     })
 }
 
@@ -180,6 +181,73 @@ impl PluginStore for SqliteStorage {
             statement
                 .query_map([], row_to_revision)?
                 .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+    }
+
+    async fn remove_plugin(&self, name: &str, revision: u32) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            let transaction = conn.unchecked_transaction()?;
+            transaction.execute(
+                "UPDATE plugin_revisions SET active = 0 WHERE plugin_name = ?1 AND active = 1",
+                [name],
+            )?;
+            let changed = transaction.execute(
+                "UPDATE plugin_revisions SET removed = 1
+                 WHERE plugin_name = ?1 AND revision = ?2 AND removed = 0
+                   AND revision = (SELECT MAX(revision) FROM plugin_revisions WHERE plugin_name = ?1)",
+                params![name, revision],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            let prior_state = transaction.query_row(
+                "SELECT json_object(
+                    'enablement', json((
+                        SELECT json_group_array(json_object(
+                            'topic_id', NULLIF(scope, 'install'),
+                            'enabled', json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END)
+                        ) ORDER BY scope)
+                        FROM plugin_enablement WHERE plugin_name = ?1
+                    )),
+                    'settings', json((
+                        SELECT json_group_array(json_object(
+                            'section', section, 'dimension', NULLIF(dimension, ''),
+                            'key', NULLIF(target_key, ''), 'revision', revision,
+                            'values', json(setting_values)
+                        ) ORDER BY section, dimension, target_key)
+                        FROM plugin_settings WHERE plugin_name = ?1
+                    )),
+                    'secret_bindings', json((
+                        SELECT json_group_array(json_object(
+                            'revision', revision, 'name', declared_name, 'secret_id', secret_id
+                        ) ORDER BY revision, declared_name)
+                        FROM plugin_secret_grants WHERE plugin_name = ?1
+                    ))
+                )",
+                [name],
+                |row| parse_json(&row.get::<_, String>(0)?),
+            )?;
+            let mut metadata = serde_json::json!({
+                "revision": revision,
+                "source": "operator_http",
+                "prior_state": prior_state,
+                "new_state": {"enablement": [], "settings": [], "secret_bindings": []},
+            });
+            self.mask_json(&mut metadata);
+            transaction.execute("DELETE FROM plugin_enablement WHERE plugin_name = ?1", [name])?;
+            transaction.execute("DELETE FROM plugin_secret_grants WHERE plugin_name = ?1", [name])?;
+            transaction.execute("DELETE FROM plugin_settings WHERE plugin_name = ?1", [name])?;
+            super::audit::insert_audit_event(&transaction, NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "plugin".into(),
+                entity_id: name.into(),
+                event_kind: "plugin_removed".into(),
+                summary: format!("Removed plugin {name} at revision {revision}"),
+                metadata,
+            })?;
+            transaction.commit()
         })
         .await
     }

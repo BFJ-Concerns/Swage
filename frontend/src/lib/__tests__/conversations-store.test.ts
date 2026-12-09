@@ -1004,6 +1004,28 @@ describe("threads and branches", () => {
     expect(store.activeConversation?.messages.map((row) => row.content)).toEqual(["first"]);
   });
 
+  it("finishes reading the branch when a return to the main thread fails", async () => {
+    const branch = makeBranch("branch-3");
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof api.getThread>>>();
+    const root = makeRootDetail("conv-1");
+    vi.mocked(api.getConversation).mockResolvedValueOnce(root)
+      .mockRejectedValueOnce(new Error("gateway unavailable"));
+    vi.mocked(api.getThread).mockReturnValueOnce(response.promise);
+    const store = createConversationStore();
+    await store.selectConversation("conv-1");
+
+    const opening = store.openBranch!("conv-1", branch);
+    await expect(store.selectConversation("conv-1")).rejects.toThrow("gateway unavailable");
+    response.resolve({
+      id: "branch-3", session_id: "conv-1", agent_id: "gateway", state: "idle", branch,
+      messages: root.messages.map((message) => ({ ...message, content: "On the branch" })),
+    });
+    await opening;
+
+    expect(store.activeThreadId).toBe("branch-3");
+    expect(store.activeConversation?.messages.map((row) => row.content)).toEqual(["On the branch"]);
+  });
+
   it("a message appended while a branch is active belongs to that branch", async () => {
     vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
     vi.mocked(api.listBranches).mockResolvedValue([makeBranch("branch-1")]);

@@ -39,3 +39,4 @@ pub use runtime::{
     HookInvocation, HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime,
     PluginRuntimeState,
 };
+pub use swage_isolate::Termination;

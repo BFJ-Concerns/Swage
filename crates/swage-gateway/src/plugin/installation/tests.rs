@@ -392,3 +392,303 @@ async fn an_install_naming_an_unknown_topic_is_refused_before_installing() {
     );
     assert!(fixture.plugin_events().await.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn general_topic_enablement_overrides_the_install_only_for_that_topic() {
+    let fixture = fixture().await;
+    let general = fixture.storage.general_scope().await.unwrap();
+    let uri = "/api/plugins/greeter/enablement";
+    assert_eq!(
+        fixture.install(Some(json!({"scope": "unchanged"}))).await.0,
+        StatusCode::OK
+    );
+    assert!(!fixture.serves_greeting(Some(general.id)).await);
+
+    let (status, updated) = fixture
+        .request("PUT", uri, json!({"topic_id": general.id, "enabled": true}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(fixture.serves_greeting(Some(general.id)).await);
+    assert!(!fixture.serves_greeting(Some(fixture.topic)).await);
+
+    let (status, updated) = fixture.request("PUT", uri, json!({"enabled": true})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, updated) = fixture
+        .request(
+            "PUT",
+            uri,
+            json!({"topic_id": general.id, "enabled": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(!fixture.serves_greeting(Some(general.id)).await);
+    assert!(fixture.serves_greeting(Some(fixture.topic)).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_routes_report_missing_installations_in_words() {
+    let fixture = fixture().await;
+    for (method, path, request) in [
+        ("DELETE", "/api/plugins/missing", Value::Null),
+        ("GET", "/api/plugins/missing/settings/format", Value::Null),
+        (
+            "PUT",
+            "/api/plugins/missing/settings/format",
+            json!({"revision": 1, "values": {"loud": true}}),
+        ),
+        (
+            "PUT",
+            "/api/plugins/missing/enablement",
+            json!({"enabled": true, "topic_id": Uuid::new_v4()}),
+        ),
+        (
+            "PUT",
+            "/api/plugins/missing/secret-bindings",
+            json!({"action": "revoke", "revision": 1, "name": "key"}),
+        ),
+    ] {
+        let (status, body) = fixture.request(method, path, request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert_eq!(body["message"], "Plugin 'missing' is not installed.");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_plugin_clears_its_configuration_and_preserves_its_history() {
+    let fixture = fixture().await;
+    let source = fixture.package();
+    std::fs::write(
+        source.join("plugin.toml"),
+        format!(
+            "{MANIFEST}\n{}",
+            r#"
+[[secrets]]
+name = "key"
+description = "Greeting key"
+
+[[provides.settings_sections]]
+name = "format"
+label = "Format"
+[provides.settings_sections.fields.loud]
+label = "Loud"
+default = false
+[provides.settings_sections.fields.phrase]
+label = "Phrase"
+default = ""
+"#
+        ),
+    )
+    .unwrap();
+    let install = |enable| {
+        fixture.request(
+            "POST",
+            "/api/plugins",
+            json!({"source_path": source, "enable": {"scope": enable}}),
+        )
+    };
+    let (status, installed) = install("install").await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert!(fixture.serves_greeting(None).await);
+
+    let (status, topic_override) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/enablement",
+            json!({"topic_id": fixture.topic, "enabled": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{topic_override}");
+    let settings = "/api/plugins/greeter/settings/format";
+    let (status, saved) = fixture
+        .request(
+            "PUT",
+            settings,
+            json!({"revision": 1, "values": {"loud": true, "phrase": "rotated secret material"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let held_path = fixture.root.path().join("held-material");
+    std::fs::write(&held_path, "test secret").unwrap();
+    let (status, held) = fixture
+        .request(
+            "POST",
+            "/api/secrets",
+            json!({
+                "name": "Held key", "material_kind": "plugin_secret", "owner_kind": "operator",
+                "scope_kind": "plugin", "scope_id": "greeter",
+                "backend_kind": "file", "external_reference": held_path,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{held}");
+    let (status, bound) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/secret-bindings",
+            json!({
+                "action": "grant", "revision": 1, "name": "key", "secret_id": held["id"],
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    assert_eq!(bound["secrets"][0]["secret_id"], held["id"]);
+
+    let other = fixture.root.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(
+        other.join("plugin.toml"),
+        r#"
+name = "other"
+version = "1"
+description = "Other package"
+script = "plugin.js"
+[[provides.settings_sections]]
+name = "other"
+label = "Other"
+[provides.settings_sections.fields.enabled]
+label = "Enabled"
+default = true
+"#,
+    )
+    .unwrap();
+    std::fs::write(other.join("plugin.js"), "").unwrap();
+    let (status, other) = fixture
+        .request("POST", "/api/plugins", json!({"source_path": other}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+
+    // This value became a secret only after being saved as a setting.
+    std::fs::write(&held_path, "rotated secret material").unwrap();
+    let path = "/api/plugins/greeter";
+    let (status, body) = fixture.request("DELETE", path, Value::Null).await;
+    assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
+    assert!(!fixture.serves_greeting(None).await);
+    assert_eq!(
+        fixture.request("GET", "/api/plugins", Value::Null).await.1["plugins"],
+        json!([other])
+    );
+    let (status, missing) = fixture.request("DELETE", path, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert!(missing.to_string().contains("greeter"), "{missing}");
+
+    fixture.state.plugins.load().await.unwrap();
+    assert_eq!(
+        fixture.request("GET", "/api/plugins", Value::Null).await.1["plugins"],
+        json!([other])
+    );
+    let (status, audit) = fixture
+        .request(
+            "GET",
+            "/api/operator/audit-events?entity_kind=plugin&entity_id=greeter",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let events = audit["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event_kind"] == "secret_granted")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event_kind"] == "plugin_installed")
+    );
+    let removal: Vec<_> = events
+        .iter()
+        .filter(|event| event["event_kind"] == "plugin_removed")
+        .collect();
+    assert_eq!(removal.len(), 1);
+    let metadata = &removal[0]["metadata"];
+    assert_eq!(metadata["revision"], 1);
+    let prior = &metadata["prior_state"];
+    let decisions = prior["enablement"].as_array().unwrap();
+    assert_eq!(decisions.len(), 2);
+    assert!(decisions.contains(&json!({"topic_id": null, "enabled": true})));
+    assert!(decisions.contains(&json!({"topic_id": fixture.topic, "enabled": false})));
+    assert_eq!(
+        prior["settings"],
+        json!([{
+            "section": "format", "dimension": null, "key": null, "revision": 1,
+            "values": {"loud": true, "phrase": swage_core::secret_masking::REDACTED_SECRET},
+        }])
+    );
+    assert_eq!(
+        prior["secret_bindings"],
+        json!([{"revision": 1, "name": "key", "secret_id": held["id"]}])
+    );
+    assert_eq!(
+        metadata["new_state"],
+        json!({"enablement": [], "settings": [], "secret_bindings": []})
+    );
+    assert!(!metadata.to_string().contains("rotated secret material"));
+
+    let (status, reinstalled) = install("unchanged").await;
+    assert_eq!(status, StatusCode::OK, "{reinstalled}");
+    assert_eq!(reinstalled["revision"], 2);
+    assert_eq!(reinstalled["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(reinstalled["revisions"][0]["active"], false);
+    assert_eq!(reinstalled["enabled_for_install"], false);
+    assert_eq!(reinstalled["enabled_topics"], json!([]));
+    assert_eq!(reinstalled["disabled_topics"], json!([]));
+    assert_eq!(reinstalled["secrets"][0]["secret_id"], Value::Null);
+    let (status, defaults) = fixture.request("GET", settings, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{defaults}");
+    assert_eq!(defaults["values"]["loud"], false);
+
+    let held_uri = format!("/api/secrets/{}", held["id"].as_str().unwrap());
+    assert_eq!(
+        fixture.request("GET", &held_uri, Value::Null).await.0,
+        StatusCode::OK
+    );
+    assert!(
+        fixture
+            .state
+            .plugins
+            .plugins_root()
+            .join("greeter/1/plugin.js")
+            .is_file()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_shipped_plugin_is_refused() {
+    let fixture = fixture().await;
+    crate::shipped_plugins::regenerate(fixture.root.path())
+        .await
+        .unwrap();
+    fixture
+        .state
+        .plugins
+        .install_shipped(
+            &crate::shipped_plugins::root(fixture.root.path()),
+            &["context-program"],
+            &[],
+        )
+        .await;
+    let (status, refusal) = fixture
+        .request("DELETE", "/api/plugins/context-program", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refusal}");
+    assert!(refusal.to_string().contains("shipped"), "{refusal}");
+    assert!(fixture.state.plugins.summary("context-program").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_without_an_audit_record_rolls_back() {
+    let fixture = fixture().await;
+    assert_eq!(fixture.install(None).await.0, StatusCode::OK);
+    fixture.storage.with_conn(|conn| conn.execute_batch(
+        "CREATE TEMP TRIGGER refuse_removal BEFORE INSERT ON audit_events
+         WHEN NEW.event_kind = 'plugin_removed' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+    )).await.unwrap();
+
+    let (status, body) = fixture
+        .request("DELETE", "/api/plugins/greeter", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(fixture.serves_greeting(None).await);
+    fixture.state.plugins.load().await.unwrap();
+    assert!(fixture.serves_greeting(None).await);
+}

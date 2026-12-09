@@ -107,6 +107,16 @@ pub struct AgentConfig {
     /// gateway serving another variant sets it here.
     #[serde(default)]
     pub delivered_material_frame: swage_core::DeliveredMaterialFrame,
+    /// How many of the most recent images tool results carry reach the
+    /// model as images on each request; the rest reach it as the text naming
+    /// where each is saved. Zero for a model that reads no images.
+    #[serde(default = "authored_recent_result_images")]
+    pub recent_result_images: u32,
+    /// Whether the turn's model reads images. A model that reads none is
+    /// sent each image as a note that one was attached, and the turn's
+    /// context is measured that way too.
+    #[serde(default = "images_read_by_default")]
+    pub reads_images: bool,
 }
 
 const fn default_identical_failure_bound() -> u32 {
@@ -123,6 +133,14 @@ const fn supplied_reasoning_accepted() -> bool {
 
 const fn reasoning_replayed_on_every_request() -> ReasoningReplay {
     ReasoningReplay::EveryRequest
+}
+
+const fn images_read_by_default() -> bool {
+    true
+}
+
+const fn authored_recent_result_images() -> u32 {
+    swage_core::AUTHORED_RECENT_RESULT_IMAGES
 }
 
 fn default_closing_account_request() -> String {
@@ -162,6 +180,8 @@ impl AgentConfig {
             question_timers: swage_config::HitlConfig::default(),
             closing_account_request: default_closing_account_request(),
             delivered_material_frame: swage_core::DeliveredMaterialFrame::authored(),
+            recent_result_images: authored_recent_result_images(),
+            reads_images: images_read_by_default(),
         }
     }
 

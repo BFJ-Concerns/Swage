@@ -145,7 +145,7 @@ enum ResponseItem {
     },
     FunctionCallOutput {
         call_id: String,
-        output: String,
+        output: FunctionOutput,
     },
     /// A reasoning item the model returned earlier, sent back without its
     /// id: with nothing stored vendor-side the id names nothing, and the
@@ -160,6 +160,33 @@ enum ResponseItem {
         #[serde(skip_serializing_if = "Option::is_none")]
         content: Option<Value>,
     },
+}
+
+/// A function call's output: its text, or, where its result carries images,
+/// the text followed by an `input_image` part for each.
+#[derive(Serialize, Debug)]
+#[serde(untagged)]
+enum FunctionOutput {
+    Text(String),
+    Parts(Vec<ResponseContentPart>),
+}
+
+impl FunctionOutput {
+    fn of(content: &str, images: &[swage_core::ToolResultImage]) -> Self {
+        let carried: Vec<ResponseContentPart> = images
+            .iter()
+            .filter_map(swage_core::ToolResultImage::data_url)
+            .map(|image_url| ResponseContentPart::InputImage { image_url })
+            .collect();
+        if carried.is_empty() {
+            return Self::Text(content.to_owned());
+        }
+        let mut parts = vec![ResponseContentPart::InputText {
+            text: content.to_owned(),
+        }];
+        parts.extend(carried);
+        Self::Parts(parts)
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -257,7 +284,7 @@ impl ResponsesProvider {
     /// set to have none sent back, and the reasoning a step supplied where
     /// the model accepts it.
     fn wire_input(&self, messages: &[ChatMessage], model: &str) -> Vec<ResponseItem> {
-        let messages = self.config.with_accepted_reasoning(messages);
+        let messages = self.config.messages_for_model(messages);
         Self::convert_messages(&messages, &|kept| {
             self.config
                 .sends_back(kept, NativeReasoningFormat::OpenaiResponses, ADAPTER, model)
@@ -329,7 +356,7 @@ impl ResponsesProvider {
                 if let Some(call_id) = message.tool_call_id() {
                     return vec![ResponseItem::FunctionCallOutput {
                         call_id: call_id.to_string(),
-                        output: Self::text_content(message),
+                        output: FunctionOutput::Text(Self::text_content(message)),
                     }];
                 }
                 return Vec::new();
@@ -427,10 +454,13 @@ impl ResponsesProvider {
                     .iter()
                     .filter_map(|part| match part {
                         ToolReplayPart::ToolResult {
-                            call_id, content, ..
+                            call_id,
+                            content,
+                            images,
+                            ..
                         } => Some(ResponseItem::FunctionCallOutput {
                             call_id: call_id.clone(),
-                            output: content.clone(),
+                            output: FunctionOutput::of(content, images),
                         }),
                         ToolReplayPart::Text { .. } | ToolReplayPart::ToolCall { .. } => None,
                     })
@@ -1615,6 +1645,34 @@ mod tests {
         assert_eq!(include(Some(ReasoningReplay::ToolRounds), &unknown), asked);
         assert!(include(None, &unknown).is_null());
         assert!(include(Some(ReasoningReplay::Off), &known).is_null());
+    }
+
+    /// The image a tool result carries goes in its function call's output,
+    /// after the result's text, for a model that reads images; for one that
+    /// reads none the output stays text.
+    #[test]
+    fn a_tool_result_image_goes_in_the_function_call_output() {
+        use crate::test_support::{RESULT_IMAGE, tool_result_image_body};
+        let read = tool_result_image_body(ResponsesProvider::from_config, true);
+        let output = read["input"]
+            .as_array()
+            .expect("input")
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .expect("the call's output")["output"]
+            .clone();
+        let parts = output.as_array().expect("text and image parts");
+        assert_eq!(parts[0]["type"], "input_text");
+        assert_eq!(
+            parts[1],
+            serde_json::json!({
+                "type": "input_image",
+                "image_url": format!("data:image/png;base64,{RESULT_IMAGE}"),
+            })
+        );
+        assert_eq!(parts.len(), 2);
+        let unread = tool_result_image_body(ResponsesProvider::from_config, false);
+        assert!(!unread.to_string().contains(RESULT_IMAGE));
     }
 
     /// Reasoning a step supplied opens its assistant message as a reasoning

@@ -3933,6 +3933,13 @@
               "null"
             ]
           },
+          "reads_images": {
+            "description": "Whether the model reads images: those a person attaches, and those a\ntool returns with its result. Absent, the default for the provider's\nprotocol applies, which is whether its adapter can carry images at\nall; a model cannot be set to read images over an adapter that\ncannot carry them.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "reasoning_replay": {
             "anyOf": [
               {
@@ -5459,6 +5466,10 @@
             "$ref": "#/components/schemas/ProtocolDefault",
             "description": "Whether a model on the provider takes reasoning a plugin's step\nsupplies, where its row sets nothing."
           },
+          "carries_images": {
+            "description": "Whether the provider's adapter can carry images at all, and so\nwhether a row may be set to read them.",
+            "type": "boolean"
+          },
           "drops_earlier_reasoning": {
             "$ref": "#/components/schemas/ProtocolDefault",
             "description": "Whether the provider drops reasoning from replies before the latest\nuser message, where a row sets nothing."
@@ -5473,6 +5484,10 @@
             "description": "The effort levels each row's model is served at as asked, lowest\nfirst; empty where the provider's requests carry no effort for it.",
             "type": "object"
           },
+          "reads_images": {
+            "$ref": "#/components/schemas/ProtocolDefault",
+            "description": "Whether a model on the provider reads images, where its row sets\nnothing."
+          },
           "sends_earlier_reasoning": {
             "description": "Whether the provider can be sent a model's earlier reasoning, and so\nwhether a row's earlier-reasoning setting can be honoured.",
             "type": "boolean"
@@ -5482,7 +5497,9 @@
           "sends_earlier_reasoning",
           "effort_levels",
           "accepts_supplied_reasoning",
-          "drops_earlier_reasoning"
+          "drops_earlier_reasoning",
+          "carries_images",
+          "reads_images"
         ],
         "type": "object"
       },
@@ -10399,6 +10416,15 @@
             "$ref": "#/components/schemas/PythonExecuteToolConfig",
             "description": "Python execution, shared by python-backed features."
           },
+          "recent_result_images": {
+            "description": "How many of the most recent images that tool results carry reach\na model that reads images as images; older ones reach it as the\ntext naming where each is saved. Zero sends none. Unset, three.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "require_approval": {
             "default": [],
             "description": "Tools that ask a person before each call: a tool name, or a table\nwith `tool` and its own `timeout` and `timeout_policy`.",
@@ -10487,6 +10513,15 @@
           "python_execute": {
             "$ref": "#/components/schemas/PythonExecuteToolConfig",
             "description": "Python execution, shared by python-backed features."
+          },
+          "recent_result_images": {
+            "description": "How many of the most recent images that tool results carry reach\na model that reads images as images; older ones reach it as the\ntext naming where each is saved. Zero sends none. Unset, three.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "search": {
             "anyOf": [
@@ -15585,6 +15620,30 @@
           }
         },
         "summary": "Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision."
+      }
+    },
+    "/api/plugins/{name}": {
+      "delete": {
+        "operationId": "remove_plugin",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove an installed plugin, stop its execution and clear its enablement, secret bindings and settings."
       }
     },
     "/api/plugins/{name}/enablement": {
