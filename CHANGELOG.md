@@ -719,6 +719,65 @@ All notable changes to Swage are documented in this file.
 - Delegated and dispatched workers now remain limited to the tools and approvals granted by every agent in their dispatch chain, including after nested delegation and after permissions change while a run is paused.
 - Workflow runs now replay consistently across gateway restarts and parked waits, without resurrecting runs cancelled concurrently.
 
+## 0.0.2
+
+### Breaking changes
+
+- **Existing data roots no longer open.** The storage schema changed, so a SQLite store from an earlier build fails the schema check. Start with an empty data root by pointing `SWAGE_HOME` at a fresh directory. The old root stays untouched and still opens with the build that created it.
+- **Browser page actions use `browser_act`.** Replace `browser_click`, `browser_type`, `browser_select` and `browser_scroll` with `browser_act` in agent grants and approval settings. The `browser_actions` bundle already grants it. Pass `action` as `click`, `type`, `select` or `scroll`. For `select`, pass `option` in place of `value`. Remembered approvals apply to individual actions, so allowing clicks no longer allows typing.
+- **Effort and reasoning settings a provider cannot honour are refused at load.** If the gateway refuses to start or Settings refuses a save, the error names the field to remove from `config.toml`:
+  - A model's `default_effort` when it has no effort control its provider can send.
+  - An effort control the provider's adapter cannot send, such as a thinking budget on Anthropic or OpenAI, or named levels on Gemini.
+  - `reasoning_replay` on a Codex or plugin-provided model.
+
+### Removed
+
+- The Discover grid in Settings → Providers is gone. Every model a provider lists is offered automatically.
+
+### Changed
+
+**Models and providers**
+
+- **Every listed model is offered automatically.** Each model row in Settings has an **Offered** switch. Switching it off dims the row and hides the model from the default-model choices and the composer's model menu. The choice persists across listing refreshes. The default model's switch is locked on.
+- Provider listings are stored in `model-listings.json` beside `config.toml`, which keeps your own choices. The first provider's listing is read as soon as it is saved. Listings are read at start-up and hourly, and **Read listing** refreshes one on demand. A model dropped from its listing is marked missing.
+- Model capabilities such as output limits, image and tool support, and reasoning replay come from the listing where available. You can override them per model.
+- Native Anthropic endpoints and Google providers list their models. OpenRouter reads from the provider's own Base URL with the key a turn would send and fails under the same conditions as a turn.
+- Settings offers only effort levels the provider will send. Claude models offer their documented levels, including `xhigh` where available, and offer **Off** only where thinking can be switched off. Claude models without effort support offer no levels. The composer's menus are labelled **Effort** and **Model**, and the effort menu's empty choice reads **Model's default**.
+- Settings model rows expose **Supplied reasoning** (Accepted / Not accepted) and **Reasoning before the last message** (Dropped / Kept). Both were previously set by editing `config.toml` and restarting.
+- Newer OpenAI models on `api.openai.com` are asked for short replies. A model's `short_replies` setting overrides this.
+
+**Tools and the browser**
+
+- **Tool results can carry images.** Any tool, including plugin and script tools, can return images. Models that read images receive recent results, including the browser's after-action screenshot, as images. `[tools] recent_result_images` controls how many are sent, with a default of three. Older images are represented by their paths. You can set image support per model, and models that cannot read images receive none.
+- The browser keeps the current page when a site is refused or left unanswered and moves on as soon as the site question is abandoned. It masks registered secrets echoed by a page and suppresses screenshots while a typed secret or an unreadable frame is on the page.
+- `url_fetch` honours the page's declared charset and the configured output limit. Accented characters survive on Latin-1 and Windows-1252 pages.
+- `file_search` reports an error when it cannot read the requested directory.
+- A refused tool call tells the agent why the call did not run.
+
+**Plugins**
+
+- Installing a plugin from Settings → Plugins or `POST /api/plugins` enables it for the whole install by default, with an option to enable it for one topic.
+- Agents can list, install, enable and disable plugins with `plugin_package`. Each change goes through the session's approval review, which shows the package's grants, tools, hooks and placements. An agent can install only from a folder the session may already read.
+- `DELETE /api/plugins/{name}` removes a plugin, stops its running work and clears its enablement, secret bindings and settings. Archived packages and audit history are kept, so reinstalling starts at the next revision with fresh settings. Shipped plugins cannot be removed.
+- Settings → Plugins lists each declared placement and whether it was placed or refused. Sections with `varies_by = "model"` show a default and a per-model override. The settings API and `plugin_settings` tool take an optional model key.
+- Plugin reply controls can return `fresh_reply` to start a fresh reply on a new branch, as **Ask again** does. The client route returns `ReplyControlOutcome`, with `started_reply` naming the branch and turn.
+- Context programs and tools can call `swage.model()` to see whether the model reads images. A step can supply reasoning on an assistant message. Models that accept it receive it, and the record shows when it was left out.
+- A slot handler can run one agent turn through the host. Handlers receive the turn's position in its conversation.
+- `turn_end` hooks also run for stopped, vetoed or refused turns, turns ended early by a step, and turns run by a delegated child or the memory curator.
+- The memory curator ships as a plugin in the turn graph's `curator` slot, so another plugin can replace it.
+
+**Conversations and the web UI**
+
+- Queued messages appear below the reply they are waiting on, in queue order.
+- A message the gateway never confirmed can be resent or cleared while keeping the composer's draft.
+- Branching from a reply partway through a turn leaves out that turn's later tool calls, final reply and failure.
+- The conversation address follows the selected branch, so reloads and links open that branch. Source messages cited by memory open on their original branch. Retry is hidden on abandoned branches.
+
+**Running the gateway**
+
+- The CLI's start and lifecycle commands work on machines without a system certificate store.
+- A relative `SWAGE_HOME` is resolved to an absolute path so saved tool-result images reach the model.
+
 ## 0.0.1
 
 ### Breaking changes
