@@ -1904,8 +1904,9 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   `{data}` entry is decoded (and loses `data`); a `{path}` entry is
   resolved once by `resolve_context_path`, the file tools' resolver, so the
   call's working directory, allowed and attached paths, tool output and
-  private places decide it exactly as for `file_read`, and read as a
-  regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote device
+  private places decide it exactly as for `file_read` (no tool grant is
+  consulted: a session without `file_read` still has the image read), and
+  read as a regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote device
   (`remote_device`) reads no named path: the entry is marked, as the file
   is on the device. `ResultImage::check` sniffs the bytes
   (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB), the copy is
@@ -1939,8 +1940,9 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   the escaped quotes of an envelope's preview). A result
   replayed as `REDACTED_SECRET` carries no images, and an image whose path
   now holds a registered secret is left out.
-- In the main agent loop only (not turn-graph tool steps or plugin slot
-  calls), `Agent::carry_recent_result_images` runs on the assembled context
+- In the main agent loop only (a turn-graph tool step returns its result
+  as text; a slot or hook handler's `swage.callTool` is refused by
+  `SlotHost`), `Agent::carry_recent_result_images` runs on the assembled context
   before the compaction threshold check (where `AgentConfig.reads_images` is
   false — `turn_reads_images`, the routed model answering no — the context
   is measured as `ChatMessage::without_images` instead), and in `consume_provider_stream`

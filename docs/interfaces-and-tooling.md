@@ -1634,17 +1634,19 @@ that copy's path in the entry, so the bytes never enter the result's text.
 
 An image is PNG, JPEG, GIF or WebP, judged by its own bytes whatever its
 name or `media_type` says, and at most 5 MiB. A named file is read once, as
-the call returns, wherever that call could read it with `file_read` — its
-working directory, tool output and granted paths, a folder attached while
-the turn runs among them, and never a private place it could not read. A
+the call returns, wherever the call's own file access reaches — its working
+directory, tool output and granted paths, a folder attached while the turn
+runs among them — whether or not the session grants `file_read`, and never
+from a private place that access excludes. A
 tool that ran on a paired device names a file on that device, which the
 gateway does not read. Once the call returns, each entry names its copy's
 absolute path, with its `media_type`, and its `width` and `height` where
 the image's header gives them; an entry whose image cannot be taken says
 why under `not_attached`, and the call still stands.
 
-Images reach the model from tool calls the main agent loop makes; a
-turn-graph tool step or a plugin's slot call returns its result as text.
+Images reach the model from tool calls the main agent loop makes. A tool
+step of the turn graph returns its result as text, and a slot or hook
+handler cannot call a tool at all: the host refuses its `swage.callTool`.
 The model reads the images with the tool's result only where it reads images
 (see [Models that read images](#models-that-read-images)). Elsewhere the
 result reaches it as text, still naming where each image is saved, and

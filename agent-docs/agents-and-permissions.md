@@ -1091,6 +1091,9 @@ own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
 `turn.short_replies_default` (the short-replies answer for a model with no
 `short_replies` of its own; see
 [Short replies](interfaces-and-tooling.md#short-replies)),
+`turn.recent_result_images` (how many of the newest tool-result images a
+model that reads images is sent as images; see
+[Images in tool results](interfaces-and-tooling.md#images-in-tool-results)),
 `browser.snapshot_priority` (which subtrees an over-limit browser snapshot
 elides last) and `prompts.delivered_material_frame`
 (the frame around material another conversation wrote — a delegated agent's
@@ -1183,6 +1186,11 @@ way. A drawn answer is written into the turn's configuration for each model
 with no `short_replies` of its own
 (`turn::configuration::with_drawn_short_replies`), so the turn's provider is
 built with it; a model's own `short_replies` overrides it.
+`turn.recent_result_images` offers only `authored`
+(`swage_core::AUTHORED_RECENT_RESULT_IMAGES`, 3) and binds the same way. It
+is drawn only where `turn::configuration::recent_result_images_drawn` holds:
+the session model reads images and `[tools] recent_result_images` is unset,
+which overrides it.
 `browser.snapshot_priority` offers `page-outline` (default: subtrees holding
 a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved

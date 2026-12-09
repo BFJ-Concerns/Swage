@@ -1020,6 +1020,9 @@ account when the model's last round after tool rounds returns none),
 a model that has no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)
 setting of its own), `turn.short_replies_default` (whether a model with no
 `short_replies` setting of its own is asked for short replies),
+`turn.recent_result_images` (how many of the most recent
+[images in tool results](interfaces-and-tooling.md#images-in-tool-results)
+a model that reads images is sent as images, where no count is set),
 `browser.snapshot_priority` (what a browser snapshot
 too large for its limit keeps) and `prompts.delivered_material_frame` (the
 frame around material another conversation wrote, such as a delegated
@@ -1100,7 +1103,10 @@ which variants are available. `context.working_norms` offers `authored-v1`
 `default` respectively. `turn.reasoning_replay_default` has a single choice,
 `provider_default`, and a model's own setting always wins over it.
 `turn.short_replies_default` has a single choice, `model_default`, and a
-model's own setting always wins over it too.
+model's own setting always wins over it too. `turn.recent_result_images`
+has a single choice, `authored`, which sends three; it is drawn only for a
+model that reads images, and a count set as `recent_result_images` under
+`[tools]` always wins over it.
 
 `browser.snapshot_priority` offers `page-outline` (the default), which keeps
 a page's headings and navigation longest when a snapshot is cut down, and
