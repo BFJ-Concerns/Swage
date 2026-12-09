@@ -1,8 +1,9 @@
-//! Installed plugins (`/api/plugins`): listing them, installing a package,
+//! Installed plugins (`/api/plugins`): listing, installing, removing,
 //! enabling one for the install or a topic and keeping its settings; and a
 //! plugin's control invoked on a conversation's reply.
 
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 
 use swage_core::GatewayError;
 use swage_protocol::client::error::ErrorCode;
@@ -49,6 +50,20 @@ pub async fn install_plugin(
     .await
     .map(Json)
     .map_err(plugin_service_error)
+}
+
+/// `DELETE /api/plugins/{name}` — remove the package and stop its execution.
+pub async fn remove_plugin(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    // Finish stopping the package even if the request disconnects after the
+    // durable removal is recorded.
+    tokio::spawn(async move { state.plugins.remove(&name).await })
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(plugin_service_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `PUT /api/plugins/{name}/enablement` — enable or disable a plugin for the

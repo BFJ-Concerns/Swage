@@ -3349,6 +3349,11 @@ impl PluginStore for MockStorage {
     async fn list_plugin_revisions(&self) -> Result<Vec<PluginRevisionRecord>, StorageError> {
         Ok(vec![])
     }
+    async fn remove_plugin(&self, _: &str, _: u32) -> Result<(), StorageError> {
+        Err(StorageError::QueryFailed(
+            "plugin removals require SQLite".into(),
+        ))
+    }
     async fn set_plugin_enablement(
         &self,
         _plugin_name: &str,

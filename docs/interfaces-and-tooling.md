@@ -1504,6 +1504,16 @@ enablement are each an audit event (`plugin_installed`, then
 answer afterwards, and Settings → Plugins has a switch for the install and
 one for the selected topic.
 
+`DELETE /api/plugins/{name}` removes the installed package and stops its
+execution. It returns HTTP 204 on success, 404 for a name that is not
+installed, and 422 for a name with a shipped revision. Removal clears the
+plugin's enablement in every scope, its secret bindings and its saved
+settings. The secret inventory, revision history, archived package copies
+and earlier audit events remain available. The gateway records a
+`plugin_removed` audit event. Reinstalling the same name takes the next
+revision and uses the new package's defaults and the new install request's
+enablement.
+
 The install response, each enablement change and `GET /api/plugins` give
 each plugin's `placements`: every placement its manifest declares (see
 [Placements a plugin declares](#placements-a-plugin-declares)), each with

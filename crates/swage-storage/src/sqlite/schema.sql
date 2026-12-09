@@ -1474,6 +1474,7 @@ CREATE TABLE plugin_revisions (
     install_dir    TEXT    NOT NULL,
     installed_at   TEXT    NOT NULL,
     active         INTEGER NOT NULL CHECK (active IN (0, 1)),
+    removed        INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1) AND (removed = 0 OR active = 0)),
     UNIQUE (plugin_name, revision)
 );
 

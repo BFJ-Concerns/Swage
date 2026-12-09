@@ -366,6 +366,11 @@ export async function diffTurnGraph(from: string, to: string): Promise<TurnGraph
   return request<TurnGraphDiff>("GET", `/api/turn-graph/diff/${encodeURIComponent(from)}/${encodeURIComponent(to)}`);
 }
 
+/** Remove an installed plugin, stop its execution and clear its enablement, secret bindings and settings. */
+export async function removePlugin(name: string): Promise<void> {
+  return request<void>("DELETE", `/api/plugins/${encodeURIComponent(name)}`);
+}
+
 /** Enable or disable a plugin for the install, or for one topic. */
 export async function setPluginEnablement(name: string, body: PluginEnablementRequest): Promise<PluginSummary> {
   return request<PluginSummary>("PUT", `/api/plugins/${encodeURIComponent(name)}/enablement`, body);

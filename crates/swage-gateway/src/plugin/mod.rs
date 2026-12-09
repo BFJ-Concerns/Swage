@@ -33,7 +33,7 @@ pub mod tool;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use swage_core::StorageError;
 use swage_plugin::{
@@ -104,6 +104,40 @@ pub enum Execution {
     Process(Arc<ProcessPlugin>),
 }
 
+impl Execution {
+    async fn stop_for_removal(self) {
+        match self {
+            Self::Isolate(runtime) => runtime.stop().await,
+            Self::Process(plugin) => {
+                plugin.stop_all(PluginProcessStopReason::Removed).await;
+            }
+        }
+    }
+
+    fn downgrade(&self) -> RetiredExecution {
+        match self {
+            Self::Isolate(runtime) => RetiredExecution::Isolate(Arc::downgrade(runtime)),
+            Self::Process(plugin) => RetiredExecution::Process(Arc::downgrade(plugin)),
+        }
+    }
+}
+
+/// A superseded revision may still be referenced by a call that started
+/// before the upgrade. Removal retires that execution too.
+enum RetiredExecution {
+    Isolate(Weak<PluginRuntime>),
+    Process(Weak<ProcessPlugin>),
+}
+
+impl RetiredExecution {
+    fn upgrade(&self) -> Option<Execution> {
+        match self {
+            Self::Isolate(runtime) => runtime.upgrade().map(Execution::Isolate),
+            Self::Process(plugin) => plugin.upgrade().map(Execution::Process),
+        }
+    }
+}
+
 /// The package selected to serve, with its execution or load failure.
 struct ActivePlugin {
     record: PluginRevisionRecord,
@@ -125,6 +159,7 @@ impl ActivePlugin {
 struct InstalledPlugin {
     active: Option<ActivePlugin>,
     revisions: Vec<PluginRevisionRecord>,
+    retired: Vec<RetiredExecution>,
     enabled_for_install: bool,
     enabled_topics: HashSet<Uuid>,
     disabled_topics: HashSet<Uuid>,
@@ -352,9 +387,8 @@ pub struct PluginService {
     plugins_root: PathBuf,
     storage: Arc<dyn Storage>,
     installed: RwLock<BTreeMap<String, InstalledPlugin>>,
-    /// Installs run one at a time: the revision number, the name checks,
-    /// the copy, the load and the record are one decision, and two installs
-    /// deciding together would each claim the other's revision.
+    /// Serialises package changes and their settings writes so the
+    /// persistent and live state move together.
     install_lock: tokio::sync::Mutex<()>,
     function_selection: tokio::sync::Mutex<()>,
     reply_binding_key: [u8; 32],
@@ -464,6 +498,9 @@ impl PluginService {
                 .push(revision);
         }
         for (name, revisions) in by_name {
+            if revisions.last().is_some_and(|revision| revision.removed) {
+                continue;
+            }
             let active = if let Some(revision) = revisions.iter().find(|revision| revision.active) {
                 let (manifest, execution) = match read_package(Path::new(&revision.install_dir)) {
                     Ok(package) => {
@@ -497,6 +534,7 @@ impl PluginService {
             let mut plugin = InstalledPlugin {
                 active,
                 revisions,
+                retired: Vec::new(),
                 enabled_for_install: false,
                 enabled_topics: HashSet::new(),
                 disabled_topics: HashSet::new(),
@@ -639,7 +677,7 @@ impl PluginService {
     /// Enable a shipped plugin for the install, the default a shipped part
     /// serves under; a failure is reported and the next boot tries again.
     async fn enable_shipped(&self, name: &str) -> Option<PluginSummary> {
-        match self.set_enablement(name, None, true, None).await {
+        match self.set_enablement_locked(name, None, true, None).await {
             Ok(summary) => Some(summary),
             Err(error) => {
                 tracing::error!(plugin = name, %error, "shipped plugin installed but could not be enabled for the install");
@@ -727,6 +765,7 @@ impl PluginService {
                 .or_insert_with(|| InstalledPlugin {
                     active: None,
                     revisions: Vec::new(),
+                    retired: Vec::new(),
                     enabled_for_install: false,
                     enabled_topics: HashSet::new(),
                     disabled_topics: HashSet::new(),
@@ -742,6 +781,10 @@ impl PluginService {
                 manifest: installed_package.manifest.clone(),
                 execution: Ok(execution),
             });
+            plugin.retired.retain(|retired| retired.upgrade().is_some());
+            if let Some(Ok(execution)) = superseded.as_ref().map(|active| &active.execution) {
+                plugin.retired.push(execution.downgrade());
+            }
             plugin.publish_settings();
             (plugin.summary(), superseded)
         };
@@ -776,9 +819,57 @@ impl PluginService {
         Ok(summary)
     }
 
+    /// Archive an operator-installed package and stop all its executions.
+    /// A shipped name may be part of the gateway's default turn graph.
+    pub async fn remove(&self, name: &str) -> Result<(), PluginServiceError> {
+        let _installing = self.install_lock.lock().await;
+        let revision = {
+            let installed = self.read();
+            let plugin = installed
+                .get(name)
+                .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
+            if plugin
+                .revisions
+                .iter()
+                .any(|record| record.provenance == PluginProvenance::Shipped.as_str())
+            {
+                return Err(PluginServiceError::Refused(format!(
+                    "Plugin '{name}' is shipped with the gateway and cannot be removed."
+                )));
+            }
+            plugin
+                .revisions
+                .last()
+                .expect("installed plugins have saved revisions")
+                .revision
+        };
+
+        self.storage.remove_plugin(name, revision).await?;
+        let removed = self.write().remove(name).expect("the install lock is held");
+        if let Some(Ok(execution)) = removed.active.map(|active| active.execution) {
+            execution.stop_for_removal().await;
+        }
+        for execution in removed.retired.iter().filter_map(RetiredExecution::upgrade) {
+            execution.stop_for_removal().await;
+        }
+        Ok(())
+    }
+
     /// Set whether `name` is enabled for the install (`topic_id` absent) or
     /// for one topic.
     pub async fn set_enablement(
+        &self,
+        name: &str,
+        topic_id: Option<Uuid>,
+        enabled: bool,
+        session_id: Option<Uuid>,
+    ) -> Result<PluginSummary, PluginServiceError> {
+        let _installing = self.install_lock.lock().await;
+        self.set_enablement_locked(name, topic_id, enabled, session_id)
+            .await
+    }
+
+    async fn set_enablement_locked(
         &self,
         name: &str,
         topic_id: Option<Uuid>,
@@ -2072,8 +2163,7 @@ for line in stream:
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_process_plugin_serves_a_session_where_the_turn_places_it_and_stops_with_the_session()
-    {
+    async fn a_process_plugin_stops_on_session_close_and_package_removal() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let state = AppState::new_with_config_root(
@@ -2169,44 +2259,41 @@ for line in stream:
             state.plugins.summary("counter").unwrap().sessions,
             vec![session_b.to_string()]
         );
-        state.plugins.shutdown().await;
+        let removed = crate::handlers::plugins::remove_plugin(
+            axum::extract::State(state.clone()),
+            crate::error::Path("counter".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed, axum::http::StatusCode::NO_CONTENT);
+        assert!(state.plugins.summary("counter").is_none());
+        #[cfg(target_os = "linux")]
+        assert!(!Path::new("/proc").join(other["pid"].to_string()).exists());
         assert!(
-            state
-                .plugins
-                .summary("counter")
-                .unwrap()
-                .sessions
-                .is_empty()
+            strategy
+                .execute(
+                    count.as_ref(),
+                    "count",
+                    &serde_json::json!({}),
+                    &call(session_b)
+                )
+                .await
+                .is_err(),
+            "a tool reference held before removal cannot start the process again"
         );
 
-        // The events: a start for each session, a stop for the closed
-        // session and one for the shutdown. They are written off the call
-        // path, so wait for them.
-        let events = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let events = storage
-                    .list_audit_events_by_session(session_a)
-                    .await
-                    .unwrap();
-                let kinds: Vec<&str> = events
+        state.plugins.observer.flush().await;
+        for (session, reason) in [(session_a, "session_closed"), (session_b, "removed")] {
+            let events = storage.list_audit_events_by_session(session).await.unwrap();
+            assert!(
+                events
                     .iter()
-                    .map(|event| event.event_kind.as_str())
-                    .collect();
-                if kinds.contains(&"plugin_process_stopped") {
-                    break kinds
-                        .iter()
-                        .map(|kind| (*kind).to_owned())
-                        .collect::<Vec<_>>();
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the process events are recorded");
-        assert!(
-            events.contains(&"plugin_process_started".to_owned()),
-            "{events:?}"
-        );
+                    .any(|event| event.event_kind == "plugin_process_started")
+            );
+            assert!(events.iter().any(|event| {
+                event.event_kind == "plugin_process_stopped" && event.metadata["reason"] == reason
+            }));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1880,6 +1880,8 @@ pub struct PluginRevisionRecord {
     pub install_dir: String,
     pub installed_at: DateTime<Utc>,
     pub active: bool,
+    /// This revision was the latest when the plugin was removed.
+    pub removed: bool,
 }
 
 /// Input for recording an installed revision. The caller chooses the revision

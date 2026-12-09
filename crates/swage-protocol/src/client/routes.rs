@@ -969,6 +969,24 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "remove_plugin",
+            method: Method::Delete,
+            path: "/api/plugins/{name}",
+            path_parameters: vec![Parameter {
+                name: "name",
+                kind: ParameterType::String,
+            }],
+            query_parameters: vec![],
+            summary: "Remove an installed plugin, stop its execution and clear its enablement, secret bindings and settings.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 204,
+                body: None,
+            },
+        },
+        Route {
             operation_id: "set_plugin_enablement",
             method: Method::Put,
             path: "/api/plugins/{name}/enablement",

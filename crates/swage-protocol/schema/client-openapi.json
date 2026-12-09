@@ -15556,6 +15556,30 @@
         "summary": "Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision."
       }
     },
+    "/api/plugins/{name}": {
+      "delete": {
+        "operationId": "remove_plugin",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove an installed plugin, stop its execution and clear its enablement, secret bindings and settings."
+      }
+    },
     "/api/plugins/{name}/enablement": {
       "put": {
         "operationId": "set_plugin_enablement",

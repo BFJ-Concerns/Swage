@@ -1119,6 +1119,10 @@ pub trait PluginStore: Send + Sync {
     /// Every recorded revision of every plugin, by name then revision.
     async fn list_plugin_revisions(&self) -> Result<Vec<PluginRevisionRecord>, StorageError>;
 
+    /// Archive the installed package at its latest revision and clear its
+    /// live configuration in the same transaction as the removal event.
+    async fn remove_plugin(&self, name: &str, revision: u32) -> Result<(), StorageError>;
+
     /// Set whether `plugin_name` is enabled for the install (`topic_id`
     /// absent) or for one topic, replacing that scope's earlier answer.
     async fn set_plugin_enablement(
@@ -3354,6 +3358,9 @@ mod tests {
             unimplemented!()
         }
         async fn list_plugin_revisions(&self) -> Result<Vec<PluginRevisionRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn remove_plugin(&self, _: &str, _: u32) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn set_plugin_enablement(
