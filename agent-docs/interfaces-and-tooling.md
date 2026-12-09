@@ -1379,12 +1379,14 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   Each visit is recorded as a `turn_graph_step` audit event with the
   revision, `site`, step, implementation, outcome and the input the step
   received. For failures the event records `failure_action`, `reported`,
-  `stopped` and `notice`; `reported` is true once the reason has been
-  written to the turn under either action. The shared step recorder uses
+  `stopped` and `notice`; `reported` is true once the turn's storage
+  accepted the write under either action. The shared step recorder uses
   `StepFailure::told` for public reasons, masks registered secret values,
   and supplies a generic reason for a host failure. Under `report` the
   turn appends the reason to `step_failure_notices`; under `stop` it
-  writes the reason to `failure_message` instead. A plugin step reads a secret its serving revision is granted
+  writes the reason to `failure_message` instead, unless the turn already
+  carries one, which stands; the visit's `notice` then holds the step's
+  reason while the turn keeps the earlier one. A plugin step reads a secret its serving revision is granted
   through `swage.readSecret`, as a slot body does, with each delivery
   recorded; an ungranted secret is refused. After reading a secret, a
   step before `tool_dispatch` must return the call unchanged, and a step
