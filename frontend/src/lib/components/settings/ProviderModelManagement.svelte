@@ -143,7 +143,7 @@
           {#if defaultModel === modelKey}<span class="fact-strong">Default</span>{/if}
         </div>
         <div class="opt-row row-actions">
-          <label class="model-offered" title={defaultModel === modelKey ? "The default model is always offered; choose another default to switch this one off." : "Whether this model is offered wherever a model is chosen."}><input type="checkbox" checked={offered} disabled={defaultModel === modelKey} aria-label={`Offer ${modelKey}`} onchange={(event) => { model.offered = event.currentTarget.checked; }} /><span>Offered</span></label>
+          <label class="model-offered" title={defaultModel === modelKey ? "Whether this model is offered wherever a model is chosen. Switching the default off makes another offered model the default, or leaves none where no other is offered." : "Whether this model is offered wherever a model is chosen."}><input type="checkbox" checked={offered} aria-label={`Offer ${modelKey}`} onchange={(event) => { model.offered = event.currentTarget.checked; }} /><span>Offered</span></label>
           <button type="button" class="opt" class:active={defaultModel === modelKey} disabled={!codexUsable || !offered || defaultModel === modelKey} onclick={() => ondefault(modelKey)}>{defaultModel === modelKey ? "Default" : "Use"}</button>
           {#if !model.from_listing}<button type="button" class="opt opt-warn" onclick={() => onremove(modelKey)} title={model.missing_from_listing ? "Remove the model and what is set on it." : "Remove what is set on the model. A model the provider's listing names is then offered from the listing as it stands."}>Remove</button>{/if}
         </div>

@@ -431,12 +431,14 @@ fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
 }
 
 /// The default model and provider a save leaves. A save that names no
-/// default while the providers' listings still offer models — the owner
-/// removing their own row for the default, which the listing then offers
-/// again — keeps the default on the model it named, where it is still
-/// offered, else takes the first model offered, as an install's first
-/// listing does. A default the listing alone offers joins the document, to
-/// be written as the row it names.
+/// default, or keeps the default on a model it switches off, takes another:
+/// the same upstream model where a listing still offers it under its own
+/// key (the owner removed their row for it), else the first model offered,
+/// as an install's first listing does. With no model offered the default
+/// is left empty. A default the listing alone offers joins the document, to
+/// be written as the row it names. A switched-off model the save newly
+/// names as the default is left for validation to refuse, since only the
+/// person switches a model back on.
 fn settle_default_model(
     default_model: String,
     default_provider: String,
@@ -445,9 +447,6 @@ fn settle_default_model(
     listings: &swage_config::ModelListings,
     previous: &swage_config::ModelCatalogConfig,
 ) -> (String, String) {
-    if !default_model.is_empty() {
-        return (default_model, default_provider);
-    }
     let mut offered = swage_config::ModelCatalogConfig {
         default: String::new(),
         entries: requested_models
@@ -466,6 +465,11 @@ fn settle_default_model(
         default: default_provider.clone(),
         entries: providers.clone(),
     });
+    let switched_off_by_this_save =
+        default_model == previous.default && offered.withheld.contains_key(&default_model);
+    if !default_model.is_empty() && !switched_off_by_this_save {
+        return (default_model, default_provider);
+    }
     let earlier = previous.entries.get(&previous.default);
     let mut keys: Vec<&String> = offered.entries.keys().collect();
     keys.sort();
@@ -479,7 +483,7 @@ fn settle_default_model(
         })
         .or(keys.first());
     let Some(key) = chosen.map(|key| (*key).clone()) else {
-        return (default_model, default_provider);
+        return (String::new(), default_provider);
     };
     let row = offered
         .entries
@@ -1387,13 +1391,8 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
             "default provider does not exist".to_string(),
         ));
     }
-    if request.default_model.is_empty() {
-        if !request.models.is_empty() {
-            return Err(ApiError::validation(
-                "default model does not exist".to_string(),
-            ));
-        }
-    } else if !request.models.contains_key(&request.default_model) {
+    // An empty default is settled by the save, from the models offered.
+    if !request.default_model.is_empty() && !request.models.contains_key(&request.default_model) {
         return Err(ApiError::validation(
             "default model does not exist".to_string(),
         ));

@@ -294,7 +294,7 @@
 
   function normaliseDefaultModel(): void {
     if (!settings) return;
-    if (settings.default_model && settings.models[settings.default_model]) {
+    if (settings.default_model && settings.models[settings.default_model] && settings.models[settings.default_model].offered !== false) {
       settings.default_provider = settings.models[settings.default_model].provider_id;
       return;
     }

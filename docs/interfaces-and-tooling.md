@@ -654,7 +654,9 @@ Every model has an **Offered** switch in Settings. A model switched off
 (`offered = false` on its row) is offered nowhere a model is chosen: not in
 the composer's model menu, not as a default, not to an agent or workflow
 that names it. Everything set on it is kept, and switching it on again
-brings it back as it was. The default model cannot be switched off.
+brings it back as it was. Switching the default model off makes another
+offered model the default; with none offered, the install has no default
+until a model is offered again.
 
 A model the listing alone supplies is not written to `config.toml` until
 you set something on it or make it the default; switching it off, giving it

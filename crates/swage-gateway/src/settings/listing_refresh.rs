@@ -643,6 +643,122 @@ mod tests {
         server.abort();
     }
 
+    /// A save of the document with one edit to it, as the page sends.
+    async fn save_edit(
+        state: &AppState,
+        edit: impl FnOnce(&mut swage_protocol::client::settings::SaveSettingsRequest),
+    ) -> Result<(), ApiError> {
+        change_settings(
+            state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                edit(document);
+                Ok(super::super::SettingsEdit {
+                    action: "save_settings",
+                    summary: "edited".into(),
+                })
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    fn second_row(offered: bool) -> swage_protocol::client::settings::ModelSettings {
+        serde_json::from_value(json!({
+            "provider_id": "local", "model_id": "other", "aliases": [], "offered": offered
+        }))
+        .unwrap()
+    }
+
+    /// Remove on the one offered model, the default, beside a model that is
+    /// switched off leaves no default and keeps the switched-off model.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_the_only_offered_default_beside_a_switched_off_model_leaves_no_default() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        save_edit(&state, |document| {
+            document
+                .models
+                .insert("local:other".into(), second_row(false));
+        })
+        .await
+        .unwrap();
+
+        save_edit(&state, |document| {
+            document.models.remove("local:vision");
+            document.default_model.clear();
+            document.default_provider.clear();
+        })
+        .await
+        .expect("the removal is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "");
+        assert!(config.models.entries.is_empty());
+        assert!(config.models.withheld.contains_key("local:other"));
+    }
+
+    /// Switching the default off moves the default to a model still offered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_the_default_off_moves_the_default_to_a_model_still_offered() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        save_edit(&state, |document| {
+            document
+                .models
+                .insert("local:other".into(), second_row(true));
+        })
+        .await
+        .unwrap();
+
+        save_edit(&state, |document| {
+            document.models.get_mut("local:vision").unwrap().offered = false;
+        })
+        .await
+        .expect("switching the default off is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local:other");
+        assert!(config.models.withheld.contains_key("local:vision"));
+    }
+
+    /// Switching off the only model, the default, leaves no default and keeps
+    /// what is set on the model; switching it back on is saved as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_the_only_model_off_leaves_no_default_and_keeps_its_settings() {
+        let (state, home) = configured("http://127.0.0.1:9/v1").await;
+
+        save_edit(&state, |document| {
+            document.models.get_mut("local:vision").unwrap().offered = false;
+        })
+        .await
+        .expect("switching the only model off is saved");
+
+        let config = state.active_config();
+        assert_eq!(config.models.default, "");
+        assert!(config.models.entries.is_empty());
+        assert_eq!(
+            config.models.withheld["local:vision"]
+                .capabilities
+                .reads_images,
+            Some(false)
+        );
+        assert!(read_config_file(&home).contains("offered = false"));
+
+        save_edit(&state, |document| {
+            document.models.get_mut("local:vision").unwrap().offered = true;
+        })
+        .await
+        .expect("switching it back on is saved");
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local:vision");
+        assert_eq!(
+            config.models.entries["local:vision"]
+                .capabilities
+                .reads_images,
+            Some(false)
+        );
+    }
+
     /// Discovery for a draft naming another endpoint reads that endpoint
     /// but saves nothing for the provider.
     #[tokio::test(flavor = "multi_thread")]

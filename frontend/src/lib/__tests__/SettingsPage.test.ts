@@ -523,13 +523,41 @@ describe("SettingsPage", () => {
     expect(offered.checked).toBe(true);
     expect(offered.closest(".model-row")?.textContent).toContain("From the listing");
     expect([...offered.closest(".model-row")!.querySelectorAll("button")].map((button) => button.textContent)).not.toContain("Remove");
-    // The default model is always offered.
-    expect(document.querySelector<HTMLInputElement>('input[aria-label="Offer proxy:MixedCase-Model"]')?.disabled).toBe(true);
 
     offered.click();
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy/listed-model"].offered).toBe(false);
     expect(document.querySelector('input[aria-label="Offer proxy/listed-model"]')?.closest(".model-row")?.classList.contains("withheld")).toBe(true);
+  });
+
+  it("switches the default model off, saving another offered model as the default", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy/listed-model"] = {
+      provider_id: "proxy", model_id: "listed-model", aliases: [], context_window: null, generation_preset: null, from_listing: true,
+    };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const offered = document.querySelector<HTMLInputElement>('input[aria-label="Offer proxy:MixedCase-Model"]')!;
+    expect(offered.disabled).toBe(false);
+
+    offered.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(sent.models["proxy:MixedCase-Model"].offered).toBe(false);
+    expect(sent.default_model).toBe("proxy/listed-model");
+  });
+
+  it("switches the only model off, saving no default", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+
+    document.querySelector<HTMLInputElement>('input[aria-label="Offer proxy:MixedCase-Model"]')!.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(sent.models["proxy:MixedCase-Model"].offered).toBe(false);
+    expect(sent.default_model).toBe("");
   });
 
   it("adds no second row for a model switched off under its listing's key", async () => {
