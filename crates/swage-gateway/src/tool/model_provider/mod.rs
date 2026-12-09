@@ -74,6 +74,10 @@ struct ModelListing<'a> {
     generation_preset: Option<&'a str>,
     /// The model's own settings, as Settings holds them.
     capabilities: &'a ModelCapabilitiesConfig,
+    /// Whether the model is offered wherever a model is chosen; one the
+    /// owner switched off is listed with what is set on it, and offered
+    /// nowhere.
+    offered: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     missing_from_listing: bool,
     #[serde(flatten)]
@@ -211,6 +215,7 @@ impl super::Tool for ModelProviderTool {
                                         aliases: &model.aliases,
                                         generation_preset: model.generation_preset.as_deref(),
                                         capabilities: &model.capabilities,
+                                        offered: model.offered,
                                         missing_from_listing: model.missing_from_listing,
                                         in_force: InForce::of(&settings, model)?,
                                     },
@@ -509,6 +514,33 @@ mod tests {
         // The same value again changes nothing, so nothing more is recorded.
         ModelProviderTool.execute(update, &context).await.unwrap();
         assert_eq!(provider_changes(&state).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_says_which_models_are_offered_and_which_switched_off() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        crate::settings::change_settings(
+            &state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::SettingsEntity::Document,
+            |document| {
+                document.models.get_mut("local:plain").unwrap().offered = false;
+                Ok(crate::settings::SettingsEdit {
+                    action: "update_model",
+                    summary: "switched off".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        let listed = ModelProviderTool
+            .execute(json!({"action": "list"}), &context)
+            .await
+            .unwrap();
+        let models = &listed["providers"]["local"]["models"];
+        assert_eq!(models["local:plain"]["offered"], false);
+        assert_eq!(models["local:fast"]["offered"], true);
     }
 
     #[tokio::test(flavor = "multi_thread")]
