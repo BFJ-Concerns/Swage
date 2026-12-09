@@ -553,3 +553,142 @@ async fn a_hook_whose_handler_runs_is_admitted() {
     assert_eq!(admitted[0].metadata["plugin"], "vetoer");
     assert_eq!(admitted[0].metadata["revision"], 1);
 }
+
+/// A hook stopped while it waits for its plugin's isolate, busy with another
+/// session's hook, never ran: it is recorded as skipped, not admitted, and no
+/// failure of a handler is recorded for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_stopped_while_waiting_for_the_isolate_is_not_admitted() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let busy = Arc::new(WaitingProvider {
+        started: Notify::new(),
+        attributed: std::sync::Mutex::new(None),
+    });
+    let provider: Arc<dyn LlmProvider> = busy.clone();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(Vec::new())),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let attachment = HookAttachment {
+        plugin: "waiter".into(),
+        point: HookPoint::TurnStart,
+        mode: HookMode::Observe,
+        function: Some("watch".into()),
+        placed_by: None,
+    };
+    install(
+        &state,
+        &root.path().join("hook"),
+        1,
+        &attachment,
+        r#"swage.provide.hook("turn_start", async () => {
+            await swage.complete({ messages: [{ role: "user", content: "hold" }] });
+            return { action: "continue" };
+        });"#,
+    )
+    .await;
+    state
+        .plugins
+        .set_enablement("waiter", None, true, None)
+        .await
+        .unwrap();
+    let graph = graph(&state, attachment).await;
+    let config = state.active_config();
+    let mut turns = Vec::new();
+    for _ in 0..2 {
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        let context = slot_context(Some(session.id), &session.agent_id, root.path());
+        let hooks = hooks_for_turn(
+            &state,
+            &graph,
+            HookPoint::TurnStart,
+            &context,
+            &HookTurn {
+                topic_id: Some(topic.id),
+                config: &config,
+                turn_id: Some(Uuid::new_v4()),
+                provider: &provider,
+                stop: Some(&stop),
+            },
+        )
+        .await;
+        turns.push((
+            session.id,
+            stop,
+            hooks.attached.into_iter().next().unwrap().1,
+        ));
+    }
+    let (holding_session, holding_stop, holding) = &turns[0];
+    let (waiting_session, waiting_stop, waiting) = &turns[1];
+    let holder = holding.hook("turn_start", HookMode::Observe, json!({}));
+    let waiter = waiting.hook("turn_start", HookMode::Observe, json!({}));
+    let stops = async {
+        busy.started.notified().await;
+        // The second invocation is queued behind the first by now or soon
+        // after; either way it has not reached the isolate.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waiting_stop.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        holding_stop.cancel();
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(holder, waiter, stops);
+    })
+    .await
+    .unwrap();
+
+    let at = |session_id: Uuid| {
+        let storage = storage.clone();
+        async move {
+            storage
+                .list_audit_events_by_session(session_id)
+                .await
+                .unwrap()
+        }
+    };
+    let waited = at(*waiting_session).await;
+    assert!(
+        !waited
+            .iter()
+            .any(|event| event.event_kind == "plugin_hook_admitted"),
+        "{waited:#?}"
+    );
+    assert!(
+        !waited
+            .iter()
+            .any(|event| event.event_kind == "plugin_hook_failed"),
+        "{waited:#?}"
+    );
+    let skipped: Vec<_> = waited
+        .iter()
+        .filter(|event| event.event_kind == "plugin_hook_skipped")
+        .collect();
+    assert_eq!(skipped.len(), 1, "{waited:#?}");
+    assert_eq!(skipped[0].metadata["reason"], "the turn was stopped");
+
+    let held = at(*holding_session).await;
+    assert!(
+        held.iter()
+            .any(|event| event.event_kind == "plugin_hook_admitted"),
+        "the handler that ran is admitted: {held:#?}"
+    );
+    assert!(
+        held.iter()
+            .any(|event| event.event_kind == "plugin_hook_failed"
+                && event.metadata["reason"].as_str().is_some_and(
+                    |reason| reason.starts_with("the turn was stopped while the handler ran")
+                )),
+        "{held:#?}"
+    );
+}

@@ -780,8 +780,8 @@ impl PluginSlot {
     /// an action the mode does not allow is a warning and a `Continue`.
     ///
     /// What became of the hook is in the audit trail: at a variant location,
-    /// `plugin_hook_admitted` as its handler is invoked, or
-    /// `plugin_hook_skipped` with why it was not; and wherever it is
+    /// `plugin_hook_admitted` once its handler has run, or
+    /// `plugin_hook_skipped` with why it did not; and wherever it is
     /// attached, `plugin_hook_failed` with why when the handler could not be
     /// reached, threw, was terminated or was stopped with its turn, and
     /// `plugin_hook_answer_unused` when its answer could not be used. Every
@@ -817,31 +817,58 @@ impl PluginSlot {
                         .await;
                     return HookAction::Continue;
                 }
-                match self.gateway_host(state, provider, "hook", self.hook_label(point)) {
-                    Ok(host) => {
-                        self.record_admission(state, Ok(())).await;
-                        let result = tokio::select! {
-                            biased;
-                            () = super::invocation::cancelled(stop) => {
-                                host.lifetime.interrupt("the turn was stopped".into());
-                                None
-                            }
-                            answer = self.runtime.invoke_hook(point, &event, &self.context, host.clone()) => Some(answer),
-                        };
-                        host.lifetime.finish().await;
-                        match result {
-                            Some(answer) => answer,
-                            None => {
-                                self.record_hook_failure(
-                                    point,
-                                    "the turn was stopped while the handler ran",
-                                )
-                                .await;
-                                return HookAction::Continue;
-                            }
-                        }
+                let host = match self.gateway_host(state, provider, "hook", self.hook_label(point))
+                {
+                    Ok(host) => host,
+                    Err(error) => {
+                        let reason = error.to_string();
+                        self.record_admission(state, Err(&reason)).await;
+                        self.record_hook_failure(point, &reason).await;
+                        return HookAction::Continue;
                     }
-                    Err(error) => Err(error),
+                };
+                // A Stop interrupts the invocation, and the runtime's own
+                // answer says whether the handler had started: one stopped
+                // while it waited for the isolate never ran.
+                let invocation =
+                    self.runtime
+                        .invoke_hook(point, &event, &self.context, host.clone());
+                tokio::pin!(invocation);
+                let result = tokio::select! {
+                    biased;
+                    () = super::invocation::cancelled(stop) => {
+                        host.lifetime.interrupt("the turn was stopped".into());
+                        invocation.await
+                    }
+                    answer = &mut invocation => answer,
+                };
+                let stopped = host.lifetime.finish().await.is_some();
+                match result {
+                    Err(PluginError::CancelledBeforeStart) => {
+                        self.record_admission(state, Err("the turn was stopped"))
+                            .await;
+                        return HookAction::Continue;
+                    }
+                    Err(PluginError::Stopped) => {
+                        let reason = PluginError::Stopped.to_string();
+                        self.record_admission(state, Err(&reason)).await;
+                        self.record_hook_failure(point, &reason).await;
+                        return HookAction::Continue;
+                    }
+                    Err(error) if stopped => {
+                        self.record_admission(state, Ok(())).await;
+                        self.note_failure(&format!("the {point} hook"), &error);
+                        self.record_hook_failure(
+                            point,
+                            &format!("the turn was stopped while the handler ran: {error}"),
+                        )
+                        .await;
+                        return HookAction::Continue;
+                    }
+                    result => {
+                        self.record_admission(state, Ok(())).await;
+                        result
+                    }
                 }
             }
             #[cfg(test)]
@@ -868,8 +895,8 @@ impl PluginSlot {
         }
     }
 
-    /// Record, at the hook's variant location, that its handler is invoked
-    /// (`Ok`) or why it is not (`Err`). A hook attached without a location
+    /// Record, at the hook's variant location, that its handler ran (`Ok`)
+    /// or why it did not (`Err`). A hook attached without a location
     /// keeps no admission record.
     async fn record_admission(&self, state: &AppState, admission: Result<(), &str>) {
         let Some(scope) = &self.turn_scope else {
