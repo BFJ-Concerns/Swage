@@ -834,7 +834,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 
 | Subject | Asked about | Scopes an allowing answer may take |
 |---|---|---|
-| `tool_call { tool }` | A call of a granted tool that needs review (`require_approval`, or a hook's request) | `once`, `session`, `topic`, `everywhere` |
+| `tool_call { tool, action }` | A call of a granted tool that needs review (`require_approval`, or a hook's request). `tool` is the registered name; `action` is present only for a tool asked about one action at a time | `once`, `session`, `topic`, `everywhere` |
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
@@ -845,6 +845,19 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 which reads its remembered answer before it asks. `site` is raised by
 `browser_navigate`, `unrestricted` by a preset switch, and a running tool
 may raise `tool_call`, `location` or `site` through `ToolContext::ask`.
+
+A call's `tool_call` subject is made in one place,
+`swage_tool::approval_subject::approval_subject`, from the tool and the
+arguments the review saw (after any hook rewrite and `Tool::normalise_call`).
+A tool is asked about as a whole unless it names the argument that says
+what a call does (`Tool::approval_action_argument`); each value of that
+argument is then a subject of its own, under the same registered name.
+`ToolDispatcher::dispatch` hands the subject on in
+`ToolError::RequiresApproval`, and the agent loop, a Python program's
+nested runtime and a plugin's reply action ask about that subject; a
+pre-tool hook's request, which precedes dispatch, takes it from
+`ToolDispatcher::approval_subject`. No review holder builds a `tool_call`
+subject from a tool's name.
 
 `topic` is offered only in a session that runs under a topic. The question
 is raised with its offered scopes (`QuestionSubject::offered_scopes`), the
@@ -867,7 +880,9 @@ survives a gateway restart.
 A remembered answer covers a later question only by the subject's own rule
 (`QuestionSubject::covers`), and never a question of another kind:
 
-- a tool answer covers calls of that tool;
+- a tool answer covers calls of that tool, and where the question named an
+  action, calls of that tool taking that action; an answer for a whole tool
+  never covers a question that names an action, nor the reverse;
 - a location answer covers the directory and what lies inside it, for the
   access it was given: `write` includes `read`, `read` never includes
   `write`;
@@ -876,8 +891,11 @@ A remembered answer covers a later question only by the subject's own rule
 
 A turn applies remembered answers in three places. When it is configured,
 `SessionAnswers::load` reads those that apply to the session: a tool they
-cover leaves `require_approval`, and a location allowed for writing joins
-the allowed paths. A delegated turn, which has no session of its own when it
+cover as a whole leaves `require_approval`
+(`SessionAnswers::cover_every_call_of`), and a location allowed for writing
+joins the allowed paths. A tool asked about by action stays in
+`require_approval` whatever is remembered, and each of its calls is weighed
+against the answers where the call is held, once its action is known. A delegated turn, which has no session of its own when it
 is built, reads those given for its topic and for every session, never one
 given for a single session. When its sandbox is built, every remembered
 location is resolved as the file tools resolve it
