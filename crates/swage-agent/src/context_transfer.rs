@@ -28,6 +28,9 @@ pub struct TransferredContext {
 /// - **Explicit**: filters the sender's context messages, keeping only those
 ///   whose role/type matches an entry in `allowed_fields`. Recognised fields:
 ///   "system" (system messages), "user" (user messages), "assistant" (assistant messages).
+///   Each kept message carries its images as text alone: an attached image
+///   as the note that one was attached, a tool result's image as the path it
+///   is saved at.
 /// - **Summary**: unsupported in the synchronous API. Use
 ///   [`evaluate_transfer_async`] so the configured provider can create the
 ///   summary instead of silently dropping inherited context.
@@ -54,6 +57,9 @@ pub fn evaluate_transfer(
                     })
                 })
                 .cloned()
+                // The delegate reads what it inherits as text, so no
+                // image's bytes are carried into the stored payload.
+                .map(ChatMessage::without_images)
                 .collect();
 
             TransferredContext { messages }
@@ -714,6 +720,50 @@ mod tests {
         let (mode, fields, _) = config.policy_for("agent-d");
         assert_eq!(*mode, ContextTransferMode::Explicit);
         assert_eq!(fields, &[ContextTransferField::User]);
+    }
+
+    /// The delegate reads inherited messages as text, so an image's bytes —
+    /// a tool's screenshot or a person's attached picture — never travel in
+    /// the transferred context; the path naming a saved image does.
+    #[test]
+    fn mode_explicit_carries_no_image_bytes() {
+        use swage_core::{ContentPart, ToolReplayPart, ToolResultImage};
+        let bytes = "iVBORw0KGgo=";
+        let context = vec![
+            ChatMessage::new_parts(
+                Role::User,
+                vec![ContentPart::ImageUrl {
+                    url: format!("data:image/png;base64,{bytes}"),
+                }],
+            ),
+            ChatMessage::with_tool_replay(
+                Role::User,
+                vec![ToolReplayPart::ToolResult {
+                    call_id: "call-1".into(),
+                    content: r#"{"images":[{"path":"/out/image-0.png"}]}"#.into(),
+                    is_error: false,
+                    images: vec![ToolResultImage {
+                        path: "/out/image-0.png".into(),
+                        media_type: "image/png".into(),
+                        width: None,
+                        height: None,
+                        data: Some(bytes.into()),
+                    }],
+                }],
+            ),
+        ];
+
+        let result = evaluate_transfer(
+            &ContextTransferMode::Explicit,
+            &[ContextTransferField::User],
+            None,
+            &context,
+        );
+
+        assert_eq!(result.messages.len(), 2);
+        let payload = serde_json::to_string(&result.messages).unwrap();
+        assert!(!payload.contains(bytes), "{payload}");
+        assert!(payload.contains("/out/image-0.png"), "{payload}");
     }
 
     #[test]
