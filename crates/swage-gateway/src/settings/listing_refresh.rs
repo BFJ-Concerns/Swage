@@ -93,6 +93,9 @@ pub(crate) async fn follow_listing(
                         format!("declares something new about model {model}")
                     }
                     ListingChange::Missing(model) => format!("no longer lists model {model}"),
+                    ListingChange::FirstRead => {
+                        "was read from its endpoint for the first time".to_owned()
+                    }
                 })
                 .collect();
             changed = !changes.is_empty();

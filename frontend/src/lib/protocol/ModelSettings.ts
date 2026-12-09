@@ -21,7 +21,7 @@ offered?: boolean,
  */
 listed?: ListedCapabilities,
 /**
- * Whether the provider's listing, when last read, no longer named the
+ * Whether the provider's listing, when last read, did not name the
  * model. A model the owner set something on stays in the catalogue
  * with what was last listed; one the listing alone offered leaves it.
  * The gateway reports it; a save ignores it.

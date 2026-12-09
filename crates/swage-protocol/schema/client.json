@@ -4415,7 +4415,7 @@
           "description": "What the provider's model listing last declared about the model,\nkept so a gateway that cannot reach the listing still knows it.\nThe gateway reads it from the listing; a save ignores it."
         },
         "missing_from_listing": {
-          "description": "Whether the provider's listing, when last read, no longer named the\nmodel. A model the owner set something on stays in the catalogue\nwith what was last listed; one the listing alone offered leaves it.\nThe gateway reports it; a save ignores it.",
+          "description": "Whether the provider's listing, when last read, did not name the\nmodel. A model the owner set something on stays in the catalogue\nwith what was last listed; one the listing alone offered leaves it.\nThe gateway reports it; a save ignores it.",
           "type": "boolean"
         },
         "model_id": {

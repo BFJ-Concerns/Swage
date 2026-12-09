@@ -163,7 +163,7 @@ pub struct ModelEndpointConfig {
     /// configuration.
     #[serde(skip)]
     pub listed: ListedCapabilities,
-    /// Whether the provider's listing, when last read, no longer named the
+    /// Whether the provider's listing, when last read, did not name the
     /// model.
     #[serde(skip)]
     pub missing_from_listing: bool,

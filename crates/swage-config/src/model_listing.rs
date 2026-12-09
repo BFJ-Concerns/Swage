@@ -20,7 +20,9 @@
 //!
 //! A model a listing drops leaves the catalogue unless an owner row names
 //! it, and comes back when the listing names it again; what the owner
-//! wrote stays in `config.toml` throughout.
+//! wrote stays in `config.toml` throughout. An owner row whose model the
+//! last listing read from its provider does not name is marked missing
+//! from it, whether or not an earlier listing named the model.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -107,6 +109,9 @@ pub enum ListingChange {
     Declared(String),
     /// The listing no longer names a model it named.
     Missing(String),
+    /// The listing was read from its provider's endpoint for the first
+    /// time, which marks every model it does not name as missing.
+    FirstRead,
 }
 
 impl ModelListings {
@@ -164,21 +169,25 @@ impl ModelListings {
         listing: impl IntoIterator<Item = (String, ListedCapabilities)>,
     ) -> Vec<ListingChange> {
         let endpoint = ListingEndpoint::of(provider);
+        let mut changes = Vec::new();
         let entry = self
             .providers
             .entry(provider_id.to_owned())
-            .or_insert_with(|| ProviderListing {
-                endpoint: endpoint.clone(),
-                models: BTreeMap::new(),
+            .or_insert_with(|| {
+                changes.push(ListingChange::FirstRead);
+                ProviderListing {
+                    endpoint: endpoint.clone(),
+                    models: BTreeMap::new(),
+                }
             });
         if entry.endpoint != endpoint {
+            changes.push(ListingChange::FirstRead);
             *entry = ProviderListing {
                 endpoint,
                 models: BTreeMap::new(),
             };
         }
         let listing: BTreeMap<String, ListedCapabilities> = listing.into_iter().collect();
-        let mut changes = Vec::new();
         for (model_id, model) in &mut entry.models {
             if !listing.contains_key(model_id) && !model.missing {
                 model.missing = true;
@@ -286,12 +295,13 @@ impl ModelCatalogConfig {
         let mut entries = HashMap::new();
         let mut withheld = HashMap::new();
         for (key, mut row) in rows {
-            let listed = listing_of(&row.provider_id)
-                .and_then(|listing| listing.models.get(&row.model_id))
-                .cloned()
-                .unwrap_or_default();
-            row.listed = listed.listed;
-            row.missing_from_listing = listed.missing;
+            // A listing read from the row's provider that does not name its
+            // model marks it missing, whether or not it ever named it.
+            let listing = listing_of(&row.provider_id);
+            let listed = listing.and_then(|listing| listing.models.get(&row.model_id));
+            row.listed = listed.map(|model| model.listed.clone()).unwrap_or_default();
+            row.missing_from_listing =
+                listing.is_some() && listed.is_none_or(|model| model.missing);
             if row.offered {
                 entries.insert(key, row);
             } else {
@@ -473,6 +483,36 @@ mod tests {
             HashSet::from(["mine", "off", "local/beta", "local/gamma"].map(str::to_owned)),
             "the withheld row and every model the listing named keep their settings"
         );
+    }
+
+    #[test]
+    fn an_owner_model_a_listing_just_read_does_not_name_is_missing_from_it() {
+        let mut models = catalogue(&[("mine", row("alpha"))], ModelListings::default());
+        let reached = providers("http://a/v1");
+        models.serve(&reached);
+        assert!(
+            !models.entries["mine"].missing_from_listing,
+            "no listing has been read"
+        );
+
+        let changes = models
+            .listings
+            .follow("local", &provider("http://a/v1"), []);
+        assert_eq!(
+            changes,
+            [ListingChange::FirstRead],
+            "an empty first listing is still a change to save"
+        );
+        models.serve(&reached);
+        assert!(models.entries["mine"].missing_from_listing);
+
+        models.listings.follow(
+            "local",
+            &provider("http://a/v1"),
+            [("beta".to_owned(), named("BETA"))],
+        );
+        models.serve(&reached);
+        assert!(models.entries["mine"].missing_from_listing);
     }
 
     #[test]
