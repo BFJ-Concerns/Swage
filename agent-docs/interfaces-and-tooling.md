@@ -481,10 +481,11 @@ Settings discovery and a plugin adapter's `models()` both return.
   fields on `ResolvedEffort.parameters` for a control that sends something;
   `openai.rs` `chat_effort_fields` writes them (default level field
   `reasoning_effort`; `off` without a switch field is sent as the level
-  `EffortParameters::off_level()`: `off_level` where set, else `none`). A
-  listing that names `off` among a model's levels sets `off_level` to its
-  spelling where it also gives a level field and no switch
-  (`settings/model_listing.rs`).
+  `EffortParameters::off_level()`: `off_level` where set, else `none`).
+  Only llama-swap's `meta.llamaswap` reader (`read_llama_swap_meta`,
+  `settings/model_listing.rs`) sets `off_level`: to the listing's spelling of
+  `off` in `reasoning_levels`, where the block gives `reasoning_key` and no
+  `reasoning_toggle`. `read_openrouter` sets no `effort_parameters`.
 - Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
 
 ### Storage

@@ -723,8 +723,10 @@ template often do, names its own request fields:
 - a field that switches its reasoning on or off, sent `true` with any level
   and `false` for `off`, which then sends no level;
 - with no switch field, the word its level field takes for `off`
-  (`off_level`), where that is not `none`. A listing that names `off` among
-  a model's levels gives it as the listing spells it.
+  (`off_level`), where that is not `none`. A llama-swap listing that names
+  `off` among a model's `reasoning_levels`, and gives a `reasoning_key` but
+  no `reasoning_toggle`, sets it as the listing spells it. No other listing
+  sets it, so the word stays `none` unless you set it by hand.
 
 Each field sits at the top level of the request body or inside its
 `chat_template_kwargs` object. A model whose reasoning can only be switched
