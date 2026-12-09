@@ -590,6 +590,25 @@ async fn coordinate_turn(
     } else {
         None
     };
+    // The authored default is what is known of each model on its endpoint;
+    // a registered alternative names an answer for a model that sets none.
+    let drawn_short_replies = match crate::experimentation::select_session_value(
+        state,
+        &config.experimentation,
+        crate::experimentation::LOCATION_SHORT_REPLIES_DEFAULT,
+        &[("model_default", None)],
+        session_id,
+        Some(prepared_turn_id),
+    )
+    .await
+    {
+        Ok(drawn) => drawn,
+        Err(error) => {
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            return Err(GatewayError::ConfigError(error.to_string()));
+        }
+    };
+    let config = configuration::with_drawn_short_replies(config, drawn_short_replies);
     let delivered_material_frame = match crate::experimentation::select_delivered_material_frame(
         state,
         &config.experimentation,

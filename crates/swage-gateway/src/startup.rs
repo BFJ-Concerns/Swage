@@ -1251,12 +1251,8 @@ fn runtime_serves_selected_route(
             Some(
                 model.provider_id == selected.provider_id
                     && same_connection(runtime_endpoint, selected_endpoint)
-                    && EntryServing::of(&key, model, &runtime_endpoint.protocol)
-                        == EntryServing::of(
-                            &config.models.default,
-                            selected,
-                            &selected_endpoint.protocol,
-                        ),
+                    && EntryServing::of(&key, model, runtime_endpoint)
+                        == EntryServing::of(&config.models.default, selected, selected_endpoint),
             )
         })
         .unwrap_or(false)
@@ -1275,24 +1271,26 @@ struct EntryServing {
     /// Whether the entry's model reads images, and so is sent the images
     /// tool results carry.
     reads_images: bool,
+    short_replies: bool,
 }
 
 impl EntryServing {
     fn of(
         key: &str,
         model: &swage_config::ModelEndpointConfig,
-        protocol: &swage_config::Protocol,
+        provider: &swage_config::ProviderEndpointConfig,
     ) -> Self {
-        let accepts = model.accepts_supplied_reasoning(protocol);
+        let accepts = model.accepts_supplied_reasoning(&provider.protocol);
         Self {
             reasoning_replay: model.capabilities.reasoning_replay,
+            short_replies: model.asks_for_short_replies(provider).answer,
             refused_reasoning: (!accepts.answer).then(|| {
                 crate::completion_record::RefusedReasoning {
                     model: key.to_owned(),
-                    why: accepts.why,
+                    why: accepts.why(),
                 }
             }),
-            reads_images: model.reads_images(protocol).answer,
+            reads_images: model.reads_images(&provider.protocol).answer,
         }
     }
 }
@@ -1482,7 +1480,7 @@ async fn recorded_completion_adapter(
         endpoint,
         model,
     } = route;
-    let serving = EntryServing::of(model_key, model, &endpoint.protocol);
+    let serving = EntryServing::of(model_key, model, endpoint);
     let provider = match crate::provider_credential_exposure::judge(
         storage.as_ref(),
         provider_id,
@@ -1496,7 +1494,8 @@ async fn recorded_completion_adapter(
                 .with_provider_id(provider_id)
                 .with_reasoning_replay(serving.reasoning_replay)
                 .with_supplied_reasoning(serving.refused_reasoning.is_none())
-                .with_images_read(serving.reads_images),
+                .with_images_read(serving.reads_images)
+                .with_short_replies(serving.short_replies),
             plugin_host,
             config,
         ),
@@ -2914,29 +2913,38 @@ mod tests {
                     (selected == "accepting").then_some("Greet briefly."),
                     "{case}: {sent}"
                 );
-                // The completion is recorded on a task of its own, and the
-                // record of reasoning left out right behind it.
-                let mut events = Vec::new();
-                for _ in 0..100 {
-                    events = storage.list_audit_events().await.unwrap();
-                    if events.iter().any(|event| event.event_kind == "completion") {
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        events = storage.list_audit_events().await.unwrap();
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                let left_out: Vec<_> = events
-                    .into_iter()
-                    .filter(|event| event.event_kind == "supplied_reasoning_left_out")
-                    .map(|event| event.metadata["model"].clone())
-                    .collect();
                 let expected: Vec<Value> = if selected == "refusing" {
                     vec![json!("refusing")]
                 } else {
                     vec![]
                 };
-                assert_eq!(left_out, expected, "{case}");
+                // The completion is recorded on a task of its own, and the
+                // record of reasoning left out right behind it on the same
+                // task: wait for the completion and for each record expected
+                // beside it, then give an unexpected one a moment to land.
+                let left_out = |events: &[swage_storage::AuditEvent]| {
+                    events
+                        .iter()
+                        .filter(|event| event.event_kind == "supplied_reasoning_left_out")
+                        .map(|event| event.metadata["model"].clone())
+                        .collect::<Vec<_>>()
+                };
+                let events = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        let events = storage.list_audit_events().await.unwrap();
+                        if events.iter().any(|event| event.event_kind == "completion")
+                            && left_out(&events).len() >= expected.len()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    storage.list_audit_events().await.unwrap()
+                })
+                .await
+                .expect(&case);
+                assert_eq!(left_out(&events), expected, "{case}");
             }
         }
     }

@@ -109,6 +109,43 @@ async fn browser_follows_contents_links_on_an_over_budget_page() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_navigate_returns_the_page_after_a_fragment_change() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let browser = host.turn("fragment-navigation");
+    let url = fixture.url("/article-contents");
+    let opened = browser.navigate(&url).await.expect("open article");
+    let toggle = extract_ref_for_name(&opened.output, "Show contents").expect("contents toggle");
+    browser.click(&toggle).await.expect("show the contents");
+
+    for fragment in ["#nests", "#other"] {
+        let address = format!("{url}{fragment}");
+        let observation = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            browser.navigate(&address),
+        )
+        .await
+        .expect("fragment navigation should return promptly")
+        .expect("open the fragment");
+        assert_eq!(observation.url, address);
+        assert_eq!(observation.title, "Local wildlife");
+        assert!(observation.output.contains(r#"heading "Local wildlife""#));
+        assert!(extract_ref_for_name(&observation.output, "Nesting sites").is_some());
+    }
+    let loaded = browser
+        .navigate(&fixture.url("/article"))
+        .await
+        .expect("open a new document after the fragment moves");
+    assert_eq!(loaded.title, "Herons");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_records_the_snapshot_policy_once_per_session() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
@@ -283,7 +320,17 @@ impl CrossSiteFixture {
                 "/later",
                 get(move || async move {
                     Html(format!(
-                        r#"<title>Later</title><main><p>Moving on soon.</p></main><script>setTimeout(() => {{ location.href = "http://localhost:{port}/landing"; }}, 1500);</script>"#
+                        r#"<title>Later</title><main><p>Moving on soon.</p></main>
+                        <script>setTimeout(() => {{
+                            Object.defineProperty(document, "title", {{
+                                configurable: true,
+                                get() {{
+                                    delete document.title;
+                                    throw new Error("the first title read fails");
+                                }}
+                            }});
+                            location.href = "http://localhost:{port}/landing";
+                        }}, 1500);</script>"#
                     ))
                 }),
             )
@@ -553,10 +600,43 @@ async fn a_site_refused_or_unanswered_leaves_the_page_as_it_was() {
         .expect("open the page that moves on");
     drop(hold);
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let (asker, _) = answer_sites(Err("this call was refused".into()));
+    let hold = host.hold_sites("kept-page", asker, true, unrestricted());
+    let error = tokio::time::timeout(within, turn.navigate(&fixture.url("/away")))
+        .await
+        .expect("the redirect fails promptly")
+        .expect_err("the redirect is refused");
+    let model_error = swage_agent::agent::format_tool_error_for_model(&error);
+    assert!(
+        model_error.contains("this call was refused"),
+        "{model_error}"
+    );
+    assert!(
+        !model_error.contains("after the last action"),
+        "{model_error}"
+    );
+    drop(hold);
+
+    let unreadable = turn
+        .snapshot()
+        .await
+        .expect_err("the first title read fails");
+    assert!(unreadable.to_string().contains("title"), "{unreadable}");
     let page = turn.snapshot().await.expect("read the page");
     assert_eq!(page.url, later_url);
     assert!(page.output.contains("Moving on soon"), "{}", page.output);
-    assert!(page.output.contains("and stayed here"), "{}", page.output);
+    assert!(
+        page.output
+            .starts_with("The page tried to go on to localhost after the last action had finished"),
+        "{}",
+        page.output
+    );
+    let next = turn.snapshot().await.expect("read again");
+    assert!(
+        !next.output.contains("after the last action"),
+        "{}",
+        next.output
+    );
     assert_eq!(fixture.landed(), 0, "nothing reached the refused site");
     host.shutdown().await;
 }
@@ -1880,11 +1960,13 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     );
 
     let audits = storage.list_audit_events().await.expect("audit rows");
-    assert!(
-        audits
-            .iter()
-            .any(|event| event.entity_kind == "browser" && event.event_kind == "browser_type"),
-        "expected browser_type audit event: {audits:#?}"
+    let type_audit = audits
+        .iter()
+        .find(|event| event.entity_kind == "browser" && event.event_kind == "browser_type")
+        .expect("browser_type audit event");
+    assert_eq!(
+        type_audit.metadata["title_after"],
+        format!("Echoed in title {}", swage_core::REDACTED_SECRET)
     );
     for audit in &audits {
         assert_no_secret(
@@ -1912,6 +1994,8 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         .await
         .expect("read spilled snapshot artifact");
     assert_no_secret("snapshot artifact", &artifact);
+    assert!(artifact.contains(&format!("Echoed in body {}", swage_core::REDACTED_SECRET)));
+    assert!(artifact.contains(&format!("Echoed in title {}", swage_core::REDACTED_SECRET)));
 
     browser_host.shutdown().await;
 }
@@ -2671,7 +2755,13 @@ async fn help_page() -> Html<&'static str> {
 // exercises the full-snapshot spill path.
 async fn long_login_page() -> Html<String> {
     Html(format!(
-        "{}<section><p>{}</p></section>",
+        r#"{}<p id="echo"></p><section><p>{}</p></section>
+        <script>
+          document.querySelector('[name=password]').addEventListener('input', event => {{
+            document.title = 'Echoed in title ' + event.target.value;
+            document.querySelector('#echo').textContent = 'Echoed in body ' + event.target.value;
+          }});
+        </script>"#,
         login_page().await.0,
         "Signing in keeps your account available for later visits. ".repeat(80)
     ))

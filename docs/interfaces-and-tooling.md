@@ -532,6 +532,13 @@ In `config.toml` the two are `accepts_supplied_reasoning` and
 `drops_earlier_reasoning` under `[models.entries.<model>.capabilities]`. An
 agent granted `model_provider` can also read and change both.
 
+A model on OpenAI's Responses API at OpenAI's own address is asked for
+short replies (OpenAI's low verbosity) when it is a GPT model from GPT-5
+on other than a chat-tuned one; no other model is. Set `short_replies =
+true` or `false` under `[models.entries.<model>.capabilities]` where a
+model's endpoint answers otherwise, such as a gateway in front of OpenAI
+that takes the preference, or a new model that refuses it.
+
 ### Models that read images
 
 Whether a model reads images is one answer per model, and everything that

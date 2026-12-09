@@ -2615,6 +2615,7 @@ message_ttl_secs = 86400
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
                     reads_images: None,
+                    short_replies: None,
                 },
                 ..Default::default()
             },

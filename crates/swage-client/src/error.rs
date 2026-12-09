@@ -19,6 +19,11 @@ pub enum ClientError {
         source: reqwest::Error,
     },
 
+    /// This machine cannot make a client for the gateway's address — an
+    /// HTTPS address where no certificate store can be loaded, for instance.
+    #[error("Cannot make a client for the gateway at {address}: {reason}")]
+    ClientUnavailable { address: String, reason: String },
+
     /// HTTP request completed but resulted in an error (4xx/5xx or transport failure).
     #[error("Request to gateway at {address} failed: {source}")]
     RequestFailed {

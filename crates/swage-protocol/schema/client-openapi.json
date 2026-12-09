@@ -3950,6 +3950,13 @@
               }
             ],
             "description": "Whether the model's earlier reasoning is sent back to it, and how far;\nabsent, the provider's default applies (see [`ReasoningReplay`])."
+          },
+          "short_replies": {
+            "description": "Whether requests ask the model for short replies, in the form its\nprovider's API takes that preference (OpenAI's low verbosity);\nabsent, what is known of the model on its provider's endpoint\napplies.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -11914,6 +11921,30 @@
             "type": "object"
           },
           {
+            "description": "Recorded spend on a failed call, combining input and output tokens.",
+            "properties": {
+              "availability": {
+                "const": "recorded_spend",
+                "type": "string"
+              },
+              "incomplete": {
+                "description": "Some usage is unknown, so the recorded spend is a lower bound.",
+                "type": "boolean"
+              },
+              "tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "availability",
+              "tokens",
+              "incomplete"
+            ],
+            "type": "object"
+          },
+          {
             "properties": {
               "availability": {
                 "const": "unavailable",
@@ -14189,7 +14220,7 @@
           },
           {
             "const": "call_did_not_settle",
-            "description": "The call never settled, so no usage was ever collected.",
+            "description": "The call did not complete and has no recorded usage.",
             "type": "string"
           }
         ]

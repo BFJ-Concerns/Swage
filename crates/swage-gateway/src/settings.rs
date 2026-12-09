@@ -615,18 +615,7 @@ pub async fn change_settings(
     let models = requested_models
         .iter()
         .map(|(id, model)| -> Result<_, ApiError> {
-            Ok((
-                id.clone(),
-                swage_config::ModelEndpointConfig {
-                    provider_id: model.provider_id.clone(),
-                    model_id: model.model_id.clone(),
-                    aliases: model.aliases.clone(),
-                    context_window: model.context_window,
-                    generation_preset: model.generation_preset.clone(),
-                    default_effort: model.default_effort,
-                    capabilities: model.capabilities.clone(),
-                },
-            ))
+            Ok((id.clone(), swage_config::ModelEndpointConfig::from(model)))
         })
         .collect::<Result<_, _>>()?;
 
@@ -701,18 +690,7 @@ pub async fn change_settings(
     runtime_config.models.entries = requested_models
         .into_iter()
         .map(|(id, model)| -> Result<_, ApiError> {
-            Ok((
-                id,
-                swage_config::ModelEndpointConfig {
-                    provider_id: model.provider_id,
-                    model_id: model.model_id,
-                    aliases: model.aliases,
-                    context_window: model.context_window,
-                    generation_preset: model.generation_preset,
-                    default_effort: model.default_effort,
-                    capabilities: model.capabilities,
-                },
-            ))
+            Ok((id, swage_config::ModelEndpointConfig::from(&model)))
         })
         .collect::<Result<_, _>>()?;
     runtime_config.generation.presets = generation_presets;
@@ -1403,7 +1381,11 @@ async fn discover_openai_compatible_models(
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
     let endpoint = endpoint_origin(&url);
-    let mut request = reqwest::Client::new().get(url);
+    let client = swage_provider::http::build_client_for(url.as_str(), reqwest::Client::builder)
+        .map_err(|reason| {
+            ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
+        })?;
+    let mut request = client.get(url);
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
@@ -3382,6 +3364,7 @@ mod tests {
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
                     reads_images: None,
+                    short_replies: None,
                 },
             },
         );
@@ -3437,6 +3420,7 @@ mod tests {
                         accepts_supplied_reasoning: None,
                         drops_earlier_reasoning: None,
                         reads_images: None,
+                        short_replies: None,
                     },
                 },
             )]
@@ -4376,6 +4360,7 @@ mod tests {
                 accepts_supplied_reasoning: None,
                 drops_earlier_reasoning: None,
                 reads_images: None,
+                short_replies: None,
             },
         };
         let empty = swage_protocol::client::settings::GenerationPresetConfig {

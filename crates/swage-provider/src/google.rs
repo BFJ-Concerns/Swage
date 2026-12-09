@@ -517,20 +517,22 @@ impl GoogleProvider {
         let api_key = self.config.api_key.as_deref();
         let authenticated = api_key.is_some();
         // reqwest does not strip custom auth headers on cross-origin redirects.
-        let builder = provider_client_builder(stream).redirect(reqwest::redirect::Policy::custom(
-            move |attempt| {
-                if authenticated
-                    && attempt
-                        .previous()
-                        .first()
-                        .is_some_and(|original| original.origin() != attempt.url().origin())
-                {
-                    return attempt.stop();
-                }
-                reqwest::redirect::Policy::default().redirect(attempt)
-            },
-        ));
-        let client = build_provider_client(self.config.provider_id_or(ADAPTER), builder)?;
+        let builder = || {
+            provider_client_builder(stream).redirect(reqwest::redirect::Policy::custom(
+                move |attempt| {
+                    if authenticated
+                        && attempt
+                            .previous()
+                            .first()
+                            .is_some_and(|original| original.origin() != attempt.url().origin())
+                    {
+                        return attempt.stop();
+                    }
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                },
+            ))
+        };
+        let client = build_provider_client(self.config.provider_id_or(ADAPTER), &url, builder)?;
         let mut request = client.post(url).json(body);
         if let Some(key) = self.config.api_key.as_deref() {
             let mut value =

@@ -285,6 +285,13 @@ pub struct ModelCapabilitiesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub reads_images: Option<bool>,
+    /// Whether requests ask the model for short replies, in the form its
+    /// provider's API takes that preference (OpenAI's low verbosity);
+    /// absent, what is known of the model on its provider's endpoint
+    /// applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub short_replies: Option<bool>,
 }
 impl ModelCapabilitiesConfig {
     pub fn is_empty(&self) -> bool {
@@ -294,6 +301,7 @@ impl ModelCapabilitiesConfig {
             && self.accepts_supplied_reasoning.is_none()
             && self.drops_earlier_reasoning.is_none()
             && self.reads_images.is_none()
+            && self.short_replies.is_none()
     }
 }
 

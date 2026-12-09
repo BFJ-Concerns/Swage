@@ -1089,6 +1089,9 @@ round after tool rounds returns none; sets
 `AgentConfig::closing_account_request`), `turn.reasoning_replay_default`
 (the earlier-reasoning reach for a model with no `reasoning_replay` of its
 own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
+`turn.short_replies_default` (the short-replies answer for a model with no
+`short_replies` of its own; see
+[Short replies](interfaces-and-tooling.md#short-replies)),
 `browser.snapshot_priority` (which subtrees an over-limit browser snapshot
 elides last) and `prompts.delivered_material_frame`
 (the frame around material another conversation wrote — a delegated agent's
@@ -1176,6 +1179,11 @@ Outside `context.assembly`, use the choices registered by the gateway.
 runs at turn admission, so it binds when the session starts its first turn
 and later turns reuse the record. A model's own `reasoning_replay`
 overrides it.
+`turn.short_replies_default` offers only `model_default` and binds the same
+way. A drawn answer is written into the turn's configuration for each model
+with no `short_replies` of its own
+(`turn::configuration::with_drawn_short_replies`), so the turn's provider is
+built with it; a model's own `short_replies` overrides it.
 `browser.snapshot_priority` offers `page-outline` (default: subtrees holding
 a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved
@@ -1913,8 +1921,11 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 (`swage-protocol/src/client/settings.rs`), resolved by
 `ModelEndpointConfig::accepts_supplied_reasoning` and
 `::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
-`ModelAnswer { answer, why }`: the model's own value, else
-`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`.
+`SettledAnswer { answer, source }` (`source`: `Model` or `Default`; `why()`
+words it, and it converts to the `ModelAnswer { answer, why }` that
+`swage.model()` gives): the model's own value, else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`. The
+`model_provider` tool reads its `_source` fields from the same resolution.
 
 | Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
 |---|---|---|---|
@@ -1947,6 +1958,21 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
   `model_call` step, a `context_program` step or body.
 - `ResolvedConfig::session_model()` gives the `SessionModel` that
   `swage.model()` answers.
+
+### Short replies
+
+`ModelCapabilitiesConfig::short_replies` (`Option<bool>`) says whether
+requests ask the model for short replies, resolved by
+`ModelEndpointConfig::asks_for_short_replies(&ProviderEndpointConfig)` to a
+`SettledAnswer`: the model's own value, else true only for an
+`openai-responses` provider whose `request_base_url()` host is
+`api.openai.com` and a model id `gpt-<n>…` with `n` ≥ 5 and no `-chat`
+part. A session's draw at `turn.short_replies_default` answers for a model that
+sets none (see agents-and-permissions.md).
+`ProviderConfig::with_short_replies` (set in `startup.rs` from
+`EntryServing`) carries it, and the Responses adapter sends
+`text: {"verbosity": "low"}` where it is true; no other adapter sends a
+reply-length preference.
 
 ## Provider credentials
 
@@ -4216,7 +4242,7 @@ a worker that dies mid-run still leaves evidence of the call it was serving.
 | `requested_effort` | `Option<Effort>` | The effort the call named, before the turn resolved it. |
 | `placement` | `Option<WorkflowWorkerPlacementRecord>` | Where the worker runs (`path`, `can_write`), once provisioned. |
 | `grants` | `Option<Vec<String>>` | Requested tool names intersected with any inherited workflow tool list. `None` means neither supplied a list. Turn permission checks run separately. |
-| `attempts` | `Vec<WorkflowAgentCallResolution>` | Opened attempts, oldest first, with cause and opening time. The `model`, `effort`, `session_id`, `thread_id` and `turn_id` fields are optional and can be empty on an unresolved attempt. Re-dispatch after interruption opens another attempt. |
+| `attempts` | `Vec<WorkflowAgentCallResolution>` | Opened attempts, oldest first, with cause and opening time. The `model`, `effort`, `session_id`, `thread_id` and `turn_id` fields are optional and can be empty on an unresolved attempt. A resolved attempt has no `effort` when its turn omitted the control. Re-dispatch after interruption opens another attempt. |
 
 The dispatch record is written (`record_workflow_call_dispatch`) once the
 call has been resolved and admitted, before its worker starts. A call
@@ -4256,13 +4282,12 @@ never read as a call that made no provider request.
 | Variant | Fields | Meaning |
 |---|---|---|
 | `known` | `input_tokens`, `output_tokens` | The provider reported token counts. |
+| `recorded_spend` | `tokens`, `incomplete` | Combined tokens recorded for a failed call. When `incomplete` is true, the recorded count is a lower bound. |
 | `unavailable` | `reason` | Usage is not known. |
 
 `WorkflowUsageUnavailableReason` values: `provider_reported_no_usage` (the
-turn completed but the provider reported no counts), `call_did_not_settle`
-(the call never settled, so no usage was collected). A call whose provider
-reported no usage is not a call that spent nothing — the two are different
-facts and the record keeps them apart.
+turn completed without token counts from the provider) and
+`call_did_not_settle` (the call did not complete and has no recorded usage).
 
 ### Termination
 

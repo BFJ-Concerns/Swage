@@ -314,6 +314,9 @@ pub(super) fn journal_entry_uses_fallback_budget(
 pub(super) struct FailedCallSpend {
     pub(super) tokens: u64,
     pub(super) incomplete: bool,
+    // A provider can report zero tokens. An empty record also sums to zero.
+    #[serde(default)]
+    pub(super) reported_usage: bool,
 }
 
 impl FailedCallSpend {
@@ -321,6 +324,7 @@ impl FailedCallSpend {
         Self {
             tokens: known.unwrap_or(0),
             incomplete: known.is_none(),
+            reported_usage: known.is_some(),
         }
     }
 
@@ -332,7 +336,7 @@ impl FailedCallSpend {
     }
 }
 
-fn recorded_failed_call_spend(entry: &WorkflowJournalRecord) -> FailedCallSpend {
+pub(super) fn recorded_failed_call_spend(entry: &WorkflowJournalRecord) -> FailedCallSpend {
     entry
         .terminal_metadata
         .as_ref()

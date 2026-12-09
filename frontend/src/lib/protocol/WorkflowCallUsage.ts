@@ -8,4 +8,8 @@ import type { WorkflowUsageUnavailableReason } from "./WorkflowUsageUnavailableR
  * the two are different facts and the record keeps them apart. Absence is
  * always the `unavailable` variant carrying its reason, never zero counts.
  */
-export type WorkflowCallUsage = { "availability": "known", input_tokens: bigint, output_tokens: bigint, } | { "availability": "unavailable", reason: WorkflowUsageUnavailableReason, };
+export type WorkflowCallUsage = { "availability": "known", input_tokens: bigint, output_tokens: bigint, } | { "availability": "recorded_spend", tokens: bigint,
+/**
+ * Some usage is unknown, so the recorded spend is a lower bound.
+ */
+incomplete: boolean, } | { "availability": "unavailable", reason: WorkflowUsageUnavailableReason, };

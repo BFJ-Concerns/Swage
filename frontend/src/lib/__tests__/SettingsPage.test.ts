@@ -86,8 +86,14 @@ async function flushUi(): Promise<void> {
   }
 }
 
+// Autosave runs on the page's own debounce, against the real clock. The wait
+// below bounds a save that never comes, not how quickly one comes: a loaded
+// machine can stall these tests for seconds, so the bound and the file's
+// test timeout are generous.
+vi.setConfig({ testTimeout: 30_000 });
+
 async function waitForSaveCall(): Promise<void> {
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     await flushUi();
     if (vi.mocked(settingsApi.saveSettings).mock.calls.length > 0) return;

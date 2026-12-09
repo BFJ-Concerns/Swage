@@ -39,4 +39,11 @@ drops_earlier_reasoning?: boolean | null,
  * all; a model cannot be set to read images over an adapter that
  * cannot carry them.
  */
-reads_images?: boolean | null, };
+reads_images?: boolean | null,
+/**
+ * Whether requests ask the model for short replies, in the form its
+ * provider's API takes that preference (OpenAI's low verbosity);
+ * absent, what is known of the model on its provider's endpoint
+ * applies.
+ */
+short_replies?: boolean | null, };

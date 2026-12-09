@@ -214,6 +214,7 @@
   }
 
   let previousView = "";
+  let previousSourceTarget: Element | null = null;
   let previousInput: string | undefined;
   let previousQueuedInput: string | undefined;
 
@@ -234,13 +235,19 @@
 
     if (!element) return;
     if (opened || sent) userScrolledUp = false;
-    if (userScrolledUp) return;
+    const scrolledUp = userScrolledUp;
+    const sourceFragment = fragment;
 
     const frame = requestAnimationFrame(() => {
       // On a direct link, the row arrives after the browser's fragment lookup.
-      const target = opened && (element.querySelector(":target") ?? document.getElementById(fragment.slice(1)));
-      if (target && element.contains(target)) target.scrollIntoView({ block: "start" });
-      else element.scrollTop = element.scrollHeight;
+      const target = sourceFragment ? document.getElementById(sourceFragment.slice(1)) : null;
+      const source = target && element.contains(target) ? target : null;
+      if (source && (opened || source !== previousSourceTarget)) {
+        source.scrollIntoView({ block: "start" });
+      } else if (!scrolledUp) {
+        element.scrollTop = element.scrollHeight;
+      }
+      previousSourceTarget = source;
     });
     return () => cancelAnimationFrame(frame);
   });
@@ -504,7 +511,7 @@
   // turn's account: the request itself when no reply came, or — under a
   // partial reply — the request that partial reply answered.
   function retryRequest(message: (typeof messages)[number]): ReturnType<typeof turnRequest> {
-    if (message.turn_state !== "failed" || !isLastTurnMessage(message)) return null;
+    if (threadAbandoned || message.turn_state !== "failed" || !isLastTurnMessage(message)) return null;
     if (endedWithoutReply(message) && !message.turn_id) return message;
     return turnRequest(message);
   }
@@ -593,7 +600,7 @@
     <!-- ---- Committed messages from conversation history ---- -->
     {#each messages as message (message.id ?? message.timestamp)}
       {@const isReply = message.role === "assistant"}
-      {@const anchor = store?.activeThreadId || message.position == null ? undefined : messageAnchor(message.position)}
+      {@const anchor = message.position == null ? undefined : messageAnchor(message.position, store?.activeThreadId)}
       <div
         class="message"
         id={anchor}
@@ -677,7 +684,7 @@
             {/if}
           </div>
         {/if}
-        {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore}
+        {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore && !threadAbandoned}
           {@const input = turnRequest(message)}
           {#if input !== null}
             <button class="branch-link" disabled={isStreaming} onclick={() => retry(input)}>Retry request</button>

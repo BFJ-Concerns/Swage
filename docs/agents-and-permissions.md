@@ -1015,7 +1015,9 @@ instruction), `turn.closing_account_request` (the request for a final
 account when the model's last round after tool rounds returns none),
 `turn.reasoning_replay_default` (how far earlier reasoning is sent back to
 a model that has no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)
-setting of its own), `browser.snapshot_priority` (what a browser snapshot
+setting of its own), `turn.short_replies_default` (whether a model with no
+`short_replies` setting of its own is asked for short replies),
+`browser.snapshot_priority` (what a browser snapshot
 too large for its limit keeps) and `prompts.delivered_material_frame` (the
 frame around material another conversation wrote, such as a delegated
 agent's result, when it reaches the model).
@@ -1094,6 +1096,8 @@ which variants are available. `context.working_norms` offers `authored-v1`
 `prompts.memory_curator` each have a single choice, `definition` and
 `default` respectively. `turn.reasoning_replay_default` has a single choice,
 `provider_default`, and a model's own setting always wins over it.
+`turn.short_replies_default` has a single choice, `model_default`, and a
+model's own setting always wins over it too.
 
 `browser.snapshot_priority` offers `page-outline` (the default), which keeps
 a page's headings and navigation longest when a snapshot is cut down, and
