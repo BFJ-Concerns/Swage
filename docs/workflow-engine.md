@@ -460,7 +460,9 @@ resume, not four.
 A workflow script appends to its run's pending queue with
 `postEvent(kind, payload)`. An agent worker with the `run_event_post` tool
 sends `action: "post"`, the target run UUID in `run_id`, a `kind` and a JSON
-`payload`.
+`payload`. The run must be in the topic of the session that calls the tool: a
+run in another topic is answered as not found, as a run that does not exist
+is.
 
 Event kinds are namespaced. Use two or more non-empty segments of ASCII
 letters, digits, `_` and `-`, joined by `.`, `:` or `/` (for example,

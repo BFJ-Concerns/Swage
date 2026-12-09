@@ -576,7 +576,9 @@ queue and resolves to the stored event `{ seq, kind, payload, source }`.
 replay) and assigned a monotonic `seq`. Each event record links to its
 journal entry via `journal_entry_id`. The same validation applies to an
 event posted from an agent worker through `run_event_post`. Pass
-`{action: "post", run_id, kind, payload}` with the target run UUID.
+`{action: "post", run_id, kind, payload}` with the target run UUID. The tool
+reaches only runs in the calling session's topic: `post_external_run_event`
+takes that topic as its scope and answers a run outside it as not found.
 
 ### Awaiting events
 
