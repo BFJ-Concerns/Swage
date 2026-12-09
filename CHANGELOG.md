@@ -6,6 +6,55 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Conversation plugins can read `context.conversationPosition` in tools,
+  slots, graph steps, hooks and reply controls. It counts earlier assistant
+  replies and turns with recorded history compaction on the selected branch.
+
+- The local audit store keeps one copy of each large inline base64 payload
+  in the events Swage's services record, such as each step of a turn (events
+  the database records on a state change keep theirs whole, as does an event
+  whose text would spell a registered secret once a payload is taken out),
+  returns the full metadata in the audit API, and removes a payload when its
+  last event is deleted.
+
+- Plugins can declare settings that vary by catalogue model. Settings →
+  Plugins and the `plugin_settings` tool edit the section defaults and
+  individual model overrides, and isolate handlers receive the values for
+  the model serving their turn.
+
+- A plugin's `plugin.toml` can declare where it attaches in the turn graph: a
+  `[graph]` table lists added steps (`id`, `slot`, `position` before or after)
+  and hooks (`point`, `mode`). Wherever the plugin is enabled, each turn
+  serves the active revision with those placements composed in, so no
+  revision needs writing for it, and plugins compose in name order after the
+  revision's own steps. A revision keeps control: placing the step among its live steps or
+  attaching the hook itself takes the placement over, a step ID one of its
+  shadow branches holds refuses it, and
+  `declined_placements` declines a plugin's placements. A placement the graph
+  cannot take is refused with the reason. `GET /api/turn-graph` and Settings
+  → Turn graph list every placement with its outcome, placed steps and hooks
+  carry `placed_by`, and each change is a `turn_graph_placements_changed`
+  audit event. Installing a plugin enables it in the same act, so its
+  placements serve with no second step: `POST /api/plugins` takes `enable`
+  (the whole install by default, one topic, or `unchanged`), and Settings →
+  Plugins offers the same choice beside the install field. The install
+  response, `GET /api/plugins` and Settings → Plugins show each placement a
+  plugin declares with its outcome, refusals included with their reason.
+- Agents can install and enable plugins when asked: the `plugin_package`
+  tool lists the installed plugins with their enablement and placements,
+  installs a package from a path on the gateway host and enables it (by
+  default in the conversation's topic), and enables or disables a plugin for
+  the install or a topic. It shares the service the HTTP routes use, so each
+  change is the same audit event, attributed to the calling session. In a
+  session that reviews calls, an install or enablement waits for the
+  person's approval even inside the sandbox, since the plugin's code runs
+  outside it, and the question shows what the plugin would bring in: how it
+  runs, its grants, tools, hooks, placements and the secrets it asks for.
+  The tool installs only from a place the session may already read,
+  including one a remembered answer allows it to read, so the question
+  shows the package the install would read, or says why it will be refused.
+  Any tool can now put such a note beneath its approval question
+  (`Tool::approval_note`).
 - Plugins can choose a model by catalogue key or unique alias in
   `swage.complete`. Swage uses that entry's provider, credential and upstream
   model ID, and records the catalogue key and provider in the audit trail.
@@ -222,6 +271,11 @@ All notable changes to Swage are documented in this file.
 - The conversation socket's `cancel` frame; clients stop a turn through `POST /api/conversations/{id}/cancel`.
 
 ### Fixed
+
+- Plugin installs use saved revision history to choose the next number and
+  preserve existing packages if an install fails. Settings → Plugins and
+  `GET /api/plugins` show plugins with no active revision, including their
+  saved history.
 
 - Failed workflow workers count their reported tokens against the run's
   budget, including when worktree completion fails. Workers that fail

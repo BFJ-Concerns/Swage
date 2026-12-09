@@ -123,6 +123,7 @@ async fn install_curator(state: &AppState, root: &std::path::Path, script: &str,
             plugin: name.into(),
             mode: HookMode::Observe,
             function: None,
+            placed_by: None,
         });
     }
     let revision = state.turn_graph.propose(graph, None).await.unwrap();

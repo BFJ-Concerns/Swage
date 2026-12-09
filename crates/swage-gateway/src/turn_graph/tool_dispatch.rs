@@ -247,6 +247,7 @@ mod tests {
             filler: StepFiller::Plugin {
                 name: "dispatch-steps".into(),
             },
+            placed_by: None,
         }
     }
 

@@ -176,6 +176,7 @@ mod tests {
                     agent_id: crate::memory::MEMORY_CURATOR_AGENT_ID.into(),
                     call_id: None,
                     working_directory: "/".into(),
+                    conversation_position: None,
                     reply_request: None,
                 },
                 host.clone(),

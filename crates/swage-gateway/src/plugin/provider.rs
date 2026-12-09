@@ -275,11 +275,11 @@ impl EndpointTranslator for PluginEndpointTranslator {
         // A shared adapter's route is known only once this round binds.
         let owner = self.adapter.function.private_to.as_ref()?;
         let installed = self.plugins.read();
-        let plugin = installed.get(owner)?;
-        Function::provided_by(&plugin.manifest)
+        let active = installed.get(owner)?.active.as_ref()?;
+        Function::provided_by(&active.manifest)
             .any(|function| function == self.adapter.function)
             .then_some(())?;
-        plugin
+        active
             .manifest
             .provides
             .providers

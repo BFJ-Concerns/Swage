@@ -431,9 +431,17 @@ async fn run_curator_turn(
     brief: String,
     plan: Option<crate::turn_graph::steps::StepFailurePlan>,
 ) -> Result<CurationPass, GatewayError> {
-    let graph = plan
-        .as_ref()
-        .map_or_else(|| state.turn_graph.active(), |plan| Arc::clone(&plan.graph));
+    let graph = match &plan {
+        Some(plan) => Arc::clone(&plan.graph),
+        None => {
+            let session = state.storage.get_session(curator_session_id).await?.ok_or(
+                GatewayError::ConversationNotFound {
+                    id: curator_session_id,
+                },
+            )?;
+            state.turn_graph.served(Some(session.topic_id)).await
+        }
+    };
     let failures = plan
         .clone()
         .map(crate::turn_graph::steps::StepFailurePlan::into_policy);
@@ -757,10 +765,10 @@ impl CuratorPassTurn {
                     id: self.session_id,
                 })?
                 .topic_id;
-            let graph = self
-                .step_failure_plan
-                .as_ref()
-                .map_or_else(|| state.turn_graph.active(), |plan| Arc::clone(&plan.graph));
+            let graph = match &self.step_failure_plan {
+                Some(plan) => Arc::clone(&plan.graph),
+                None => state.turn_graph.served(Some(topic_id)).await,
+            };
             if let Some(reason) =
                 crate::plugin::curation::turn_would_reenter(state, plugin, topic_id, &graph)
             {
@@ -885,6 +893,11 @@ impl CuratorSteps {
         failures: Option<&Arc<crate::turn_graph::steps::StepFailurePolicy>>,
     ) -> Result<Option<Self>, GatewayError> {
         use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
+        let session = state.storage.get_session(curator_session_id).await?.ok_or(
+            GatewayError::ConversationNotFound {
+                id: curator_session_id,
+            },
+        )?;
         if !graph
             .graph
             .steps
@@ -893,11 +906,6 @@ impl CuratorSteps {
         {
             return Ok(None);
         }
-        let session = state.storage.get_session(curator_session_id).await?.ok_or(
-            GatewayError::ConversationNotFound {
-                id: curator_session_id,
-            },
-        )?;
         let config = curator_session_config(state, curator_session_id).await?;
         let provider = crate::startup::conversation_completion_provider(state, &config).await;
         let context = crate::plugin::slot::slot_context(
@@ -2046,6 +2054,7 @@ mod tests {
             filler: StepFiller::Plugin {
                 name: "curation-steps".into(),
             },
+            placed_by: None,
         };
         graph
             .steps
@@ -2150,6 +2159,7 @@ mod tests {
                     filler: StepFiller::Workflow {
                         name: "review_memory".into(),
                     },
+                    placed_by: None,
                 },
             );
             let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -2404,6 +2414,7 @@ mod tests {
                     filler: StepFiller::Workflow {
                         name: "frame".into(),
                     },
+                    placed_by: None,
                 },
             );
             let revision = state.turn_graph.propose(graph, None).await.unwrap();

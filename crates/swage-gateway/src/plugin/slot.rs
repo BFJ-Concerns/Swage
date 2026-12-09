@@ -1448,6 +1448,7 @@ pub fn slot_context(
         agent_id: agent_id.to_owned(),
         call_id: None,
         working_directory: working_directory.display().to_string(),
+        conversation_position: None,
         reply_request: None,
     }
 }
@@ -1522,6 +1523,7 @@ mod tests {
             agent_id: "agent-a".into(),
             call_id: None,
             working_directory: "/work".into(),
+            conversation_position: None,
             reply_request: None,
         }
     }

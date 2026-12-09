@@ -91,15 +91,17 @@ fn row_to_enablement(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginEnableme
 }
 
 fn row_to_settings(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginSettingsRecord> {
-    let revision: i64 = row.get(2)?;
-    let values: String = row.get(3)?;
-    let changed_at: String = row.get(4)?;
+    let revision: i64 = row.get(4)?;
+    let values: String = row.get(5)?;
+    let changed_at: String = row.get(6)?;
     Ok(PluginSettingsRecord {
         plugin_name: row.get(0)?,
         section: row.get(1)?,
+        dimension: row.get(2)?,
+        target_key: row.get(3)?,
         revision: u32::try_from(revision).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
-                2,
+                4,
                 rusqlite::types::Type::Integer,
                 Box::new(error),
             )
@@ -382,28 +384,86 @@ impl PluginStore for SqliteStorage {
         &self,
         plugin_name: &str,
         section: &str,
+        target: Option<(&str, &str)>,
         revision: u32,
-        values: serde_json::Value,
-    ) -> Result<PluginSettingsRecord, StorageError> {
+        values: Option<serde_json::Value>,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError> {
         let plugin_name = plugin_name.to_owned();
         let section = section.to_owned();
+        let (dimension, key) = target.unwrap_or_default();
+        let (dimension, key) = (dimension.to_owned(), key.to_owned());
         let now = Utc::now().to_rfc3339();
         self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO plugin_settings (plugin_name, section, revision, setting_values, changed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (plugin_name, section)
-                 DO UPDATE SET revision = excluded.revision,
-                               setting_values = excluded.setting_values,
-                               changed_at = excluded.changed_at",
-                params![plugin_name, section, i64::from(revision), values.to_string(), now],
-            )?;
-            conn.query_row(
-                "SELECT plugin_name, section, revision, setting_values, changed_at
-                 FROM plugin_settings WHERE plugin_name = ?1 AND section = ?2",
-                params![plugin_name, section],
-                row_to_settings,
-            )
+            let transaction = conn.unchecked_transaction()?;
+            if let Some(values) = values {
+                transaction.execute(
+                    "INSERT INTO plugin_settings (plugin_name, section, dimension, target_key, revision, setting_values, changed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT (plugin_name, section, dimension, target_key)
+                     DO UPDATE SET revision = excluded.revision,
+                                   setting_values = excluded.setting_values,
+                                   changed_at = excluded.changed_at",
+                    params![plugin_name, section, dimension, key, i64::from(revision), values.to_string(), now],
+                )?;
+            } else {
+                transaction.execute(
+                    "DELETE FROM plugin_settings
+                     WHERE plugin_name = ?1 AND section = ?2 AND dimension = ?3 AND target_key = ?4",
+                    params![plugin_name, section, dimension, key],
+                )?;
+            }
+            super::audit::insert_audit_event(&transaction, event)?;
+            transaction.commit()
+        })
+        .await
+    }
+
+    async fn prune_plugin_settings(
+        &self,
+        dimension: &str,
+        keys: Vec<String>,
+    ) -> Result<(), StorageError> {
+        let dimension = dimension.to_owned();
+        let keys = serde_json::json!(keys).to_string();
+        self.with_conn(move |conn| {
+            let transaction = conn.unchecked_transaction()?;
+            let removed = {
+                let mut statement = transaction.prepare(
+                    "DELETE FROM plugin_settings WHERE dimension = ?1
+                     AND target_key NOT IN (SELECT value FROM json_each(?2))
+                     RETURNING plugin_name, section, target_key, revision, setting_values",
+                )?;
+                statement
+                    .query_map(params![dimension, keys], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, u32>(3)?,
+                            parse_json(&row.get::<_, String>(4)?)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for (plugin, section, key, revision, values) in removed {
+                super::audit::insert_audit_event(
+                    &transaction,
+                    NewAuditEvent {
+                        id: Uuid::new_v4().to_string(),
+                        session_id: None,
+                        entity_kind: "plugin_settings".into(),
+                        entity_id: format!("{plugin}/{section}/{dimension}/{key}"),
+                        event_kind: "plugin_settings_override_discarded".into(),
+                        summary: format!("Discarded settings for removed {dimension} '{key}'"),
+                        metadata: serde_json::json!({
+                            "plugin": plugin, "section": section, "dimension": dimension,
+                            "key": key, "revision": revision, "values": values,
+                        }),
+                    },
+                )?;
+            }
+            transaction.commit()
         })
         .await
     }
@@ -411,8 +471,8 @@ impl PluginStore for SqliteStorage {
     async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {
         self.with_conn(|conn| {
             let mut statement = conn.prepare(
-                "SELECT plugin_name, section, revision, setting_values, changed_at
-                 FROM plugin_settings ORDER BY plugin_name, section",
+                "SELECT plugin_name, section, dimension, target_key, revision, setting_values, changed_at
+                 FROM plugin_settings ORDER BY plugin_name, section, dimension, target_key",
             )?;
             statement
                 .query_map([], row_to_settings)?
@@ -425,43 +485,100 @@ impl PluginStore for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::AuditStore;
+
+    fn settings_event(id: &str) -> NewAuditEvent {
+        NewAuditEvent {
+            id: id.into(),
+            session_id: None,
+            entity_kind: "plugin_settings".into(),
+            entity_id: "notes/files".into(),
+            event_kind: "configuration_change".into(),
+            summary: "Saved note settings".into(),
+            metadata: serde_json::json!({}),
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn saved_settings_replace_the_section_and_read_back_by_plugin_and_section() {
+    async fn plugin_settings_save_by_target_and_roll_back_if_the_audit_write_fails() {
         let storage = SqliteStorage::in_memory().unwrap();
-        storage
-            .save_plugin_settings("notes", "files", 1, serde_json::json!({ "path": "a.md" }))
+        let save = |target, revision, path, event| {
+            storage.save_plugin_settings(
+                "notes",
+                "files",
+                target,
+                revision,
+                Some(serde_json::json!({ "path": path })),
+                settings_event(event),
+            )
+        };
+        save(None, 1, "default.md", "default").await.unwrap();
+        save(Some(("model", "one")), 2, "one.md", "one")
             .await
             .unwrap();
-        storage
-            .save_plugin_settings("echo", "voice", 3, serde_json::json!({ "loud": true }))
+        save(Some(("model", "two")), 2, "two.md", "two")
             .await
             .unwrap();
-        let replaced = storage
-            .save_plugin_settings("notes", "files", 2, serde_json::json!({ "path": "b.md" }))
+        save(Some(("model", "one")), 3, "one-again.md", "one-again")
             .await
             .unwrap();
-        assert_eq!(replaced.revision, 2);
-
-        let listed = storage.list_plugin_settings().await.unwrap();
-        let rows: Vec<(&str, &str, u32, &serde_json::Value)> = listed
-            .iter()
-            .map(|row| {
-                (
-                    row.plugin_name.as_str(),
-                    row.section.as_str(),
-                    row.revision,
-                    &row.values,
-                )
-            })
-            .collect();
-        assert_eq!(
-            rows,
-            vec![
-                ("echo", "voice", 3, &serde_json::json!({ "loud": true })),
-                ("notes", "files", 2, &serde_json::json!({ "path": "b.md" })),
-            ]
+        assert!(
+            save(Some(("model", "one")), 4, "never.md", "one")
+                .await
+                .is_err()
         );
+
+        let rows = storage.list_plugin_settings().await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].target_key, "");
+        assert_eq!(rows[0].values["path"], "default.md");
+        assert_eq!(rows[1].dimension, "model");
+        assert_eq!(rows[1].target_key, "one");
+        assert_eq!(rows[1].revision, 3);
+        assert_eq!(rows[1].values["path"], "one-again.md");
+        assert_eq!(rows[2].target_key, "two");
+        assert_eq!(rows[2].values["path"], "two.md");
+
+        storage
+            .save_plugin_settings(
+                "notes",
+                "files",
+                Some(("model", "two")),
+                3,
+                None,
+                settings_event("reset"),
+            )
+            .await
+            .unwrap();
+        let rows = storage.list_plugin_settings().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].target_key, "");
+        assert_eq!(rows[1].target_key, "one");
+
+        save(Some(("model", "two")), 3, "two-again.md", "two-again")
+            .await
+            .unwrap();
+        storage
+            .prune_plugin_settings("model", vec!["two".into()])
+            .await
+            .unwrap();
+        let rows = storage.list_plugin_settings().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].target_key, "");
+        assert_eq!(rows[1].target_key, "two");
+        assert_eq!(rows[1].values["path"], "two-again.md");
+        let discarded = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == "plugin_settings_override_discarded")
+            .collect::<Vec<_>>();
+        let [discarded] = discarded.as_slice() else {
+            panic!("expected one discard, got {discarded:?}");
+        };
+        assert_eq!(discarded.entity_id, "notes/files/model/one");
+        assert_eq!(discarded.metadata["values"]["path"], "one-again.md");
     }
 
     fn revision(name: &str, revision: u32) -> NewPluginRevision {

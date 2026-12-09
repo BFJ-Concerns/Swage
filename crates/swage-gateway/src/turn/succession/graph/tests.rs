@@ -1169,6 +1169,7 @@ async fn step_failure_stops_succession_without_runtime_compaction_or_a_model_rep
             filler: StepFiller::Plugin {
                 name: "prepare".into(),
             },
+            placed_by: None,
         },
     );
     let revision = state.turn_graph.propose(graph, None).await.unwrap();

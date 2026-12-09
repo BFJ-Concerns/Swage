@@ -811,6 +811,16 @@ pub trait MessageStore: Send + Sync {
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
 
+    /// Count the retained history before a turn on this thread. For a
+    /// historical reply, cut before the first message of its turn (or the
+    /// reply itself if it has no turn).
+    async fn conversation_position(
+        &self,
+        thread_id: Uuid,
+        current_turn_id: Option<Uuid>,
+        reply_position: Option<i32>,
+    ) -> Result<swage_protocol::plugin::ConversationPosition, StorageError>;
+
     /// Fetch the most recent message in a session, across all its threads.
     ///
     /// Used for conversation summaries. Returns `None` if the session has
@@ -1147,15 +1157,24 @@ pub trait PluginStore: Send + Sync {
         event: NewAuditEvent,
     ) -> Result<bool, StorageError>;
 
-    /// Replace the saved values of `plugin_name`'s settings section
-    /// `section`, checked against `revision`'s declaration.
+    /// Replace or remove a section's saved values and commit its audit event
+    /// in the same transaction. An absent target addresses the defaults.
     async fn save_plugin_settings(
         &self,
         plugin_name: &str,
         section: &str,
+        target: Option<(&str, &str)>,
         revision: u32,
-        values: serde_json::Value,
-    ) -> Result<PluginSettingsRecord, StorageError>;
+        values: Option<serde_json::Value>,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError>;
+
+    /// Discard overrides whose keys are absent from this dimension's catalogue.
+    async fn prune_plugin_settings(
+        &self,
+        dimension: &str,
+        keys: Vec<String>,
+    ) -> Result<(), StorageError>;
 
     /// Every saved settings section of every plugin, by plugin then section.
     async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError>;
@@ -3177,6 +3196,15 @@ mod tests {
 
     #[async_trait]
     impl MessageStore for StubStorage {
+        async fn conversation_position(
+            &self,
+            _thread_id: Uuid,
+            _current_turn_id: Option<Uuid>,
+            _reply_position: Option<i32>,
+        ) -> Result<swage_protocol::plugin::ConversationPosition, StorageError> {
+            unimplemented!()
+        }
+
         async fn create_message(&self, _: NewMessage) -> Result<Message, StorageError> {
             unimplemented!()
         }
@@ -3373,9 +3401,14 @@ mod tests {
             &self,
             _: &str,
             _: &str,
+            _: Option<(&str, &str)>,
             _: u32,
-            _: serde_json::Value,
-        ) -> Result<PluginSettingsRecord, StorageError> {
+            _: Option<serde_json::Value>,
+            _: NewAuditEvent,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn prune_plugin_settings(&self, _: &str, _: Vec<String>) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn list_plugin_settings(&self) -> Result<Vec<PluginSettingsRecord>, StorageError> {

@@ -87,7 +87,7 @@ pub(super) async fn start(
 ) -> Result<StartedReply, String> {
     let (anchor, input) = request_answered(state, reply).await?;
     let plan = crate::turn_graph::steps::StepFailurePlan::validate(
-        state.turn_graph.active(),
+        state.turn_graph.served(Some(session.topic_id)).await,
         asked.on_step_failure.clone(),
     )?;
     let busy = || "the conversation is still answering; try again when it has finished".to_owned();

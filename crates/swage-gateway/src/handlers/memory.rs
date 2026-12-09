@@ -77,7 +77,7 @@ pub async fn apply_memory_instruction(
     let (topic_id, location) =
         crate::memory_curation::topic_for_scope(&state, &request.scope).await?;
     let plan = crate::turn_graph::steps::StepFailurePlan::validate(
-        state.turn_graph.active(),
+        state.turn_graph.served(Some(topic_id)).await,
         request.on_step_failure,
     )
     .map_err(ApiError::validation)?;

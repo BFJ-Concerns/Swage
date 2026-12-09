@@ -2178,6 +2178,7 @@ mod tests {
                 filler: StepFiller::Plugin {
                     name: "prepare".into(),
                 },
+                placed_by: None,
             },
         );
         let policy = crate::turn_graph::steps::StepFailurePlan::validate(

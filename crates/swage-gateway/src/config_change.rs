@@ -27,10 +27,14 @@
 //!   credential for one, is shown by a field of the state that differs
 //!   without disclosing it.
 //!
-//! The mutation and its record are separate writes, so a crash or storage
-//! failure between them can leave an applied change without its record. That window is not silently accepted: a recording failure turns
-//! the whole operation into an error naming the applied-but-unrecorded
-//! state, so no caller ever reports a recorded change that is not one.
+//! Where the recorder writes the record after the mutation, the two are
+//! separate writes, so a crash or storage failure between them can leave an
+//! applied change without its record. That window is not silently accepted:
+//! a recording failure turns the whole operation into an error naming the
+//! applied-but-unrecorded state, so no caller ever reports a recorded change
+//! that is not one. A store that can commit the mutation and its record
+//! together takes the event from [`config_change_event`] before the write
+//! instead, and a recording failure then rolls the change back.
 
 use uuid::Uuid;
 
@@ -261,7 +265,7 @@ fn security_change_states(
     (before, after)
 }
 
-fn config_change_event(change: ConfigChange<'_>) -> swage_storage::NewAuditEvent {
+pub(crate) fn config_change_event(change: ConfigChange<'_>) -> swage_storage::NewAuditEvent {
     let labels = labels_for(change.entity_kind);
     let changes = if change.entity_kind == swage_tool::configuration::SECURITY_SETTINGS.kind()
         && let (Some(prior), Some(new)) = (&change.prior_state, &change.new_state)
