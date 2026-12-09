@@ -14,10 +14,14 @@ pub struct DiscoveredTopic {
     pub agents: Vec<String>,
 }
 
-/// Returns the effective Swage root directory.
+/// Returns the effective Swage root directory, always as an absolute path:
+/// a relative `SWAGE_HOME` is read against the directory the process started
+/// in, so every path recorded beneath the root names the same place however
+/// it is later read.
 pub fn effective_root_path() -> PathBuf {
     if let Ok(home_override) = std::env::var("SWAGE_HOME") {
-        PathBuf::from(home_override)
+        let root = PathBuf::from(home_override);
+        std::path::absolute(&root).unwrap_or(root)
     } else {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
         PathBuf::from(home).join(".swage")

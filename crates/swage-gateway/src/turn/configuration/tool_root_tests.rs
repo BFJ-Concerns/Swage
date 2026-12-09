@@ -290,3 +290,40 @@ fn general_session_fallback_uses_general_scratch_without_a_topics_segment() {
     assert_eq!(allowed, vec![expected]);
     assert!(!workspace.to_string_lossy().contains("/topics/"));
 }
+
+/// A session's recorded tool-output directory is taken only where it is one
+/// of the scope's managed scratch directories; any other falls back to the
+/// session's own.
+#[test]
+fn a_recorded_tool_output_directory_is_taken_only_among_the_managed_ones() {
+    let root = std::path::Path::new("/data/swage");
+    let scope = swage_core::ScopeLocation::topic("notes");
+    let session_id = Uuid::new_v4();
+    let own = managed_scratch_workspace(root, &scope, session_id);
+    let sender = managed_scratch_workspace(root, &scope, Uuid::new_v4());
+    let read = |recorded: &str| {
+        session_tool_output_directory(
+            root,
+            &scope,
+            session_id,
+            Some(&serde_json::json!({ TOOL_OUTPUT_DIRECTORY_METADATA_KEY: recorded })),
+        )
+    };
+
+    assert_eq!(read(&sender.to_string_lossy()), sender);
+    assert_eq!(
+        session_tool_output_directory(root, &scope, session_id, None),
+        own
+    );
+    for elsewhere in [
+        "/elsewhere".to_owned(),
+        own.join("nested").to_string_lossy().into_owned(),
+        own.parent()
+            .unwrap()
+            .join("..")
+            .to_string_lossy()
+            .into_owned(),
+    ] {
+        assert_eq!(read(&elsewhere), own, "{elsewhere}");
+    }
+}

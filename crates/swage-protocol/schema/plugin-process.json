@@ -1188,7 +1188,9 @@
               "const": "result",
               "type": "string"
             },
-            "value": true
+            "value": {
+              "$ref": "#/$defs/ToolResultValue"
+            }
           },
           "required": [
             "kind",
@@ -1905,6 +1907,43 @@
       ],
       "type": "object"
     },
+    "ReturnedImage": {
+      "anyOf": [
+        {
+          "description": "An image the tool holds in memory.",
+          "properties": {
+            "data": {
+              "description": "The image's bytes, base64-encoded.",
+              "type": "string"
+            },
+            "media_type": {
+              "description": "The image's media type, where the tool states it; the gateway\nreads the type from the bytes either way.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An image the tool saved as a file, read once when the call returns\nwith the call's own file access: relative to the call's working\ndirectory, or absolute within a place the call may read.",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "An image a tool returns with its result, listed in the result's\n`images`. The gateway saves a copy of each when the call returns, and the\nentry then names that copy, with its media type and size; an image it\ncannot take is marked `not_attached` with why, and the call still stands.\nAn image is a PNG, JPEG, GIF or WebP, judged by its own bytes, of at most\n5 MiB."
+    },
     "Role": {
       "description": "Role of a participant in a conversation.",
       "oneOf": [
@@ -2310,6 +2349,17 @@
         "media_type"
       ],
       "type": "object"
+    },
+    "ToolResultValue": {
+      "description": "What a tool returns: any JSON value. A result that is an object may list the images it returns under `images`; its other fields are the tool's own.",
+      "properties": {
+        "images": {
+          "items": {
+            "$ref": "#/$defs/ReturnedImage"
+          },
+          "type": "array"
+        }
+      }
     },
     "ToolScope": {
       "properties": {

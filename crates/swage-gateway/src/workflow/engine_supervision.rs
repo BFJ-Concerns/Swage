@@ -6,7 +6,7 @@
 //! generation up and a resumed one starts another, so a generation removes
 //! only its own entry from the active runs.
 
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
@@ -141,9 +141,8 @@ pub(super) async fn launch_existing_run_for_start(
         .filter(|entry| entry.kind == "agent_call" && !is_agent_call_admission_refusal(entry))
         .count() as u32;
     let initial_accounting = terminal_budget_accounting_from_journal(&replay, &run_budget);
-    let initial_spent_tokens = initial_accounting.default.spent;
+    let live_budget = Arc::new(StdMutex::new(initial_accounting.live_reading(&run_budget)));
     let agent_calls = Arc::new(AtomicU32::new(initial_agent_calls));
-    let spent_tokens = Arc::new(AtomicU64::new(initial_spent_tokens));
     let token_budget = Arc::new(Mutex::new(initial_accounting));
     let failed_agent_calls = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let host_admission = Arc::new(StdMutex::new(HostCommandAdmission::default()));
@@ -161,7 +160,7 @@ pub(super) async fn launch_existing_run_for_start(
         run_budget.clone(),
         replay,
         Arc::clone(&agent_calls),
-        Arc::clone(&spent_tokens),
+        Arc::clone(&live_budget),
         Arc::clone(&token_budget),
         Arc::clone(&failed_agent_calls),
         park.clone(),
@@ -172,8 +171,7 @@ pub(super) async fn launch_existing_run_for_start(
     let host: Arc<dyn WorkflowHost> = Arc::new(ChannelWorkflowHost {
         tx: host_tx,
         admission: host_admission,
-        spent_tokens,
-        max_total_tokens: run_budget.max_total_tokens,
+        live_budget,
     });
     let args_json = serde_json::to_string(&record.args).map_err(internal)?;
     let models = record.models.roles.clone();

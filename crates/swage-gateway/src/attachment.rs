@@ -37,7 +37,7 @@ pub async fn create_attachment(
         .scope_kind
         .parse::<AttachmentScopeKind>()
         .map_err(GatewayError::ValidationError)?;
-    match scope_kind {
+    let capabilities = match scope_kind {
         AttachmentScopeKind::Session => {
             let session_id = request.session_id.ok_or_else(|| {
                 GatewayError::ValidationError("session attachments require session_id".into())
@@ -47,11 +47,12 @@ pub async fn create_attachment(
                     "session attachments must not set topic_id".into(),
                 ));
             }
-            state
+            let session = state
                 .storage
                 .get_session(session_id)
                 .await?
                 .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+            session_turn_capabilities(state, &session).await?
         }
         AttachmentScopeKind::Topic => {
             let topic_id = request.topic_id.ok_or_else(|| {
@@ -65,8 +66,11 @@ pub async fn create_attachment(
             state.topic_store.get(topic_id).await?.ok_or_else(|| {
                 GatewayError::ValidationError(format!("topic {topic_id} not found"))
             })?;
+            // Any of the topic's conversations may use the attachment, so it
+            // is judged by what the configured provider's adapter carries.
+            state.default_workflow_capabilities()
         }
-    }
+    };
     let bytes = BASE64
         .decode(request.content_base64.trim())
         .map_err(|error| {
@@ -77,7 +81,7 @@ pub async fn create_attachment(
             "attachment content must not be empty".into(),
         ));
     }
-    let kind = classify_attachment_kind(&request.mime_type, &state.workflow_capabilities)?;
+    let kind = classify_attachment_kind(&request.mime_type, &capabilities)?;
     let attachment_id = Uuid::new_v4();
     let job_id = Uuid::new_v4();
     let (attachment, job) = state
@@ -201,6 +205,30 @@ pub fn spawn_ingestion_loop_until_cancelled(
     )
 }
 
+/// What the next turn in `session` can be given: the model it would use —
+/// the one the conversation selected, or its scope's default — as the
+/// running configuration serves it now.
+async fn session_turn_capabilities(
+    state: &AppState,
+    session: &swage_storage::Session,
+) -> Result<crate::capabilities::WorkflowCapabilities, GatewayError> {
+    let scope = state
+        .topic_store
+        .get(session.topic_id)
+        .await?
+        .ok_or(GatewayError::TopicNotFound {
+            id: session.topic_id,
+        })?
+        .location();
+    let (config, _) =
+        crate::turn::resolve_turn_admission_config(state, &scope, session, None).await?;
+    let config =
+        crate::turn::effective_session_config(config, session.selected_model_id.as_deref());
+    Ok(crate::capabilities::WorkflowCapabilities::for_config(
+        &config,
+    ))
+}
+
 fn classify_attachment_kind(
     mime_type: &str,
     capabilities: &crate::capabilities::WorkflowCapabilities,
@@ -217,7 +245,7 @@ fn classify_attachment_kind(
         "image/png" | "image/jpeg" => {
             if !capabilities.vision() {
                 return Err(GatewayError::ValidationError(
-                    "vision ingestion is unavailable for the configured provider".into(),
+                    "vision ingestion is unavailable: the model this attachment would be given to reads no images".into(),
                 ));
             }
             Ok(AttachmentKind::Image)

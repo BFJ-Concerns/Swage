@@ -13,7 +13,7 @@
 use uuid::Uuid;
 
 use swage_core::{
-    ChatMessage, CompletionRequest, ContentPart, Role, UnusableSummary,
+    ChatMessage, CompletionRequest, ContentPart, Role, ToolReplayPart, UnusableSummary,
     transcript_for_model_context,
 };
 use swage_protocol::client::context::{CompactionRecord, SuccessionCall};
@@ -541,15 +541,12 @@ impl SummaryOutcome {
     }
 }
 
+/// A local estimate of the tokens `messages` add to a request: a quarter of
+/// the length of the text each carries — its content, the tool calls it
+/// makes and the results it answers them with — plus its reasoning and its
+/// images.
 fn estimated_tokens(messages: &[ChatMessage]) -> usize {
-    let character_count: usize = messages
-        .iter()
-        .flat_map(|message| message.content())
-        .map(|part| match part {
-            ContentPart::Text { text } => text.len(),
-            ContentPart::ImageUrl { .. } => 0,
-        })
-        .sum();
+    let character_count: usize = messages.iter().map(message_text_length).sum();
     let reasoning: usize = messages
         .iter()
         .map(|message| {
@@ -559,6 +556,38 @@ fn estimated_tokens(messages: &[ChatMessage]) -> usize {
     let images: usize = messages.iter().map(ChatMessage::image_token_estimate).sum();
 
     character_count / 4 + reasoning + images
+}
+
+/// The length of the text `message` puts on the wire: its content, and the
+/// name, arguments and results of the tool calls it carries.
+fn message_text_length(message: &ChatMessage) -> usize {
+    let content: usize = message
+        .content()
+        .iter()
+        .map(|part| match part {
+            ContentPart::Text { text } => text.len(),
+            ContentPart::ImageUrl { .. } => 0,
+        })
+        .sum();
+    let calls: usize = message
+        .tool_calls()
+        .into_iter()
+        .flatten()
+        .map(|call| call.name.len() + call.arguments.to_string().len())
+        .sum();
+    let replay: usize = message
+        .tool_replay()
+        .into_iter()
+        .flatten()
+        .map(|part| match part {
+            ToolReplayPart::Text { text } => text.len(),
+            ToolReplayPart::ToolCall {
+                name, arguments, ..
+            } => name.len() + arguments.to_string().len(),
+            ToolReplayPart::ToolResult { content, .. } => content.len(),
+        })
+        .sum();
+    content + calls + replay
 }
 
 fn compaction_record(
@@ -1047,6 +1076,52 @@ mod tests {
         );
         assert!(token_count_byte_upper_bound(&[reply]).is_some());
         assert_eq!(token_count_byte_upper_bound(&[with_reasoning]), None);
+    }
+
+    /// A tool round's calls and results are what a request carries of it,
+    /// so where the provider counts nothing they are what the estimate
+    /// reads: a conversation whose bulk is tool output passes a token
+    /// threshold as it would were the same text in its content.
+    #[tokio::test]
+    async fn tool_calls_and_results_count_where_the_provider_counts_nothing() {
+        let output = "x".repeat(4000);
+        let round = vec![
+            ChatMessage::with_tool_replay(
+                Role::Assistant,
+                vec![ToolReplayPart::ToolCall {
+                    call_id: "call-1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "notes.txt"}),
+                }],
+            ),
+            ChatMessage::with_tool_replay(
+                Role::User,
+                vec![ToolReplayPart::ToolResult {
+                    call_id: "call-1".into(),
+                    content: output.clone(),
+                    is_error: false,
+                    images: Vec::new(),
+                }],
+            ),
+        ];
+        assert!(
+            estimated_tokens(&round) >= estimated_tokens(&[text_msg(Role::User, &output)]),
+            "a result counts at least what the same text as content does"
+        );
+        for outcome in [CountOutcome::Unavailable, CountOutcome::Failed] {
+            let provider = CapturingCountProvider::new(outcome);
+            let evaluation = exceeds_threshold_with_model(
+                &round,
+                &CompactionThreshold::TokenCount(500),
+                provider.as_ref(),
+                None,
+                SuppliedReasoning::LeftOut,
+                false,
+            )
+            .await;
+            assert!(evaluation.exceeds, "1000 estimated tokens pass 500");
+            assert!(!evaluation.native_breach);
+        }
     }
 
     #[test]

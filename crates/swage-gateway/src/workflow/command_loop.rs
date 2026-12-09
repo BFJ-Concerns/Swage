@@ -25,9 +25,10 @@ use super::agent_call::{
     resolve_agent_admission, validate_agent_call,
 };
 use super::budget::{
-    FailedCallSpend, RouteAdmission, RouteTokenBudgetState, closing_partition_remaining,
-    fallback_agent_usage_before, record_agent_budget_refusal, route_is_exhausted,
-    route_was_winding_down_before, terminal_budget_reading, token_reservation_per_call,
+    FailedCallSpend, LiveBudgetReading, RouteAdmission, RouteTokenBudgetState,
+    closing_partition_remaining, fallback_agent_usage_before, record_agent_budget_refusal,
+    route_is_exhausted, route_was_winding_down_before, terminal_budget_reading,
+    token_reservation_per_call, wind_down_reading,
 };
 use super::captured_sources::complete_captured_sources;
 use super::child_run::{
@@ -84,7 +85,7 @@ pub(super) fn run_host_commands(
     budget: WorkflowBudget,
     replay: Vec<WorkflowJournalRecord>,
     agent_calls: Arc<AtomicU32>,
-    spent_tokens: Arc<AtomicU64>,
+    live_budget: Arc<StdMutex<LiveBudgetReading>>,
     failed_agent_calls: Arc<Mutex<std::collections::HashMap<String, FailedAgentCallRef>>>,
     park: CancellationToken,
     park_threshold_ms: u64,
@@ -92,11 +93,12 @@ pub(super) fn run_host_commands(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     let initial_budget = RouteTokenBudgetState {
         default: TokenBudgetState {
-            spent: spent_tokens.load(Ordering::SeqCst),
+            spent: live_budget.lock().expect("live budget reading").spent,
             ..Default::default()
         },
         ..Default::default()
     };
+    *live_budget.lock().expect("live budget reading") = initial_budget.live_reading(&budget);
     let token_budget = Arc::new(Mutex::new(initial_budget));
     run_host_commands_with_budget(
         state,
@@ -109,7 +111,7 @@ pub(super) fn run_host_commands(
         budget,
         replay,
         agent_calls,
-        spent_tokens,
+        live_budget,
         token_budget,
         failed_agent_calls,
         park,
@@ -133,7 +135,7 @@ pub(super) fn run_host_commands_with_budget(
     budget: WorkflowBudget,
     replay: Vec<WorkflowJournalRecord>,
     agent_calls: Arc<AtomicU32>,
-    spent_tokens: Arc<AtomicU64>,
+    live_budget: Arc<StdMutex<LiveBudgetReading>>,
     token_budget: Arc<Mutex<RouteTokenBudgetState>>,
     failed_agent_calls: Arc<Mutex<std::collections::HashMap<String, FailedAgentCallRef>>>,
     park: CancellationToken,
@@ -152,7 +154,7 @@ pub(super) fn run_host_commands_with_budget(
         budget,
         replay,
         agent_calls,
-        spent_tokens,
+        live_budget,
         token_budget,
         failed_agent_calls,
         park,
@@ -168,7 +170,7 @@ async fn record_redispatch_refusal(
     reason: &str,
     budget: &WorkflowBudget,
     accounting: &Mutex<RouteTokenBudgetState>,
-    spent_tokens: &AtomicU64,
+    live_budget: &StdMutex<LiveBudgetReading>,
     winding_down: bool,
 ) -> Result<(), String> {
     let spend = settle_agent_call_refusal(state, entry, reason, budget).await?;
@@ -177,7 +179,7 @@ async fn record_redispatch_refusal(
     if !winding_down {
         accounting.credit_working_spend(spend.tokens, true);
     }
-    spent_tokens.store(accounting.spent, Ordering::SeqCst);
+    *live_budget.lock().expect("live budget reading") = accounting.live_reading(budget);
     Ok(())
 }
 
@@ -192,7 +194,7 @@ async fn run_host_commands_inner(
     budget: WorkflowBudget,
     replay: Vec<WorkflowJournalRecord>,
     agent_calls: Arc<AtomicU32>,
-    spent_tokens: Arc<AtomicU64>,
+    live_budget: Arc<StdMutex<LiveBudgetReading>>,
     token_budget: Arc<Mutex<RouteTokenBudgetState>>,
     failed_agent_calls: Arc<Mutex<std::collections::HashMap<String, FailedAgentCallRef>>>,
     park: CancellationToken,
@@ -232,6 +234,7 @@ async fn run_host_commands_inner(
     let semaphore = Arc::new(Semaphore::new(
         budget.max_concurrent_agent_calls.unwrap_or(4).max(1) as usize,
     ));
+    let budget = Arc::new(budget);
     let replay = Arc::new(replay);
     // Every spawned-reply kind — agent calls, child workflows, gate
     // evaluations — can be outstanding together, and the script observes
@@ -581,7 +584,14 @@ async fn run_host_commands_inner(
                 let recheck_admission = existing_call
                     .is_some_and(|entry| entry.kind == "agent_call" && entry.status == "started")
                     && request.worker.is_none();
+                // A recorded wind-down belongs to the ledger its intent names:
+                // the route it carries, or the fallback where it carries none.
+                // Resolving the call again could name a route the catalogue
+                // has since moved it to.
+                let recorded_wind_down =
+                    existing_call.is_some_and(|entry| entry.kind == "wind_down");
                 let (budget_route, captured_model, call_admission) = if settled_call
+                    || recorded_wind_down
                     || (recorded_route.is_some() && !recheck_admission)
                 {
                     (recorded_route.clone(), recorded_model, None)
@@ -633,7 +643,7 @@ async fn run_host_commands_inner(
                                         &error,
                                         &budget,
                                         &token_budget,
-                                        &spent_tokens,
+                                        &live_budget,
                                         winding_down,
                                     )
                                     .await
@@ -674,7 +684,7 @@ async fn run_host_commands_inner(
                     && let Some(route) = budget_route.as_deref()
                 {
                     let admission = RouteAdmission {
-                        budget: Arc::new(budget.clone()),
+                        budget: Arc::clone(&budget),
                         accounting: Arc::clone(&token_budget),
                     };
                     if let Err(error) = admission.admit(route).await {
@@ -685,7 +695,7 @@ async fn run_host_commands_inner(
                             &reason,
                             &budget,
                             &token_budget,
-                            &spent_tokens,
+                            &live_budget,
                             winding_down,
                         )
                         .await;
@@ -742,14 +752,7 @@ async fn run_host_commands_inner(
                             let reserve = route_limit.reserved_closing_tokens.unwrap_or(0);
                             let closing_limit = transition_spent.saturating_add(reserve);
                             drop(accounting);
-                            let reading = serde_json::json!({
-                                "spent": transition_spent,
-                                "remaining": 0,
-                                "working_remaining": 0,
-                                "closing_remaining": reserve,
-                                "closing_limit": closing_limit,
-                                "winding_down": true,
-                            });
+                            let reading = wind_down_reading(Some(route), transition_spent, reserve);
                             match state
                                 .complete_workflow_journal_entry(entry.id, reading)
                                 .await
@@ -794,13 +797,7 @@ async fn run_host_commands_inner(
                                 .0
                                 .saturating_add(accounting.replayed_working_credit);
                         let reserve = budget.reserved_closing_tokens.unwrap_or(0);
-                        let reading = serde_json::json!({
-                            "spent": transition_spent,
-                            "remaining": 0,
-                            "working_remaining": 0,
-                            "closing_remaining": reserve,
-                            "winding_down": true,
-                        });
+                        let reading = wind_down_reading(None, transition_spent, reserve);
                         match state
                             .complete_workflow_journal_entry(entry.id, reading)
                             .await
@@ -870,14 +867,7 @@ async fn run_host_commands_inner(
                         drop(accounting);
                         seq.fetch_add(1, Ordering::SeqCst);
                         let result = if transition {
-                            let reading = serde_json::json!({
-                                "spent": transition_spent,
-                                "remaining": 0,
-                                "working_remaining": 0,
-                                "closing_remaining": reserve,
-                                "closing_limit": closing_limit,
-                                "winding_down": true,
-                            });
+                            let reading = wind_down_reading(Some(route), transition_spent, reserve);
                             let recorded = match state
                                 .create_workflow_journal_intent(NewWorkflowJournalIntent {
                                     run_id,
@@ -966,13 +956,7 @@ async fn run_host_commands_inner(
                             if working_available < reservation {
                                 seq.fetch_add(1, Ordering::SeqCst);
                                 let transition_spent = accounting.spent;
-                                let reading = serde_json::json!({
-                                    "spent": transition_spent,
-                                    "remaining": 0,
-                                    "working_remaining": 0,
-                                    "closing_remaining": reserve,
-                                    "winding_down": true,
-                                });
+                                let reading = wind_down_reading(None, transition_spent, reserve);
                                 let recorded = match state
                                     .create_workflow_journal_intent(NewWorkflowJournalIntent {
                                         run_id,
@@ -1079,10 +1063,9 @@ async fn run_host_commands_inner(
                 let dispatch_bound_agent_ids = dispatch_bound_agent_ids.clone();
                 let dispatch_bound_task_definition_ids = dispatch_bound_task_definition_ids.clone();
                 let replay = Arc::clone(&replay);
-                let spent = Arc::clone(&spent_tokens);
+                let live_budget = Arc::clone(&live_budget);
+                let admission_budget = Arc::clone(&budget);
                 let token_budget = Arc::clone(&token_budget);
-                let configured_route_budgets = Arc::new(budget.per_route.clone());
-                let admission_budget = Arc::new(budget.clone());
                 let call_uses_closing_partition = winding_down;
                 let semaphore = Arc::clone(&semaphore);
                 let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
@@ -1293,7 +1276,7 @@ async fn run_host_commands_inner(
                         .as_ref()
                         .ok()
                         .and_then(|result| result.provider_route.as_ref())
-                        .filter(|route| configured_route_budgets.contains_key(*route))
+                        .filter(|route| admission_budget.per_route.contains_key(*route))
                         .cloned();
                     if let Some(route) = settled_route {
                         let ledger = accounting.ledger_mut(&route);
@@ -1318,11 +1301,12 @@ async fn run_host_commands_inner(
                             accounting.note_unavailable_usage();
                         }
                         accounting.spent = accounting.spent.saturating_add(actual);
-                        spent.store(accounting.spent, Ordering::SeqCst);
                         if !call_uses_closing_partition {
                             accounting.credit_working_spend(actual, started_replay);
                         }
                     }
+                    *live_budget.lock().expect("live budget reading") =
+                        accounting.live_reading(&admission_budget);
                     let settled = work.settle();
                     let _ = reply.send(result);
                     settled.hand_off(run_id).await;

@@ -6,7 +6,6 @@
 //! sent, deferred while a park is being attempted, or refused once the run
 //! has parked.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
@@ -115,8 +114,7 @@ pub(super) enum HostCommand {
 pub(super) struct ChannelWorkflowHost {
     pub(super) tx: mpsc::UnboundedSender<HostCommand>,
     pub(super) admission: Arc<StdMutex<HostCommandAdmission>>,
-    pub(super) spent_tokens: Arc<AtomicU64>,
-    pub(super) max_total_tokens: Option<u64>,
+    pub(super) live_budget: Arc<StdMutex<super::budget::LiveBudgetReading>>,
 }
 
 pub(super) struct HostCommandAdmission {
@@ -207,12 +205,14 @@ impl WorkflowHost for ChannelWorkflowHost {
     }
 
     fn budget_spent(&self) -> u64 {
-        self.spent_tokens.load(Ordering::SeqCst)
+        self.live_budget.lock().expect("live budget reading").spent
     }
 
     fn budget_remaining(&self) -> Option<u64> {
-        self.max_total_tokens
-            .map(|limit| limit.saturating_sub(self.budget_spent()))
+        self.live_budget
+            .lock()
+            .expect("live budget reading")
+            .remaining
     }
 
     async fn run_agent_call(

@@ -319,6 +319,20 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A tool result's image reaches the model in more of the places it should.
+  An image upload is judged by the model the conversation's next turn would
+  use, as Settings now has it, rather than by the provider configured when
+  the gateway started. Images a delegated agent's tools saved are shown
+  again when a person carries on that agent's conversation. A relative
+  `SWAGE_HOME` no longer makes saved images vanish from requests. An image
+  a plugin's step after a tool call adds to the result is saved and shown
+  as one the tool returned is. A delegation's stored message no longer
+  holds the bytes of images the delegated agent never sees. The process
+  plugin schema publishes the `images` entries a tool result may carry.
+- A token threshold for compaction counts tool calls and their results
+  where the provider gives no token count, so a conversation made mostly of
+  tool output is compacted on a local OpenAI-compatible model as it is on
+  one that counts tokens.
 - Plugin installs use saved revision history to choose the next number and
   preserve existing packages if an install fails. Settings → Plugins and
   `GET /api/plugins` show plugins with no active revision, including their
@@ -333,6 +347,11 @@ All notable changes to Swage are documented in this file.
   stop after the run is recorded cancels it.
 - `workflow_save` explains when the script header supplies the name or
   description, which metadata an update keeps, and how to save a copy.
+- `budget.spent()` includes settled usage on every provider route, and `budget.remaining()` reads the fallback allowance alone, as `budgetSnapshot()` does, rather than adding route allowances into one figure.
+- Wind-down journal entries identify the ledger whose working allowance ran out.
+- `run_event_post` accepts only runs in the calling session's topic.
+- Schedule gates read up to five open workflow runs, five unseen workflow
+  endings and five pending events per open run.
 - A turn that ended without a reply can be opened in the turn inspector from its last message, so a turn that failed before the model answered can still be looked into.
 - A turn that fails before its agent runs — refused at admission because a configuration file cannot be read, or stopped by a draw, delivery or assembly failure — keeps the message it was asked and the cause it was shown, so the conversation reads the same after a reload and `GET /api/turns/{id}` carries the cause in `failure_message`. A memory curation pass whose topic configuration cannot be read fails its turn instead of leaving it pending, so the next pass runs once the file is mended.
 - A branch taken from a failed reply says why the turn failed, as the conversation it was taken from does.
