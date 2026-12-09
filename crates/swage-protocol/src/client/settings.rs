@@ -182,6 +182,11 @@ pub struct EffortParameters {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub switch: Option<RequestParameter>,
+    /// With no switch, the name the level's field is sent to switch
+    /// reasoning off, as the model's listing spells it; absent, `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub off_level: Option<String>,
 }
 
 /// One field of a request body, named by its key and where it sits.
@@ -234,6 +239,11 @@ impl RequestParameter {
 }
 
 impl EffortParameters {
+    /// The name the level's field is sent to switch reasoning off.
+    pub fn off_level(&self) -> &str {
+        self.off_level.as_deref().unwrap_or("none")
+    }
+
     /// The field the level goes in: the one the model names, else Chat
     /// Completions' own `reasoning_effort`.
     pub fn level_field(&self) -> RequestParameter {
@@ -249,6 +259,13 @@ impl EffortParameters {
     pub fn validate(&self) -> Result<(), String> {
         for parameter in self.level.iter().chain(&self.switch) {
             parameter.validate()?;
+        }
+        if self
+            .off_level
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err("the level that switches reasoning off needs a name".into());
         }
         if self
             .switch
@@ -964,10 +981,12 @@ mod tests {
         refused(EffortParameters {
             level: None,
             switch: Some(field("reasoning_effort", ParameterPlacement::Body)),
+            ..EffortParameters::default()
         });
         refused(EffortParameters {
             level: Some(field("strength", ParameterPlacement::ChatTemplateKwargs)),
             switch: Some(field("strength", ParameterPlacement::ChatTemplateKwargs)),
+            ..EffortParameters::default()
         });
         assert!(
             EffortParameters {
@@ -976,6 +995,7 @@ mod tests {
                     "reasoning_effort",
                     ParameterPlacement::ChatTemplateKwargs
                 )),
+                ..EffortParameters::default()
             }
             .validate()
             .is_ok()
@@ -984,6 +1004,7 @@ mod tests {
             EffortParameters {
                 level: Some(field("strength", ParameterPlacement::ChatTemplateKwargs)),
                 switch: Some(field("reasoning_effort", ParameterPlacement::Body)),
+                ..EffortParameters::default()
             }
             .validate()
             .is_ok()

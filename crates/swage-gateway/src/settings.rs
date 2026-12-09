@@ -1822,6 +1822,7 @@ mod tests {
                 key: "enable_thinking".into(),
                 placement: swage_protocol::client::settings::ParameterPlacement::ChatTemplateKwargs,
             }),
+            off_level: None,
         };
         let listed = ModelCapabilitiesDraft {
             listed_effort: Some(EffortCapability::Switch),

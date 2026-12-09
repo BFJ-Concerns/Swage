@@ -124,7 +124,7 @@ fn read_llama_swap_meta(entry: &Value) -> ListedCapabilities {
         let effort = if !named.levels.is_empty() {
             Some(EffortCapability::Levels {
                 levels: named.levels,
-                can_disable: named.off || switch.is_some(),
+                can_disable: named.off.is_some() || switch.is_some(),
             })
         } else if switch.is_some() {
             Some(EffortCapability::Switch)
@@ -132,8 +132,14 @@ fn read_llama_swap_meta(entry: &Value) -> ListedCapabilities {
             None
         };
         let level = template_field("reasoning_key");
-        let parameters =
-            (level.is_some() || switch.is_some()).then_some(EffortParameters { level, switch });
+        // With no switch, `off` goes in the level's field as the listing
+        // spells it.
+        let off_level = named.off.filter(|_| level.is_some() && switch.is_none());
+        let parameters = (level.is_some() || switch.is_some()).then_some(EffortParameters {
+            level,
+            switch,
+            off_level,
+        });
         (effort, parameters)
     };
     ListedCapabilities {
@@ -161,13 +167,13 @@ fn reasoning_replay(word: &str) -> Option<ReasoningReplay> {
     }
 }
 
-/// The levels a listing names, in Swage's words, and whether it names a
-/// level that switches reasoning off. A name Swage has no level for is
-/// left out.
+/// The levels a listing names, in Swage's words, and the level that
+/// switches reasoning off, as the listing spells it. A name Swage has no
+/// level for is left out.
 #[derive(Default)]
 struct NamedLevels {
     levels: Vec<Effort>,
-    off: bool,
+    off: Option<String>,
 }
 
 fn levels(value: Option<&Value>) -> NamedLevels {
@@ -179,7 +185,7 @@ fn levels(value: Option<&Value>) -> NamedLevels {
     let mut named = NamedLevels::default();
     for name in names {
         match effort(&name) {
-            Some(Effort::Off) => named.off = true,
+            Some(Effort::Off) => named.off = Some(name.trim().to_owned()),
             Some(level) if !named.levels.contains(&level) => named.levels.push(level),
             _ => {}
         }
@@ -302,6 +308,7 @@ mod tests {
                 effort_parameters: Some(EffortParameters {
                     level: Some(in_template("reasoning_effort")),
                     switch: None,
+                    off_level: None,
                 }),
                 reasoning_replay: Some(ReasoningReplay::EveryRequest),
             }
@@ -319,6 +326,7 @@ mod tests {
             Some(EffortParameters {
                 level: None,
                 switch: Some(in_template("enable_thinking")),
+                off_level: None,
             })
         );
 
@@ -342,6 +350,43 @@ mod tests {
         assert_eq!(text_only.listed.supports_tools, Some(false));
         assert_eq!(text_only.listed.effort, Some(EffortCapability::None));
         assert_eq!(text_only.listed.effort_parameters, None);
+    }
+
+    /// A listing that names `off` among its levels under a template key,
+    /// with no switch, has `off` sent in that key as it spells it.
+    #[test]
+    fn a_listed_off_level_under_a_template_key_keeps_its_spelling() {
+        let model = only(json!({"data": [{"id": "o", "meta": {"llamaswap": {
+            "reasoning_key": "reasoning_strength", "reasoning_levels": "Off,low,high"
+        }}}]}));
+        assert_eq!(
+            model.listed.effort,
+            Some(EffortCapability::Levels {
+                levels: vec![Effort::Low, Effort::High],
+                can_disable: true,
+            })
+        );
+        assert_eq!(
+            model.listed.effort_parameters,
+            Some(EffortParameters {
+                level: Some(in_template("reasoning_strength")),
+                switch: None,
+                off_level: Some("Off".to_owned()),
+            })
+        );
+
+        // With a switch, off is the switch's, and the level field takes none.
+        let switched = only(json!({"data": [{"id": "s", "meta": {"llamaswap": {
+            "reasoning_key": "reasoning_strength", "reasoning_levels": "off,low",
+            "reasoning_toggle": "enable_thinking"
+        }}}]}));
+        assert_eq!(
+            switched
+                .listed
+                .effort_parameters
+                .and_then(|parameters| parameters.off_level),
+            None
+        );
     }
 
     /// What Swage cannot honour as written is left unset: a level it has
@@ -371,6 +416,7 @@ mod tests {
                     placement: ParameterPlacement::Body,
                 }),
                 switch: None,
+                off_level: None,
             }),
             ..Default::default()
         };

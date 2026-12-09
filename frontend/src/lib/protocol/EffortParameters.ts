@@ -16,4 +16,9 @@ level?: RequestParameter | null,
  * The field sent `true` when reasoning is on and `false` when it is
  * off; absent, nothing switches reasoning and `off` is sent as a level.
  */
-switch?: RequestParameter | null, };
+switch?: RequestParameter | null,
+/**
+ * With no switch, the name the level's field is sent to switch
+ * reasoning off, as the model's listing spells it; absent, `none`.
+ */
+off_level?: string | null, };

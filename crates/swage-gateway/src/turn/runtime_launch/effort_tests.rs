@@ -505,6 +505,7 @@ async fn a_turn_follows_what_the_models_listing_declares() {
                             placement: ParameterPlacement::ChatTemplateKwargs,
                         }),
                         switch: None,
+                        off_level: None,
                     }),
                     ..ListedCapabilities::default()
                 },
@@ -618,6 +619,7 @@ fn a_delegated_child_starts_at_its_models_listed_default_effort() {
             placement: ParameterPlacement::ChatTemplateKwargs,
         }),
         switch: None,
+        off_level: None,
     };
     let mut config = swage_config::ResolvedConfig::default();
     config.models.default = "local".into();

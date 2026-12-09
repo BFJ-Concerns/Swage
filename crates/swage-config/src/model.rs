@@ -1566,6 +1566,7 @@ mod tests {
                     key: "enable_thinking".into(),
                     placement: ParameterPlacement::ChatTemplateKwargs,
                 }),
+                off_level: None,
             }),
             reasoning_replay: Some(ReasoningReplay::ToolRounds),
             ..ListedCapabilities::default()

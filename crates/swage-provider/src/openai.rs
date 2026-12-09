@@ -58,7 +58,9 @@ pub(crate) fn openai_reasoning_effort(control: EffortControl) -> Option<String> 
 /// The fields a Chat Completions request carries a resolved effort in. The
 /// level goes in the field the model names for it, else `reasoning_effort`;
 /// where the model names a switch field, it is sent `true` with a level or
-/// a switched-on control and `false` for `off`, which then sends no level.
+/// a switched-on control and `false` for `off`, which then sends no level;
+/// with no switch, `off` goes in the level's field under the name the
+/// model gives it (`EffortParameters::off_level`), else `none`.
 /// A field placed in `chat_template_kwargs` goes inside that object.
 fn chat_effort_fields(
     effort: Option<&ResolvedEffort>,
@@ -71,7 +73,7 @@ fn chat_effort_fields(
     let (level, switched_on) = match effort.control {
         EffortControl::Level { level } => (Some(level.as_str()), Some(true)),
         EffortControl::Disabled if parameters.switch.is_some() => (None, Some(false)),
-        EffortControl::Disabled => (Some("none"), None),
+        EffortControl::Disabled => (Some(parameters.off_level()), None),
         EffortControl::Enabled => (None, Some(true)),
         EffortControl::Budget { .. } | EffortControl::Omitted => (None, None),
     };
@@ -1626,6 +1628,7 @@ mod tests {
         let parameters = EffortParameters {
             level: Some(in_template("reasoning_strength")),
             switch: Some(in_template("enable_thinking")),
+            off_level: None,
         };
         let levels = EffortCapability::Levels {
             levels: vec![Effort::Low, Effort::Medium, Effort::Xhigh],
@@ -1656,6 +1659,7 @@ mod tests {
         let switch_only = EffortParameters {
             level: None,
             switch: Some(in_template("enable_thinking")),
+            off_level: None,
         };
         let on = body_for(Effort::High, &EffortCapability::Switch, &switch_only);
         assert_eq!(
@@ -1670,12 +1674,25 @@ mod tests {
                 placement: ParameterPlacement::Body,
             }),
             switch: None,
+            off_level: None,
         };
         let body = body_for(Effort::Low, &levels, &top_level);
         assert_eq!(body["thinking_level"], "low");
         assert!(body.get("chat_template_kwargs").is_none());
         let body = body_for(Effort::Off, &levels, &top_level);
         assert_eq!(body["thinking_level"], "none");
+
+        // A level field whose model names its own word for off takes it.
+        let spelled = EffortParameters {
+            level: Some(in_template("reasoning_strength")),
+            switch: None,
+            off_level: Some("off".to_owned()),
+        };
+        let off = body_for(Effort::Off, &levels, &spelled);
+        assert_eq!(
+            off["chat_template_kwargs"],
+            serde_json::json!({"reasoning_strength": "off"})
+        );
     }
 
     #[test]

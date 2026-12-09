@@ -774,6 +774,13 @@
           ],
           "description": "The field the level's name is sent in; absent, the adapter's own."
         },
+        "off_level": {
+          "description": "With no switch, the name the level's field is sent to switch\nreasoning off, as the model's listing spells it; absent, `none`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "switch": {
           "anyOf": [
             {

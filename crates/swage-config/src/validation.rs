@@ -2744,7 +2744,11 @@ message_ttl_secs = 86400
         };
         let with = |level: Option<RequestParameter>, switch: Option<RequestParameter>| {
             crate::ModelCapabilitiesConfig {
-                effort_parameters: Some(EffortParameters { level, switch }),
+                effort_parameters: Some(EffortParameters {
+                    level,
+                    switch,
+                    off_level: None,
+                }),
                 ..Default::default()
             }
         };
@@ -2803,6 +2807,7 @@ message_ttl_secs = 86400
                         ParameterPlacement::ChatTemplateKwargs
                     )),
                     switch: None,
+                    off_level: None,
                 }))
             ),
             ["models.entries.m.capabilities.effort"]
@@ -2816,6 +2821,7 @@ message_ttl_secs = 86400
                         "enable_thinking",
                         ParameterPlacement::ChatTemplateKwargs
                     )),
+                    off_level: None,
                 }))
             )
             .is_empty()
