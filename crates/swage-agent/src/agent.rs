@@ -246,7 +246,7 @@ mod approval_tests {
 
     /// A turn reads tool images through the locations its calls were
     /// granted and the session's remembered location answers, beside its
-    /// configured paths.
+    /// configured paths, short of its private places.
     #[test]
     fn a_turn_reads_images_through_the_locations_it_was_granted() {
         let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
@@ -254,6 +254,7 @@ mod approval_tests {
             location_question("/remembered", LocationAccess::Read),
             shell_question(),
         ];
+        config.private_places = vec!["/work/data".into(), "/keys".into()];
         let agent = Agent {
             config,
             provider: Arc::new(swage_provider::UnsupportedLlmProvider::new("not called")),
@@ -272,7 +273,7 @@ mod approval_tests {
         };
 
         agent.grant_image_roots(&["/work".into(), "/first".into()]);
-        agent.grant_image_roots(&["/work".into(), "/second".into()]);
+        agent.grant_image_roots(&["/work".into(), "/first".into(), "/second".into()]);
         assert_eq!(
             agent.image_reach().readable,
             [
@@ -282,6 +283,7 @@ mod approval_tests {
                 "/second".into()
             ]
         );
+        assert_eq!(agent.image_reach().private, agent.config.private_places);
     }
 
     #[test]
@@ -1467,7 +1469,12 @@ mod compaction_caller_tests {
     use super::*;
     use crate::config::CompactionThreshold;
 
-    struct NoNativeCountingProvider;
+    /// A provider with no native token count, keeping each request it is
+    /// streamed.
+    #[derive(Default)]
+    struct NoNativeCountingProvider {
+        streamed: std::sync::Mutex<Vec<CompletionRequest>>,
+    }
 
     #[async_trait]
     impl LlmProvider for NoNativeCountingProvider {
@@ -1507,8 +1514,9 @@ mod compaction_caller_tests {
 
         fn stream(
             &self,
-            _request: CompletionRequest,
+            request: CompletionRequest,
         ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            self.streamed.lock().unwrap().push(request);
             Box::pin(stream::iter([
                 StreamChunk::Delta {
                     content: "completed".into(),
@@ -1522,10 +1530,12 @@ mod compaction_caller_tests {
 
     /// Whether a turn of an agent configured by `configure`, over
     /// `messages`, compacts its context before the first request.
+    /// Whether a turn over `messages` compacts, and the requests it
+    /// streamed to its provider.
     async fn turn_compacts(
         configure: impl FnOnce(&mut AgentConfig),
         messages: Vec<ChatMessage>,
-    ) -> bool {
+    ) -> (bool, Vec<CompletionRequest>) {
         let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
         let topic = storage.general_scope().await.expect("default topic");
         let session = storage
@@ -1546,9 +1556,10 @@ mod compaction_caller_tests {
         .expect("thread");
         let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
         configure(&mut config);
+        let provider = Arc::new(NoNativeCountingProvider::default());
         let agent = Agent {
             config,
-            provider: Arc::new(NoNativeCountingProvider),
+            provider: provider.clone(),
             storage: Arc::clone(&storage) as Arc<dyn Storage>,
             tool_dispatcher: None,
             hook_registry: None,
@@ -1587,8 +1598,10 @@ mod compaction_caller_tests {
             .expect("the turn completes");
 
         assert_eq!(outbound.response, "completed");
-        std::iter::from_fn(|| event_rx.try_recv().ok())
-            .any(|event| matches!(event, AgentEvent::CompactionApplied { .. }))
+        let compacted = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .any(|event| matches!(event, AgentEvent::CompactionApplied { .. }));
+        let streamed = std::mem::take(&mut *provider.streamed.lock().unwrap());
+        (compacted, streamed)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1603,14 +1616,16 @@ mod compaction_caller_tests {
                 |config| config.compaction_threshold = CompactionThreshold::TokenCount(25),
                 messages,
             )
-            .await,
+            .await
+            .0,
             "the production caller must take the compaction path"
         );
     }
 
-    /// A turn whose model reads no images measures its context with the
-    /// notes it sends in their place, so an attachment it never sends does
-    /// not push it into compaction; a model that reads images counts it.
+    /// A turn whose model reads no images measures and sends its context
+    /// with a note in place of each attachment, so an attachment it never
+    /// sends does not push it into compaction; a model that reads images
+    /// counts it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_text_only_turn_measures_attachments_as_their_notes() {
         let messages = || {
@@ -1641,8 +1656,19 @@ mod compaction_caller_tests {
             }
         };
 
-        assert!(turn_compacts(threshold(true), messages()).await);
-        assert!(!turn_compacts(threshold(false), messages()).await);
+        assert!(turn_compacts(threshold(true), messages()).await.0);
+        let (compacted, streamed) = turn_compacts(threshold(false), messages()).await;
+        assert!(!compacted);
+        let sent = streamed[0].messages[0].content();
+        assert!(
+            sent.iter().any(|part| matches!(
+                part,
+                swage_core::ContentPart::Text { text } if text == swage_core::model_images::IMAGE_NOT_SENT
+            )) && !sent
+                .iter()
+                .any(|part| matches!(part, swage_core::ContentPart::ImageUrl { .. })),
+            "{sent:?}"
+        );
     }
 }
 // Agent struct
@@ -1838,7 +1864,7 @@ pub struct Agent {
     pub(crate) records_failure_explanation: bool,
     /// The locations this turn's calls were granted beyond the configured
     /// paths, through which the turn also reads its tool-result images.
-    pub(crate) granted_image_roots: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    pub(crate) granted_image_roots: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4210,14 +4236,11 @@ impl Agent {
     /// beyond the configured paths, so the images it returns from them are
     /// read for the rest of the turn.
     fn grant_image_roots(&self, reached: &[std::path::PathBuf]) {
-        let Ok(mut granted) = self.granted_image_roots.lock() else {
-            return;
-        };
-        for root in reached {
-            if !self.config.allowed_paths.contains(root) && !granted.contains(root) {
-                granted.push(root.clone());
-            }
-        }
+        crate::context::grant_roots_beyond(
+            &self.granted_image_roots,
+            &self.config.allowed_paths,
+            reached,
+        );
     }
 
     /// Dispatch a single tool call through the dispatcher, handling the
@@ -4271,6 +4294,7 @@ impl Agent {
             admission: admission.clone(),
             allowed_paths: self.config.allowed_paths.clone(),
             tool_output_directory: self.config.tool_output_directory.clone(),
+            granted_roots: Arc::clone(&self.granted_image_roots),
             ..ctx
         };
         let dispatch_started_at = std::time::Instant::now();

@@ -1554,13 +1554,15 @@ an object whose `images` field lists them. Each entry is one of
 An image is PNG, JPEG, GIF or WebP, judged by its own bytes whatever its
 name or `media_type` says, and at most 5 MiB. A path is read only where the
 call's working directory, tool output or granted paths reach — a location
-approved for a call during the turn, or remembered for the session, among
-them — and never in
-a private place — the gateway's data root or the operator's stores of keys
-and credentials — unless a grant names that place itself. A symbolic link
-in the location that reaches the file, or above it, is followed; below that
-location, the file is opened without following one, and a path that goes up
-with `..` is refused. Once the call returns, each entry names the absolute path its image is read from, with its
+approved for a call during the turn, a folder attached and trusted while
+the turn runs, or a location remembered for the session, among them — and
+never in a private place — the gateway's data root or the operator's stores
+of keys and credentials — except through a location at or beneath that
+place. A symbolic link in a working directory or granted location that
+reaches the file, or above it, is followed; the tool output's own
+`.swage/tool-output` folder is read only where it is not a link. Below
+that location, the file is opened without following one, and a path that
+goes up with `..` is refused. Once the call returns, each entry names the absolute path its image is read from, with its
 `media_type`, and its `width` and `height` where the file's header gives
 them; an entry whose image cannot be taken says why under `not_attached`,
 and the call still stands.

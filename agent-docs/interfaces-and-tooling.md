@@ -1711,17 +1711,25 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
   `ImageReach`): the working directory, `allowed_paths`, the session's
   remembered location answers, the roots this turn's calls were granted
   (`Agent::grant_image_roots`, kept as each granted call is dispatched in
-  `dispatch_into_locations`) and `<tool_output_directory>/.swage/tool-output`
+  `dispatch_into_locations`, and `ToolContext::grant_roots`, through which
+  the gateway's `run_call` reports the folders `refresh_attachment_roots`
+  added while the turn runs) and `<tool_output_directory>/.swage/tool-output`
   (`TOOL_OUTPUT_ROOT`, resolved through `tool_output_directory` alone, so a
   link in its place reaches nothing), less `AgentConfig.private_places` —
   the sandbox's masked paths (`tool::workspace::private_place_paths`, set in
   `runtime_launch.rs` and `build_agent_config_for_topic_workspace`), open
-  only through a root at or beneath them, by its configured or its
-  canonical spelling. A path holding `..` is refused; any other is made
-  absolute, placed beneath the root's canonical path with nothing below the
+  only through a root at or beneath them: the canonical path is judged
+  against the root's canonical path and the configured spelling against the
+  root's configured spelling, so a grant relinked above a private place
+  opens nothing in it. A path holding `..` is refused; any other is made
+  absolute (a relative one against the working directory's canonical
+  path), placed beneath the root's canonical path with nothing below the
   root resolved, so the component-by-component open refuses a link anywhere
-  below it. A root that cannot be resolved keeps its configured spelling,
-  so a file under it reads as missing, not as ungranted. It sniffs the bytes (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB) and
+  below it. A root holding `..` is matched by its canonical path alone. A
+  root that cannot be resolved still matches by its configured spelling,
+  so the open, not the grant check, refuses a file under it (`no file is
+  there to read` where the root is missing); one that also holds `..`, or
+  has no absolute spelling (an empty path), reaches nothing. It sniffs the bytes (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB) and
   rewrites the entry to `{path, media_type, width?, height?}`; a refused
   entry gains `not_attached: <reason>`. The rewritten result is the stored
   record and the `ToolEnd` content; a record that cannot be settled drops
@@ -1731,7 +1739,8 @@ may carry `images`, an array of `{path}` or `{data, media_type}` entries.
 - History rebuild (`turn/history.rs`, `record_result_images`) recovers the
   same entries from each stored record's result, and `with_image_paths`
   names on a line before the replay any path its stored preview cut off
-  (`names_path`: a whole path, not the start of a longer one). A result
+  (`names_path`: the path as a whole JSON string, quoted plainly or with
+  the escaped quotes of an envelope's preview). A result
   replayed as `REDACTED_SECRET` carries no images, and an image whose path
   now holds a registered secret is left out.
 - In the main agent loop only (not turn-graph tool steps or plugin slot

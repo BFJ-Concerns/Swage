@@ -469,23 +469,20 @@ fn with_image_paths(text: String, images: &[swage_core::ToolResultImage]) -> Str
     format!("Images this result saved: {}\n{text}", missing.join(", "))
 }
 
-/// Whether `text` names `path` whole, not only as part of a longer path
-/// such as `shot.png.backup` or `/cache/out/shot.png`. Any character but
-/// whitespace, a quote or a bracketing delimiter counts as continuing a
-/// path, so an unusual neighbour leads to the path being named again
-/// rather than left out.
+/// Whether `text` names `path` as a whole JSON string, quoted plainly or,
+/// inside a replay envelope's preview, with escaped quotes. A path that
+/// appears only within a longer string, such as `shot.png.backup`,
+/// `/cache/out/shot.png` or `shot.png (copy)`, is not named, so it is
+/// named again rather than left out.
 fn names_path(text: &str, path: &str) -> bool {
-    let continues_path = |c: char| {
-        !(c.is_whitespace()
-            || matches!(
-                c,
-                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
-            ))
-    };
     text.match_indices(path).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + path.len()..].chars().next();
-        !before.is_some_and(continues_path) && !after.is_some_and(continues_path)
+        let before = &text[..at];
+        let after = &text[at + path.len()..];
+        if before.ends_with("\\\"") {
+            after.starts_with("\\\"")
+        } else {
+            before.ends_with('"') && after.starts_with('"')
+        }
     })
 }
 

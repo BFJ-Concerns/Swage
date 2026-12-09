@@ -240,8 +240,14 @@ async fn a_saved_tool_image_reaches_the_first_request_of_a_later_turn() {
     );
 }
 
+/// `text` as the preview string of a replay envelope.
+fn json_preview(text: &str) -> serde_json::Value {
+    serde_json::json!({ "preview": text })
+}
+
 /// Every saved image the replayed text leaves out is named, including one
-/// whose path the text holds only as the start of a longer path.
+/// whose path the text holds only within a longer path; one the text quotes
+/// whole, plainly or within a replay's preview, is not named again.
 #[test]
 fn a_replay_names_each_saved_path_its_text_leaves_out() {
     let image = |path: &str| swage_core::ToolResultImage {
@@ -264,9 +270,18 @@ fn a_replay_names_each_saved_path_its_text_leaves_out() {
     );
     assert_eq!(with_image_paths(text.into(), &images[2..]), text);
 
+    let envelope =
+        serde_json::to_string(&json_preview(r#"{"images":[{"path":"/out/shot.png"}]}"#)).unwrap();
+    assert_eq!(
+        with_image_paths(envelope.clone(), &images[..1]),
+        envelope,
+        "a path quoted inside a replay's preview is named"
+    );
+
     for longer in [
         "/cache/out/shot.png",
         "/out/shot.png+copy",
+        "/out/shot.png (copy)",
         "backup/out/shot.png",
     ] {
         let text = format!(r#"{{"images":[{{"path":"{longer}"}}]}}"#);
@@ -279,7 +294,8 @@ fn a_replay_names_each_saved_path_its_text_leaves_out() {
 }
 
 /// A replayed result carries its saved images by reference, except where
-/// the result itself is withheld for want of secret redaction, and leaves
+/// the result itself is withheld for want of secret redaction or of a
+/// verified complete text, and leaves
 /// out an image whose path now holds a registered secret.
 #[test]
 fn a_replay_withholds_images_a_secret_would_expose() {
@@ -293,9 +309,9 @@ fn a_replay_withholds_images_a_secret_would_expose() {
         ]})
         .to_string(),
     );
-    let replay = |secret_values: Option<&[String]>| {
+    let replay_of = |record: &ToolCallRecord, secret_values: Option<&[String]>| {
         let messages = compact_tool_replay_messages_with_retrieval(
-            std::slice::from_ref(&record),
+            std::slice::from_ref(record),
             None,
             secret_values,
             &swage_core::DeliveredMaterialFrame::authored(),
@@ -314,6 +330,7 @@ fn a_replay_withholds_images_a_secret_would_expose() {
         let text = format!("{messages:?}");
         (paths, text)
     };
+    let replay = |secret_values: Option<&[String]>| replay_of(&record, secret_values);
 
     let (paths, _) = replay(Some(&[]));
     assert_eq!(paths.len(), 2, "{paths:?}");
@@ -323,6 +340,21 @@ fn a_replay_withholds_images_a_secret_would_expose() {
     assert!(!text.contains(secret), "{text}");
 
     let (paths, _) = replay(None);
+    assert!(
+        paths.is_empty(),
+        "a withheld result carries no images: {paths:?}"
+    );
+
+    // A cut-off result whose complete text cannot be verified is withheld
+    // even where the secrets are known, and carries no images either.
+    let mut unverifiable = record.clone();
+    let mut envelope: swage_core::CompactToolReplay =
+        serde_json::from_str(unverifiable.model_result.as_deref().unwrap()).unwrap();
+    envelope.truncated = true;
+    envelope.sha256 = "0".repeat(64);
+    unverifiable.model_result = Some(serde_json::to_string(&envelope).unwrap());
+    let (paths, text) = replay_of(&unverifiable, Some(&[secret.to_owned()]));
+    assert!(text.contains(REDACTED_SECRET), "{text}");
     assert!(
         paths.is_empty(),
         "a withheld result carries no images: {paths:?}"

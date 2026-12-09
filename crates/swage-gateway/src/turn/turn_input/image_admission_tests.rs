@@ -306,19 +306,17 @@ async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() 
     );
 }
 
-/// Whether `value` holds an image part whose `image_url`, given as a string
-/// or as an object's `url`, is `url`.
-fn carries_image_part(value: &serde_json::Value, url: &str) -> bool {
-    match value {
-        serde_json::Value::Object(object) => {
-            object.get("image_url").is_some_and(|image| {
-                image.as_str() == Some(url)
-                    || image.get("url").and_then(|u| u.as_str()) == Some(url)
-            }) || object.values().any(|inner| carries_image_part(inner, url))
-        }
-        serde_json::Value::Array(items) => items.iter().any(|inner| carries_image_part(inner, url)),
-        _ => false,
-    }
+/// Whether a Chat Completions request body sends `url` as an image part of
+/// one of its messages: a `content` entry of type `image_url` whose
+/// `image_url.url` is `url`.
+fn carries_image_part(request: &serde_json::Value, url: &str) -> bool {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .any(|part| part["type"] == "image_url" && part["image_url"]["url"] == url)
 }
 
 fn google_vision_config() -> swage_config::ResolvedConfig {
